@@ -38,7 +38,7 @@ pub(crate) const N_R1: U256 = U256::from_limbs([
 /// secp256k1 and leanSPHINCS verifiers only (`0x81a2` is removed).
 pub fn is_protocol_verifier_on(profile: Profile, a: Address) -> bool {
     match profile {
-        Profile::Hegota0 | Profile::Hegota0Lean160 => {
+        Profile::Hegota0 | Profile::Hegota0Lean160 | Profile::Hegota1 => {
             matches!(a, SECP256K1_VERIFIER | LEANSPHINCS_VERIFIER)
         }
     }
@@ -57,10 +57,31 @@ pub fn protocol_gas_on(profile: Profile, verifier: Address) -> Option<u64> {
 
 /// [`protocol_verify`] under `profile`, as [`protocol_gas_on`].
 pub fn protocol_verify_on(profile: Profile, verifier: Address, input: &[u8]) -> Option<bool> {
+    if profile.length_prefixed_claims() {
+        return protocol_verify_encoded(profile, verifier, input);
+    }
     match verifier {
         LEANSPHINCS_VERIFIER => Some(leansphincs_verifier_with(profile.lean_sphincs(), input)),
         P256_VERIFIER => None,
         _ => protocol_verify(verifier, input),
+    }
+}
+
+fn protocol_verify_encoded(profile: Profile, verifier: Address, input: &[u8]) -> Option<bool> {
+    let p = profile.lean_sphincs();
+    match verifier {
+        SECP256K1_VERIFIER => Some(input.starts_with(&[32, 32]) && secp256k1_verifier(&input[2..])),
+        LEANSPHINCS_VERIFIER => {
+            let msg = 2 + p.public_key_len;
+            let proof = msg + p.message_len;
+            Some(
+                input.len() == proof + p.signature_len
+                    && usize::from(input[0]) == p.public_key_len
+                    && usize::from(input[1]) == p.message_len
+                    && p.verify(&input[2..msg], &input[msg..proof], &input[proof..]),
+            )
+        }
+        _ => None,
     }
 }
 
@@ -134,10 +155,24 @@ pub fn resolve_claim(data: &[u8], sig_hash: B256) -> Option<(B256, B256, &[u8])>
     Some((key, msg, &data[64..]))
 }
 
+pub fn resolve_encoded_claim(data: &[u8], sig_hash_40: &[u8; 40]) -> Option<Vec<u8>> {
+    let end = crate::frame::claim_len(data)?;
+    let mut claim = data[..end].to_vec();
+    let msg = 2 + usize::from(data[0]);
+    let len = end - msg;
+    if (len == 32 || len == 40) && claim[msg..].iter().all(|b| *b == 0) {
+        claim[msg..].copy_from_slice(&sig_hash_40[..len]);
+    }
+    Some(claim)
+}
+
 /// The set of claims the proof frames of one transaction prove. `HASCLAIM` depends on the set
 /// only: not on frame order, on repeats, or on the proofs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ClaimSet(HashSet<Claim>);
+pub struct ClaimSet {
+    fixed: HashSet<Claim>,
+    encoded: HashSet<(Address, Vec<u8>)>,
+}
 
 impl ClaimSet {
     /// The claims of `tx`'s proof frames, each message resolved against the canonical signature
@@ -151,8 +186,67 @@ impl ClaimSet {
         if proofs.peek().is_none() {
             return Self::default();
         }
+        if tx.profile.length_prefixed_claims() {
+            let sig_hash_40 = tx.signature_hash_40();
+            return Self {
+                encoded: proofs
+                    .filter_map(|f| {
+                        Some((tx.target(f), resolve_encoded_claim(&f.data, &sig_hash_40)?))
+                    })
+                    .collect(),
+                ..Self::default()
+            };
+        }
         let sig_hash = tx.signature_hash();
-        Self(proofs.filter_map(|f| claim_of(tx, f, sig_hash)).collect())
+        Self {
+            fixed: proofs.filter_map(|f| claim_of(tx, f, sig_hash)).collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn has_encoded(&self, verifier: U256, claim: &[u8], sig_hash_40: &[u8; 40]) -> bool {
+        let word = verifier.to_be_bytes::<32>();
+        if word[..12].iter().any(|b| *b != 0) || crate::frame::claim_len(claim) != Some(claim.len())
+        {
+            return false;
+        }
+        resolve_encoded_claim(claim, sig_hash_40).is_some_and(|c| {
+            self.encoded
+                .contains(&(Address::from_slice(&word[12..]), c))
+        })
+    }
+
+    pub fn signed_by_address(
+        &self,
+        profile: Profile,
+        signer: Address,
+        sig_hash: B256,
+        sig_hash_40: &[u8; 40],
+    ) -> bool {
+        let verifier = U256::from_be_slice(SECP256K1_VERIFIER.as_slice());
+        if !profile.length_prefixed_claims() {
+            return self.has(
+                verifier,
+                U256::from_be_slice(signer.as_slice()),
+                U256::from_be_bytes(sig_hash.0),
+            );
+        }
+        [32usize, 40].into_iter().any(|len| {
+            let mut claim = vec![32, if len == 32 { 32 } else { 40 }];
+            claim.extend_from_slice(signer.into_word().as_slice());
+            claim.extend_from_slice(&sig_hash_40[..len]);
+            self.has_encoded(verifier, &claim, sig_hash_40)
+        })
+    }
+
+    pub fn authorizing(tx: &FrameTx, ecdsa_frozen: bool) -> Self {
+        let mut set = Self::of(tx);
+        if ecdsa_frozen {
+            set.fixed.retain(|c| c.verifier != SECP256K1_VERIFIER);
+            set.encoded
+                .retain(|(verifier, _)| *verifier != SECP256K1_VERIFIER);
+        }
+        set
     }
 
     /// `HASCLAIM(verifier, key, msg)` on whole stack words. A `verifier` with any of its upper 12
@@ -162,7 +256,7 @@ impl ClaimSet {
         if word[..12].iter().any(|b| *b != 0) {
             return false;
         }
-        self.0.contains(&Claim {
+        self.fixed.contains(&Claim {
             verifier: Address::from_slice(&word[12..]),
             key: B256::from(key.to_be_bytes::<32>()),
             msg: B256::from(msg.to_be_bytes::<32>()),
@@ -170,11 +264,11 @@ impl ClaimSet {
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.fixed.len() + self.encoded.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.fixed.is_empty() && self.encoded.is_empty()
     }
 }
 
@@ -343,6 +437,15 @@ mod tests {
         let (_, msg, proof) = resolve_claim(&d, sig_hash).unwrap();
         assert_eq!((msg, proof.len()), (B256::from(word(5)), 0));
         assert!(resolve_claim(&d[..63], sig_hash).is_none());
+    }
+
+    #[test]
+    fn the_ecdsa_freeze_drops_a_devnet1_secp256k1_claim() {
+        let d = [&[32, 32][..], &data(word(1), [0; 32], &[0; 65])].concat();
+        let mut t = tx(vec![proof_frame(SECP256K1_VERIFIER, d.into())]);
+        t.profile = Profile::Hegota1;
+        assert_eq!(ClaimSet::authorizing(&t, false).len(), 1);
+        assert_eq!(ClaimSet::authorizing(&t, true).len(), 0);
     }
 
     #[test]

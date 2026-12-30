@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build each optional feature that no default build touches, so operator-documented code
-# (docs/ops/remote-signer.md) cannot stop compiling unseen. clippy -D warnings on xone-signer, xone, xone-evm (pq-devnet) and the pq-profiles-lab crates and the lab binary. No softhsm needed.
+# (docs/ops/remote-signer.md) cannot stop compiling unseen. clippy -D warnings on xone-signer, xone, xone-evm and xone-node (pq-devnet) and the pq-profiles-lab crates and the lab binary. No softhsm needed.
 #   ci/check-features.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -39,6 +39,9 @@ echo "check-features: xone-net --features rlpx-pq"
 cargo clippy --locked -p xone-net --features rlpx-pq --all-targets -- -D warnings
 echo "check-features: xone-node --features rlpx-pq,xone-evm/pq-devnet"
 cargo clippy --locked -p xone-node --features rlpx-pq,xone-evm/pq-devnet --all-targets -- -D warnings
+# The line above enables pq-devnet on xone-evm only; the node has its own feature of that name.
+echo "check-features: xone-node --features pq-devnet"
+cargo clippy --locked -p xone-node --features pq-devnet --all-targets -- -D warnings
 echo "check-features: xone --profile profiling --features profiling"
 cargo check --locked --profile profiling -p xone --features profiling
 echo "check-features: PASS"

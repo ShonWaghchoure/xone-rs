@@ -2,10 +2,10 @@
 //! delivered again (by any peer) or a descendant of it is refused without executing anything.
 //!
 //! Only failures that follow from the block's own committed contents and its parent state are
-//! recorded: an execution error with no failed state read, and a receipts, bloom, gas, access-list
-//! or state-root mismatch after the body matched its header. A body that does not match its header,
-//! a header check (clock, consensus reads), a missing parent or parent state, and store errors are
-//! never recorded. The chain spec of a [`super::Chain`] is fixed, and a restart starts empty, so a
+//! recorded: the errors [`super::InsertError::is_verdict`] names, met after the body matched its
+//! header and with no failed read of the store. A body that does not match its header, a header
+//! check (clock, consensus reads), a missing parent or parent state, and store errors are never
+//! recorded. The chain spec of a [`super::Chain`] is fixed, and a restart starts empty, so a
 //! rule change cannot leave a stale entry; the oldest entry goes first when full.
 
 use std::{

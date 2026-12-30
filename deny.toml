@@ -61,6 +61,15 @@ license-files = [
     { path = "../../LICENSE-APACHE", hash = 0xde1187fd },
 ]
 
+# leanSig (crates/xone-evm, feature `pq-devnet`, git pin c08a3bae): its manifest carries no `license`
+# field; the repository root has one LICENSE, the Apache-2.0 text, pinned here by hash.
+[[licenses.clarify]]
+crate = "leansig"
+expression = "Apache-2.0"
+license-files = [
+    { path = "LICENSE", hash = 0x7b5d04bc },
+]
+
 [bans]
 multiple-versions = "warn"
 # ADR-002 decision 3: the dependency deny list. Proven by ci/check-deny-fixtures.sh.
@@ -98,4 +107,6 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # non-default workspace member that no shipping crate reaches without the default-off `pq-profiles-lab` feature.
 # The 160-bit lab pin lean_xmss_160 is leanEthereum/leanVM#1182 (merged upstream as f8e8dad1) plus the parallel key build, on the
 # fork AnilChinchawaleXDC/leanVM (crates/xone-pq-profile/Cargo.toml) until the build change merges upstream.
-allow-git = ["https://github.com/paradigmxyz/reth", "https://github.com/leanEthereum/leanVM", "https://github.com/AnilChinchawaleXDC/leanVM"]
+# leanSig (scheme 0x0017, unaudited, devnet only) is taken by revision c08a3bae for crates/xone-evm behind `pq-devnet`; its
+# Plonky3 git dependencies (no rev in leanSig's manifest) are held in Cargo.lock at 369449ef, leanSig's own lock pin.
+allow-git = ["https://github.com/paradigmxyz/reth", "https://github.com/leanEthereum/leanVM", "https://github.com/AnilChinchawaleXDC/leanVM", "https://github.com/leanEthereum/leanSig", "https://github.com/Plonky3/Plonky3.git"]

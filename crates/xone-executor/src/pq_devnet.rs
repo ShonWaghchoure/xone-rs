@@ -335,10 +335,12 @@ pub fn pq_gas_split(
 ) -> PqGas {
     let bytes = u64::try_from(t.auth.len() + t.pq_public_key.len()).unwrap_or(u64::MAX);
     // `M'` is `M_c` and the 20-byte sender (`PqTx::pq_message`)
-    let verify = xone_evm::precompiles::pq_devnet_verify_gas(
+    let verify = xone_evm::precompiles::pq_devnet_verify_gas_with_extended(
         t.pq_alg,
         t.hybrid_preimage().len() + 20,
         rules.pq_fixed_verify,
+        rules.pq_measured_gas,
+        rules.pq_extended_measured_gas,
     );
     let price = registry_price(rules);
     let (registry, state) = if t.mode == MODE_REGISTER {

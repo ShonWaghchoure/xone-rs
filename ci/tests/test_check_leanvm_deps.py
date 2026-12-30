@@ -41,6 +41,19 @@ class LeanvmDeps(unittest.TestCase):
         finally:
             shutil.rmtree(d)
 
+    def test_the_old_name_counts_and_only_the_stark_lab_is_exempt(self):
+        d = Path(tempfile.mkdtemp())
+        try:
+            old = lock("rec_aggregation").replace("leanVM", "leanMultisig")
+            for lab in ("x", "pq/stark-epoch"):
+                (d / "labs" / lab).mkdir(parents=True)
+                (d / "labs" / lab / "Cargo.lock").write_text(old)
+            bad = mod.check(d)
+            self.assertEqual(len(bad), 1)
+            self.assertIn("labs/x/Cargo.lock", bad[0])
+        finally:
+            shutil.rmtree(d)
+
     def test_a_second_workspace_crate_with_the_dependency_fails(self):
         d = Path(tempfile.mkdtemp())
         try:

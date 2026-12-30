@@ -29,6 +29,20 @@ pub fn refuses_classical<S: StateRead>(
         && !(sign_tx && validator_0x88::candidate_owner(state, from).is_some())
 }
 
+/// v0.5 Stage 3/4 ECDSA freeze: when `ecdsa_freeze` is active (from `pqV05Stage3Block` or
+/// `pqV05Stage4Block`), classical ECDSA-signed transactions (`0x00`-`0x04`) are refused, while
+/// EIP-8141 Type `0x06` frame transactions continue to pass. An `0x88` masternode candidate's
+/// `0x89` `SignTx` stays allowed so XDPoS block signing continues across Stage 3/4.
+pub fn refuses_ecdsa_frozen<S: StateRead>(
+    ecdsa_freeze: bool,
+    sign_tx: bool,
+    ty: u8,
+    from: Address,
+    state: &S,
+) -> bool {
+    ecdsa_freeze && ty <= 4 && !(sign_tx && validator_0x88::candidate_owner(state, from).is_some())
+}
+
 /// Whether a type `0x50` on `route` from `from` is refused, `state` being the parent of its block.
 /// The routes that skip the EVM skip the signature check there: the XDCx empty route and the 0x90
 /// randomize route are refused (the pool and geth `core/pq_tx.go` refuse them too), and the 0x89

@@ -30,37 +30,176 @@ use xone_primitives::WideBalance;
 /// In-memory writes on top of an immutable base view.
 pub struct Fork<'a, V> {
     base: &'a V,
-    accounts: BTreeMap<Address, Option<Account>>,
-    storage: BTreeMap<(Address, B256), U256>,
-    wiped: BTreeSet<Address>,
+    // Interior mutability lets the state-root merge borrow the cumulative overlay in place
+    // instead of cloning it on every simulated block. The borrow is never held across a call
+    // into the base view, and a fork is only used by the request that owns it.
+    accounts: RefCell<BTreeMap<Address, Option<Account>>>,
+    storage: RefCell<BTreeMap<(Address, B256), U256>>,
+    wiped: RefCell<BTreeSet<Address>>,
     codes: BTreeMap<B256, Bytes>,
+    // The simulation arena: a scratch trie at the base state that moves forward with every
+    // applied block, so a root applies only the current block's diff on top of it. `None` until
+    // the first root, and again once the arena is dropped (bound reached, or an arena error).
+    arena: RefCell<Option<Box<dyn xone_state::SimulationArena>>>,
+    /// The arena was dropped or the base cannot open one: every later root uses the merged overlay.
+    arena_off: std::cell::Cell<bool>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes an arena may hold for itself (tests lower it to reach the fallback).
+    pub(crate) static ARENA_BOUND: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(xone_state::SIMULATION_ARENA_BYTES) };
+    /// Roots this thread computed on the arena, and roots it computed from the merged overlay
+    /// after an arena was dropped for the bound.
+    pub(crate) static ARENA_ROOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ARENA_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// New forks start with the arena off, so a test can run the merged-overlay path on a view
+    /// that can open an arena.
+    pub(crate) static ARENA_FORCE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn arena_bound() -> usize {
+    #[cfg(test)]
+    {
+        ARENA_BOUND.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        xone_state::SIMULATION_ARENA_BYTES
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Entries copied out of the cumulative overlay while computing simulated state roots.
+    pub(crate) static ROOT_OVERLAY_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_overlay_copies(n: usize) {
+    ROOT_OVERLAY_COPIES.with(|c| c.set(c.get() + n));
+}
+
+/// What the state-root merge changed in the overlay while it merged one block diff, so the
+/// overlay can be put back exactly as it was before the root was computed.
+#[derive(Default)]
+struct RootUndo {
+    /// Previous overlay entry of every account the block diff names (None: not in the overlay).
+    accounts: Vec<(Address, Option<Option<Account>>)>,
+    /// Addresses the merge added to the wiped set.
+    wiped_added: Vec<Address>,
+    /// Overlay slots the merge removed or overwrote, with the value they had before it.
+    storage: BTreeMap<(Address, B256), Option<U256>>,
+    /// Slots the merge inserted that the overlay did not hold before it.
+    storage_added: Vec<(Address, B256)>,
 }
 
 impl<'a, V: StateRead> Fork<'a, V> {
     pub fn new(base: &'a V) -> Self {
         Self {
             base,
-            accounts: BTreeMap::new(),
-            storage: BTreeMap::new(),
-            wiped: BTreeSet::new(),
+            accounts: RefCell::new(BTreeMap::new()),
+            storage: RefCell::new(BTreeMap::new()),
+            wiped: RefCell::new(BTreeSet::new()),
             codes: BTreeMap::new(),
+            arena: RefCell::new(None),
+            arena_off: std::cell::Cell::new({
+                #[cfg(test)]
+                {
+                    ARENA_FORCE_OFF.with(std::cell::Cell::get)
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            }),
+        }
+    }
+
+    /// Drops the arena; later roots use the merged overlay.
+    fn drop_arena(&self) {
+        *self.arena.borrow_mut() = None;
+        self.arena_off.set(true);
+    }
+
+    /// Drops the arena when it holds more than its bound.
+    fn bound_arena(&self) {
+        let over = self
+            .arena
+            .borrow()
+            .as_ref()
+            .is_some_and(|a| a.owned_bytes() > arena_bound());
+        if over {
+            self.drop_arena();
+        }
+    }
+
+    /// The root of `diff` on top of the arena's own state, or `None` to use the merged overlay.
+    /// The arena holds the base state plus every block applied through [`Fork::apply`]; writes
+    /// that reach the fork another way (state overrides) switch the arena off.
+    fn arena_root(&self, diff: &StateDiff) -> Option<Result<B256, xone_state::Missing>> {
+        if self.arena_off.get() {
+            return None;
+        }
+        if self.arena.borrow().is_none() {
+            let Some(arena) = self.base.simulation_arena() else {
+                // the base cannot open an arena: later roots do not try again
+                self.arena_off.set(true);
+                return None;
+            };
+            *self.arena.borrow_mut() = Some(arena);
+            // An arena opened at an older anchor already owns the nodes of its priors, so the
+            // bound is checked before its first root, not only after the next apply.
+            self.bound_arena();
+            if self.arena_off.get() {
+                return None;
+            }
+        }
+        let root = self.arena.borrow_mut().as_mut()?.root_over(diff);
+        match root {
+            Ok(r) => {
+                #[cfg(test)]
+                ARENA_ROOTS.with(|c| c.set(c.get() + 1));
+                Some(Ok(r))
+            }
+            Err(_) => {
+                // the merged-overlay path decides the error
+                self.drop_arena();
+                None
+            }
         }
     }
 
     pub fn apply(&mut self, diff: StateDiff, codes: BTreeMap<B256, Bytes>) {
-        if !diff.wiped.is_empty() {
-            self.storage.retain(|(a, _), _| !diff.wiped.contains(a));
+        if self.arena.borrow().is_some() {
+            let failed = self
+                .arena
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|a| a.apply(&diff).is_err());
+            if failed {
+                self.drop_arena();
+            } else {
+                self.bound_arena();
+            }
         }
-        self.wiped.extend(diff.wiped);
+        let storage = self.storage.get_mut();
+        let wiped = self.wiped.get_mut();
+        let accounts = self.accounts.get_mut();
+        if !diff.wiped.is_empty() {
+            storage.retain(|(a, _), _| !diff.wiped.contains(a));
+        }
+        wiped.extend(diff.wiped);
         for (a, acc) in diff.accounts {
             if acc.is_none() {
-                self.wiped.insert(a);
-                self.storage.retain(|(x, _), _| *x != a);
+                wiped.insert(a);
+                storage.retain(|(x, _), _| *x != a);
             }
-            self.accounts.insert(a, acc);
+            accounts.insert(a, acc);
         }
         for (k, v) in diff.storage {
-            self.storage.insert(k, v);
+            storage.insert(k, v);
         }
         self.codes.extend(codes);
     }
@@ -72,16 +211,16 @@ impl<'a, V: StateRead> Fork<'a, V> {
 
 impl<V: StateRead> StateRead for Fork<'_, V> {
     fn account(&self, address: Address) -> Option<Account> {
-        match self.accounts.get(&address) {
+        match self.accounts.borrow().get(&address) {
             Some(a) => a.clone(),
             None => self.base.account(address),
         }
     }
 
     fn storage(&self, address: Address, slot: B256) -> U256 {
-        if let Some(v) = self.storage.get(&(address, slot)) {
+        if let Some(v) = self.storage.borrow().get(&(address, slot)) {
             *v
-        } else if self.wiped.contains(&address) {
+        } else if self.wiped.borrow().contains(&address) {
             U256::ZERO
         } else {
             self.base.storage(address, slot)
@@ -89,26 +228,116 @@ impl<V: StateRead> StateRead for Fork<'_, V> {
     }
 
     fn root_with(&self, diff: &StateDiff) -> Result<B256, xone_state::Missing> {
-        let mut merged = StateDiff {
-            accounts: self.accounts.clone(),
-            storage: self.storage.clone(),
-            wiped: self.wiped.clone(),
+        // Merge the block diff into the cumulative overlay in place, compute the root from the
+        // merged overlay, then undo the merge. Only the entries this block touches are copied,
+        // not the whole overlay accumulated by the earlier simulated blocks.
+        let undo = self.merge_for_root(diff);
+        // Move the merged overlay out instead of cloning it; it is put back after the root.
+        #[cfg(test)]
+        count_overlay_copies(0);
+        let merged = StateDiff {
+            accounts: self.accounts.take(),
+            storage: self.storage.take(),
+            wiped: self.wiped.take(),
         };
-        for (a, acc) in &diff.accounts {
-            if acc.is_none() {
-                merged.wiped.insert(*a);
-                merged.storage.retain(|(x, _), _| *x != *a);
+        let root = match self.arena_root(diff) {
+            Some(r) => r,
+            None => {
+                #[cfg(test)]
+                if self.arena_off.get() {
+                    ARENA_FALLBACKS.with(|c| c.set(c.get() + 1));
+                }
+                self.base.root_with(&merged)
             }
-            merged.accounts.insert(*a, acc.clone());
+        };
+        *self.accounts.borrow_mut() = merged.accounts;
+        *self.storage.borrow_mut() = merged.storage;
+        *self.wiped.borrow_mut() = merged.wiped;
+        self.undo_root_merge(undo);
+        root
+    }
+}
+
+impl<V: StateRead> Fork<'_, V> {
+    fn merge_for_root(&self, diff: &StateDiff) -> RootUndo {
+        let mut accounts = self.accounts.borrow_mut();
+        let mut storage = self.storage.borrow_mut();
+        let mut wiped = self.wiped.borrow_mut();
+        let mut undo = RootUndo::default();
+        let deleted: BTreeSet<Address> = diff
+            .accounts
+            .iter()
+            .filter(|(_, acc)| acc.is_none())
+            .map(|(a, _)| *a)
+            .collect();
+        // Record every overlay slot the merge can remove or overwrite before it changes.
+        for (k, v) in storage.iter() {
+            if deleted.contains(&k.0) || diff.wiped.contains(&k.0) {
+                undo.storage.insert(*k, Some(*v));
+            }
+        }
+        for k in diff.storage.keys() {
+            undo.storage
+                .entry(*k)
+                .or_insert_with(|| storage.get(k).copied());
+        }
+        for (a, acc) in &diff.accounts {
+            undo.accounts.push((*a, accounts.get(a).cloned()));
+            if acc.is_none() && wiped.insert(*a) {
+                undo.wiped_added.push(*a);
+            }
+            accounts.insert(*a, acc.clone());
+        }
+        if !deleted.is_empty() {
+            storage.retain(|(x, _), _| !deleted.contains(x));
         }
         if !diff.wiped.is_empty() {
-            merged.storage.retain(|(a, _), _| !diff.wiped.contains(a));
+            storage.retain(|(a, _), _| !diff.wiped.contains(a));
         }
-        merged.wiped.extend(diff.wiped.iter().copied());
+        for a in &diff.wiped {
+            if wiped.insert(*a) {
+                undo.wiped_added.push(*a);
+            }
+        }
         for (k, v) in &diff.storage {
-            merged.storage.insert(*k, *v);
+            if !storage.contains_key(k) && !undo.storage.contains_key(k) {
+                undo.storage_added.push(*k);
+            }
+            storage.insert(*k, *v);
         }
-        self.base.root_with(&merged)
+        undo
+    }
+
+    fn undo_root_merge(&self, undo: RootUndo) {
+        let mut accounts = self.accounts.borrow_mut();
+        let mut storage = self.storage.borrow_mut();
+        let mut wiped = self.wiped.borrow_mut();
+        for k in undo.storage_added {
+            storage.remove(&k);
+        }
+        for (k, v) in undo.storage {
+            match v {
+                Some(v) => {
+                    storage.insert(k, v);
+                }
+                None => {
+                    storage.remove(&k);
+                }
+            }
+        }
+        for a in undo.wiped_added {
+            wiped.remove(&a);
+        }
+        for (a, prev) in undo.accounts {
+            match prev {
+                Some(p) => {
+                    accounts.insert(a, p);
+                }
+                None => {
+                    accounts.remove(&a);
+                }
+            }
+        }
     }
 }
 
@@ -148,7 +377,7 @@ impl<E: BlockReader> BlockReader for CodeEnv<'_, E> {
 }
 
 impl<E: Env> Env for CodeEnv<'_, E> {
-    fn hash_of(&self, number: u64) -> Option<B256> {
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, crate::ReadError> {
         self.inner.hash_of(number)
     }
     fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
@@ -157,11 +386,11 @@ impl<E: Env> Env for CodeEnv<'_, E> {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         self.inner.wide_balances()
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
-        self.extra
-            .get(&hash)
-            .cloned()
-            .or_else(|| self.inner.code(hash))
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, crate::ReadError> {
+        match self.extra.get(&hash) {
+            Some(x) => Ok(Some(x.clone())),
+            None => self.inner.code(hash),
+        }
     }
     fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
         self.inner.standby_pool(switch)
@@ -301,19 +530,36 @@ fn apply_overrides<V: StateRead>(
                 cur.code_hash = hash;
                 fork.codes.insert(hash, code.clone());
             }
-            fork.accounts.insert(*addr, Some(cur));
+            fork.accounts.get_mut().insert(*addr, Some(cur));
             if let Some(slots) = &acc.state {
-                fork.wiped.insert(*addr);
-                fork.storage.retain(|(a, _), _| *a != *addr);
+                fork.wiped.get_mut().insert(*addr);
+                fork.storage.get_mut().retain(|(a, _), _| *a != *addr);
                 for (k, v) in slots {
-                    fork.storage.insert((*addr, *k), U256::from_be_bytes(v.0));
+                    fork.storage
+                        .get_mut()
+                        .insert((*addr, *k), U256::from_be_bytes(v.0));
                 }
             } else if let Some(slots) = &acc.state_diff {
                 for (k, v) in slots {
-                    fork.storage.insert((*addr, *k), U256::from_be_bytes(v.0));
+                    fork.storage
+                        .get_mut()
+                        .insert((*addr, *k), U256::from_be_bytes(v.0));
                 }
             }
         }
+    }
+    if o.accounts.values().any(|acc| {
+        acc.nonce.is_some()
+            || acc.balance.is_some()
+            || acc.code.is_some()
+            || acc.state.is_some()
+            || acc.state_diff.is_some()
+    }) {
+        // State overrides are written straight into the fork overlay above, not through
+        // Fork::apply, so an arena would not hold them and would root a state without them.
+        // Drop it: this block and every later block of the request root from the merged overlay,
+        // which holds the overrides.
+        fork.drop_arena();
     }
     crate::set_sim_precompile_moves(sim_precompile_moves(ethereum_rules, o));
     Ok(())
@@ -345,7 +591,7 @@ impl<V: BlockReader> BlockReader for Fork<'_, V> {
 }
 
 impl<V: Env> Env for Fork<'_, V> {
-    fn hash_of(&self, number: u64) -> Option<B256> {
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, crate::ReadError> {
         self.base.hash_of(number)
     }
     fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
@@ -354,11 +600,11 @@ impl<V: Env> Env for Fork<'_, V> {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         self.base.wide_balances()
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
-        self.codes
-            .get(&hash)
-            .cloned()
-            .or_else(|| self.base.code(hash))
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, crate::ReadError> {
+        match self.codes.get(&hash) {
+            Some(x) => Ok(Some(x.clone())),
+            None => self.base.code(hash),
+        }
     }
     fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
         self.base.standby_pool(switch)
@@ -717,6 +963,7 @@ pub fn simulate_full<V: StateRead, E: Env>(
                 transactions: raws.to_vec(),
                 uncles: vec![],
                 withdrawals: header_in.withdrawals_hash.is_some().then(Vec::new),
+                epoch_proof: None,
             };
             crate::set_sim_precompile_moves(sim_precompile_moves(
                 spec.ethereum_rules,
@@ -935,6 +1182,7 @@ pub fn simulate_full<V: StateRead, E: Env>(
                     transactions: vec![],
                     uncles: vec![],
                     withdrawals: b.header.withdrawals_hash.is_some().then(Vec::new),
+                    epoch_proof: None,
                 };
                 crate::set_sim_precompile_moves(sim_precompile_moves(
                     spec.ethereum_rules,
@@ -1001,6 +1249,7 @@ pub fn simulate_full<V: StateRead, E: Env>(
                         crate::call::CallStatus::Revert
                     },
                     logs: rec.logs.clone(),
+                    gas_dims: None,
                 },
             });
         }
@@ -1035,11 +1284,11 @@ impl<E: BlockReader> BlockReader for HashEnv<'_, E> {
 }
 
 impl<E: Env> Env for HashEnv<'_, E> {
-    fn hash_of(&self, number: u64) -> Option<B256> {
-        self.extra_hash
-            .get(&number)
-            .copied()
-            .or_else(|| self.inner.hash_of(number))
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, crate::ReadError> {
+        match self.extra_hash.get(&number) {
+            Some(x) => Ok(Some(*x)),
+            None => self.inner.hash_of(number),
+        }
     }
     fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
         self.inner.masternodes_at(checkpoint)
@@ -1047,11 +1296,11 @@ impl<E: Env> Env for HashEnv<'_, E> {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         self.inner.wide_balances()
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
-        self.extra_code
-            .get(&hash)
-            .cloned()
-            .or_else(|| self.inner.code(hash))
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, crate::ReadError> {
+        match self.extra_code.get(&hash) {
+            Some(x) => Ok(Some(x.clone())),
+            None => self.inner.code(hash),
+        }
     }
     fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
         self.inner.standby_pool(switch)
@@ -1072,6 +1321,168 @@ mod tests {
     const BOB: Address = address!("00000000000000000000000000000000000000b2");
 
     use crate::test_env::MemEnv as Mem;
+
+    /// Reference merge: the full clone of the cumulative overlay that the state-root merge used
+    /// before it merged the block diff in place.
+    fn reference_merge(fork: &Fork<'_, RootRecorder>, diff: &StateDiff) -> StateDiff {
+        let mut merged = StateDiff {
+            accounts: fork.accounts.borrow().clone(),
+            storage: fork.storage.borrow().clone(),
+            wiped: fork.wiped.borrow().clone(),
+        };
+        for (a, acc) in &diff.accounts {
+            if acc.is_none() {
+                merged.wiped.insert(*a);
+                merged.storage.retain(|(x, _), _| *x != *a);
+            }
+            merged.accounts.insert(*a, acc.clone());
+        }
+        if !diff.wiped.is_empty() {
+            merged.storage.retain(|(a, _), _| !diff.wiped.contains(a));
+        }
+        merged.wiped.extend(diff.wiped.iter().copied());
+        for (k, v) in &diff.storage {
+            merged.storage.insert(*k, *v);
+        }
+        merged
+    }
+
+    /// Base view that records the diff handed to the state root.
+    #[derive(Default)]
+    struct RootRecorder {
+        seen: RefCell<Vec<StateDiff>>,
+    }
+
+    impl StateRead for RootRecorder {
+        fn account(&self, _: Address) -> Option<Account> {
+            None
+        }
+        fn storage(&self, _: Address, _: B256) -> U256 {
+            U256::ZERO
+        }
+        fn root_with(&self, diff: &StateDiff) -> Result<B256, xone_state::Missing> {
+            self.seen.borrow_mut().push(diff.clone());
+            Ok(B256::ZERO)
+        }
+    }
+
+    fn overlay_snapshot(fork: &Fork<'_, RootRecorder>) -> StateDiff {
+        StateDiff {
+            accounts: fork.accounts.borrow().clone(),
+            storage: fork.storage.borrow().clone(),
+            wiped: fork.wiped.borrow().clone(),
+        }
+    }
+
+    fn acct(n: u64) -> Account {
+        Account {
+            nonce: n,
+            ..Account::default()
+        }
+    }
+
+    #[test]
+    fn root_with_in_place_merge_matches_the_full_clone_and_restores_the_overlay() {
+        let base = RootRecorder::default();
+        let mut fork = Fork::new(&base);
+        let slot = B256::with_last_byte;
+        let addr = Address::with_last_byte;
+        // Earlier simulated blocks: 40 accounts and their slots accumulate in the overlay.
+        for i in 1..=40u8 {
+            fork.apply(
+                StateDiff {
+                    accounts: [(addr(i), Some(acct(u64::from(i))))].into(),
+                    storage: [
+                        ((addr(i), slot(1)), U256::from(u64::from(i))),
+                        ((addr(i), slot(2)), U256::from(u64::from(i) + 100)),
+                    ]
+                    .into(),
+                    wiped: BTreeSet::new(),
+                },
+                BTreeMap::new(),
+            );
+        }
+        let cases = vec![
+            // plain writes over existing and new entries
+            StateDiff {
+                accounts: [(addr(3), Some(acct(99))), (addr(60), Some(acct(1)))].into(),
+                storage: [
+                    ((addr(3), slot(1)), U256::from(7u64)),
+                    ((addr(60), slot(1)), U256::from(8u64)),
+                ]
+                .into(),
+                wiped: BTreeSet::new(),
+            },
+            // deletion of an account that earlier blocks wrote
+            StateDiff {
+                accounts: [(addr(5), None)].into(),
+                ..StateDiff::default()
+            },
+            // deletion plus a slot write for the same account in the same diff
+            StateDiff {
+                accounts: [(addr(6), None)].into(),
+                storage: [((addr(6), slot(3)), U256::from(3u64))].into(),
+                ..StateDiff::default()
+            },
+            // wipe of a re-created account, with a new slot
+            StateDiff {
+                accounts: [(addr(7), Some(acct(1)))].into(),
+                storage: [((addr(7), slot(4)), U256::from(4u64))].into(),
+                wiped: [addr(7)].into(),
+            },
+            // wipe only, and a wipe of an address the overlay never touched
+            StateDiff {
+                storage: [((addr(90), slot(1)), U256::from(1u64))].into(),
+                wiped: [addr(8), addr(90)].into(),
+                ..StateDiff::default()
+            },
+            // a slot written by the block for an account the same block deletes
+            StateDiff {
+                accounts: [(addr(9), None), (addr(10), Some(acct(10)))].into(),
+                storage: [
+                    ((addr(9), slot(2)), U256::ZERO),
+                    ((addr(10), slot(5)), U256::from(5u64)),
+                ]
+                .into(),
+                wiped: [addr(10)].into(),
+            },
+            // empty diff
+            StateDiff::default(),
+        ];
+        for diff in &cases {
+            let before = overlay_snapshot(&fork);
+            let want = reference_merge(&fork, diff);
+            ROOT_OVERLAY_COPIES.with(|c| c.set(0));
+            fork.root_with(diff).expect("root");
+            assert_eq!(
+                ROOT_OVERLAY_COPIES.with(std::cell::Cell::get),
+                0,
+                "the state root copied the cumulative overlay"
+            );
+            let seen = base.seen.borrow().last().cloned().expect("recorded");
+            assert_eq!(seen, want, "merged diff differs from the full-clone merge");
+            assert_eq!(
+                overlay_snapshot(&fork),
+                before,
+                "overlay not restored after the state root"
+            );
+            for i in 1..=40u8 {
+                let want_acc = before.accounts.get(&addr(i)).cloned().flatten();
+                assert_eq!(fork.account(addr(i)), want_acc);
+                for s in 1..=2u8 {
+                    assert_eq!(
+                        fork.storage(addr(i), slot(s)),
+                        before
+                            .storage
+                            .get(&(addr(i), slot(s)))
+                            .copied()
+                            .unwrap_or(U256::ZERO)
+                    );
+                }
+            }
+            fork.apply(diff.clone(), BTreeMap::new());
+        }
+    }
 
     #[test]
     fn fork_apply_honours_the_wipe_of_a_recreated_account() {
@@ -1725,6 +2136,379 @@ mod tests {
                 "d11045d2bb31034b28488cf157866971e3104cfe44dd2b5f7cbbadead4892e0f"
             )
         );
+    }
+
+    // ---- simulation arena
+
+    fn arena_chain(blocks: u8) -> xone_state::StateProvider<xone_state::MemFlat> {
+        let mut p = xone_state::StateProvider::new(
+            xone_state::MemFlat::default(),
+            0,
+            alloy_primitives::keccak256([0u8, 0x77]),
+            64,
+        );
+        for k in 1..=blocks {
+            p.commit_block(
+                alloy_primitives::keccak256([k, 0x77]),
+                alloy_primitives::keccak256([k - 1, 0x77]),
+                &arena_block(u64::from(k)),
+            )
+            .unwrap();
+        }
+        p
+    }
+
+    /// Base state: 30 accounts with a few slots each.
+    fn arena_block(k: u64) -> StateDiff {
+        let mut d = StateDiff::default();
+        for i in 0..30u8 {
+            let a = Address::with_last_byte(
+                i.wrapping_mul(7)
+                    .wrapping_add(u8::try_from(k).expect("small k")),
+            );
+            d.accounts.insert(
+                a,
+                Some(Account {
+                    nonce: k,
+                    ..Account::default()
+                }),
+            );
+            for s in 0..3u8 {
+                d.storage.insert(
+                    (a, B256::with_last_byte(s)),
+                    U256::from(k * 10 + u64::from(s)),
+                );
+            }
+        }
+        d
+    }
+
+    /// One simulated block's writes: updates, a new account, a slot cleared, and every fourth
+    /// block a deleted account or a wiped and recreated one.
+    fn arena_sim_block(b: u64) -> StateDiff {
+        let mut d = StateDiff::default();
+        let pick =
+            |i: u64| Address::with_last_byte(u8::try_from(i.wrapping_mul(37) % 251).expect("byte"));
+        for i in 0..4u64 {
+            let a = pick(b * 3 + i);
+            d.accounts.insert(
+                a,
+                Some(Account {
+                    nonce: 100 + b * 4 + i,
+                    ..Account::default()
+                }),
+            );
+            d.storage.insert(
+                (a, B256::with_last_byte(u8::try_from(i % 3).expect("byte"))),
+                U256::from(b + i + 1),
+            );
+        }
+        let z = pick(b * 3);
+        d.storage.insert((z, B256::with_last_byte(1)), U256::ZERO);
+        if b % 4 == 3 {
+            d.accounts.insert(pick(b + 11), None);
+        }
+        if b % 4 == 1 && b > 1 {
+            let a = pick(b + 5);
+            d.wiped.insert(a);
+            d.accounts.insert(
+                a,
+                Some(Account {
+                    nonce: 7,
+                    ..Account::default()
+                }),
+            );
+            d.storage
+                .insert((a, B256::with_last_byte(2)), U256::from(9u64));
+        }
+        d
+    }
+
+    /// Roots of `blocks` simulated blocks on a fork over `view`, each followed by the apply of
+    /// its diff, with an extra root of a partial diff before every third apply (a root asked
+    /// before the block is applied must not move the arena).
+    fn arena_roots<V: StateRead>(view: &V, blocks: u64, off: bool) -> Vec<B256> {
+        let mut fork = Fork::new(view);
+        fork.arena_off.set(off);
+        let mut roots = Vec::new();
+        for b in 0..blocks {
+            let d = arena_sim_block(b);
+            if b % 3 == 2 {
+                let mut partial = d.clone();
+                partial.storage.clear();
+                roots.push(fork.root_with(&partial).expect("partial root"));
+            }
+            roots.push(fork.root_with(&d).expect("root"));
+            fork.apply(d, BTreeMap::new());
+        }
+        roots
+    }
+
+    #[test]
+    fn arena_roots_match_the_merged_overlay_roots_across_simulated_blocks() {
+        let p = arena_chain(6);
+        for anchor in [6u8, 4, 2] {
+            let view = p
+                .at(alloy_primitives::keccak256([anchor, 0x77]))
+                .expect("anchor view");
+            let before = view.root_with(&StateDiff::default()).expect("anchor root");
+            ARENA_ROOTS.with(|c| c.set(0));
+            let arena = arena_roots(&view, 24, false);
+            assert!(
+                ARENA_ROOTS.with(std::cell::Cell::get) >= 24,
+                "anchor {anchor}: roots were not computed on the arena"
+            );
+            let merged = arena_roots(&view, 24, true);
+            assert_eq!(arena, merged, "anchor {anchor}");
+            // the base state is unchanged: simulation writes nothing to it
+            assert_eq!(
+                view.root_with(&StateDiff::default()).expect("anchor root"),
+                before
+            );
+        }
+        assert_eq!(p.head().0, 6);
+    }
+
+    #[test]
+    fn arena_over_its_bound_falls_back_to_the_merged_overlay_with_the_same_roots() {
+        let p = arena_chain(3);
+        let view = p
+            .at(alloy_primitives::keccak256([3u8, 0x77]))
+            .expect("anchor view");
+        let merged = arena_roots(&view, 32, true);
+        ARENA_BOUND.with(|c| c.set(1));
+        ARENA_ROOTS.with(|c| c.set(0));
+        ARENA_FALLBACKS.with(|c| c.set(0));
+        let bounded = arena_roots(&view, 32, false);
+        ARENA_BOUND.with(|c| c.set(xone_state::SIMULATION_ARENA_BYTES));
+        assert!(
+            ARENA_ROOTS.with(std::cell::Cell::get) >= 1,
+            "arena not used"
+        );
+        assert!(
+            ARENA_FALLBACKS.with(std::cell::Cell::get) >= 1,
+            "bound never reached"
+        );
+        assert_eq!(bounded, merged);
+    }
+
+    const CAROL: Address = address!("00000000000000000000000000000000000000c3");
+
+    /// A chain of `blocks` committed blocks whose accounts hold a balance, so simulated
+    /// transfers succeed.
+    fn arena_funded_chain(blocks: u8) -> xone_state::StateProvider<xone_state::MemFlat> {
+        let mut p = xone_state::StateProvider::new(
+            xone_state::MemFlat::default(),
+            0,
+            alloy_primitives::keccak256([0u8, 0x77]),
+            64,
+        );
+        for k in 1..=blocks {
+            let mut d = arena_block(u64::from(k));
+            for a in [ALICE, BOB] {
+                d.accounts.insert(
+                    a,
+                    Some(Account {
+                        nonce: u64::from(k),
+                        balance: WideBalance::from(U256::from(10u128.pow(18))),
+                        ..Account::default()
+                    }),
+                );
+            }
+            p.commit_block(
+                alloy_primitives::keccak256([k, 0x77]),
+                alloy_primitives::keccak256([k - 1, 0x77]),
+                &d,
+            )
+            .unwrap();
+        }
+        p
+    }
+
+    /// `n` simulated blocks, each one 7-wei transfer ALICE -> BOB, with `overrides` on block
+    /// `at` (0-based).
+    fn override_blocks(n: u64, at: usize, overrides: Overrides) -> Vec<SimFullBlock> {
+        (0..n)
+            .map(|i| SimFullBlock {
+                header: Header {
+                    number: 13_000_000 + i,
+                    gas_limit: 30_000_000,
+                    timestamp: 1_628_000_013 + 2 * i,
+                    difficulty: U256::from(1u64 << 40),
+                    base_fee: Some(U256::from(1u64)),
+                    ..Header::default()
+                },
+                calls: vec![SimCallIn {
+                    msg: CallMsg {
+                        from: ALICE,
+                        to: Some(BOB),
+                        value: U256::from(7u64),
+                        ..CallMsg::default()
+                    },
+                    nonce: None,
+                    gas_set: false,
+                }],
+                overrides: if usize::try_from(i).expect("small i") == at {
+                    overrides.clone()
+                } else {
+                    Overrides::default()
+                },
+            })
+            .collect()
+    }
+
+    /// State roots and block hashes of `simulate_full` over `view`, on the arena path
+    /// (`force_off` false) or on the merged-overlay path (`force_off` true), with the number of
+    /// roots the run computed on the arena.
+    fn simulate_full_roots<V: StateRead>(
+        view: &V,
+        blocks: &[SimFullBlock],
+        force_off: bool,
+    ) -> (Vec<(B256, B256)>, usize) {
+        let spec = xone_chainspec::EthereumNetwork::Mainnet
+            .spec()
+            .expect("mainnet spec");
+        let parent = Header {
+            number: 12_999_999,
+            gas_limit: 30_000_000,
+            timestamp: 1_628_000_000,
+            difficulty: U256::from(1u64 << 40),
+            base_fee: Some(U256::from(1u64)),
+            ..Header::default()
+        };
+        let env = Mem::default();
+        ARENA_FORCE_OFF.with(|c| c.set(force_off));
+        ARENA_ROOTS.with(|c| c.set(0));
+        let out = simulate_full(
+            &spec,
+            view,
+            &env,
+            &parent,
+            blocks,
+            30_000_000,
+            false,
+            &AtomicBool::new(false),
+        );
+        ARENA_FORCE_OFF.with(|c| c.set(false));
+        let out = out.expect("simulate_full");
+        for b in &out {
+            assert!(b.calls.iter().all(|c| !c.result.failed()), "{:?}", b.calls);
+        }
+        (
+            out.iter().map(|b| (b.header.state_root, b.hash)).collect(),
+            ARENA_ROOTS.with(std::cell::Cell::get),
+        )
+    }
+
+    fn one_override(o: crate::call::AccountOverride) -> Overrides {
+        let mut ov = Overrides::default();
+        ov.accounts.insert(CAROL, o);
+        ov
+    }
+
+    /// Every kind of state override, on block 0 and on a later block (block 2 of 4): the
+    /// arena-enabled `simulate_full` returns the state roots and block hashes of the
+    /// merged-overlay path.
+    #[test]
+    fn simulate_full_with_state_overrides_matches_the_merged_overlay_roots_and_hashes() {
+        let p = arena_funded_chain(3);
+        let view = p
+            .at(alloy_primitives::keccak256([3u8, 0x77]))
+            .expect("anchor view");
+        let slot = |n: u8| B256::with_last_byte(n);
+        let kinds: Vec<(&str, crate::call::AccountOverride)> = vec![
+            (
+                "balance",
+                crate::call::AccountOverride {
+                    balance: Some(U256::from(123_456u64)),
+                    ..Default::default()
+                },
+            ),
+            (
+                "nonce",
+                crate::call::AccountOverride {
+                    nonce: Some(9),
+                    ..Default::default()
+                },
+            ),
+            (
+                "code",
+                crate::call::AccountOverride {
+                    code: Some(Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3])),
+                    ..Default::default()
+                },
+            ),
+            (
+                "state",
+                crate::call::AccountOverride {
+                    state: Some([(slot(1), slot(0x55)), (slot(7), slot(0x66))].into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "stateDiff",
+                crate::call::AccountOverride {
+                    state_diff: Some([(slot(2), slot(0x77))].into()),
+                    ..Default::default()
+                },
+            ),
+        ];
+        // control: without overrides the arena computes the roots
+        let plain = override_blocks(4, 0, Overrides::default());
+        let (arena, used) = simulate_full_roots(&view, &plain, false);
+        let (merged, _) = simulate_full_roots(&view, &plain, true);
+        assert!(used >= 4, "control: roots were not computed on the arena");
+        assert_eq!(arena, merged, "control");
+
+        for (name, o) in kinds {
+            for at in [0usize, 2] {
+                let blocks = override_blocks(4, at, one_override(o.clone()));
+                let (arena, used) = simulate_full_roots(&view, &blocks, false);
+                let (merged, _) = simulate_full_roots(&view, &blocks, true);
+                assert_eq!(arena, merged, "{name} override on block {at}");
+                assert_ne!(
+                    merged,
+                    plain_roots_of(&view, 4),
+                    "{name} at {at}: override had no effect"
+                );
+                if at == 2 {
+                    assert!(
+                        used >= 1,
+                        "{name}: the arena was not used before the override"
+                    );
+                }
+            }
+        }
+    }
+
+    fn plain_roots_of<V: StateRead>(view: &V, n: u64) -> Vec<(B256, B256)> {
+        simulate_full_roots(view, &override_blocks(n, 0, Overrides::default()), true).0
+    }
+
+    /// An arena opened at an older anchor owns the nodes of its priors; with a bound below
+    /// that size it is dropped before its first root.
+    #[test]
+    fn arena_opened_at_an_older_anchor_over_its_bound_falls_back_before_its_first_root() {
+        let p = arena_chain(6);
+        let view = p
+            .at(alloy_primitives::keccak256([2u8, 0x77]))
+            .expect("anchor view");
+        let merged = arena_roots(&view, 4, true);
+        ARENA_BOUND.with(|c| c.set(1));
+        ARENA_ROOTS.with(|c| c.set(0));
+        ARENA_FALLBACKS.with(|c| c.set(0));
+        let bounded = arena_roots(&view, 4, false);
+        ARENA_BOUND.with(|c| c.set(xone_state::SIMULATION_ARENA_BYTES));
+        assert_eq!(
+            ARENA_ROOTS.with(std::cell::Cell::get),
+            0,
+            "an arena over its bound at open computed a root"
+        );
+        assert!(
+            ARENA_FALLBACKS.with(std::cell::Cell::get) >= 1,
+            "no fallback"
+        );
+        assert_eq!(bounded, merged);
     }
 }
 

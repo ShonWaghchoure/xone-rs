@@ -828,6 +828,97 @@ fn reply_of(r: &Value) -> Result<Reply, String> {
     })
 }
 
+/// The slots of accounts at state root root, each proven with eth_getProof: every account
+/// against root, every slot against the storage root of its account. A slot is asked for only
+/// when read reads it, so a reader that walks storage (the post-quantum registries of a gap
+/// block) gets exactly the slots it needs, a long bytes value included. The source is not
+/// trusted: a forged field or node fails. read is run again after each round of fetches, and
+/// its result is returned once a run read no slot that was not proven yet.
+#[cfg(feature = "pq-devnet")]
+pub fn proven_reads<T>(
+    root: B256,
+    mut proof: impl FnMut(Address, &[B256]) -> Result<Reply, String>,
+    mut read: impl FnMut(&dyn StateRead) -> T,
+) -> Result<T, String> {
+    let mut known = ProvenSlots {
+        slots: BTreeMap::new(),
+        miss: RefCell::default(),
+    };
+    let mut roots: BTreeMap<Address, B256> = BTreeMap::new();
+    for _ in 0..PQ_ROUNDS {
+        known.miss.borrow_mut().clear();
+        let out = read(&known);
+        let miss = std::mem::take(&mut *known.miss.borrow_mut());
+        if miss.is_empty() {
+            return Ok(out);
+        }
+        for (addr, slots) in miss {
+            let slots: Vec<B256> = slots.into_iter().collect();
+            for chunk in slots.chunks(BATCH) {
+                let r = proof(addr, chunk)?;
+                verify_account(root, addr, r.account.as_ref(), &r.account_proof)
+                    .map_err(|e| e.to_string())?;
+                let storage_root = r
+                    .account
+                    .as_ref()
+                    .map_or_else(|| Account::default().storage_root, |a| a.storage_root);
+                if *roots.entry(addr).or_insert(storage_root) != storage_root {
+                    return Err("the storage root changed between answers".into());
+                }
+                if r.slots.len() != chunk.len() {
+                    return Err("the answer holds another number of slots than asked".into());
+                }
+                for (slot, (v, p)) in chunk.iter().zip(r.slots) {
+                    verify_slot(storage_root, *slot, v, &p).map_err(|e| e.to_string())?;
+                    known.slots.insert((addr, *slot), v);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "the read needs more than {PQ_ROUNDS} rounds of slots"
+    ))
+}
+
+/// Rounds of "read, ask for what was missing" for a registry read: headers, key lengths, key bytes.
+#[cfg(feature = "pq-devnet")]
+const PQ_ROUNDS: usize = 16;
+
+/// Storage of any account by unhashed slot, as proven so far; a slot not proven yet reads as zero
+/// and is recorded.
+#[cfg(feature = "pq-devnet")]
+struct ProvenSlots {
+    slots: BTreeMap<(Address, B256), U256>,
+    miss: RefCell<BTreeMap<Address, BTreeSet<B256>>>,
+}
+
+#[cfg(feature = "pq-devnet")]
+impl StateRead for ProvenSlots {
+    fn account(&self, _: Address) -> Option<Account> {
+        None
+    }
+    fn storage(&self, a: Address, slot: B256) -> U256 {
+        match self.slots.get(&(a, slot)) {
+            Some(v) => *v,
+            None => {
+                self.miss.borrow_mut().entry(a).or_default().insert(slot);
+                U256::ZERO
+            }
+        }
+    }
+}
+
+impl Rpc {
+    /// eth_getProof of address for slots at the gap block.
+    #[cfg(feature = "pq-devnet")]
+    pub fn proof_of(&mut self, address: Address, slots: &[B256]) -> Result<Reply, String> {
+        let keys: Vec<String> = slots.iter().map(|s| format!("{s:#x}")).collect();
+        let params = json!([format!("{address:#x}"), keys, format!("{:#x}", self.number)]);
+        let r = self.call("eth_getProof", params)?;
+        reply_of(&r)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1441,5 +1532,144 @@ mod tests {
             let raw = format!("HTTP/1.1 200 OK\r\n{h}\r\n\r\n7\r\n{{\"a\":1}}\r\n0\r\n\r\n");
             assert_eq!(http_json(raw.as_bytes()).unwrap()["a"], 1, "{h}");
         }
+    }
+
+    /// Two accounts with storage, served as eth_getProof answers per address; lie flips a value.
+    #[cfg(feature = "pq-devnet")]
+    struct MultiFake {
+        storage: BTreeMap<Address, BTreeMap<B256, U256>>,
+        sto: BTreeMap<Address, Trie>,
+        accs: BTreeMap<Address, Account>,
+        acc_trie: Trie,
+        lie: bool,
+        asked: Vec<(Address, usize)>,
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    impl MultiFake {
+        fn new(storage: BTreeMap<Address, BTreeMap<B256, U256>>, lie: bool) -> (Self, B256) {
+            let mut sto = BTreeMap::new();
+            let mut accs = BTreeMap::new();
+            let mut al = BTreeMap::new();
+            for (a, slots) in &storage {
+                let leaves = slots
+                    .iter()
+                    .filter(|(_, v)| !v.is_zero())
+                    .map(|(k, v)| (keccak256(k), alloy_rlp::encode(v)))
+                    .collect();
+                let t = Trie::build(&leaves);
+                let acc = Account {
+                    nonce: 1,
+                    storage_root: t.root,
+                    ..Default::default()
+                };
+                al.insert(keccak256(a), acc.rlp());
+                sto.insert(*a, t);
+                accs.insert(*a, acc);
+            }
+            let acc_trie = Trie::build(&al);
+            let root = acc_trie.root;
+            (
+                Self {
+                    storage,
+                    sto,
+                    accs,
+                    acc_trie,
+                    lie,
+                    asked: Vec::new(),
+                },
+                root,
+            )
+        }
+
+        fn proof(&mut self, addr: Address, slots: &[B256]) -> Result<Reply, String> {
+            self.asked.push((addr, slots.len()));
+            let acc = self.accs.get(&addr).cloned();
+            let empty = Trie::build(&BTreeMap::new());
+            let st = self.sto.get(&addr).unwrap_or(&empty);
+            Ok(Reply {
+                account: acc,
+                account_proof: self.acc_trie.prove(keccak256(addr)),
+                slots: slots
+                    .iter()
+                    .map(|s| {
+                        let mut v = self
+                            .storage
+                            .get(&addr)
+                            .and_then(|m| m.get(s))
+                            .copied()
+                            .unwrap_or_default();
+                        if self.lie && !v.is_zero() {
+                            v += U256::from(1);
+                        }
+                        (v, st.prove(keccak256(s)))
+                    })
+                    .collect(),
+            })
+        }
+    }
+
+    /// A reader that walks from a header slot to data slots named by the header, as a registry
+    /// record does: the slots of the second round are only known after the first is proven.
+    #[cfg(feature = "pq-devnet")]
+    fn walk(state: &dyn StateRead, a: Address, b: Address) -> Vec<U256> {
+        let n = state
+            .storage(a, B256::from(U256::from(1)))
+            .saturating_to::<u64>();
+        let mut out = vec![U256::from(n)];
+        for i in 0..n {
+            out.push(state.storage(a, B256::from(U256::from(100 + i))));
+        }
+        out.push(state.storage(b, B256::from(U256::from(7))));
+        out.push(state.storage(b, B256::from(U256::from(8))));
+        out
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn proven_reads_fetch_only_the_slots_a_registry_walk_reads() {
+        let a = Address::repeat_byte(0x88);
+        let b = Address::repeat_byte(0x9b);
+        let mut sa = BTreeMap::new();
+        sa.insert(B256::from(U256::from(1)), U256::from(3));
+        for i in 0..3u64 {
+            sa.insert(B256::from(U256::from(100 + i)), U256::from(500 + i));
+        }
+        sa.insert(B256::from(U256::from(999)), U256::from(1));
+        let mut sb = BTreeMap::new();
+        sb.insert(B256::from(U256::from(7)), U256::from(77));
+        let mut storage = BTreeMap::new();
+        storage.insert(a, sa);
+        storage.insert(b, sb);
+        let (mut f, root) = MultiFake::new(storage, false);
+        let got = proven_reads(root, |addr, s| f.proof(addr, s), |s| walk(s, a, b)).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                U256::from(3),
+                U256::from(500),
+                U256::from(501),
+                U256::from(502),
+                U256::from(77),
+                U256::ZERO
+            ]
+        );
+        // slot 999 of a is never read, so never asked
+        assert!(f.asked.iter().all(|(_, n)| *n <= 3));
+        assert!(f.asked.iter().any(|(x, _)| *x == b));
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn proven_reads_refuse_a_forged_slot_value() {
+        let a = Address::repeat_byte(0x88);
+        let b = Address::repeat_byte(0x9b);
+        let mut sa = BTreeMap::new();
+        sa.insert(B256::from(U256::from(1)), U256::from(3));
+        let mut storage = BTreeMap::new();
+        storage.insert(a, sa);
+        storage.insert(b, BTreeMap::new());
+        let (mut f, root) = MultiFake::new(storage, true);
+        assert!(proven_reads(root, |addr, s| f.proof(addr, s), |s| walk(s, a, b)).is_err());
     }
 }

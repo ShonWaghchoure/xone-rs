@@ -30,7 +30,8 @@ use super::hybrid::{self, HybridScheme};
 use super::pq_keys_root::StorageWrite;
 use super::pq_registry_a1::{
     mapping_address_slot, mapping_bytes32_slot, read_candidate_record, read_config,
-    struct_field_slot, CandidateKey, SLOT_CANDIDATE_RECORD, SLOT_RETIRED_KEY,
+    struct_field_slot, CandidateKey, SLOT_CANDIDATE_BACKUP_KEY, SLOT_CANDIDATE_RECORD,
+    SLOT_RETIRED_KEY,
 };
 
 /// Selector of an evidence submission: the first 4 bytes of
@@ -45,8 +46,10 @@ pub const MAX_EVIDENCE_BYTES: usize = 64 * 1024;
 pub const MAX_EVIDENCE_PER_BLOCK: usize = 64;
 
 /// Devnet penalty map of the `exclude` mode: `mapping(address => bool)` in `0x...009b`.
-/// Slot 10 is outside the contract's slots `0..=9`, and the contract never writes it.
-pub const SLOT_PQ_EQUIVOCATION_PENALTY: u64 = 10;
+/// `PQRegistry` uses storage slots `0..=15` (`legacyOwnerBound` is slot 10, which
+/// `registerOwnerPQ` sets to `1`), so the consensus-managed penalty map lives in the
+/// reserved slot `1024`, which the contract never writes.
+pub const SLOT_PQ_EQUIVOCATION_PENALTY: u64 = 1024;
 
 /// Role byte of vote evidence.
 pub const ROLE_VOTE: u8 = 0;
@@ -236,12 +239,16 @@ fn classical_signer(
         .map_err(|_| EvidenceError::BadSignature)
 }
 
-/// Keys that may have signed for `signer`: its active and pending candidate keys in slot 3,
-/// even when the record is retired, so evidence against an already retired key still verifies
-/// and a second submission is a no-op rather than an error.
+/// Keys that may have signed for `signer`: its active and pending candidate keys in slot 3
+/// plus any backup key in slot 15, even when the record is retired, so evidence against an
+/// already retired key still verifies and a second submission is a no-op rather than an error.
 fn signer_keys(signer: Address, sload: &impl Fn(B256) -> U256) -> Vec<CandidateKey> {
     let rec = read_candidate_record(signer, sload);
-    rec.active.into_iter().chain(rec.pending).collect()
+    rec.active
+        .into_iter()
+        .chain(rec.pending)
+        .chain(rec.backup)
+        .collect()
 }
 
 /// Recover the signer of one hybrid PQ signature over `payload` in `domain`, trying each
@@ -463,6 +470,75 @@ pub fn verify_seals(
     })
 }
 
+/// Verify one inbound hybrid/pure-PQ vote and return its authenticated signer address.
+/// Used by the live inbound double-sign monitor so unverified or forged votes never trigger alerts.
+pub fn verify_single_vote(
+    spec: &ChainSpec,
+    vote: &Vote,
+    sload: impl Fn(B256) -> U256,
+    candidates: &[Address],
+) -> Result<Address, EvidenceError> {
+    if !spec.pq_devnet() {
+        return Err(EvidenceError::PqOff);
+    }
+    let payload = vote_payload(&vote.proposed_block_info, vote.gap_number);
+    if spec.is_pq_v05_pure_pq_gap(vote.gap_number) {
+        return stage4_vote_signer(spec, &payload, &vote.signature, candidates, &sload);
+    }
+    let claimed = classical_signer(spec, Domain::VoteV2, &payload, &vote.signature)?;
+    let keys = signer_keys(claimed, &sload);
+    if keys.is_empty() {
+        return Err(EvidenceError::BadSignature);
+    }
+    let digest = vote_digest(&vote.proposed_block_info, vote.gap_number);
+    recover_hybrid(
+        spec,
+        Domain::VoteV2,
+        &payload,
+        &digest,
+        &vote.signature,
+        Some(vote.gap_number),
+        &keys,
+    )
+}
+
+/// Verify one inbound hybrid-PQ sealed V2 header and return `(signer, round, seal_hash)`.
+/// Used by the live inbound double-sign monitor so unverified or forged headers never trigger alerts.
+pub fn verify_single_seal(
+    spec: &ChainSpec,
+    header: &Header,
+    sload: impl Fn(B256) -> U256,
+) -> Result<(Address, u64, B256), EvidenceError> {
+    if !spec.pq_devnet() {
+        return Err(EvidenceError::PqOff);
+    }
+    let round = header
+        .extra_fields_v2()
+        .map_err(|_| EvidenceError::Malformed)?
+        .round;
+    let seal_hash = spec.v2_sig_hash(header);
+    let claimed = classical_signer(
+        spec,
+        Domain::SealV2,
+        seal_hash.as_slice(),
+        &header.validator,
+    )?;
+    let keys = signer_keys(claimed, &sload);
+    if keys.is_empty() {
+        return Err(EvidenceError::BadSignature);
+    }
+    let signer = recover_hybrid(
+        spec,
+        Domain::SealV2,
+        seal_hash.as_slice(),
+        &seal_hash,
+        &header.validator,
+        None,
+        &keys,
+    )?;
+    Ok((signer, round, seal_hash))
+}
+
 /// Verify decoded evidence.
 /// `candidates` is the 0x88 candidate list, used to find the signer of Stage 4 votes.
 pub fn verify(
@@ -584,6 +660,28 @@ pub fn retire_writes(
         });
         out.push(StorageWrite {
             slot: pend_pk_slot,
+            value: U256::ZERO,
+        });
+    }
+    let bak_base = mapping_address_slot(candidate, SLOT_CANDIDATE_BACKUP_KEY);
+    let bak_hash_slot = struct_field_slot(bak_base, 1);
+    let bak_pk_slot = struct_field_slot(bak_base, 2);
+    let bak_hash = B256::from(sload(bak_hash_slot));
+    if !bak_hash.is_zero() {
+        out.push(StorageWrite {
+            slot: retired_slot(bak_hash),
+            value: U256::from(1u64),
+        });
+        out.push(StorageWrite {
+            slot: bak_base,
+            value: U256::ZERO,
+        });
+        out.push(StorageWrite {
+            slot: bak_hash_slot,
+            value: U256::ZERO,
+        });
+        out.push(StorageWrite {
+            slot: bak_pk_slot,
             value: U256::ZERO,
         });
     }

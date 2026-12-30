@@ -176,6 +176,9 @@ pub struct Light {
     /// ([`Light::trust_next_pool`]).
     next_pool: Option<Vec<Address>>,
     epoch_view: Option<EpochView>,
+    /// The last header applied was a WP v0.6 Extra v3 header: its QC and seal signatures live in
+    /// the sidecar, so only what the header commits to was checked ([`Light::last_was_v3`]).
+    last_v3: bool,
 }
 
 impl Light {
@@ -192,6 +195,7 @@ impl Light {
             memory: false,
             next_pool: None,
             epoch_view: None,
+            last_v3: false,
         };
         if light.path().exists() {
             light.chain = load_chain(&light.path())?;
@@ -221,6 +225,7 @@ impl Light {
             memory: true,
             next_pool: None,
             epoch_view: None,
+            last_v3: false,
         }
     }
 
@@ -257,9 +262,8 @@ impl Light {
         first.epoch_switch = epoch_switch;
         if header.number > rules.v2.switch_block {
             first.round = header
-                .extra_fields_v2()
-                .map_err(|e| LightError::Invalid(e.to_string()))?
-                .round;
+                .v2_or_v3_round()
+                .map_err(|e| LightError::Invalid(e.to_string()))?;
         }
         self.epoch_view = (header.number == epoch_switch && header.number > rules.v2.switch_block)
             .then(|| EpochView {
@@ -340,19 +344,18 @@ impl Light {
                 first.masternodes = switch_block_list(header, &first.masternodes)?;
                 first.epoch_switch = header.number;
             } else {
-                let extra = header
-                    .extra_fields_v2()
+                let round = header
+                    .v2_or_v3_round()
                     .map_err(|e| LightError::Invalid(e.to_string()))?;
-                let (switch, _) =
-                    epoch_switch::is_epoch_switch(&r.v2, r.epoch, header.number, Some(&extra))
-                        .map_err(|e| LightError::Invalid(e.to_string()))?;
+                let (switch, _) = epoch_switch::of_header(&r.v2, r.epoch, header)
+                    .map_err(|e| LightError::Invalid(e.to_string()))?;
                 if !switch {
                     return Err(LightError::Invalid(
                         "the anchor must be the V2 switch block or an epoch switch header".into(),
                     ));
                 }
                 first.masternodes = epoch_switch_list(header, &first.masternodes)?;
-                first.round = extra.round;
+                first.round = round;
                 first.epoch_switch = header.number;
                 self.epoch_view = Some(EpochView {
                     penalised: addresses(&header.penalties),
@@ -391,9 +394,24 @@ impl Light {
             });
         }
         let bad = |m: String| LightError::InvalidQc(m);
-        let extra = header
-            .extra_fields_v2()
-            .map_err(|e| LightError::InvalidQc(e.to_string()))?;
+        // WP v0.6 Extra v3: the same round and QC block, the signatures as a signer bitmap
+        let (extra, bitmap) = match header.extra_fields_v2() {
+            Ok(e) => (e, None),
+            Err(e2) => match header.extra_fields_v3() {
+                Ok(e3) => (
+                    xone_primitives::ExtraFieldsV2 {
+                        round: e3.round,
+                        quorum_cert: xone_primitives::QuorumCert {
+                            proposed_block_info: e3.quorum_cert.proposed_block_info,
+                            signatures: Vec::new(),
+                            gap_number: e3.quorum_cert.gap_number,
+                        },
+                    },
+                    Some(e3.quorum_cert.signer_bitmap),
+                ),
+                Err(_) => return Err(LightError::InvalidQc(e2.to_string())),
+            },
+        };
         let qc = &extra.quorum_cert;
         let info = &qc.proposed_block_info;
         if info.hash != tip.hash || info.number != tip.number {
@@ -425,8 +443,31 @@ impl Light {
             .v2
             .config_at_round(info.round)
             .ok_or_else(|| bad(format!("no V2 config at round {}", info.round)))?;
-        cert::verify_qc(qc, &tip.masternodes, cfg.cert_threshold)
-            .map_err(|e| bad(e.to_string()))?;
+        if let Some(bm) = &bitmap {
+            // the signatures are in the sidecar, which this client does not fetch: the signers the
+            // header names must be masternodes of the epoch and be enough
+            let slots: Vec<usize> = (0..xone_primitives::MAX_SIGNER_SLOTS)
+                .filter(|&i| (bm[i / 8] >> (i % 8)) & 1 == 1)
+                .collect();
+            if slots.iter().any(|&i| i >= tip.masternodes.len()) {
+                return Err(bad(
+                    "signer bitmap names a slot outside the masternodes".into()
+                ));
+            }
+            if info.round > 0 {
+                let need = cert::min_signers(tip.masternodes.len(), cfg.cert_threshold)
+                    .map_err(|e| bad(e.to_string()))?;
+                if slots.len() < need {
+                    return Err(bad(format!(
+                        "{} signers in the bitmap, {need} needed",
+                        slots.len()
+                    )));
+                }
+            }
+        } else {
+            cert::verify_qc(qc, &tip.masternodes, cfg.cert_threshold)
+                .map_err(|e| bad(e.to_string()))?;
+        }
         let base = tip.epoch_switch - tip.epoch_switch % rules.epoch;
         let gap = base.saturating_sub(rules.gap);
         if qc.gap_number != gap {
@@ -505,27 +546,39 @@ impl Light {
             tip.epoch_switch
         };
 
-        if header.validator.len() != 65 {
-            return Err(LightError::Invalid(format!(
-                "validator signature of {} bytes",
-                header.validator.len()
-            )));
-        }
-        // as the node's `v2_seal_signer`: the high-S twin of a seal recovers the same leader
-        // under another block hash
-        if !cert::low_s(&header.validator) {
-            return Err(LightError::Invalid("high-S validator signature".into()));
-        }
-        let signer = signer_cache::recover(&rules.v2.sig_hash(&header), &header.validator)
-            .map_err(|e| LightError::Invalid(e.to_string()))?;
         let want = leader(extra.round, rules.epoch, &masternodes)
             .map_err(|e| LightError::Invalid(e.to_string()))?;
-        if signer != want || signer != header.coinbase {
-            return Err(LightError::Invalid(format!(
-                "header signed by {signer}, coinbase {}, leader of round {} is {want}",
-                header.coinbase, extra.round
-            )));
+        if bitmap.is_some() {
+            // Extra v3: `validator` is the hash of the seal in the sidecar, so the leader is
+            // checked only as the coinbase
+            if header.validator.len() != 32 || header.coinbase != want {
+                return Err(LightError::Invalid(format!(
+                    "v3 header: coinbase {}, leader of round {} is {want}",
+                    header.coinbase, extra.round
+                )));
+            }
+        } else {
+            if header.validator.len() != 65 {
+                return Err(LightError::Invalid(format!(
+                    "validator signature of {} bytes",
+                    header.validator.len()
+                )));
+            }
+            // as the node's `v2_seal_signer`: the high-S twin of a seal recovers the same leader
+            // under another block hash
+            if !cert::low_s(&header.validator) {
+                return Err(LightError::Invalid("high-S validator signature".into()));
+            }
+            let signer = signer_cache::recover(&rules.v2.sig_hash(&header), &header.validator)
+                .map_err(|e| LightError::Invalid(e.to_string()))?;
+            if signer != want || signer != header.coinbase {
+                return Err(LightError::Invalid(format!(
+                    "header signed by {signer}, coinbase {}, leader of round {} is {want}",
+                    header.coinbase, extra.round
+                )));
+            }
         }
+        self.last_v3 = bitmap.is_some();
 
         let mut next = Checkpoint::from_header(&header, masternodes);
         next.round = extra.round;
@@ -553,6 +606,12 @@ impl Light {
     /// must have followed from its switch (else the switch stays unverified).
     pub fn trust_next_pool(&mut self, pool: Vec<Address>) {
         self.next_pool = Some(pool);
+    }
+
+    /// True when the header last applied was an Extra v3 header, whose QC and seal signatures
+    /// were not checked (they are in the sidecar).
+    pub fn last_was_v3(&self) -> bool {
+        self.last_v3
     }
 
     pub fn tip(&self) -> Option<&Checkpoint> {
@@ -931,6 +990,48 @@ mod tests {
             light.apply_header(child),
             Err(LightError::InvalidQc(_))
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// WP v0.6: an Extra v3 header (signatures in the sidecar) is followed by its QC link, signer
+    /// bitmap and leader; before, the QC check refused it with "consensus version 3 is not 2".
+    #[test]
+    fn extra_v3_header_is_followed_by_bitmap_and_leader() {
+        let dir = tmp();
+        let (mut light, a, _, second) = opened(&dir);
+        let v3 = |slots: &[usize], coinbase: Option<Address>| {
+            let mut h = v2_header(&second, 2, 3, 0, &a, &a, None);
+            let e2 = h.extra_fields_v2().expect("v2");
+            h.extra_data = xone_primitives::ExtraFieldsV3 {
+                round: e2.round,
+                quorum_cert: xone_primitives::QuorumCertV3 {
+                    proposed_block_info: e2.quorum_cert.proposed_block_info,
+                    gap_number: 0,
+                    signer_bitmap: xone_primitives::encode_signer_bitmap(slots).expect("bitmap"),
+                    sigs_root: B256::repeat_byte(9),
+                },
+            }
+            .encode_extra();
+            h.validator = Bytes::from(vec![7u8; 32]);
+            if let Some(c) = coinbase {
+                h.coinbase = c;
+            }
+            h
+        };
+        // one signer of three is below the threshold, a slot past the list is no masternode
+        for bad in [v3(&[0], None), v3(&[0, 1, 3], None)] {
+            assert!(matches!(
+                light.apply_header(bad),
+                Err(LightError::InvalidQc(_))
+            ));
+        }
+        assert!(matches!(
+            light.apply_header(v3(&[0, 1, 2], Some(Address::repeat_byte(0xee)))),
+            Err(LightError::Invalid(_))
+        ));
+        light.apply_header(v3(&[0, 1, 2], None)).expect("v3 header");
+        assert!(light.last_was_v3());
+        assert_eq!(light.tip().map(|c| c.number), Some(SWITCH + 3));
         let _ = fs::remove_dir_all(&dir);
     }
 

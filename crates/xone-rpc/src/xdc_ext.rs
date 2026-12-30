@@ -437,22 +437,53 @@ fn pq_role_key(c: &Ctx, p: &Params) -> R {
         .and_then(Value::as_u64)
         .ok_or_else(|| RpcError::invalid_params("invalid argument 2: epoch is a number"))?;
     let spec = c.be.chain.spec();
-    // v0.5 chains (pqV05Stage1Block scheduled) read PQRegistry 0x...009b only
-    let st = if xone_consensus::v2::pq_registry_a1::v05_registry_scheduled(spec) {
-        use xone_consensus::v2::pq_registry_a1::{candidate_role_state, PQ_REGISTRY_A1_ADDRESS};
-        let scheme = xone_consensus::v2::hybrid::pq_id(spec);
-        crate::eth::query_at(c, p, 3, |s| {
-            candidate_role_state(who, role, epoch, scheme, |slot| {
+    // v0.5 chains (pqV05Stage1Block scheduled) read PQRegistry 0x...009b only, enforcing the
+    // 0x88 owner check and exposing any active backup key (WP v0.6 sections 6.1 & 7.5).
+    if xone_consensus::v2::pq_registry_a1::v05_registry_scheduled(spec) {
+        use xone_consensus::v2::pq_registry_a1::{
+            candidate_role_keys_for_owner, CandidateRoleKeys, PQ_REGISTRY_A1_ADDRESS,
+        };
+        use xone_state::system_contracts::validator_0x88;
+        // Report the registered key of whatever scheme the registry holds, as
+        // `eth_getPqV05Account` does. The hybrid consensus id is not a filter here: on a
+        // leanSig (0x0017) chain it is ML-DSA-65, and filtering by it blanked the 52-byte
+        // leanSig key to "0x". A key whose length is not its own scheme's is still blank.
+        // Consensus keeps its own scheme filter in `v05_registry_keys`.
+        let st = crate::eth::query_at(c, p, 3, |s| {
+            let current_owner = validator_0x88::candidate_owner(&s, who);
+            candidate_role_keys_for_owner(who, role, epoch, None, current_owner, |slot| {
                 s.storage(PQ_REGISTRY_A1_ADDRESS, slot)
             })
-        })?
-    } else {
-        crate::eth::query_at(c, p, 3, |s| {
-            read(who, role, epoch, |slot| {
-                s.storage(PQ_ROLE_REGISTRY_ADDRESS, slot)
-            })
-        })?
-    };
+        })?;
+        return Ok(match st {
+            CandidateRoleKeys::Unregistered => json!({"state": "unregistered"}),
+            CandidateRoleKeys::Revoked => json!({"state": "revoked"}),
+            CandidateRoleKeys::Active(keys) => {
+                let primary = &keys[0];
+                let mut obj = json!({
+                    "state": "active",
+                    "algId": q(u64::from(primary.alg_id)),
+                    "publicKey": crate::json::hex(&primary.public_key),
+                    "validFromEpoch": q(primary.valid_from_epoch),
+                    "validToEpoch": q(primary.valid_to_epoch),
+                });
+                if let Some(backup) = keys.get(1) {
+                    obj["backupKey"] = json!({
+                        "algId": q(u64::from(backup.alg_id)),
+                        "publicKey": crate::json::hex(&backup.public_key),
+                        "validFromEpoch": q(backup.valid_from_epoch),
+                        "validToEpoch": q(backup.valid_to_epoch),
+                    });
+                }
+                obj
+            }
+        });
+    }
+    let st = crate::eth::query_at(c, p, 3, |s| {
+        read(who, role, epoch, |slot| {
+            s.storage(PQ_ROLE_REGISTRY_ADDRESS, slot)
+        })
+    })?;
     Ok(match st {
         KeyState::Unregistered => json!({"state": "unregistered"}),
         KeyState::Revoked => json!({"state": "revoked"}),

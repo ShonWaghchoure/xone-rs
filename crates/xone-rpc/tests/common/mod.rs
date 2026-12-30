@@ -169,6 +169,8 @@ pub struct Chain {
     pub bodies: AtomicUsize,
     head: u64,
     txs: Vec<Bytes>,
+    pub sync: Option<(u64, u64, u64)>,
+    pub withdrawals: Option<Vec<Bytes>>,
 }
 
 impl Chain {
@@ -183,6 +185,8 @@ impl Chain {
             bodies: AtomicUsize::new(0),
             head: 100,
             txs: Vec::new(),
+            sync: None,
+            withdrawals: None,
         }
     }
     pub fn with_blocks(spec: ChainSpec, head: u64, txs: Vec<Bytes>) -> Self {
@@ -214,7 +218,7 @@ impl ChainApi for Chain {
             uncles: vec![],
             raw: Bytes::from_static(&[0xc0]),
             td: None,
-            withdrawals: None,
+            withdrawals: self.withdrawals.clone(),
         })
     }
     fn header(&self, hash: B256) -> Option<Header> {
@@ -232,7 +236,7 @@ impl ChainApi for Chain {
         Ok(())
     }
     fn syncing(&self) -> Option<(u64, u64, u64)> {
-        None
+        self.sync
     }
     fn mining_as(&self) -> Option<Address> {
         None

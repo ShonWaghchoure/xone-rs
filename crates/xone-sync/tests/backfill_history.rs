@@ -67,6 +67,7 @@ fn record(h: &Header) -> Record {
         receipts: vec![],
         diff: Default::default(),
         aux: Default::default(),
+        codes: Default::default(),
     }
 }
 

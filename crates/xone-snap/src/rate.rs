@@ -12,8 +12,8 @@ pub const MAX_REQUEST: u64 = 2 * 1024 * 1024;
 /// A request is sized to be answered in about this long (geth `targetRTT`).
 pub const TARGET_RTT: Duration = Duration::from_secs(3);
 /// Bounds of the deadline of a request. A peer without a measurement gets the largest.
-pub const MIN_TIMEOUT: Duration = Duration::from_secs(5);
-pub const MAX_TIMEOUT: Duration = Duration::from_secs(15);
+pub const MIN_TIMEOUT: Duration = Duration::from_secs(3);
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Rate {
     /// Milliseconds from request to answer, averaged.
@@ -50,6 +50,16 @@ impl<K: Hash + Eq + Copy> Rates<K> {
         let r = self.peers.entry(peer).or_insert(Rate { rtt_ms, bps });
         r.rtt_ms = ewma(r.rtt_ms, rtt_ms);
         r.bps = ewma(r.bps, bps);
+    }
+
+    /// [`Self::update`] for an answer that shared the peer with `in_flight` requests of ours,
+    /// this one included. Each request then takes about `1 / in_flight` of the peer's bytes per
+    /// second, and its answer time grows with the others in flight. Scaling the answered bytes
+    /// by `in_flight` estimates what the peer carries in all, so concurrent requests do not
+    /// shrink the next request toward [`MIN_REQUEST`].
+    pub fn update_shared(&mut self, peer: K, elapsed: Duration, bytes: u64, in_flight: usize) {
+        let share = u64::try_from(in_flight.max(1)).unwrap_or(1);
+        self.update(peer, elapsed, bytes.saturating_mul(share));
     }
 
     /// A peer that timed out: its measured speed is halved, so the next request is smaller.
@@ -90,6 +100,11 @@ impl<K: Hash + Eq + Copy> Rates<K> {
     /// Bytes per second of `peer`, 0 when unmeasured (a ranking key: the fastest peer first).
     pub fn speed(&self, peer: &K) -> u64 {
         self.peers.get(peer).map_or(0, |r| r.bps)
+    }
+
+    /// Smoothed answer latency in milliseconds for `peer`, or `None` when unmeasured.
+    pub fn rtt_ms(&self, peer: &K) -> Option<u64> {
+        self.peers.get(peer).map(|r| r.rtt_ms)
     }
 }
 
@@ -147,5 +162,31 @@ mod tests {
         r.slow(9); // unknown: nothing
         r.forget(&1);
         assert_eq!(r.size(&1), MAX_REQUEST);
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_answers_keep_the_request_size_of_the_peer_throughput() {
+        // 64 KiB answered in 3 s is about 21 KiB/s, which sizes the next request at the minimum.
+        let elapsed = Duration::from_secs(3);
+        let bytes = 64 * 1024;
+        let mut plain = Rates::default();
+        let mut shared = Rates::default();
+        for _ in 0..40 {
+            plain.update(1u8, elapsed, bytes);
+            shared.update_shared(1u8, elapsed, bytes, 64);
+        }
+        assert_eq!(plain.size(&1), MIN_REQUEST);
+        assert_eq!(shared.size(&1), MAX_REQUEST);
+        // one request in flight is the plain measurement
+        let mut one = Rates::default();
+        for _ in 0..40 {
+            one.update_shared(1u8, elapsed, bytes, 1);
+        }
+        assert_eq!(one.size(&1), plain.size(&1));
     }
 }

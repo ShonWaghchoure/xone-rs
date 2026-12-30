@@ -44,7 +44,7 @@ test-install:
 # the ci/gate.sh disk guard, a clippy -D warnings build of the fuzz targets (xone-net-fuzz is not a
 # default member, so the workspace runs skip it), the xone-evm tests with default features, with
 # pq-devnet and with pq-devnet,evm2-backend (the geth-XDC oracle vectors, the PQ devnet precompile
-# rows and the evm2 engine tests, which run only with evm2-backend), the public-id gate, the agent-text inventory snapshot, the CBOM drift and
+# rows and the evm2 engine tests, which run only with evm2-backend), the public-id gates (docs and the full release export), the agent-text inventory snapshot, the CBOM drift and
 # CycloneDX 1.7 schema check (ci/check-cbom.sh, needs fastjsonschema in PYTHON), every ci/tests test (pytest:
 # PYTHON names an interpreter that has it), no #[allow] in an expect-only crate (ci/check-allow-attrs.py),
 # no new test dir named from temp_dir() and the pid
@@ -77,6 +77,7 @@ premerge:
 	$(PYTHON) -I ci/check-advisory-review-dates.py
 	cargo deny --locked check advisories licenses sources bans
 	python3 -I ci/check-public-ids.py
+	python3 -I ci/check-public-export.py
 	python3 -I ci/check-leanvm-deps.py
 	if [ -f ci/agent-text-inventory.py ]; then python3 -I ci/agent-text-inventory.py; else echo "agent-text inventory: skipped, ci/agent-text-inventory.py is not in this tree"; fi
 	PYTHON=$(PYTHON) ci/gate.sh -- ci/check-cbom.sh
@@ -105,6 +106,7 @@ ops-check:
 # ci/tests unit test plus the book, upstream-ledger, fixture, formula, path, commit, qualify, layering,
 # deny and reth-pin and CBOM checks. Left out while red: ci/check-public-ids.py and ci/loc.py (owner decision).
 check:
+	python3 -I ci/check-public-export.py
 	python3 -I -m unittest discover -s ci/tests -p 'test_*.py'
 	python3 -I ci/test-devnet-liveness.py
 	python3 -I ci/check-book.py

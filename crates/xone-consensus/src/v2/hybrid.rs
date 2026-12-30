@@ -43,6 +43,252 @@ pub const ML_DSA_65: u16 = 0x0002;
 pub const HYBRID_SIG: usize = CLASSICAL_SIG + 3_309;
 /// V-B7: the signature bytes of a certificate are at most 108 hybrid signatures (the limits model).
 pub const BYTE_CAP: usize = 108 * HYBRID_SIG;
+/// leanSig (XMSS over KoalaBear), WP v0.6: the only consensus scheme from `pqLeanSigConsensusBlock`.
+pub use xone_evm::pq_leansig::SCHEME_ID as LEANSIG;
+/// Bytes of one leanSig consensus signature (`leaf_le4 || ssz`); no ECDSA half.
+pub const LEANSIG_SIG: usize = xone_evm::pq_leansig::SIGNATURE_LEN;
+/// V-B7 for leanSig epochs: 108 signatures.
+pub const LEANSIG_BYTE_CAP: usize = 108 * LEANSIG_SIG;
+/// leanSig as WP v0.6 writes it (Poseidon2, leaf `(round - r0') * 3 + type`): the only consensus
+/// scheme from `pqLeanSigP2ConsensusBlock`. Same signature size as [`LEANSIG`].
+pub use xone_evm::pq_leansig_p2::SCHEME_ID as LEANSIG_P2;
+const _: () = assert!(xone_evm::pq_leansig_p2::SIGNATURE_LEN == LEANSIG_SIG);
+
+/// The leanSig scheme an epoch signs consensus with: [`LEANSIG`] from `pqLeanSigConsensusBlock`,
+/// [`LEANSIG_P2`] from `pqLeanSigP2ConsensusBlock`. Each has its own r0, from its own activation
+/// switch block (activation rule 2), and its own leaf rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Lean {
+    /// `0x0017`: leaf `1 + 4 * (round - r0) + type`.
+    V06,
+    /// `0x0018`: leaf `(round - r0') * 3 + type`, leaf 0 excluded.
+    P2,
+}
+
+impl Lean {
+    /// The scheme of the epoch whose epoch-switch block is `switch`; `None` outside leanSig.
+    pub fn of_window(spec: &ChainSpec, switch: u64) -> Option<Self> {
+        if spec.is_pq_leansig_p2_consensus_window(switch) {
+            Some(Self::P2)
+        } else if spec.is_pq_leansig_consensus_window(switch) {
+            Some(Self::V06)
+        } else {
+            None
+        }
+    }
+
+    /// [`Self::of_window`] of the epoch whose pool gap block is `gap`.
+    pub fn of_gap(spec: &ChainSpec, gap: u64) -> Option<Self> {
+        Self::of_window(spec, gap.saturating_add(spec.xdpos.gap))
+    }
+
+    /// The registry scheme id.
+    pub const fn id(self) -> u16 {
+        match self {
+            Self::V06 => LEANSIG,
+            Self::P2 => LEANSIG_P2,
+        }
+    }
+
+    /// The consensus leaf of `(round, msg_type)` from `origin`.
+    pub fn leaf(self, round: u64, origin: u64, msg_type: u8) -> Option<u32> {
+        match self {
+            Self::V06 => xone_evm::pq_leansig::consensus_leaf(round, origin, msg_type),
+            Self::P2 => xone_evm::pq_leansig_p2::consensus_leaf(round, origin, msg_type),
+        }
+    }
+
+    /// Whether `sig` is a valid signature of this scheme of `msg` under `pk`.
+    pub fn verify(self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        match self {
+            Self::V06 => xone_evm::pq_leansig::verify(pk, msg, sig),
+            Self::P2 => xone_evm::pq_leansig_p2::verify(pk, msg, sig),
+        }
+    }
+
+    /// Whether `sig` signs the consensus message of `(msg_type, hash)` at exactly its leaf.
+    pub fn verify_consensus(
+        self,
+        pk: &[u8],
+        chain_id: u64,
+        at: (u64, u64),
+        msg_type: u8,
+        hash: &[u8; 32],
+        sig: &[u8],
+    ) -> bool {
+        match self {
+            Self::V06 => {
+                xone_evm::pq_leansig::verify_consensus(pk, chain_id, at, msg_type, hash, sig)
+            }
+            Self::P2 => {
+                xone_evm::pq_leansig_p2::verify_consensus(pk, chain_id, at, msg_type, hash, sig)
+            }
+        }
+    }
+
+    /// r0 named by header `h` when it is an epoch-switch block at or above this scheme's row.
+    pub fn switch_origin(self, spec: &ChainSpec, h: &xone_primitives::Header) -> Option<u64> {
+        match self {
+            Self::V06 => super::epoch_switch::leansig_switch_origin(spec, h),
+            Self::P2 => super::epoch_switch::leansig_p2_switch_origin(spec, h),
+        }
+    }
+}
+
+/// r0 of each chain id: the round from which leanSig leaves count. leanSig applies from the first
+/// epoch-switch block whose number is at or above `pqLeanSigConsensusBlock` (the activation switch
+/// block), and r0 is the round of that block's quorum certificate plus one ([`leansig_switch_origin`]):
+/// the switch block's own round when no round timed out before it, and the same value for every
+/// switch block proposed on that parent. The node records it when that block joins its canonical
+/// chain and drops it on a reorg below it; before that block exists the node publishes the same
+/// value from its tip, for the timeouts of the rounds that open the epoch. Unset, every
+/// leanSig-epoch signature is refused.
+// ponytail: one process-wide value per chain id, as the activation switch block is one per chain; pass
+// it explicitly (verify_qc_at, verify_tc_at) where a caller holds it
+static LEANSIG_ORIGIN: std::sync::RwLock<BTreeMap<(u64, Lean), u64>> =
+    std::sync::RwLock::new(BTreeMap::new());
+
+/// Sets (or clears, with `None`) r0 of `chain_id` ([`LEANSIG_ORIGIN`]) for `0x0017`.
+pub fn set_leansig_origin(chain_id: u64, origin: Option<u64>) {
+    set_lean_origin(chain_id, Lean::V06, origin);
+}
+
+/// Sets (or clears) r0 of `lane` on `chain_id`: each leanSig scheme counts its leaves from its own
+/// activation switch block.
+pub fn set_lean_origin(chain_id: u64, lane: Lean, origin: Option<u64>) {
+    let mut m = LEANSIG_ORIGIN
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match origin {
+        Some(o) => m.insert((chain_id, lane), o),
+        None => m.remove(&(chain_id, lane)),
+    };
+}
+
+/// r0 of `0x0017` on `chain_id`, if the node has recorded it ([`set_leansig_origin`]).
+pub fn leansig_origin_of(chain_id: u64) -> Option<u64> {
+    lean_origin_of(chain_id, Lean::V06)
+}
+
+/// r0 of `lane` on `chain_id`, if the node has recorded it ([`set_lean_origin`]).
+pub fn lean_origin_of(chain_id: u64, lane: Lean) -> Option<u64> {
+    LEANSIG_ORIGIN
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(chain_id, lane))
+        .copied()
+}
+
+pub use super::epoch_switch::leansig_switch_origin;
+
+/// The leanSig decision for the seal of `h`, whose parent's epoch-switch block is `parent_switch`.
+/// `None`: the epoch of `h` (the one its own switch block opens) is of an earlier family.
+/// `Some(r0)`: a leanSig epoch; r0 is the activation switch block's own when `h` is that block,
+/// else `recorded` or the node's record, and `Some(None)` refuses the seal (no r0 known).
+pub fn seal_leansig(
+    spec: &ChainSpec,
+    h: &xone_primitives::Header,
+    parent_switch: u64,
+    recorded: Option<u64>,
+) -> Option<Option<u64>> {
+    seal_lean(spec, h, parent_switch, (recorded, None)).map(|s| s.origin)
+}
+
+/// The leanSig decision for a seal: the scheme of its epoch and the r0 its leaf counts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealLean {
+    pub lane: Lean,
+    /// `None` refuses the seal (no r0 known).
+    pub origin: Option<u64>,
+}
+
+/// [`seal_leansig`] for both leanSig schemes: `recorded` is the caller's r0 of `0x0017` and of
+/// `0x0018`. The block that opens the first epoch of a scheme names that scheme's r0 itself.
+pub fn seal_lean(
+    spec: &ChainSpec,
+    h: &xone_primitives::Header,
+    parent_switch: u64,
+    (v06, p2): (Option<u64>, Option<u64>),
+) -> Option<SealLean> {
+    if !matches!(
+        spec.pq_leansig_consensus_block,
+        xone_chainspec::ForkBlock::At(_)
+    ) {
+        return None;
+    }
+    let Ok(own) = super::epoch_switch::seal_switch(spec, h, parent_switch) else {
+        let lane = Lean::of_window(spec, parent_switch).unwrap_or(Lean::V06);
+        return Some(SealLean { lane, origin: None });
+    };
+    let lane = Lean::of_window(spec, own)?;
+    // on a chain born at v0.6 the V2 switch block is the row, yet it is the V1 block that ends the
+    // old chain: the epoch that block 'switch + 1' opens is the activation epoch
+    let parent_lane = Lean::of_window(spec, parent_switch)
+        .filter(|_| spec.pq_v06_native_block != xone_chainspec::ForkBlock::At(parent_switch));
+    let origin = if own == h.number && parent_lane != Some(lane) {
+        lane.switch_origin(spec, h)
+    } else {
+        let recorded = match lane {
+            Lean::V06 => v06,
+            Lean::P2 => p2,
+        };
+        recorded.or_else(|| lean_origin_of(spec.chain_id, lane))
+    };
+    Some(SealLean { lane, origin })
+}
+
+/// The leanSig message type of a consensus domain: seal 0, vote 1, timeout 2.
+fn leansig_type(domain: Domain) -> Option<u8> {
+    match domain {
+        Domain::SealV2 => Some(xone_evm::pq_leansig::MSG_SEAL),
+        Domain::VoteV2 => Some(xone_evm::pq_leansig::MSG_VOTE),
+        Domain::TimeoutV2 => Some(xone_evm::pq_leansig::MSG_TIMEOUT),
+        _ => None,
+    }
+}
+
+/// Whether `sig` is a leanSig `0x0017` signature of the registry entry `entry` (one or more keys,
+/// as the epoch snapshot holds them) over the consensus message of `(msg_type, digest)` at exactly
+/// the leaf of `(round, origin)`.
+pub fn leansig_entry_verifies(
+    spec: &ChainSpec,
+    entry: &[u8],
+    msg_type: u8,
+    digest: &B256,
+    at: (u64, u64),
+    sig: &[u8],
+) -> bool {
+    lean_entry_verifies(spec, Lean::V06, entry, msg_type, digest, at, sig)
+}
+
+/// [`leansig_entry_verifies`] for the scheme `lane`.
+pub fn lean_entry_verifies(
+    spec: &ChainSpec,
+    lane: Lean,
+    entry: &[u8],
+    msg_type: u8,
+    digest: &B256,
+    (round, origin): (u64, u64),
+    sig: &[u8],
+) -> bool {
+    if sig.len() != LEANSIG_SIG || entry.is_empty() {
+        return false;
+    }
+    super::pq_keys_root::split_candidate_keys(lane.id(), entry)
+        .into_iter()
+        .flatten()
+        .any(|key| {
+            lane.verify_consensus(
+                key,
+                spec.chain_id,
+                (round, origin),
+                msg_type,
+                &digest.0,
+                sig,
+            )
+        })
+}
+
 /// ML-DSA-87, the PQ id of the `ecdsa+mldsa87` policy pair (FIPS 204 category 5).
 pub const ML_DSA_87: u16 = 0x0003;
 /// Bytes of one ML-DSA-87 hybrid signature: 65 + 4,627.
@@ -88,13 +334,23 @@ pub enum Family {
     MlDsa,
     /// The SLH-DSA-SHA2-128s backup ([`BACKUP_SIG`]), from the epoch of `pqBackupSwitchBlock`.
     Backup,
+    /// leanSig `0x0017` only ([`LEANSIG_SIG`]), from the epoch of `pqLeanSigConsensusBlock`.
+    LeanSig,
+    /// leanSig `0x0018` only (same size), from the epoch of `pqLeanSigP2ConsensusBlock`.
+    LeanSigP2,
 }
 
 impl Family {
     /// The family of the epoch with registry index `epoch` ([`pq_registry::epoch_index`] of its
     /// epoch-switch block): its window starts at `epoch` times the epoch length.
     pub fn of_epoch(spec: &ChainSpec, epoch: u64) -> Self {
-        match spec.is_pq_backup_epoch(epoch.saturating_mul(spec.xdpos.epoch)) {
+        let start = epoch.saturating_mul(spec.xdpos.epoch);
+        match Lean::of_window(spec, start) {
+            Some(Lean::P2) => return Self::LeanSigP2,
+            Some(Lean::V06) => return Self::LeanSig,
+            None => {}
+        }
+        match spec.is_pq_backup_epoch(start) {
             true => Self::Backup,
             false => Self::MlDsa,
         }
@@ -105,6 +361,7 @@ impl Family {
         match self {
             Self::MlDsa => BYTE_CAP,
             Self::Backup => BACKUP_BYTE_CAP,
+            Self::LeanSig | Self::LeanSigP2 => LEANSIG_BYTE_CAP,
         }
     }
 
@@ -377,6 +634,40 @@ pub struct HybridScheme<'a> {
     msg: Vec<u8>,
     /// `M'` with PQ id 4, the bytes a backup-family signature signs.
     backup_msg: Vec<u8>,
+    /// `(round, activation_round)` of the signed message, for the leanSig leaf rule.
+    leansig: Option<(u64, u64)>,
+    /// The leanSig scheme of a seal ([`Self::with_lean`]); a message with a gap reads it from there.
+    seal_lane: Option<Lean>,
+    /// `(round, gap)` read from a vote or timeout payload, so every caller of a leanSig epoch gets
+    /// the leaf rule without passing them ([`payload_round_gap`]).
+    payload_at: Option<(u64, u64)>,
+    /// The signer the message names, when it names one ([`Self::with_signer`]): a leanSig
+    /// signature is then checked against that masternode's key only.
+    signer: Option<Address>,
+}
+
+/// `(round, gap)` of a vote (`rlp([[hash, round, number], gap])`) or timeout (`rlp([round, gap])`)
+/// payload; `None` for another domain or bytes that are not that shape.
+fn payload_round_gap(domain: Domain, payload: &[u8]) -> Option<(u64, u64)> {
+    use alloy_rlp::Decodable as _;
+    let buf = &mut &payload[..];
+    let outer = alloy_rlp::Header::decode(buf).ok().filter(|h| h.list)?;
+    if outer.payload_length != buf.len() {
+        return None;
+    }
+    let round = match domain {
+        Domain::VoteV2 => {
+            alloy_rlp::Header::decode(buf).ok().filter(|h| h.list)?;
+            B256::decode(buf).ok()?;
+            let r = u64::decode(buf).ok()?;
+            u64::decode(buf).ok()?;
+            r
+        }
+        Domain::TimeoutV2 => u64::decode(buf).ok()?,
+        _ => return None,
+    };
+    let gap = u64::decode(buf).ok()?;
+    buf.is_empty().then_some((round, gap))
 }
 
 impl<'a> HybridScheme<'a> {
@@ -397,14 +688,101 @@ impl<'a> HybridScheme<'a> {
                 epoch: None,
                 msg: message(domain, spec, payload),
                 backup_msg: xone_evm::fees::hybrid_message_for(spec, domain, BACKUP_ALG, payload),
+                leansig: None,
+                seal_lane: None,
+                payload_at: payload_round_gap(domain, payload),
+                signer: None,
             })
     }
 
     /// The epoch gap of the certificate this scheme checks. Votes, quorum certificates and timeout
     /// certificates of one gap share it, so a later gap can drop the one before the previous.
-    pub(crate) fn with_epoch(mut self, epoch: u64) -> Self {
+    pub fn with_epoch(mut self, epoch: u64) -> Self {
         self.epoch = Some(epoch);
         self
+    }
+
+    /// The round of the signed message and the round from which the signers' leanSig keys count
+    /// (`activation_round` of the leaf rule `1 + 4 * (round - activation_round) + msg_type`).
+    /// Needed only in a leanSig epoch; without it every signature there is refused.
+    pub fn with_leansig(mut self, round: u64, activation_round: u64) -> Self {
+        self.leansig = Some((round, activation_round));
+        self
+    }
+
+    /// The leanSig scheme of a seal's epoch ([`seal_lean`]): a seal has no gap to read it from.
+    pub fn with_lean(mut self, lane: Lean) -> Self {
+        self.seal_lane = Some(lane);
+        self
+    }
+
+    /// The signer the message claims (a seal: the header's coinbase). In a leanSig epoch only its
+    /// key is tried; a signature it does not verify is refused.
+    pub fn with_signer(mut self, signer: Address) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// Whether this message is of a leanSig-only epoch: by the gap when one is set. A seal has no
+    /// gap and its block number says nothing (epochs switch by round): its caller decides from the
+    /// block's epoch-switch block ([`seal_leansig`]) and hands the leaf rule ([`Self::with_leansig`]).
+    fn leansig_epoch(&self) -> bool {
+        self.lane().is_some()
+    }
+
+    /// The leanSig scheme of this message's epoch: by the gap when one is set, else the seal's.
+    fn lane(&self) -> Option<Lean> {
+        match self.epoch.or(self.payload_at.map(|(_, g)| g)) {
+            Some(gap) => Lean::of_gap(self.spec, gap),
+            None if self.domain == Domain::SealV2 && self.leansig.is_some() => {
+                Some(self.seal_lane.unwrap_or(Lean::V06))
+            }
+            None => None,
+        }
+    }
+
+    /// leanSig `0x0017` consensus signer: the unique registered key that verifies `sig` over the
+    /// v0.6 message at exactly the leaf of `(round, msg_type)`. Any other scheme or size, a
+    /// wrong leaf (leaf 0 included) or a missing round is refused.
+    fn leansig_signer(&self, digest: &B256, sig: &[u8]) -> Result<Address, Error> {
+        use xone_evm::pq_leansig as ls;
+        let lane = self.lane().ok_or(Error::SignatureUnrecoverable)?;
+        // a vote or timeout names its round; r0 is the node's record of the epoch's scheme
+        let at = self.leansig.or_else(|| {
+            Some((
+                self.payload_at?.0,
+                lean_origin_of(self.spec.chain_id, lane)?,
+            ))
+        });
+        let (Some((round, origin)), true) = (at, sig.len() == LEANSIG_SIG) else {
+            return Err(Error::SignatureUnrecoverable);
+        };
+        let msg_type = match self.domain {
+            Domain::SealV2 => 0,
+            Domain::VoteV2 => 1,
+            Domain::TimeoutV2 => 2,
+            _ => return Err(Error::SignatureUnrecoverable),
+        };
+        let m = ls::consensus_message(self.spec.chain_id, msg_type, &digest.0);
+        let _leaf = lane
+            .leaf(round, origin, msg_type)
+            .filter(|l| ls::signature_leaf(sig) == Some(*l))
+            .ok_or(Error::SignatureUnrecoverable)?;
+        let mut found = None;
+        // A claimed signer (a seal's coinbase) is checked against its key alone. A vote, timeout,
+        // QC or TC signature names no signer on the V2 wire: every snapshot key is tried. A wrong
+        // key fails at the message encoding, about 1/70 of a full verify.
+        let claimed = |who: &Address| self.signer.is_none_or(|s| s == *who);
+        for (&who, entry) in self.keys.iter().filter(|(w, _)| claimed(w)) {
+            let hit = super::pq_keys_root::split_candidate_keys(lane.id(), entry)
+                .into_iter()
+                .flatten()
+                .any(|key| self.pq_counts(who, sig, &m, key, || lane.verify(key, &m, sig)));
+            if hit && found.replace(who).is_some() {
+                return Err(Error::PqSignature(who));
+            }
+        }
+        found.ok_or(Error::SignatureUnrecoverable)
     }
 
     /// The block of a seal ([`Self::with_block`]), used for the Stage 4 decision.
@@ -443,13 +821,19 @@ impl<'a> HybridScheme<'a> {
             pq
         };
         let mut found = None;
-        for (&who, key) in self.keys {
-            if key.is_empty() {
+        for (&who, entry) in self.keys {
+            if entry.is_empty() {
                 continue;
             }
-            if self.pq_counts(who, pq, &self.msg, key, || {
-                pq_devnet_verify(id, key, &self.msg, pq)
-            }) {
+            let matched = super::pq_keys_root::split_candidate_keys(id, entry)
+                .into_iter()
+                .flatten()
+                .any(|key| {
+                    self.pq_counts(who, pq, &self.msg, key, || {
+                        pq_devnet_verify(id, key, &self.msg, pq)
+                    })
+                });
+            if matched {
                 if found.is_some() {
                     return Err(Error::PqSignature(who));
                 }
@@ -494,6 +878,11 @@ impl<'a> HybridScheme<'a> {
 impl Scheme for HybridScheme<'_> {
     /// `digest` is today's digest, used only by a masternode with no registered key.
     fn recover(&self, digest: &B256, sig: &[u8]) -> Result<Address, Error> {
+        // From `pqLeanSigConsensusBlock` only leanSig counts; before it leanSig never does (its
+        // size matches no other family).
+        if self.leansig_epoch() {
+            return self.leansig_signer(digest, sig);
+        }
         // Stage 4 pure-PQ signatures are allowed for BFT votes/timeouts/sync-info, whose bytes
         // are not hashed into a block hash. For proposer seals (`Domain::SealV2`), `Header::hash()`
         // covers `validator`, so accepting PQ-only or an unverified ECDSA half lets any relayer
@@ -536,10 +925,15 @@ impl Scheme for HybridScheme<'_> {
         let (ec, pq) = sig.split_at(CLASSICAL_SIG);
         let who = Secp.recover(&keccak256(&self.msg), ec)?;
         match self.keys.get(&who) {
-            Some(key)
-                if self.pq_counts(who, pq, &self.msg, key, || {
-                    pq_devnet_verify(id, key, &self.msg, pq)
-                }) =>
+            Some(entry)
+                if super::pq_keys_root::split_candidate_keys(id, entry)
+                    .into_iter()
+                    .flatten()
+                    .any(|key| {
+                        self.pq_counts(who, pq, &self.msg, key, || {
+                            pq_devnet_verify(id, key, &self.msg, pq)
+                        })
+                    }) =>
             {
                 Ok(who)
             }
@@ -565,11 +959,15 @@ fn backup_counts(entry: &[u8], pk: &[u8], msg: &[u8], pq: &[u8]) -> bool {
 /// the keys only for such a block. A gap at or below the switch has no V2 gap block, so
 /// that epoch stays classical. The legacy `pqDevnet` switch puts `pqConsensusBlock` at 0,
 /// and the first V2 epoch's gap is still below the switch.
+///
+/// One exception: on a chain born at v0.6 (`pqV06NativeBlock`) the first V2 epoch has its gap block
+/// inside the V1 segment ([`ChainSpec::pq_v06_native_first_gap`]), and its keys are required like
+/// any other epoch's.
 pub fn keys_required(spec: &ChainSpec, gap: u64) -> bool {
     let Some(switch) = spec.xdpos.v2.as_ref().map(|v| v.switch_block) else {
         return false;
     };
-    gap > switch && spec.is_pq_consensus_gap(gap)
+    (gap > switch || spec.pq_v06_native_first_gap() == Some(gap)) && spec.is_pq_consensus_gap(gap)
 }
 
 /// The refusal when [`keys_required`] holds and the epoch's key set is not loaded.
@@ -641,8 +1039,13 @@ pub fn registry_keys<S: StateRead + ?Sized>(
 /// [`registry_keys`] on a chain that schedules `pqV05Stage1Block`: each validator's candidate
 /// key from slot 3 of `PQRegistry` at `0x...009b`, the same key for the seal, vote and timeout
 /// roles ([`super::pq_registry_a1::candidate_role_state`]). The legacy registry at `0x...5051` is
-/// not read, so a key registered only there does not count. A backup-family epoch has no backup
-/// commitment on `0x...009b`: every validator maps to an empty value and nothing counts.
+/// not read, so a key registered only there does not count.
+///
+/// In a backup-family epoch the vote and timeout maps hold every validator, as on the legacy
+/// registry: `BACKUP_ALG || C` ([`BACKUP_ENTRY`]) for one whose slot 15 backup key
+/// (`candidateBackupKeys`) is registered with [`BACKUP_ALG`], active in the epoch, not retired in
+/// slot 6, and whose candidate is not retired and still has its registered `0x88` owner; an empty
+/// value (nothing counts) otherwise. Seals stay on the candidate key.
 fn v05_registry_keys<S: StateRead + ?Sized>(
     spec: &ChainSpec,
     state: &S,
@@ -650,28 +1053,132 @@ fn v05_registry_keys<S: StateRead + ?Sized>(
     role: Role,
     epoch: u64,
 ) -> BTreeMap<Address, Bytes> {
-    use super::pq_registry_a1::{candidate_role_state, PQ_REGISTRY_A1_ADDRESS};
     let backup = matches!(role, Role::Vote | Role::Timeout)
         && Family::of_epoch(spec, epoch) == Family::Backup;
     if backup {
-        return validators.iter().map(|&v| (v, Bytes::new())).collect();
+        return validators
+            .iter()
+            .map(|&v| {
+                let entry = match v05_backup_entry(state, v, epoch) {
+                    Some(entry) => entry,
+                    None => Bytes::new(),
+                };
+                (v, entry)
+            })
+            .collect();
     }
+    // the scheme id of the epoch's snapshot: leanSig from the consensus row, else the chain pair
+    let scheme = match Family::of_epoch(spec, epoch) {
+        Family::LeanSig => Some(LEANSIG),
+        Family::LeanSigP2 => Some(LEANSIG_P2),
+        _ => pq_id(spec),
+    };
+    v05_candidate_keys(spec, state, validators, role, epoch, scheme)
+}
+
+/// The masternode-set input of the epoch switch: each validator's effective `PQRegistry`
+/// candidate key at `0x...009b` in `epoch`, of any post-quantum scheme. Membership never depends
+/// on the scheme of a registered key: a `0x0017` key in an ML-DSA epoch, or an ML-DSA key in a
+/// leanSig epoch, keeps its holder in the set. Signatures still verify only against
+/// [`registry_keys`], where such a key counts as empty, so the holder misses its turns like an
+/// offline masternode. `None` on a chain without the v0.5 registry.
+pub fn member_keys<S: StateRead + ?Sized>(
+    spec: &ChainSpec,
+    state: &S,
+    validators: &[Address],
+    epoch: u64,
+) -> Option<BTreeMap<Address, Bytes>> {
+    super::pq_registry_a1::v05_registry_scheduled(spec)
+        .then(|| v05_candidate_keys(spec, state, validators, Role::Vote, epoch, None))
+}
+
+/// The candidate keys of `validators` in `epoch`; a key whose scheme is not `scheme` (when
+/// given), or whose length is wrong, counts as empty.
+fn v05_candidate_keys<S: StateRead + ?Sized>(
+    spec: &ChainSpec,
+    state: &S,
+    validators: &[Address],
+    role: Role,
+    epoch: u64,
+    scheme: Option<u16>,
+) -> BTreeMap<Address, Bytes> {
+    use super::pq_registry_a1::{
+        candidate_role_keys_for_owner, CandidateRoleKeys, PQ_REGISTRY_A1_ADDRESS,
+    };
     let strict = spec.is_pq_strict_switch(epoch.saturating_mul(spec.xdpos.epoch));
-    let scheme = pq_id(spec);
     validators
         .iter()
         .filter_map(|&v| {
-            let st = candidate_role_state(v, role, epoch, scheme, |slot| {
+            let owner_slot = super::pq_registry_a1::mapping_address_slot(
+                v,
+                xone_state::system_contracts::validator_0x88::VALIDATORS_STATE,
+            );
+            let owner_word = state.storage(
+                xone_state::system_contracts::validator_0x88::ADDRESS,
+                owner_slot,
+            );
+            let owner_addr = Address::from_word(B256::from(owner_word.to_be_bytes::<32>()));
+            let current_owner = (!owner_addr.is_zero()).then_some(owner_addr);
+            let st = candidate_role_keys_for_owner(v, role, epoch, scheme, current_owner, |slot| {
                 state.storage(PQ_REGISTRY_A1_ADDRESS, slot)
             });
             match st {
-                KeyState::Unregistered if strict => Some((v, Bytes::new())),
-                KeyState::Unregistered => None,
-                KeyState::Active(k) => Some((v, k.public_key)),
-                KeyState::Revoked => Some((v, Bytes::new())),
+                CandidateRoleKeys::Unregistered if strict => Some((v, Bytes::new())),
+                CandidateRoleKeys::Unregistered => None,
+                CandidateRoleKeys::Revoked => Some((v, Bytes::new())),
+                CandidateRoleKeys::Active(keys) => {
+                    let mut buf = Vec::new();
+                    for k in &keys {
+                        if !k.public_key.is_empty() {
+                            buf.extend_from_slice(&k.public_key);
+                        }
+                    }
+                    Some((v, Bytes::from(buf)))
+                }
             }
         })
         .collect()
+}
+
+/// The backup entry `BACKUP_ALG || C` of validator `v` in a backup-family epoch, from its
+/// `PQRegistry` slot 15 backup key at `0x...009b`; `None` when no valid active backup key is
+/// registered: none in slot 15, another scheme, not yet active in `epoch`, a key retired in slot 6,
+/// a retired candidate, or a registered `0x88` owner that no longer matches.
+fn v05_backup_entry<S: StateRead + ?Sized>(state: &S, v: Address, epoch: u64) -> Option<Bytes> {
+    use super::pq_registry_a1 as reg;
+    let sload = |slot| state.storage(reg::PQ_REGISTRY_A1_ADDRESS, slot);
+    let rec = reg::read_candidate_record(v, sload);
+    if rec.retired {
+        return None;
+    }
+    let owner_slot = reg::mapping_address_slot(
+        v,
+        xone_state::system_contracts::validator_0x88::VALIDATORS_STATE,
+    );
+    let owner_word = state.storage(
+        xone_state::system_contracts::validator_0x88::ADDRESS,
+        owner_slot,
+    );
+    let owner_addr = Address::from_word(B256::from(owner_word.to_be_bytes::<32>()));
+    let current_owner = (!owner_addr.is_zero()).then_some(owner_addr);
+    if !rec.owner_matches(current_owner) {
+        return None;
+    }
+    let bak = rec
+        .backup
+        .as_ref()
+        .filter(|b| b.scheme_id == BACKUP_ALG && b.activation_epoch <= epoch)?;
+    if reg::is_key_retired(bak.key_hash, sload) {
+        return None;
+    }
+    Some(
+        [
+            &BACKUP_ALG.to_be_bytes()[..],
+            pq_registry::backup_commitment(BACKUP_ALG, &bak.public_key).as_slice(),
+        ]
+        .concat()
+        .into(),
+    )
 }
 
 /// V-B7, before any verification: the byte cap of `family` on the chain of `spec`.
@@ -693,10 +1200,32 @@ pub fn verify_qc(
     masternodes: &[Address],
     threshold: f64,
 ) -> Result<(), Error> {
-    let r = verify_qc_unrecorded(spec, family, keys, qc, masternodes, threshold);
+    let r = verify_qc_unrecorded(spec, family, keys, qc, masternodes, threshold, None);
     #[cfg(any(feature = "pq-devnet", feature = "pq-profiles-lab"))]
     super::pq_metrics::record_qc(&r, &qc.signatures);
     r
+}
+
+/// [`verify_qc`] for a chain that may be in a leanSig epoch: `leansig_origin` is the round from
+/// which leanSig leaves count. [`verify_qc`] passes `None`, so a leanSig-epoch certificate is refused.
+pub fn verify_qc_at(
+    spec: &ChainSpec,
+    family: Family,
+    keys: &BTreeMap<Address, Bytes>,
+    qc: &QuorumCert,
+    masternodes: &[Address],
+    threshold: f64,
+    leansig_origin: Option<u64>,
+) -> Result<(), Error> {
+    verify_qc_unrecorded(
+        spec,
+        family,
+        keys,
+        qc,
+        masternodes,
+        threshold,
+        leansig_origin,
+    )
 }
 
 fn verify_qc_unrecorded(
@@ -706,12 +1235,18 @@ fn verify_qc_unrecorded(
     qc: &QuorumCert,
     masternodes: &[Address],
     threshold: f64,
+    leansig_origin: Option<u64>,
 ) -> Result<(), Error> {
     byte_cap(spec, family, &qc.signatures)?;
+    let lane = Lean::of_gap(spec, qc.gap_number).unwrap_or(Lean::V06);
+    let leansig_origin = leansig_origin.or_else(|| lean_origin_of(spec.chain_id, lane));
     let payload = cert::vote_payload(&qc.proposed_block_info, qc.gap_number);
-    let scheme = HybridScheme::new(spec, keys, Domain::VoteV2, &payload)
+    let mut scheme = HybridScheme::new(spec, keys, Domain::VoteV2, &payload)
         .map(|s| s.with_epoch(qc.gap_number))
         .ok_or(Error::PqDevnetOff)?;
+    if let Some(o) = leansig_origin {
+        scheme = scheme.with_leansig(qc.proposed_block_info.round, o);
+    }
     if masternodes.is_empty() {
         return Err(Error::NoMasternodes);
     }
@@ -726,10 +1261,22 @@ pub fn verify_tc(
     tc: &TimeoutCert,
     ctx: &TcContext<'_>,
 ) -> Result<(), Error> {
-    let r = verify_tc_unrecorded(spec, family, keys, tc, ctx);
+    let r = verify_tc_unrecorded(spec, family, keys, tc, ctx, None);
     #[cfg(any(feature = "pq-devnet", feature = "pq-profiles-lab"))]
     super::pq_metrics::record_tc(&r, &tc.signatures, cert::is_blank_tc(tc));
     r
+}
+
+/// [`verify_tc`] with the leanSig leaf origin, as [`verify_qc_at`].
+pub fn verify_tc_at(
+    spec: &ChainSpec,
+    family: Family,
+    keys: &BTreeMap<Address, Bytes>,
+    tc: &TimeoutCert,
+    ctx: &TcContext<'_>,
+    leansig_origin: Option<u64>,
+) -> Result<(), Error> {
+    verify_tc_unrecorded(spec, family, keys, tc, ctx, leansig_origin)
 }
 
 fn verify_tc_unrecorded(
@@ -738,12 +1285,18 @@ fn verify_tc_unrecorded(
     keys: &BTreeMap<Address, Bytes>,
     tc: &TimeoutCert,
     ctx: &TcContext<'_>,
+    leansig_origin: Option<u64>,
 ) -> Result<(), Error> {
     byte_cap(spec, family, &tc.signatures)?;
+    let lane = Lean::of_gap(spec, tc.gap_number).unwrap_or(Lean::V06);
+    let leansig_origin = leansig_origin.or_else(|| lean_origin_of(spec.chain_id, lane));
     let payload = cert::timeout_payload(tc.round, tc.gap_number);
-    let scheme = HybridScheme::new(spec, keys, Domain::TimeoutV2, &payload)
+    let mut scheme = HybridScheme::new(spec, keys, Domain::TimeoutV2, &payload)
         .map(|s| s.with_epoch(tc.gap_number))
         .ok_or(Error::PqDevnetOff)?;
+    if let Some(o) = leansig_origin {
+        scheme = scheme.with_leansig(tc.round, o);
+    }
     cert::verify_tc_with(&scheme, tc, ctx)
 }
 
@@ -772,6 +1325,208 @@ pub fn seal_signer_at(
         None => scheme,
     }
     .recover(seal_hash, sig)
+}
+
+/// [`seal_signer_at`] in a leanSig epoch ([`seal_leansig`]): `round` is the block's V2 round and
+/// `origin` the round from which leanSig leaves count. Only a leanSig seal counts there.
+/// `claimed` is the signer the header names (its coinbase): only that masternode's key is tried,
+/// and a seal that does not verify under it is refused.
+pub fn seal_signer_leansig(
+    spec: &ChainSpec,
+    keys: &BTreeMap<Address, Bytes>,
+    seal_hash: &B256,
+    sig: &[u8],
+    block: u64,
+    at: (u64, u64),
+    claimed: Address,
+) -> Result<Address, Error> {
+    seal_signer_lean(spec, Lean::V06, keys, seal_hash, sig, block, at, claimed)
+}
+
+/// [`seal_signer_leansig`] for a seal of the scheme `lane` ([`seal_lean`]).
+#[allow(clippy::too_many_arguments)]
+pub fn seal_signer_lean(
+    spec: &ChainSpec,
+    lane: Lean,
+    keys: &BTreeMap<Address, Bytes>,
+    seal_hash: &B256,
+    sig: &[u8],
+    block: u64,
+    (round, origin): (u64, u64),
+    claimed: Address,
+) -> Result<Address, Error> {
+    HybridScheme::new(spec, keys, Domain::SealV2, seal_hash.as_slice())
+        .ok_or(Error::PqDevnetOff)?
+        .with_block(block)
+        .with_leansig(round, origin)
+        .with_lean(lane)
+        .with_signer(claimed)
+        .recover(seal_hash, sig)
+}
+
+/// WP v0.6 sidecar QC signature of `expected` (the masternode of the signer-bitmap slot) over the
+/// vote of `info` in the epoch of `gap`. `sig` is the sidecar's `qc_sigs[i]`: a hybrid signature
+/// (`ecdsa || pq`), a bare post-quantum signature (pure-PQ stage), or a classical one; `ecdsa` is
+/// the Stage P1 ECDSA counterpart when the sidecar carries the two halves separately. With `keys`
+/// (the epoch's registered vote keys) the check is the hybrid scheme's, both halves included;
+/// without keys the epoch is classical and only a 65-byte ECDSA signature counts.
+#[allow(clippy::too_many_arguments)]
+pub fn sidecar_qc_signer_ok(
+    spec: &ChainSpec,
+    keys: Option<&BTreeMap<Address, Bytes>>,
+    info: &xone_primitives::BlockInfo,
+    gap: u64,
+    expected: Address,
+    sig: &[u8],
+    ecdsa: Option<&[u8]>,
+) -> bool {
+    let digest = cert::vote_digest(info, gap);
+    sidecar_signer_ok(
+        spec,
+        keys,
+        Domain::VoteV2,
+        &cert::vote_payload(info, gap),
+        &digest,
+        (Some(gap), None, info.round),
+        None,
+        expected,
+        sig,
+        ecdsa,
+    )
+}
+
+/// WP v0.6 sidecar proposer seal of `expected` (the block's coinbase) over
+/// `header.hash_no_validator()` of block `block` in V2 round `round`. Same encodings as
+/// [`sidecar_qc_signer_ok`]. `leansig` is [`seal_leansig`] of the header.
+/// Unlike a V2 header seal, a v0.6 header commits `keccak256(seal_sig)` in `validator`, so a
+/// pure-PQ seal is bound to one block hash and is accepted when the proposer's registered key
+/// verifies it.
+#[allow(clippy::too_many_arguments)]
+pub fn sidecar_seal_signer_ok(
+    spec: &ChainSpec,
+    keys: Option<&BTreeMap<Address, Bytes>>,
+    seal_hash: &B256,
+    (block, round): (u64, u64),
+    leansig: Option<Option<u64>>,
+    expected: Address,
+    sig: &[u8],
+    ecdsa: Option<&[u8]>,
+) -> bool {
+    let leansig = leansig.map(|origin| SealLean {
+        lane: Lean::V06,
+        origin,
+    });
+    sidecar_seal_signer_ok_lean(
+        spec,
+        keys,
+        seal_hash,
+        (block, round),
+        leansig,
+        expected,
+        sig,
+        ecdsa,
+    )
+}
+
+/// [`sidecar_seal_signer_ok`] with the seal's leanSig scheme and r0 ([`seal_lean`]).
+#[allow(clippy::too_many_arguments)]
+pub fn sidecar_seal_signer_ok_lean(
+    spec: &ChainSpec,
+    keys: Option<&BTreeMap<Address, Bytes>>,
+    seal_hash: &B256,
+    (block, round): (u64, u64),
+    leansig: Option<SealLean>,
+    expected: Address,
+    sig: &[u8],
+    ecdsa: Option<&[u8]>,
+) -> bool {
+    sidecar_signer_ok(
+        spec,
+        keys,
+        Domain::SealV2,
+        seal_hash.as_slice(),
+        seal_hash,
+        (None, Some(block), round),
+        leansig,
+        expected,
+        sig,
+        ecdsa,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sidecar_signer_ok(
+    spec: &ChainSpec,
+    keys: Option<&BTreeMap<Address, Bytes>>,
+    domain: Domain,
+    payload: &[u8],
+    digest: &B256,
+    (gap, block, round): (Option<u64>, Option<u64>, u64),
+    seal_leansig: Option<SealLean>,
+    expected: Address,
+    sig: &[u8],
+    ecdsa: Option<&[u8]>,
+) -> bool {
+    // In a leanSig epoch: a bare leanSig signature of the expected signer's registered key at the
+    // leaf of `round`, no ECDSA half. A QC item is of the epoch of its gap; a seal of the epoch of
+    // its block's switch block, with the r0 its caller found.
+    let leansig = match gap {
+        Some(g) => Lean::of_gap(spec, g).map(|lane| SealLean {
+            lane,
+            origin: lean_origin_of(spec.chain_id, lane),
+        }),
+        None => seal_leansig,
+    };
+    if let Some(SealLean { lane, origin }) = leansig {
+        let (Some(keys), None, Some(origin), Some(t)) = (keys, ecdsa, origin, leansig_type(domain))
+        else {
+            return false;
+        };
+        return keys.get(&expected).is_some_and(|entry| {
+            lean_entry_verifies(spec, lane, entry, t, digest, (round, origin), sig)
+        });
+    }
+    // Stage P1: the post-quantum half and its ECDSA counterpart are carried separately. Both
+    // halves must verify, so the pair is checked as the concatenated hybrid signature.
+    let joined;
+    let sig = match ecdsa {
+        Some(ec) => {
+            if ec.len() != CLASSICAL_SIG
+                || hybrid_sig(spec).map(|n| n - CLASSICAL_SIG) != Some(sig.len())
+            {
+                return false;
+            }
+            joined = [ec, sig].concat();
+            joined.as_slice()
+        }
+        None => sig,
+    };
+    let Some(keys) = keys.filter(|_| spec.pq_devnet()) else {
+        if ecdsa.is_some() || sig.len() != CLASSICAL_SIG {
+            return false;
+        }
+        return Secp.recover(digest, sig).is_ok_and(|who| who == expected);
+    };
+    let Some(scheme) = HybridScheme::new(spec, keys, domain, payload) else {
+        return false;
+    };
+    let scheme = match gap {
+        Some(g) => scheme.with_epoch(g),
+        None => scheme,
+    };
+    let scheme = match block {
+        Some(b) => scheme.with_block(b),
+        None => scheme,
+    };
+    // Pure-PQ stage: a bare PQ signature names its signer by the registered key that verifies it.
+    let pq_len = hybrid_sig(spec).map(|n| n - CLASSICAL_SIG);
+    if domain == Domain::SealV2 && scheme.pure_pq() && pq_len == Some(sig.len()) {
+        let m = message(domain, spec, payload);
+        return keys.get(&expected).is_some_and(|key| {
+            !key.is_empty() && pq_id(spec).is_some_and(|id| pq_devnet_verify(id, key, &m, sig))
+        });
+    }
+    scheme.recover(digest, sig).is_ok_and(|who| who == expected)
 }
 
 /// A producer's ML-DSA-65 (or, for the `ecdsa+mldsa87` pair, ML-DSA-87) key of one registry role,
@@ -972,8 +1727,6 @@ pub struct PqKeys {
     pub(crate) vote: PqKey,
     pub(crate) timeout: PqKey,
     pub(crate) seal: PqKey,
-    /// Whether the next signatures are hybrid ([`crate::unit::SafetyUnit::set_pq_active`]).
-    pub(crate) active: bool,
 }
 
 impl PqKeys {
@@ -989,7 +1742,6 @@ impl PqKeys {
             vote,
             timeout,
             seal,
-            active: true,
         })
     }
 
@@ -1098,6 +1850,365 @@ impl xone_signer::custody::PqKeyBackend for RoleKeys {
 /// the producer's votes and timeouts in the backup family ([`BACKUP_SIG`]), inside the safety unit
 /// after the intent is on disk ([`crate::unit::SafetyUnit::set_pq_backup_key`]). Its `Debug` prints
 /// nothing of the key; fips205 wipes the key when it is dropped.
+/// A producer's leanSig consensus key (WP v0.6), `0x0017` or `0x0018`, from an `xone-pq-2`
+/// keystore whose secret is the 32-byte seed and the first and last leaf as big-endian `u32`. It
+/// signs only inside the safety unit, after the intent is on disk
+/// ([`crate::unit::SafetyUnit::set_leansig_key`]), at the leaf of its scheme's rule ([`Lean::leaf`]);
+/// one leaf never signs two messages (the unit's record).
+pub struct LeanSigKey {
+    key: LeanSigning,
+    public_key: Bytes,
+    /// The last leaf of the key's range: reserved for the self-rotation signature ([`Self::sign_rotation`]);
+    /// no consensus message or attestation is ever signed at it.
+    last: u32,
+}
+
+/// The signing key of one leanSig scheme.
+enum LeanSigning {
+    V06(xone_evm::pq_leansig::SigningKey),
+    P2(xone_evm::pq_leansig_p2::SigningKey),
+}
+
+impl LeanSigning {
+    fn lane(&self) -> Lean {
+        match self {
+            Self::V06(_) => Lean::V06,
+            Self::P2(_) => Lean::P2,
+        }
+    }
+
+    fn public_key(&self) -> Vec<u8> {
+        match self {
+            Self::V06(k) => k.public_key(),
+            Self::P2(k) => k.public_key(),
+        }
+    }
+
+    fn sign(&mut self, leaf: u32, msg: &[u8; 32]) -> Option<Vec<u8>> {
+        match self {
+            Self::V06(k) => k.sign(leaf, msg),
+            Self::P2(k) => k.sign(leaf, msg),
+        }
+    }
+}
+
+impl std::fmt::Debug for LeanSigKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LeanSigKey({:#06x})", self.key.lane().id())
+    }
+}
+
+/// Removes a scratch key cache when it drops.
+struct ScratchGuard(std::path::PathBuf);
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let mut tmp = self.0.clone().into_os_string();
+        tmp.push(".tmp");
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
+/// A leanSig key on a scratch copy of its cache ([`LeanSigKey::open_scratch`]).
+pub struct ScratchLeanSigKey {
+    pub key: LeanSigKey,
+    _guard: ScratchGuard,
+}
+
+/// The pair check of a leanSig keystore: builds the key through its encrypted cache and keeps it,
+/// so the file is expanded at most once.
+struct LeanSigPair {
+    cache: std::path::PathBuf,
+    expected: Option<Vec<u8>>,
+    key: std::cell::RefCell<Option<LeanSigning>>,
+    last: std::cell::Cell<u32>,
+}
+
+impl xone_signer::pq_keystore::PairCheck for LeanSigPair {
+    fn public_key(&self, id: u16, secret: &[u8]) -> Option<Vec<u8>> {
+        let lane = [Lean::V06, Lean::P2].into_iter().find(|l| l.id() == id)?;
+        let k = LeanSigKey::key_of_secret(
+            lane,
+            secret,
+            Some((self.cache.as_path(), self.expected.as_deref())),
+        )?;
+        let pk = k.public_key();
+        self.last
+            .set(u32::from_be_bytes(secret.get(36..40)?.try_into().ok()?));
+        *self.key.borrow_mut() = Some(k);
+        Some(pk)
+    }
+}
+
+impl LeanSigKey {
+    /// The key of `lane` of a 40-byte stored secret, through the encrypted cache `(path, expected
+    /// public key)` when one is given.
+    fn key_of_secret(
+        lane: Lean,
+        secret: &[u8],
+        cache: Option<(&std::path::Path, Option<&[u8]>)>,
+    ) -> Option<LeanSigning> {
+        use xone_evm::{pq_leansig as v06, pq_leansig_p2 as p2};
+        let secret: &[u8; 40] = secret.try_into().ok()?;
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&secret[..32]);
+        let first = u32::from_be_bytes(secret[32..36].try_into().ok()?);
+        let last = u32::from_be_bytes(secret[36..40].try_into().ok()?);
+        Some(match (lane, cache) {
+            (Lean::V06, Some((path, pk))) => {
+                LeanSigning::V06(v06::SigningKey::open_cached(*seed, first, last, path, pk)?)
+            }
+            (Lean::V06, None) => LeanSigning::V06(v06::SigningKey::from_seed(*seed, first, last)?),
+            (Lean::P2, Some((path, pk))) => {
+                LeanSigning::P2(p2::SigningKey::open_cached(*seed, first, last, path, pk)?)
+            }
+            (Lean::P2, None) => LeanSigning::P2(p2::SigningKey::from_seed(*seed, first, last)?),
+        })
+    }
+
+    /// The `0x0017` key of a 40-byte stored secret (`seed || first_be4 || last_be4`). Slow: builds
+    /// at least `2^17` one-time keys.
+    pub fn from_secret(secret: &[u8]) -> Option<Self> {
+        Self::from_secret_of(Lean::V06, secret)
+    }
+
+    /// [`Self::from_secret`] for the scheme `lane`.
+    pub fn from_secret_of(lane: Lean, secret: &[u8]) -> Option<Self> {
+        Self::key_of_secret(lane, secret, None).map(|k| Self::with_key(k, secret))
+    }
+
+    /// [`Self::from_secret`] through the encrypted cache file `cache`: loaded in seconds
+    /// when it authenticates and matches the range, else built and written.
+    pub fn from_secret_cached(secret: &[u8], cache: &std::path::Path) -> Option<Self> {
+        Self::from_secret_cached_of(Lean::V06, secret, cache)
+    }
+
+    /// [`Self::from_secret_cached`] for the scheme `lane` (each scheme seals its cache under its own
+    /// label).
+    pub fn from_secret_cached_of(
+        lane: Lean,
+        secret: &[u8],
+        cache: &std::path::Path,
+    ) -> Option<Self> {
+        Self::key_of_secret(lane, secret, Some((cache, None))).map(|k| Self::with_key(k, secret))
+    }
+
+    fn with_key(key: LeanSigning, secret: &[u8]) -> Self {
+        let public_key = key.public_key().into();
+        let last = secret
+            .get(36..40)
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, u32::from_be_bytes);
+        Self {
+            key,
+            public_key,
+            last,
+        }
+    }
+
+    /// The scheme of this key.
+    pub fn lane(&self) -> Lean {
+        self.key.lane()
+    }
+
+    /// The cache file of a leanSig key file: `<key file>.tree`.
+    pub fn cache_path(key_file: &std::path::Path) -> std::path::PathBuf {
+        let mut p = key_file.as_os_str().to_owned();
+        p.push(".tree");
+        p.into()
+    }
+
+    /// Opens a leanSig `xone-pq-2` keystore file (0600, as every PQ key file) of `0x0017` or
+    /// `0x0018`, with its built key from the encrypted cache [`Self::cache_path`] when that is valid
+    /// for the stored public key and range; otherwise the key is built and the cache written. Errors
+    /// name the file, never the key.
+    pub fn open(path: &std::path::Path, password: &xone_signer::Password) -> Result<Self, String> {
+        Self::open_with_cache(path, password, Self::cache_path(path))
+    }
+
+    /// [`Self::open`] with the key cache at `cache` instead of [`Self::cache_path`].
+    fn open_with_cache(
+        path: &std::path::Path,
+        password: &xone_signer::Password,
+        cache: std::path::PathBuf,
+    ) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "{}: mode {:o}, a PQ key file must be 0600",
+                    path.display(),
+                    mode & 0o777
+                ));
+            }
+        }
+        let json = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The stored public key only selects the cache; decrypt_checked then checks the key it
+        // yields against the MAC-checked public key.
+        let pair = LeanSigPair {
+            cache,
+            expected: xone_signer::pq_keystore::stored_public_key(&json).ok(),
+            key: std::cell::RefCell::new(None),
+            last: std::cell::Cell::new(0),
+        };
+        let s = xone_signer::pq_keystore::decrypt_checked(&json, password, &pair)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        match pair.key.into_inner() {
+            Some(key) if s.algorithm == key.lane().id() => Ok(Self {
+                key,
+                public_key: s.public_key.into(),
+                last: pair.last.get(),
+            }),
+            _ => Err(format!("{}: not a leanSig key", path.display())),
+        }
+    }
+
+    /// The 52-byte public key, as the registry holds it.
+    pub fn public_key(&self) -> &Bytes {
+        &self.public_key
+    }
+
+    /// The leaf of a self-rotation signature: the last leaf of the key's range. No seal, vote,
+    /// timeout or attestation is signed there ([`Self::sign_consensus`], [`Self::sign_attestation`]
+    /// refuse it), and a key that rotates stops signing consensus messages long before it.
+    pub fn rotation_leaf(&self) -> u32 {
+        self.last
+    }
+
+    /// The signature of a self-rotation: `digest` at [`Self::rotation_leaf`], checked against the
+    /// public key. It moves the key's prepared window to its last bottom tree and the window only
+    /// moves forward: call this on a scratch key ([`Self::open_scratch`]), never on the key a node
+    /// signs with.
+    pub fn sign_rotation(&mut self, digest: &B256) -> Result<Vec<u8>, String> {
+        let sig = self
+            .key
+            .sign(self.last, &digest.0)
+            .ok_or("leanSig refused the last leaf of its range")?;
+        if !self
+            .lane()
+            .verify(&self.public_key, digest.as_slice(), &sig)
+        {
+            return Err("leanSig signature failed post-sign self-verification".into());
+        }
+        Ok(sig)
+    }
+
+    /// [`Self::open`] on a scratch copy of the key cache (`<cache>.scratch-<pid>`, 0600): the key
+    /// may move its prepared window and the cache of a running node stays where it is. The copy is
+    /// removed when the returned guard drops.
+    pub fn open_scratch(
+        path: &std::path::Path,
+        password: &xone_signer::Password,
+    ) -> Result<ScratchLeanSigKey, String> {
+        let live = Self::cache_path(path);
+        let mut scratch = live.as_os_str().to_owned();
+        scratch.push(format!(".scratch-{}", std::process::id()));
+        let scratch = std::path::PathBuf::from(scratch);
+        let guard = ScratchGuard(scratch.clone());
+        match std::fs::read(&live) {
+            Ok(bytes) => {
+                use std::io::Write as _;
+                let mut o = std::fs::OpenOptions::new();
+                o.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+                o.open(&scratch)
+                    .and_then(|mut f| f.write_all(&bytes))
+                    .map_err(|e| format!("{}: {e}", scratch.display()))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", live.display())),
+        }
+        let key = Self::open_with_cache(path, password, scratch)?;
+        Ok(ScratchLeanSigKey { key, _guard: guard })
+    }
+
+    /// The proof of possession of a registration or rotation: `digest` at leaf 0, which no consensus
+    /// message uses. Checked against the public key before it is returned.
+    pub fn sign_pop(&mut self, digest: &B256) -> Result<Vec<u8>, String> {
+        let sig = self
+            .key
+            .sign(0, &digest.0)
+            .ok_or("leanSig refused leaf 0 (the key's range starts above it)")?;
+        if !self
+            .lane()
+            .verify(&self.public_key, digest.as_slice(), &sig)
+        {
+            return Err("leanSig signature failed post-sign self-verification".into());
+        }
+        Ok(sig)
+    }
+
+    /// The epoch attestation of a `0x0017` key: the 32-byte Option B attestation `digest` itself at
+    /// `leaf` (type 3 of the leaf rule), checked against the public key before it is returned. The
+    /// caller keeps the (epoch, digest) record. A `0x0018` key has no attestation leaf and refuses.
+    pub fn sign_attestation(&mut self, leaf: u32, digest: &B256) -> Result<Vec<u8>, String> {
+        use xone_evm::pq_leansig as ls;
+        if self.lane() != Lean::V06 {
+            return Err("a leanSig 0x0018 key has no epoch-attestation leaf".into());
+        }
+        if leaf < 4 || !leaf.is_multiple_of(4) {
+            return Err(format!("leaf {leaf} is not an epoch-attestation leaf"));
+        }
+        if leaf == self.last {
+            return Err(format!(
+                "leaf {leaf} is reserved for the key's self-rotation"
+            ));
+        }
+        let sig = self
+            .key
+            .sign(leaf, &digest.0)
+            .ok_or_else(|| format!("leanSig refused leaf {leaf}"))?;
+        if !ls::verify(&self.public_key, digest.as_slice(), &sig) {
+            return Err("leanSig signature failed post-sign self-verification".into());
+        }
+        Ok(sig)
+    }
+
+    /// The 2,540-byte signature of `(msg_type, digest)` at the leaf of `(round, origin)` under this
+    /// key's scheme, checked against the public key before it is returned.
+    pub fn sign_consensus(
+        &mut self,
+        chain_id: u64,
+        msg_type: u8,
+        digest: &B256,
+        (round, origin): (u64, u64),
+    ) -> Result<Vec<u8>, String> {
+        use xone_evm::pq_leansig as ls;
+        let lane = self.lane();
+        let leaf = lane
+            .leaf(round, origin, msg_type)
+            .ok_or_else(|| format!("no leanSig leaf for round {round} from r0 {origin}"))?;
+        if leaf == self.last {
+            return Err(format!(
+                "leaf {leaf} is reserved for the key's self-rotation"
+            ));
+        }
+        let m = ls::consensus_message(chain_id, msg_type, &digest.0);
+        let sig = self
+            .key
+            .sign(leaf, &m)
+            .ok_or_else(|| format!("leanSig refused leaf {leaf}"))?;
+        if !lane.verify_consensus(
+            &self.public_key,
+            chain_id,
+            (round, origin),
+            msg_type,
+            &digest.0,
+            &sig,
+        ) {
+            return Err("leanSig signature failed post-sign self-verification".into());
+        }
+        Ok(sig)
+    }
+}
+
 pub struct BackupKey(fips205::slh_dsa_sha2_128s::PrivateKey);
 
 impl std::fmt::Debug for BackupKey {
@@ -1180,6 +2291,15 @@ impl BackupKey {
             .try_sign(m, &[], false)
             .map(|s| s.to_vec())
             .map_err(|_| "SLH-DSA-SHA2-128s signing failed".into())
+    }
+
+    /// Whether a signature is a valid SLH-DSA-SHA2-128s signature of this key over a message.
+    pub fn verifies(&self, m: &[u8], sig: &[u8]) -> bool {
+        use fips205::traits::{Signer as _, Verifier as _};
+        let Ok(sig_arr) = <&[u8; fips205::slh_dsa_sha2_128s::SIG_LEN]>::try_from(sig) else {
+            return false;
+        };
+        self.0.get_public_key().verify(m, sig_arr, &[])
     }
 }
 
@@ -2224,7 +3344,11 @@ mod tests {
         }
 
         fn timeout(c: &C, i: usize, hybrid_sig: bool) -> Event {
-            let payload = cert::timeout_payload(1, 50);
+            timeout_at(c, i, 1, hybrid_sig)
+        }
+
+        fn timeout_at(c: &C, i: usize, round: u64, hybrid_sig: bool) -> Event {
+            let payload = cert::timeout_payload(round, 50);
             let signature = match hybrid_sig {
                 true => hybrid(
                     &c.s.nodes[i],
@@ -2235,12 +3359,29 @@ mod tests {
             };
             Event::Timeout(
                 Timeout {
-                    round: 1,
+                    round,
                     signature,
                     gap_number: 50,
                 },
                 Some(7),
             )
+        }
+
+        #[test]
+        fn hybrid_timeouts_of_the_next_round_are_kept_and_make_its_tc() {
+            let c = chain(devnet(), true, true, None);
+            let mut m = machine();
+            for (round, who) in [(2, 0), (2, 1), (2, 2), (1, 0), (1, 1)] {
+                m.step(&c, Durability::Durable, timeout_at(&c, who, round, true));
+                assert!(m.relayable());
+            }
+            m.step(&c, Durability::Durable, timeout_at(&c, 0, 2, false));
+            assert!(!m.verified() && !m.relayable());
+            assert_eq!((m.round(), m.pooled().1), (1, 5));
+            m.step(&c, Durability::Durable, timeout(&c, 2, true));
+            assert_eq!((m.round(), m.pooled().1), (3, 0));
+            assert_eq!(m.highest_tc().round, 2);
+            assert_eq!(m.highest_tc().signatures.len(), 3);
         }
 
         fn sync_info(c: &C) -> Event {
@@ -2404,7 +3545,7 @@ mod tests {
         use xone_primitives::{Ack, AlgorithmId, Loaded, SafetyStore, Signature, StoreError};
 
         use super::*;
-        use crate::unit::{Authorized, Backend, SafetyUnit, Sealer, UnitError};
+        use crate::unit::{Authorized, Backend, SafetyUnit, Sealer, SigningMode, UnitError};
         use crate::v2::safety::Intent;
 
         #[derive(Default)]
@@ -2482,12 +3623,24 @@ mod tests {
             let (mut votes, mut timeouts) = (vec![], vec![]);
             for i in 0..4 {
                 let mut u = hybrid_unit(&spec, i);
-                let v = u.sign_payload(vote, &payload, None).unwrap().bytes;
+                let v = u
+                    .sign_payload(vote, &payload, None, SigningMode::HybridPrimary)
+                    .unwrap()
+                    .bytes;
                 assert_eq!(v.len(), HYBRID_SIG);
                 // a retry of the persisted intent signs the same bytes
-                assert_eq!(u.sign_payload(vote, &payload, None).unwrap().bytes, v);
+                assert_eq!(
+                    u.sign_payload(vote, &payload, None, SigningMode::HybridPrimary)
+                        .unwrap()
+                        .bytes,
+                    v
+                );
                 votes.push(v);
-                timeouts.push(u.sign_payload(timeout, &tpay, None).unwrap().bytes);
+                timeouts.push(
+                    u.sign_payload(timeout, &tpay, None, SigningMode::HybridPrimary)
+                        .unwrap()
+                        .bytes,
+                );
             }
             let q = QuorumCert {
                 proposed_block_info: info(),
@@ -2509,7 +3662,12 @@ mod tests {
             );
             let seal = B256::repeat_byte(5);
             let sig = hybrid_unit(&spec, 1)
-                .sign_payload(Intent::new(Kind::Propose, 9, seal), seal.as_slice(), None)
+                .sign_payload(
+                    Intent::new(Kind::Propose, 9, seal),
+                    seal.as_slice(),
+                    None,
+                    SigningMode::HybridPrimary,
+                )
                 .unwrap();
             assert_eq!(
                 seal_signer(&spec, &s.keys, &seal, &sig.bytes),
@@ -2523,7 +3681,12 @@ mod tests {
             let mut u = hybrid_unit(&devnet(), 0);
             let vote = Intent::new(Kind::Vote, 9, keccak256(cert::vote_payload(&info(), 50)));
             assert!(matches!(
-                u.sign_payload(vote, &cert::vote_payload(&info(), 51), None),
+                u.sign_payload(
+                    vote,
+                    &cert::vote_payload(&info(), 51),
+                    None,
+                    SigningMode::HybridPrimary
+                ),
                 Err(UnitError::Sign(_))
             ));
             assert_eq!(u.signed_up_to(Kind::Vote), 0);
@@ -2535,8 +3698,9 @@ mod tests {
             let payload = cert::vote_payload(&info(), 50);
             let vote = Intent::new(Kind::Vote, 9, keccak256(&payload));
             let mut u = hybrid_unit(&devnet(), 0);
-            u.set_pq_active(false);
-            let a = u.sign_payload(vote, &payload, None).unwrap();
+            let a = u
+                .sign_payload(vote, &payload, None, SigningMode::Classical)
+                .unwrap();
             assert_eq!(a, unit(0).sign(vote).unwrap());
         }
 
@@ -2546,7 +3710,9 @@ mod tests {
         fn a_unit_without_pq_keys_signs_classical_bytes() {
             let payload = cert::vote_payload(&info(), 50);
             let vote = Intent::new(Kind::Vote, 9, keccak256(&payload));
-            let a = unit(0).sign_payload(vote, &payload, None).unwrap();
+            let a = unit(0)
+                .sign_payload(vote, &payload, None, SigningMode::HybridPrimary)
+                .unwrap();
             assert_eq!(a, unit(0).sign(vote).unwrap());
             assert_eq!(a.bytes.len(), CLASSICAL_SIG);
             for n in classical_networks() {
@@ -2591,22 +3757,32 @@ mod tests {
                 let unit_with_backup = |on: bool| {
                     let mut u = hybrid_unit(&spec, i);
                     u.set_pq_backup_key(backup(i));
-                    u.set_pq_backup_active(on);
-                    u
+                    (
+                        u,
+                        if on {
+                            SigningMode::HybridBackup
+                        } else {
+                            SigningMode::HybridPrimary
+                        },
+                    )
                 };
-                let v = unit_with_backup(false)
-                    .sign_payload(vote, &payload, None)
-                    .unwrap()
-                    .bytes;
+                let (mut u, m) = unit_with_backup(false);
+                let v = u.sign_payload(vote, &payload, None, m).unwrap().bytes;
                 assert_eq!(v.len(), HYBRID_SIG, "no backup item before the switch");
                 before.push(v);
-                let mut u = unit_with_backup(true);
-                let v = u.sign_payload(vote, &payload, None).unwrap().bytes;
+                let (mut u, m) = unit_with_backup(true);
+                let v = u.sign_payload(vote, &payload, None, m).unwrap().bytes;
                 assert_eq!(v.len(), BACKUP_SIG);
-                assert_eq!(u.sign_payload(vote, &payload, None).unwrap().bytes, v);
+                assert_eq!(u.sign_payload(vote, &payload, None, m).unwrap().bytes, v);
                 after.push(v);
-                let p = unit_with_backup(true)
-                    .sign_payload(Intent::new(Kind::Propose, 9, seal), seal.as_slice(), None)
+                let (mut u, m) = unit_with_backup(true);
+                let p = u
+                    .sign_payload(
+                        Intent::new(Kind::Propose, 9, seal),
+                        seal.as_slice(),
+                        None,
+                        m,
+                    )
                     .unwrap();
                 assert_eq!(p.bytes.len(), HYBRID_SIG, "seals stay ML-DSA-65");
             }
@@ -3387,6 +4563,69 @@ mod tests {
         assert_eq!(keys.get(&s.nodes[0].who), Some(&Bytes::new()));
     }
 
+    /// Early rotation: in an ML-DSA epoch a masternode whose effective key is leanSig
+    /// `0x0017` keeps its place in the masternode-set input ([`member_keys`]), and its ML-DSA
+    /// seal is still refused: its signing key counts as empty.
+    #[test]
+    fn early_rotation_leansig_key_in_an_ml_dsa_epoch_keeps_membership_not_signing() {
+        let s = set();
+        let spec = stage4_spec();
+        let leansig_pk = Bytes::from(vec![0x17u8; 52]);
+        let st = v05_state(
+            &[
+                (s.nodes[0].who, ML_DSA_65, 0, s.nodes[0].pk.clone()),
+                (s.nodes[1].who, LEANSIG, 0, leansig_pk.clone()),
+            ],
+            &[],
+        );
+        assert_eq!(Family::of_epoch(&spec, E), Family::MlDsa);
+        let member = member_keys(&spec, &st, &s.list, E).unwrap();
+        assert_eq!(member.get(&s.nodes[0].who), Some(&s.nodes[0].pk));
+        assert_eq!(member.get(&s.nodes[1].who), Some(&leansig_pk));
+        for role in [Role::Seal, Role::Vote, Role::Timeout] {
+            let keys = registry_keys(&spec, &st, &s.list, role, E).unwrap();
+            assert_eq!(keys.get(&s.nodes[1].who), Some(&Bytes::new()), "{role:?}");
+        }
+        let keys = registry_keys(&spec, &st, &s.list, Role::Seal, E).unwrap();
+        let xone_chainspec::ForkBlock::At(b4) = spec.pq_v05_stage4_block else {
+            panic!("stage 4 scheduled")
+        };
+        let hash = B256::repeat_byte(3);
+        let m = message(Domain::SealV2, &spec, hash.as_slice());
+        let seal = hybrid(&s.nodes[1], &m, 4);
+        assert!(seal_signer_at(&spec, &keys, &hash, &seal, Some(b4)).is_err());
+        let seal0 = hybrid(&s.nodes[0], &m, 4);
+        assert_eq!(
+            seal_signer_at(&spec, &keys, &hash, &seal0, Some(b4)),
+            Ok(s.nodes[0].who)
+        );
+    }
+
+    /// Early rotation, mirror case: in a leanSig epoch an ML-DSA key keeps membership and cannot sign.
+    #[test]
+    fn early_rotation_ml_dsa_key_in_a_leansig_epoch_keeps_membership_not_signing() {
+        let s = set();
+        let mut spec = v05();
+        spec.pq_leansig_consensus_block = xone_chainspec::ForkBlock::At(0);
+        let leansig_pk = Bytes::from(vec![0x17u8; 52]);
+        let st = v05_state(
+            &[
+                (s.nodes[0].who, ML_DSA_65, 0, s.nodes[0].pk.clone()),
+                (s.nodes[1].who, LEANSIG, 0, leansig_pk.clone()),
+            ],
+            &[],
+        );
+        assert_eq!(Family::of_epoch(&spec, E), Family::LeanSig);
+        let member = member_keys(&spec, &st, &s.list, E).unwrap();
+        assert_eq!(member.get(&s.nodes[0].who), Some(&s.nodes[0].pk));
+        assert_eq!(member.get(&s.nodes[1].who), Some(&leansig_pk));
+        for role in [Role::Seal, Role::Vote, Role::Timeout] {
+            let keys = registry_keys(&spec, &st, &s.list, role, E).unwrap();
+            assert_eq!(keys.get(&s.nodes[0].who), Some(&Bytes::new()), "{role:?}");
+            assert_eq!(keys.get(&s.nodes[1].who), Some(&leansig_pk), "{role:?}");
+        }
+    }
+
     /// In v0.5 Stage 4, a proposer seal must accept only one canonical
     /// encoding (hybrid with a low-S ECDSA half recovering to the same PQ signer). Stripping
     /// the ECDSA half, replacing it with junk, swapping in another signer's ECDSA half, or
@@ -3465,5 +4704,602 @@ mod tests {
             1,
             "one signed seal payload must give one valid block hash"
         );
+    }
+
+    /// Storage writes of a slot 15 backup key for `candidate`: scheme, activation epoch, key hash
+    /// and public key, as `registerBackupCandidatePQ` stores them.
+    fn v05_backup_writes(
+        candidate: Address,
+        scheme: u16,
+        from: u64,
+        pk: &[u8],
+    ) -> Vec<(B256, alloy_primitives::U256)> {
+        use super::super::pq_registry_a1::{
+            key_hash, mapping_address_slot, solidity_bytes_writes, struct_field_slot,
+            SLOT_CANDIDATE_BACKUP_KEY,
+        };
+        let base = mapping_address_slot(candidate, SLOT_CANDIDATE_BACKUP_KEY);
+        let mut out = vec![
+            (
+                base,
+                alloy_primitives::U256::from(scheme) | (alloy_primitives::U256::from(from) << 16),
+            ),
+            (
+                struct_field_slot(base, 1),
+                alloy_primitives::U256::from_be_bytes(key_hash(scheme, pk).0),
+            ),
+        ];
+        out.extend(solidity_bytes_writes(struct_field_slot(base, 2), pk));
+        out
+    }
+
+    /// A v0.5 chain with the backup switch row at the first block of epoch window E + 1.
+    fn v05_switched() -> ChainSpec {
+        let mut s = v05();
+        s.pq_backup_switch_block = xone_chainspec::ForkBlock::At((E + 1) * s.xdpos.epoch);
+        s
+    }
+
+    /// The `BACKUP_ALG || C` entry of backup public key `pk`.
+    fn backup_entry(pk: &[u8]) -> Bytes {
+        [
+            &BACKUP_ALG.to_be_bytes()[..],
+            pq_registry::backup_commitment(BACKUP_ALG, pk).as_slice(),
+        ]
+        .concat()
+        .into()
+    }
+
+    /// On a v0.5 chain, a backup-family epoch reads each validator's slot 15 backup key from
+    /// `PQRegistry` 0x...009b for the vote and timeout maps: an active `BACKUP_ALG` key maps to
+    /// `BACKUP_ALG || C`, so its backup votes and timeouts verify. Seals and the epoch before the
+    /// switch stay on the candidate key.
+    #[test]
+    fn v05_backup_family_reads_the_slot_15_backup_key() {
+        use fips205::slh_dsa_sha2_128s as slh;
+        use fips205::traits::{KeyGen as _, SerDes as _, Signer as _};
+
+        let s = set();
+        let spec = v05_switched();
+        assert_eq!(Family::of_epoch(&spec, E), Family::MlDsa);
+        assert_eq!(Family::of_epoch(&spec, E + 1), Family::Backup);
+        let backup = |i: u8| {
+            let (pk, sk) =
+                slh::KG::keygen_from_seed(&[i + 1; 16], &[i ^ 0xff; 16], &[i ^ 0x55; 16]);
+            (pk.into_bytes().to_vec(), sk)
+        };
+        let keys: Vec<_> = (0..4).map(backup).collect();
+        let reg = super::super::pq_registry_a1::PQ_REGISTRY_A1_ADDRESS;
+        let mut slots: Vec<((Address, B256), alloy_primitives::U256)> = Vec::new();
+        for (i, n) in s.nodes.iter().enumerate() {
+            for (slot, v) in
+                super::super::pq_registry_a1::candidate_genesis_writes(n.who, ML_DSA_65, 0, &n.pk)
+            {
+                slots.push(((reg, slot), v));
+            }
+            // nodes 0..3 register a backup key, node 3 none
+            if i < 3 {
+                for (slot, v) in v05_backup_writes(n.who, BACKUP_ALG, 0, &keys[i].0) {
+                    slots.push(((reg, slot), v));
+                }
+            }
+        }
+        let st = MemState::slots(slots);
+        let map = |role, e| registry_keys(&spec, &st, &s.list, role, e).unwrap();
+
+        for role in [Role::Vote, Role::Timeout] {
+            let post = map(role, E + 1);
+            for i in 0..3 {
+                assert_eq!(
+                    post.get(&s.nodes[i].who),
+                    Some(&backup_entry(&keys[i].0)),
+                    "{role:?} node {i}"
+                );
+                assert_eq!(post[&s.nodes[i].who].len(), BACKUP_ENTRY);
+            }
+            assert_eq!(post.get(&s.nodes[3].who), Some(&Bytes::new()), "{role:?}");
+            // before the switch: the candidate ML-DSA-65 key
+            let pre = map(role, E);
+            assert_eq!(pre.get(&s.nodes[0].who), Some(&s.nodes[0].pk), "{role:?}");
+        }
+        assert_eq!(
+            map(Role::Seal, E + 1).get(&s.nodes[0].who),
+            Some(&s.nodes[0].pk)
+        );
+
+        let sign = |i: usize, domain, payload: &[u8]| -> Bytes {
+            let m = xone_evm::fees::hybrid_message_for(&spec, domain, BACKUP_ALG, payload);
+            let pq = keys[i].1.try_sign(&m, &[], false).unwrap();
+            [
+                ecdsa(&s.nodes[i], &keccak256(&m)),
+                keys[i].0.clone(),
+                pq.to_vec(),
+            ]
+            .concat()
+            .into()
+        };
+        let vote = cert::vote_payload(&info(), 50);
+        let q = QuorumCert {
+            proposed_block_info: info(),
+            signatures: (0..3).map(|i| sign(i, Domain::VoteV2, &vote)).collect(),
+            gap_number: 50,
+        };
+        let post = map(Role::Vote, E + 1);
+        assert_eq!(
+            verify_qc(&spec, Family::Backup, &post, &q, &s.list, 0.667),
+            Ok(())
+        );
+        let tout = cert::timeout_payload(9, 50);
+        let t = TimeoutCert {
+            round: 9,
+            signatures: (0..3).map(|i| sign(i, Domain::TimeoutV2, &tout)).collect(),
+            gap_number: 50,
+        };
+        assert_eq!(
+            verify_tc(
+                &spec,
+                Family::Backup,
+                &map(Role::Timeout, E + 1),
+                &t,
+                &ctx(&s.list)
+            ),
+            Ok(())
+        );
+        // node 3 has no backup key: its backup vote does not make up a missing one
+        let q3 = QuorumCert {
+            proposed_block_info: info(),
+            signatures: [0, 1, 3]
+                .iter()
+                .map(|&i| sign(i, Domain::VoteV2, &vote))
+                .collect(),
+            gap_number: 50,
+        };
+        assert!(matches!(
+            verify_qc(&spec, Family::Backup, &post, &q3, &s.list, 0.667),
+            Err(Error::PqSignature(_))
+        ));
+    }
+
+    /// On a v0.5 chain, a slot 15 backup key that is missing, of another scheme, not yet active in
+    /// the epoch, retired in slot 6, or held by a retired candidate maps to an empty value in a
+    /// backup-family epoch, so none of its signatures counts.
+    #[test]
+    fn v05_backup_family_maps_an_invalid_backup_key_to_an_empty_value() {
+        use super::super::pq_registry_a1::{
+            candidate_genesis_writes, key_hash, mapping_address_slot, mapping_bytes32_slot,
+            PQ_REGISTRY_A1_ADDRESS as REG, SLOT_CANDIDATE_RECORD, SLOT_RETIRED_KEY,
+        };
+        use alloy_primitives::U256;
+        let s = set();
+        let spec = v05_switched();
+        // a distinct backup key per validator: slot 6 retires a key by its hash
+        let bpk = |i: u8| Bytes::from(vec![0x50 + i; 32]);
+        // node 0 active; 1 another scheme; 2 activates at E + 2; 3 no backup key; two extra
+        // validators: 4 key retired in slot 6, 5 candidate retired
+        let extra: Vec<Address> = (4..6u8).map(|i| Address::repeat_byte(0x40 + i)).collect();
+        let all: Vec<Address> = s
+            .list
+            .iter()
+            .copied()
+            .chain(extra.iter().copied())
+            .collect();
+        let mut slots: Vec<((Address, B256), U256)> = Vec::new();
+        let mut put = |w: Vec<(B256, U256)>| {
+            for (slot, v) in w {
+                slots.push(((REG, slot), v));
+            }
+        };
+        for a in &all {
+            put(candidate_genesis_writes(*a, ML_DSA_65, 0, &s.nodes[0].pk));
+        }
+        put(v05_backup_writes(all[0], BACKUP_ALG, 0, &bpk(0)));
+        put(v05_backup_writes(all[1], ML_DSA_65, 0, &bpk(1)));
+        put(v05_backup_writes(all[2], BACKUP_ALG, E + 2, &bpk(2)));
+        put(v05_backup_writes(all[4], BACKUP_ALG, 0, &bpk(4)));
+        put(vec![(
+            mapping_bytes32_slot(key_hash(BACKUP_ALG, &bpk(4)), SLOT_RETIRED_KEY),
+            U256::from(1u64),
+        )]);
+        put(v05_backup_writes(all[5], BACKUP_ALG, 0, &bpk(5)));
+        put(vec![(
+            mapping_address_slot(all[5], SLOT_CANDIDATE_RECORD),
+            U256::from(ML_DSA_65) | (U256::from(1u64) << 80),
+        )]);
+        let st = MemState::slots(slots);
+
+        for role in [Role::Vote, Role::Timeout] {
+            let post = registry_keys(&spec, &st, &all, role, E + 1).unwrap();
+            assert_eq!(post.get(&all[0]), Some(&backup_entry(&bpk(0))), "{role:?}");
+            for (i, why) in [
+                (1, "another scheme"),
+                (2, "activates later"),
+                (3, "no backup key"),
+                (4, "key retired"),
+                (5, "candidate retired"),
+            ] {
+                assert_eq!(post.get(&all[i]), Some(&Bytes::new()), "{role:?}: {why}");
+            }
+            // once active, node 2's backup key counts
+            let later = registry_keys(&spec, &st, &all, role, E + 2).unwrap();
+            assert_eq!(later.get(&all[2]), Some(&backup_entry(&bpk(2))), "{role:?}");
+        }
+    }
+
+    /// Chain 5150 regression: at pqV05Stage4Block (810, epoch 90, gap 45, round 720,
+    /// gap 765), validators without a non-empty registered PQ key in the Stage 4 gap snapshot
+    /// must NOT authorize classical 65-byte ECDSA Timeout or Vote signatures (which peers reject
+    /// under HybridScheme::pure_pq() with Offence::Invalid -> Offence::Malformed mutual bans),
+    /// while registered Stage 4 validators and pre-Stage 4 unregistered validators continue
+    /// signing normally.
+    #[test]
+    fn stage4_unregistered_and_empty_key_validators_refuse_bft_timeout_and_vote_signing() {
+        use crate::v2::bft::{
+            Bft, Chain, Config, Effect, EpochFacts, Event, HeaderFacts, Offence, Outbound,
+        };
+        use crate::v2::safety::SafetyRecord;
+        use std::sync::Arc;
+        use xone_chainspec::ForkBlock;
+        use xone_primitives::{BlockInfo, Durability, QuorumCert, Timeout};
+
+        const B_808: B256 = B256::repeat_byte(0x88);
+        const SW_810_PARENT: B256 = B256::repeat_byte(0x89);
+        const B_810: B256 = B256::repeat_byte(0x8a);
+        const GAP_STAGE4: u64 = 765; // 810 - 45
+        const GAP_STAGE3: u64 = 675; // 720 - 45
+
+        let s = set();
+        let mut spec = xone_chainspec::Network::Qnet.spec();
+        spec.xdpos.epoch = 90;
+        spec.xdpos.gap = 45;
+        spec.pq_block = ForkBlock::At(540);
+        spec.pq_consensus_block = ForkBlock::At(630);
+        spec.pq_v05_stage1_block = ForkBlock::At(540);
+        spec.pq_v05_stage2_block = ForkBlock::At(630);
+        spec.pq_v05_stage3_block = ForkBlock::At(720);
+        spec.pq_v05_stage4_block = ForkBlock::At(810);
+        assert!(spec.is_pq_v05_pure_pq_gap(GAP_STAGE4));
+        assert!(!spec.is_pq_v05_pure_pq_gap(GAP_STAGE3));
+
+        struct Stage4Chain {
+            spec: ChainSpec,
+            nodes: Vec<Address>,
+            gap: u64,
+            keys: BTreeMap<Address, Bytes>,
+        }
+        impl Stage4Chain {
+            fn b808_facts(&self) -> Arc<HeaderFacts> {
+                Arc::new(HeaderFacts {
+                    hash: B_808,
+                    parent: B256::ZERO,
+                    number: 808,
+                    round: 719,
+                    qc: None,
+                })
+            }
+            fn parent_facts(&self) -> Arc<HeaderFacts> {
+                Arc::new(HeaderFacts {
+                    hash: SW_810_PARENT,
+                    parent: B_808,
+                    number: 809,
+                    round: 719,
+                    qc: Some(QuorumCert {
+                        proposed_block_info: BlockInfo {
+                            hash: B_808,
+                            round: 719,
+                            number: 808,
+                        },
+                        signatures: vec![],
+                        gap_number: GAP_STAGE3,
+                    }),
+                })
+            }
+            fn b810_facts(&self) -> Arc<HeaderFacts> {
+                Arc::new(HeaderFacts {
+                    hash: B_810,
+                    parent: SW_810_PARENT,
+                    number: 810,
+                    round: 720,
+                    qc: Some(QuorumCert {
+                        proposed_block_info: BlockInfo {
+                            hash: SW_810_PARENT,
+                            round: 719,
+                            number: 809,
+                        },
+                        signatures: vec![],
+                        gap_number: GAP_STAGE3,
+                    }),
+                })
+            }
+        }
+        impl Chain for Stage4Chain {
+            fn header(&self, h: &B256) -> Option<Arc<HeaderFacts>> {
+                match *h {
+                    B_808 => Some(self.b808_facts()),
+                    SW_810_PARENT => Some(self.parent_facts()),
+                    B_810 => Some(self.b810_facts()),
+                    _ => None,
+                }
+            }
+            fn head(&self) -> Option<Arc<HeaderFacts>> {
+                Some(self.parent_facts())
+            }
+            fn epoch(&self, _: &B256) -> Result<Arc<EpochFacts>, Error> {
+                Ok(Arc::new(EpochFacts {
+                    masternodes: self.nodes.clone(),
+                    gap: self.gap,
+                    switch: SW_810_PARENT,
+                }))
+            }
+            fn epoch_of_round(&self, _: u64) -> Result<Arc<EpochFacts>, Error> {
+                self.epoch(&SW_810_PARENT)
+            }
+            fn candidates(&self, _: u64) -> Option<Arc<[Address]>> {
+                Some(self.nodes.clone().into())
+            }
+            fn timeout_gap(&self, _: u64) -> Result<u64, Error> {
+                Ok(self.gap)
+            }
+            fn pq_keys(
+                &self,
+                _: Role,
+                gap: u64,
+            ) -> Option<(&ChainSpec, &BTreeMap<Address, Bytes>)> {
+                (gap == self.gap).then_some((&self.spec, &self.keys))
+            }
+            fn pq_spec(&self) -> Option<&ChainSpec> {
+                Some(&self.spec)
+            }
+        }
+
+        let mut v2_cfg = spec.xdpos.v2.clone().expect("qnet v2 config");
+        v2_cfg.switch_block = 808;
+        let make_bft = |me: Address| {
+            Bft::new(
+                Config {
+                    v2: v2_cfg.clone(),
+                    gap: 45,
+                    me: Some(me),
+                },
+                crate::v2::cert::Secp,
+                SafetyRecord::new(me),
+            )
+            .expect("bft init")
+        };
+
+        // 1. Unregistered validator in Stage 4 (gap 765, empty PQ key map):
+        //    Timer must NOT authorize a classical Timeout, and Proposal must NOT authorize a Vote.
+        let unreg_chain = Stage4Chain {
+            spec: spec.clone(),
+            nodes: s.list.clone(),
+            gap: GAP_STAGE4,
+            keys: BTreeMap::new(),
+        };
+        let mut bft = make_bft(s.list[0]);
+        let init_fx = bft.step(&unreg_chain, Durability::Durable, Event::Synced);
+        let token = init_fx
+            .iter()
+            .find_map(|e| match *e {
+                Effect::SetTimer { token, .. } => Some(token),
+                _ => None,
+            })
+            .expect("initial timer set");
+        let timer_fx = bft.step(&unreg_chain, Durability::Durable, Event::Timer(token));
+        assert!(
+            timer_fx
+                .iter()
+                .any(|e| matches!(e, Effect::SetTimer { .. })),
+            "countdown timer must keep ticking"
+        );
+        assert!(
+            !timer_fx
+                .iter()
+                .any(|e| matches!(e, Effect::Sign(_) | Effect::Send(Outbound::Timeout { .. }))),
+            "unregistered validator must NOT sign/send classical Timeout in Stage 4: {timer_fx:?}"
+        );
+        assert_eq!(bft.round(), 720, "bft must be at round 720 (block 810)");
+        assert!(
+            bft.record().signed.iter().all(|slot| slot.round == 0),
+            "safety record signed slots must remain clean: {:?}",
+            bft.record().signed
+        );
+
+        let prop_fx = bft.step(&unreg_chain, Durability::Durable, Event::Proposal(B_810));
+        assert!(
+            !prop_fx
+                .iter()
+                .any(|e| matches!(e, Effect::Sign(_) | Effect::Send(Outbound::Vote { .. }))),
+            "unregistered validator must NOT sign/send classical Vote in Stage 4: {prop_fx:?}"
+        );
+        assert_eq!(bft.record().highest_voted_round, 0);
+
+        // Confirm that a peer receiving a classical 65-byte timeout in Stage 4 scores Offence::Invalid.
+        let bad_sig: Bytes = ecdsa(&s.nodes[1], &cert::timeout_digest(720, GAP_STAGE4)).into();
+        let recv_fx = bft.step(
+            &unreg_chain,
+            Durability::Durable,
+            Event::Timeout(
+                Timeout {
+                    round: 720,
+                    signature: bad_sig,
+                    gap_number: GAP_STAGE4,
+                },
+                Some(7),
+            ),
+        );
+        assert!(
+            recv_fx.iter().any(|e| matches!(
+                e,
+                Effect::ScorePeer {
+                    peer: 7,
+                    offence: Offence::Invalid
+                }
+            )),
+            "Stage 4 peer must still score a classical 65-byte timeout as Offence::Invalid"
+        );
+
+        // 2. Empty-entry validator (revoked / strict-unregistered / backup-unregistered):
+        //    must NOT authorize Timeout.
+        let mut empty_entry_keys = BTreeMap::new();
+        empty_entry_keys.insert(s.list[0], Bytes::new());
+        let empty_chain = Stage4Chain {
+            spec: spec.clone(),
+            nodes: s.list.clone(),
+            gap: GAP_STAGE4,
+            keys: empty_entry_keys,
+        };
+        let mut bft_empty = make_bft(s.list[0]);
+        let tok_empty = bft_empty
+            .step(&empty_chain, Durability::Durable, Event::Synced)
+            .iter()
+            .find_map(|e| match *e {
+                Effect::SetTimer { token, .. } => Some(token),
+                _ => None,
+            })
+            .unwrap();
+        let fx_empty = bft_empty.step(&empty_chain, Durability::Durable, Event::Timer(tok_empty));
+        assert!(
+            !fx_empty
+                .iter()
+                .any(|e| matches!(e, Effect::Sign(_) | Effect::Send(Outbound::Timeout { .. }))),
+            "empty-entry validator must NOT sign/send Timeout: {fx_empty:?}"
+        );
+
+        // 3. Registered Stage 4 validator: MUST authorize Timeout normally.
+        let reg_chain = Stage4Chain {
+            spec: spec.clone(),
+            nodes: s.list.clone(),
+            gap: GAP_STAGE4,
+            keys: s.keys.clone(),
+        };
+        let mut bft_reg = make_bft(s.list[0]);
+        let tok_reg = bft_reg
+            .step(&reg_chain, Durability::Durable, Event::Synced)
+            .iter()
+            .find_map(|e| match *e {
+                Effect::SetTimer { token, .. } => Some(token),
+                _ => None,
+            })
+            .unwrap();
+        let fx_reg = bft_reg.step(&reg_chain, Durability::Durable, Event::Timer(tok_reg));
+        assert!(
+            fx_reg.iter().any(|e| matches!(
+                e,
+                Effect::Send(Outbound::Timeout {
+                    gap: GAP_STAGE4,
+                    ..
+                })
+            )),
+            "registered Stage 4 validator must still authorize Timeout: {fx_reg:?}"
+        );
+
+        // 4. Pre-Stage 4 unregistered validator (gap 675, switch block 720 < 810):
+        //    classical fallback MUST still authorize Timeout.
+        let pre_stage4_chain = Stage4Chain {
+            spec: spec.clone(),
+            nodes: s.list.clone(),
+            gap: GAP_STAGE3,
+            keys: BTreeMap::new(),
+        };
+        let mut bft_pre = make_bft(s.list[0]);
+        let tok_pre = bft_pre
+            .step(&pre_stage4_chain, Durability::Durable, Event::Synced)
+            .iter()
+            .find_map(|e| match *e {
+                Effect::SetTimer { token, .. } => Some(token),
+                _ => None,
+            })
+            .unwrap();
+        let fx_pre = bft_pre.step(
+            &pre_stage4_chain,
+            Durability::Durable,
+            Event::Timer(tok_pre),
+        );
+        assert!(
+            fx_pre.iter().any(|e| matches!(
+                e,
+                Effect::Send(Outbound::Timeout {
+                    gap: GAP_STAGE3,
+                    ..
+                })
+            )),
+            "pre-Stage 4 unregistered validator must preserve classical fallback: {fx_pre:?}"
+        );
+
+        // 5. a leanSig epoch (no Stage 4, no strict row) counts only a registered leanSig
+        //    key, so an unregistered validator must NOT authorize a timeout there either: the
+        //    signature is refused by every peer and the round is burnt in the safety record.
+        let mut lean = spec;
+        lean.pq_v05_stage4_block = ForkBlock::Never;
+        lean.pq_leansig_consensus_block = ForkBlock::At(810);
+        assert!(lean.is_pq_leansig_consensus_gap(GAP_STAGE4) && !lean.is_pq_strict_switch(810));
+        let lean_chain = Stage4Chain {
+            spec: lean,
+            nodes: s.list.clone(),
+            gap: GAP_STAGE4,
+            keys: BTreeMap::new(),
+        };
+        let mut bft_lean = make_bft(s.list[0]);
+        let tok_lean = bft_lean
+            .step(&lean_chain, Durability::Durable, Event::Synced)
+            .iter()
+            .find_map(|e| match *e {
+                Effect::SetTimer { token, .. } => Some(token),
+                _ => None,
+            })
+            .unwrap();
+        let fx_lean = bft_lean.step(&lean_chain, Durability::Durable, Event::Timer(tok_lean));
+        assert!(
+            !fx_lean
+                .iter()
+                .any(|e| matches!(e, Effect::Sign(_) | Effect::Send(Outbound::Timeout { .. }))),
+            "unregistered validator must NOT sign a timeout in a leanSig epoch: {fx_lean:?}"
+        );
+    }
+
+    /// G3 known signer: a leanSig seal is checked against the claimed signer's key alone. One
+    /// verify with 13 snapshot keys, and a seal of another masternode under the claim is refused.
+    #[test]
+    fn leansig_seal_checks_only_the_claimed_signer_key() {
+        let d: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../spec/pq/vectors/leansig_consensus_v06.json"
+        ))
+        .unwrap();
+        let hex = |v: &serde_json::Value| -> Vec<u8> {
+            alloy_primitives::hex::decode(v.as_str().unwrap()).unwrap()
+        };
+        let row = &d["rows"][0];
+        assert_eq!(row["type"], "seal");
+        let (round, origin) = (
+            row["round"].as_u64().unwrap(),
+            row["activation_round"].as_u64().unwrap(),
+        );
+        let mut spec = devnet();
+        spec.chain_id = row["chain_id"].as_u64().unwrap();
+        spec.xdpos.epoch = 90;
+        spec.xdpos.gap = 45;
+        spec.pq_leansig_consensus_block = xone_chainspec::ForkBlock::At(900);
+        let pk = hex(&d["public_key"]);
+        let signer = Address::repeat_byte(0xc7);
+        // 12 other masternodes with well-formed keys of other parameters, the signer last
+        let mut keys: BTreeMap<Address, Bytes> = (0..12u8)
+            .map(|i| {
+                let mut k = pk.clone();
+                k[40] ^= i + 1;
+                (Address::repeat_byte(0x10 + i), Bytes::from(k))
+            })
+            .collect();
+        keys.insert(signer, pk.into());
+        let digest = B256::from_slice(&hex(&row["digest"]));
+        let sig = hex(&row["signature"]);
+        let m = keccak256(hex(&row["message"]));
+        let at = |claimed| {
+            seal_signer_leansig(&spec, &keys, &digest, &sig, 900, (round, origin), claimed)
+        };
+        let before = verdict_cache::verifies_of(&m);
+        assert_eq!(at(signer).unwrap(), signer);
+        assert_eq!(verdict_cache::verifies_of(&m) - before, 1, "one key tried");
+        // the same seal claimed by another masternode, or by one with no key, is refused
+        assert!(at(Address::repeat_byte(0x10)).is_err());
+        assert!(at(Address::repeat_byte(0xee)).is_err());
     }
 }

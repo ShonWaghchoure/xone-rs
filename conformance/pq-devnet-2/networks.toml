@@ -62,11 +62,10 @@ image_digest = "sha256:a37a867d16d3c9e6a554c52bca7332f192bb47ed9f3e3a4567deabb4d
 config_dir = "devnet-2-wap"
 # config_url, chain_id, deposit_chain_id, genesis_time: not published (not launched on 8 Dec)
 
-# Notes the watch scripts read. Not pairing networks: no Lighthouse branch and no published
-# genesis, so `manifest.py names` does not list them and head-watch.sh does not require a branch.
-# pins are commit prefixes the note text contained on 16 Dec 2026. They are tentative.
-# notes-watch.sh fetches each slug. A download that no longer contains a pin is a pin move.
-# sha256 is the note body that day, so a later edit is visible before the first state file exists.
+# The watch scripts read these notes without adding pairing networks. No Lighthouse branch
+# is required. The pins are tentative commit prefixes from the note text on 16 Dec 2026
+# unless dated below. notes-watch.sh reports missing pins. head-watch.sh also compares
+# the downloaded text with the recorded sha256.
 
 [[note]]
 name = "pq-devnet-5"
@@ -81,8 +80,25 @@ name = "orb-devnet-1"
 slug = "orb-devnet-1"
 url = "https://notes.ethereum.org/@ethpandaops/orb-devnet-1"
 status = "tentative"
-sha256 = "5fea1b13cc70fa356b4d48c03f6110f2b0331eaffaf7cf47bbf21d87e3c6dbab"
-pins = ["bc5fa024", "eda0e51e", "8b49ee6b"]
+# 26 Dec 2026. Izar and Bogota start at genesis. For the epoch-1 Heze
+# transition with a registration backlog, see pq-devnet-5 above.
+# Five targets, then eight consensus client revisions in client table order.
+sha256 = "8f6d7608f79a52fc22d0efd2065953940f2a03c128a15bd65c3a6e9bd3433b55"
+pins = [
+  "f6c55716", "92808c50", "9e2be15f", "38c6ece0", "fbd01887",
+  "f62fe2fb", "0536dd7e", "d2f30998", "0093c78d",
+  "ce612381", "ee2befe5", "541ffa05", "880451b1",
+]
+
+[[note]]
+name = "hegota-devnet-0"
+slug = "hegota-devnet-0"
+url = "https://notes.ethereum.org/@ethpandaops/hegota-devnet-0"
+status = "tentative"
+# 22 Dec 2026. Six EIPs in table order, then consensus-specs and lean-sphincs.
+# The lab keeps its 11 Dec snapshot in conformance/hegota-devnet-0.
+sha256 = "6b166e714ab2d395eeb37160ad07e5c77ead91d2542f41e3937163a928f2c3c0"
+pins = ["03b1c726", "0ebff04b", "718595d7", "2a8d5a46", "3e077bf4", "78597b80", "dbc6c68e", "e03316df"]
 
 [[note]]
 name = "hegota-devnet-1"

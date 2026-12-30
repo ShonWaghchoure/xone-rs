@@ -10,14 +10,18 @@ import sys
 # Dependencies point to a strictly lower rank only ("upward in this list only").
 RANK = {
     "xone-primitives": 0,
+    "xone-monad-adapter": 1,  # ledger reader and codec; writes through xone-monad-triedb
+    "xone-monad-triedb": 0,  # native TrieDB reader and codec, no workspace dependencies
     "xone-keccak": 0,  # four-lane Keccak; alloy-primitives only, under xone-state
     "xone-tls": 0,  # the TLS policy of every rustls endpoint: rustls and tracing only, depends on no workspace crate
+    "xone-pq-profile": 0.5,  # depends on primitives; chainspec uses it in the PQ profiles lab
     "xone-chainspec": 1,
     "xone-state": 2,
     "xone-xdcx-precompiles": 1,  # XDCx privacy verifiers (0x1e, 0x28): external crates only, under xone-evm
     "xone-evm": 2,
     "xone-signer": 2,  # below xone-consensus: its safety unit calls it (ADR-010 section 10)
     "xone-consensus": 3,
+    "leansig-signer": 3,  # C ABI over xone-evm's leanSig signer for the other clients; nothing here depends on it
     "xone-executor": 4,  # block execution: composes primitives, chainspec, state, evm and consensus
     "xone-db": 5,
     "xone-net": 6,
@@ -38,11 +42,10 @@ RESTRICTED = {"xone-signer": {"xone-consensus", "xone-node"}}
 TEST_ONLY_DIRS = ("sim", "labs", "conformance", "tests", "fuzz")
 
 # Wrong-direction edges that exist today, each with the reason and the way out.
-# An edge listed here is allowed only as a normal dependency and is printed on every run.
+# An edge listed here is allowed only for its specified dependency kind and is printed on every run.
 EXCEPTIONS = {
-    ("xone-consensus", "xone-db"): "V2 safety unit uses xone_db::{Durability, Cause}; "
-    "the rebuild plan Layout puts db after consensus. Remove by moving those two types "
-    "(and SafetyStore) to xone-primitives or xone-consensus, then delete this line.",
+    ("xone-pq-profile", "xone-evm", "dev"): "the verify_gas benchmark compares against the EVM "
+    "verifiers. Remove when the comparison moves to a lab crate.",
 }
 
 
@@ -82,8 +85,9 @@ def check(meta):
                     f"{src} -> {dst} ({dk}): only {sorted(RESTRICTED[dst])} may depend on {dst}"
                 )
             elif kind[src] == "layer" and kind[dst] == "layer" and RANK[src] <= RANK[dst]:
-                if (src, dst) in EXCEPTIONS and dk == "normal" and not os.environ.get("LAYERING_NO_EXCEPTIONS"):
-                    notes.append(f"exception {src} -> {dst}: {EXCEPTIONS[(src, dst)]}")
+                reason = EXCEPTIONS.get((src, dst, dk))
+                if reason and not os.environ.get("LAYERING_NO_EXCEPTIONS"):
+                    notes.append(f"exception {src} -> {dst}: {reason}")
                 else:
                     errs.append(
                         f"{src} (rank {RANK[src]}) -> {dst} (rank {RANK[dst]}) ({dk}): "

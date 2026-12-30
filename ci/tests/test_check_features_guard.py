@@ -42,6 +42,13 @@ class CheckFeaturesGuard(unittest.TestCase):
         self.assertTrue(any(LAB_LINE in c for c in calls))
         self.assertNotIn("SKIPPED", r.stdout)
 
+    def test_node_is_linted_with_its_own_pq_devnet_feature(self):
+        for present, listed in ((True, False), (False, True)):
+            r, calls = run(present, listed)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for features in ("pq-devnet", "rlpx-pq,xone-evm/pq-devnet"):
+                self.assertIn("clippy --locked -p xone-node --features %s --all-targets -- -D warnings" % features, calls)
+
     def test_absent_and_listed_skips_only_that_line(self):
         r, calls = run(False, True)
         self.assertEqual(r.returncode, 0, r.stderr)

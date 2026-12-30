@@ -327,7 +327,22 @@ fn batch_send(c: &Ctx, p: &Params) -> R {
     for (i, raw) in list.iter().enumerate() {
         let v = [raw.clone()];
         let mut row = json!({"index": i, "success": true});
-        if let Err(e) = crate::eth::send_raw(c, &reparam(&v, p)) {
+        // a batch is not forwarded: with `--rpc.txforward` `send_raw` only checks, so a kept
+        // transaction is added here as `eth_sendRawTransaction` would add it
+        let sent = crate::eth::send_raw(c, &reparam(&v, p)).and_then(|h| {
+            if !crate::eth::keeps_local(c) {
+                return Ok(h);
+            }
+            match reparam(&v, p).bytes(0).and_then(|raw| {
+                c.be.pool
+                    .add_raw(&raw)
+                    .map_err(crate::types::RpcError::server)
+            }) {
+                Ok(_) => Ok(h),
+                Err(e) => Err(e),
+            }
+        });
+        if let Err(e) = sent {
             row["success"] = json!(false);
             row["errorMessage"] = e.to_value()["message"].clone();
         }
@@ -410,7 +425,13 @@ mod tests {
     #[test]
     fn stacks_lists_this_thread_and_filters() {
         let all = stacks(None);
-        assert!(all.lines().count() >= 1, "{all}");
-        assert!(stacks(Some("no-such-thread-name")).is_empty());
+        let filtered = stacks(Some("no-such-thread-name"));
+        if std::fs::read_dir("/proc/self/task").is_ok() {
+            assert!(all.starts_with("thread "), "{all}");
+            assert!(filtered.is_empty(), "{filtered}");
+        } else {
+            assert_eq!(all, "threads are not listed on this platform\n");
+            assert_eq!(filtered, all);
+        }
     }
 }

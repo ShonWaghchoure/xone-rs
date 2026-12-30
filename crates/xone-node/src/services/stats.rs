@@ -38,6 +38,7 @@ pub struct NodeStats {
     pub datadir: PathBuf,
     /// Producer timeout and missed-turn counters; zero on a follower.
     pub tallies: Arc<Tallies>,
+    pub mining: Arc<crate::services::producer::MiningCtl>,
     /// Last `xone_storage_bytes` sample: (unix seconds, bytes).
     pub storage_sample: Mutex<(u64, u64)>,
     /// A solo `--dev` producer: it never has peers, so `no_peers` does not apply.
@@ -61,6 +62,7 @@ fn block_size(header: &xone_primitives::Header, body: &xone_consensus::verify::B
         transactions: body.transactions.iter().map(super::to_wire).collect(),
         uncles: body.uncles.clone(),
         withdrawals: withdrawals.map(|w| w.into_iter().map(xone_net::eth::Raw).collect()),
+        epoch_proof: body.epoch_proof.clone().map(xone_net::eth::Raw),
     });
     raw.len() as u64
 }
@@ -222,6 +224,18 @@ impl MetricsSource for NodeStats {
                 .chain
                 .try_with_store(xone_sync::store::Store::readers)
                 .flatten(),
+            buffer: self
+                .core
+                .chain
+                .try_with_store(crate::services::store::NodeStore::buffer_stats),
+            side_blocks: {
+                let held = self.core.chain.held_payloads();
+                let stored = self
+                    .core
+                    .chain
+                    .try_with_store(xone_sync::store::Store::side_count);
+                u64::try_from(held + stored.into_iter().sum::<usize>()).unwrap_or(u64::MAX)
+            },
             #[allow(
                 clippy::manual_unwrap_or_default,
                 reason = "clippy.toml bans Option::unwrap_or_default"
@@ -247,8 +261,10 @@ impl MetricsSource for NodeStats {
             },
             p2p: self.peers.meter(),
             disc: self.peers.disc_meter().snapshot(),
+            dial: self.peers.dial_meter().snapshot(),
             txpool_pending: self.pending_txs() as u64,
             txpool_dropped: self.pool.drops.get(),
+            txpool_deferred_frames_dropped: self.pool.deferred_frames_dropped(),
             // ADR-005: a latched durability fault (a failed sync, a degraded store) or a closed
             // import gate is never ready; it clears only through the store's recovery path.
             degraded: matches!(
@@ -282,6 +298,7 @@ impl MetricsSource for NodeStats {
                 vec![("c1", f[1]), ("c2", f[2]), ("c3", f[3])]
             },
             rpc_unknown_total: self.rpc_methods.unknown(),
+            watchdog_lag_ms: self.mining.lag_ms(),
             timeouts_total: self.tallies.timeouts_total.load(Relaxed),
             missed_eligible_turns_total: self.tallies.missed_eligible_turns_total.load(Relaxed),
             forensics_proofs_total: self.tallies.forensics_proofs_total.load(Relaxed),
@@ -499,6 +516,7 @@ mod syncing_tests {
             transactions: vec![legacy, typed],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         assert_eq!(
             super::block_size(&h, &body),

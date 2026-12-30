@@ -374,7 +374,7 @@ fn step(
 
 /// The candidate changes nothing at block `h`: the EVM rules and the precompile set are the
 /// chain's (blocks where the candidate fork is already active are skipped).
-fn same_rules(chain: &ChainSpec, candidate: &ChainSpec, h: &xone_primitives::Header) -> bool {
+pub fn same_rules(chain: &ChainSpec, candidate: &ChainSpec, h: &xone_primitives::Header) -> bool {
     let at = |s: &ChainSpec| {
         xone_evm::spec::rules_at(s, h.number, h.timestamp, h.difficulty)
             .ok()

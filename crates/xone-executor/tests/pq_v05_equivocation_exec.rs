@@ -183,6 +183,7 @@ fn run(spec: &ChainSpec, w: &World, txs: Vec<Bytes>, number: u64) -> BlockOutcom
         transactions: txs,
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     execute_unsealed(spec, w, &header, Address::ZERO, &body, &parent, w).unwrap()
 }

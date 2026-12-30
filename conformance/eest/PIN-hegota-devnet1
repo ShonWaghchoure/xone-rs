@@ -1,0 +1,13 @@
+# Hegotá devnet-1 fixtures for the third EEST gate (conformance/eest/baseline-hegota-devnet1.json). Run them with --state.hegota-devnet1.
+# Kept apart from PIN-hegota (devnet-0, tests-hegota-devnet@v0.1.0), which has its own nightly gate.
+# Fetch with: EEST_PIN=hegota-devnet1 FETCH_FORKS="bogota amsterdamtobogotaattime15k" conformance/eest/fetch.sh
+repository: https://github.com/ethereum/execution-specs
+tag: tests-hegota-devnet@v1.0.0
+# Published 2026-12-22 (pre-release) at ethereum/execution-specs 370d8cba2b165287e5c99c9828ece9e869358d5a.
+release_url: https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet@v1.0.0
+# Release asset name. PIN-hegota names the same file: see README.md before switching pins.
+archive: fixtures_hegota-devnet.tar.gz
+# Bytes and sha256 from the GitHub release asset metadata; a full download on 2026-12-22 had the same sha256.
+# fetch.sh checks both before extract. The tarball is not vendored.
+size: 1961853445
+sha256: f463fc01d9b76d38de35dab0b23e88bbe6d153947b07b301d1d036c98207aadf

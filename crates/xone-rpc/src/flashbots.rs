@@ -291,6 +291,7 @@ pub fn parse_payload_at(
         block_access_list_hash,
         slot_number,
         next_validators: Bytes::new(),
+        epoch_proof_hash: None,
     };
     Ok(Payload {
         header,
@@ -298,6 +299,7 @@ pub fn parse_payload_at(
             transactions,
             uncles: vec![],
             withdrawals: Some(withdrawals),
+            epoch_proof: None,
         },
         claimed: hash(o, "block_hash")?,
         withdrawn,

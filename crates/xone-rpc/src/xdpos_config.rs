@@ -33,25 +33,13 @@ pub fn get_config(spec: &ChainSpec, head: u64) -> Value {
 /// head past the last real fork reports no `next` / `last`. Block 0 is skipped as in
 /// `ChainConfig.GatherForks`.
 pub fn gather_fork_blocks(spec: &ChainSpec) -> Vec<u64> {
-    let mut blocks = Vec::new();
-    let mut push = |fb: ForkBlock| {
-        if let ForkBlock::At(n) = fb {
-            if n != 0 {
-                blocks.push(n);
-            }
-        }
-    };
-    for (_, fb) in spec.fork_rows() {
-        push(fb);
-    }
-    for (_, fb) in spec.effective.rows() {
-        push(fb);
-    }
-    if let Some(v) = &spec.xdpos.v2 {
-        if v.switch_block != 0 {
-            blocks.push(v.switch_block);
-        }
-    }
+    let mut blocks = spec.fork_blocks();
+    // Scheduled post-quantum rows are fork boundaries of this view too, so current / next /
+    // last and the fork id move at each of them and activeForks is read at that height.
+    blocks.extend(pq_fork_rows(spec).into_iter().filter_map(|(_, f)| match f {
+        ForkBlock::At(n) if n != 0 => Some(n),
+        _ => None,
+    }));
     blocks.sort_unstable();
     blocks.dedup();
     blocks
@@ -130,8 +118,10 @@ fn active_forks(spec: &ChainSpec, n: u64) -> Vec<&'static str> {
     add(on(spec.shanghai), "Shanghai");
     add(on(spec.eip155), "SpuriousDragon");
     add(or_e(spec.tip2019, e.tip2019), "TIP2019");
+    add(on(spec.tip_base_fee_burn), "TIPBaseFeeBurn");
     add(on(spec.tip_epoch_halving), "TIPEpochHalving");
     add(on(spec.tip_fixed_reward), "TIPFixedReward");
+    add(on(spec.tip_foundation_wallet), "TIPFoundationWallet");
     add(on(spec.tip_increase_masternodes), "TIPIncreaseMasternodes");
     add(
         or_e(spec.tip_no_halving_mn_reward, e.tip_no_halving_mn_reward),
@@ -162,7 +152,64 @@ fn active_forks(spec: &ChainSpec, n: u64) -> Vec<&'static str> {
         !spec.ethereum_rules && spec.xdpos.v2.as_ref().is_some_and(|v| n >= v.switch_block),
         "XDPoSV2",
     );
+    // Post-quantum rows, named by their genesis config key. Every lowercase pq name sorts
+    // after the classical names above, and these are in ascending key order.
+    for (key, row) in pq_fork_rows(spec) {
+        add(on(row), key);
+    }
     names
+}
+
+/// Every post-quantum fork row of spec, keyed by its genesis config key.
+fn pq_fork_rows(spec: &ChainSpec) -> [(&'static str, ForkBlock); 28] {
+    [
+        ("pqBackupSwitchBlock", spec.pq_backup_switch_block),
+        ("pqBlock", spec.pq_block),
+        ("pqConsensusBlock", spec.pq_consensus_block),
+        (
+            "pqDevnetTreasuryFundBlock",
+            spec.pq_devnet_treasury_fund_block,
+        ),
+        ("pqEcdsaFreezeBlock", spec.pq_ecdsa_freeze_block),
+        (
+            "pqExtendedMeasuredGasBlock",
+            spec.pq_extended_measured_gas_block,
+        ),
+        ("pqFixedVerifyBlock", spec.pq_fixed_verify_block),
+        ("pqFrameEcdsaFreezeBlock", spec.pq_frame_ecdsa_freeze_block),
+        (
+            "pqGapCommitSpecEpochBlock",
+            spec.pq_gap_commit_spec_epoch_block,
+        ),
+        ("pqLeanSigConsensusBlock", spec.pq_leansig_consensus_block),
+        ("pqLeanSigP2Block", spec.pq_leansig_p2_block),
+        (
+            "pqLeanSigP2ConsensusBlock",
+            spec.pq_leansig_p2_consensus_block,
+        ),
+        ("pqLeanSigV06Block", spec.pq_leansig_v06_block),
+        ("pqMeasuredGasBlock", spec.pq_measured_gas_block),
+        (
+            "pqPostFreezeOnboardingBlock",
+            spec.pq_post_freeze_onboarding_block,
+        ),
+        ("pqRegistryUpgradeBlock", spec.pq_registry_upgrade_block),
+        (
+            "pqRegistryV2UpgradeBlock",
+            spec.pq_registry_v2_upgrade_block,
+        ),
+        ("pqStrictBlock", spec.pq_strict_block),
+        ("pqTxBlock", spec.pq_tx_block),
+        ("pqV05Stage1Block", spec.pq_v05_stage1_block),
+        ("pqV05Stage2Block", spec.pq_v05_stage2_block),
+        ("pqV05Stage3Block", spec.pq_v05_stage3_block),
+        ("pqV05Stage4Block", spec.pq_v05_stage4_block),
+        ("pqV06NativeBlock", spec.pq_v06_native_block),
+        ("pqV06SealProofBlock", spec.pq_v06_seal_proof_block),
+        ("pqV06SidecarBlock", spec.pq_v06_sidecar_block),
+        ("pqVerifyBlock", spec.pq_verify_block),
+        ("pqVerifyExtendedBlock", spec.pq_verify_extended_block),
+    ]
 }
 
 fn precompiles(spec: &ChainSpec, n: u64) -> Value {
@@ -269,7 +316,40 @@ fn precompiles(spec: &ChainSpec, n: u64) -> Value {
             address!("0000000000000000000000000000000000000100"),
         );
     }
+    // Post-quantum verify precompiles, from the precompile row the executor runs at n
+    // (empty in a build without pq-devnet). The generic PQ_VERIFY at 0x0101 also lists each
+    // scheme id it accepts at n as PQ_VERIFY_SCHEME_<id>, mapped to 0x0101.
+    if let Ok(rules) = xone_evm::spec::rules(spec, n) {
+        let row = xone_evm::precompiles::row(spec, &rules, n);
+        for p in row.pq_verify_precompiles() {
+            add(p.name, p.address);
+            if p.name == PQ_VERIFY {
+                for id in pq_verify_scheme_ids(&row) {
+                    add(&format!("PQ_VERIFY_SCHEME_{id:#06x}"), p.address);
+                }
+            }
+        }
+    }
     Value::Object(m)
+}
+
+const PQ_VERIFY: &str = "PQ_VERIFY";
+
+/// Scheme ids the generic PQ_VERIFY at 0x0101 accepts on row: the core ids 0x0002, 0x0003,
+/// 0x0004, 0x0006 and 0x0008; 0x0009..=0x0016 from pqVerifyExtendedBlock; leanSig 0x0017 from
+/// pqLeanSigV06Block (only with the extended row); leanSig 0x0018 from pqLeanSigP2Block.
+fn pq_verify_scheme_ids(row: &xone_evm::precompiles::PrecompileRow) -> Vec<u16> {
+    let mut ids = vec![0x0002, 0x0003, 0x0004, 0x0006, 0x0008];
+    if row.pq_verify_extended {
+        ids.extend(0x0009..=0x0016);
+    }
+    if row.pq_verify_extended && row.pq_leansig_v06 {
+        ids.push(0x0017);
+    }
+    if row.pq_verify_extended && row.pq_leansig_p2 {
+        ids.push(0x0018);
+    }
+    ids
 }
 
 fn system_contracts(spec: &ChainSpec, n: u64) -> Value {
@@ -318,7 +398,7 @@ fn system_contracts(spec: &ChainSpec, n: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xone_chainspec::{apothem, mainnet};
+    use xone_chainspec::{apothem, mainnet, ForkBlock};
 
     #[test]
     fn config_blocks_match_the_go_vectors() {
@@ -338,8 +418,8 @@ mod tests {
 
     #[test]
     fn apothem_at_the_last_scheduled_fork_matches_the_live_node() {
-        // Live `XDPoS_getConfig` on erpc.apothem.network, 22 Nov 2026: current.activationBlock
-        // is 84_733_000 (TIPProportionalReward), next and last are omitted, head was 0x51ba447.
+        // Through TIPProportionalReward (84_733_000) the fork id stays 0x74a32537. The next
+        // scheduled fork is TIPBaseFeeBurn at 87_065_000.
         let spec = apothem();
         let head = 84_733_000u64;
         let v = get_config(&spec, head);
@@ -347,8 +427,9 @@ mod tests {
         assert_eq!(current["activationBlock"], json!(head));
         assert_eq!(current["chainId"], json!("0x33"));
         assert_eq!(current["forkId"], json!("0x74a32537"));
-        assert!(v["next"].is_null(), "{v}");
-        assert!(v["last"].is_null(), "{v}");
+        assert_eq!(v["next"]["activationBlock"], json!(87_065_000u64));
+        assert_eq!(v["last"]["activationBlock"], json!(87_065_000u64));
+        assert_eq!(v["next"]["forkId"], json!("0x0d55210b"));
         let pre = current["precompiles"].as_object().unwrap();
         for k in [
             "ECREC",
@@ -425,6 +506,34 @@ mod tests {
         ] {
             assert!(forks.contains(&name), "missing fork {name}: {forks:?}");
         }
+        assert!(!forks.contains(&"TIPBaseFeeBurn"), "{forks:?}");
+    }
+
+    #[test]
+    fn apothem_base_fee_burn_crosses_at_87065000() {
+        let spec = apothem();
+        for head in [87_064_999u64, 87_065_000, 87_065_001] {
+            let v = get_config(&spec, head);
+            let current = v["current"].as_object().expect("current");
+            let forks: Vec<_> = current["activeForks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap())
+                .collect();
+            if head < 87_065_000 {
+                assert_eq!(current["activationBlock"], json!(84_733_000u64), "{head}");
+                assert_eq!(current["forkId"], json!("0x74a32537"), "{head}");
+                assert!(!forks.contains(&"TIPBaseFeeBurn"), "{head}: {forks:?}");
+                assert_eq!(v["next"]["activationBlock"], json!(87_065_000u64));
+            } else {
+                assert_eq!(current["activationBlock"], json!(87_065_000u64), "{head}");
+                assert_eq!(current["forkId"], json!("0x0d55210b"), "{head}");
+                assert!(forks.contains(&"TIPBaseFeeBurn"), "{head}: {forks:?}");
+                assert!(v["next"].is_null(), "{head}: {v}");
+                assert!(v["last"].is_null(), "{head}: {v}");
+            }
+        }
     }
 
     #[test]
@@ -453,5 +562,162 @@ mod tests {
             sys["XDCX_LISTING_SMC"],
             json!("0xde34dd0f536170993e8cff639ddffcf1a85d3e53")
         );
+    }
+
+    #[test]
+    fn the_foundation_wallet_and_burn_rows_enter_the_xdc_fork_id() {
+        let mut s = apothem();
+        let head = 90_000_000;
+        let id = |s: &ChainSpec, n: u64| get_config(s, n)["current"]["forkId"].clone();
+        let plain = gather_fork_blocks(&s);
+        assert!(plain.contains(&87_065_000));
+        let before = id(&s, head);
+        s.tip_foundation_wallet = ForkBlock::At(84_733_000);
+        s.tip_base_fee_burn = ForkBlock::At(84_733_000);
+        assert_eq!(
+            gather_fork_blocks(&s),
+            plain
+                .iter()
+                .copied()
+                .filter(|n| *n != 87_065_000)
+                .collect::<Vec<_>>()
+        );
+        assert_ne!(id(&s, head), before);
+        s.tip_base_fee_burn = ForkBlock::At(head);
+        let mut want = plain.clone();
+        want.retain(|n| *n != 87_065_000);
+        want.push(head);
+        want.sort_unstable();
+        assert_eq!(gather_fork_blocks(&s), want);
+        assert_eq!(id(&s, head - 1), id(&s, 87_065_000));
+        assert_ne!(id(&s, head), before);
+        let at = |n: u64| active_forks(&s, n);
+        assert!(at(head).contains(&"TIPBaseFeeBurn"));
+        assert!(!at(head - 1).contains(&"TIPBaseFeeBurn"));
+        assert!(at(head).contains(&"TIPFoundationWallet"));
+        assert!(!at(84_732_999).contains(&"TIPFoundationWallet"));
+        assert!(at(head).windows(2).all(|w| w[0] <= w[1]));
+    }
+    fn fork_names(v: &Value, which: &str) -> Vec<String> {
+        match v[which]["activeForks"].as_array() {
+            Some(a) => a.iter().map(|x| x.as_str().unwrap().to_owned()).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn classical_chains_list_no_post_quantum_fork_or_precompile() {
+        for spec in [mainnet(), apothem()] {
+            let v = get_config(&spec, 90_000_000);
+            for which in ["current", "next", "last"] {
+                let forks = fork_names(&v, which);
+                assert!(
+                    forks.iter().all(|f| !f.starts_with("pq")),
+                    "{which}: {forks:?}"
+                );
+                if let Some(pre) = v[which]["precompiles"].as_object() {
+                    assert!(
+                        pre.keys().all(|k| !k.starts_with("PQ_VERIFY")
+                            && !k.starts_with("VERIFY_")
+                            && k != "MLDSA44VERIFY"),
+                        "{which}: {pre:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Chain 5051 (built-in QNet) and a chain 5150 spec (QNet rows plus the 5150 v0.6 rows:
+    /// pqV06SidecarBlock 3,960 and pqLeanSigV06Block 31,050, and a pqLeanSigConsensusBlock).
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn pq_chains_list_active_post_quantum_forks_and_verify_schemes() {
+        use xone_chainspec::qnet;
+        let qnet_spec = qnet();
+        assert_eq!(qnet_spec.chain_id, 5051);
+        let mut c5150 = qnet();
+        c5150.chain_id = 5150;
+        c5150.pq_v06_sidecar_block = ForkBlock::At(3_960);
+        c5150.pq_leansig_v06_block = ForkBlock::At(31_050);
+        c5150.pq_leansig_consensus_block = ForkBlock::At(36_000);
+
+        let schemes = |v: &Value| -> Vec<String> {
+            v["current"]["precompiles"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with("PQ_VERIFY_SCHEME_"))
+                .cloned()
+                .collect()
+        };
+        let pre = |v: &Value| v["current"]["precompiles"].as_object().unwrap().clone();
+
+        for (spec, head) in [(&qnet_spec, 107_100u64), (&c5150, 36_000u64)] {
+            let v = get_config(spec, head);
+            assert_eq!(
+                v["current"]["chainId"],
+                json!(format!("{:#x}", spec.chain_id))
+            );
+            let forks = fork_names(&v, "current");
+            assert!(forks.windows(2).all(|w| w[0] <= w[1]), "{forks:?}");
+            for name in [
+                "pqBlock",
+                "pqConsensusBlock",
+                "pqVerifyBlock",
+                "pqVerifyExtendedBlock",
+            ] {
+                assert!(
+                    forks.iter().any(|f| f == name),
+                    "{} missing {name}: {forks:?}",
+                    spec.chain_id
+                );
+            }
+            let p = pre(&v);
+            assert_eq!(
+                p["PQ_VERIFY"],
+                json!("0x0000000000000000000000000000000000000101")
+            );
+            for id in ["0x0013", "0x0014", "0x0015", "0x0016", "0x0017"] {
+                let key = format!("PQ_VERIFY_SCHEME_{id}");
+                if id == "0x0017" && spec.chain_id == 5051 {
+                    continue;
+                }
+                assert_eq!(
+                    p.get(&key),
+                    Some(&json!("0x0000000000000000000000000000000000000101")),
+                    "{} missing {key}: {p:?}",
+                    spec.chain_id
+                );
+            }
+        }
+
+        // 5150 names its v0.6 rows once they are active, and not before.
+        let at = get_config(&c5150, 36_000);
+        let forks = fork_names(&at, "current");
+        for name in [
+            "pqV06SidecarBlock",
+            "pqLeanSigV06Block",
+            "pqLeanSigConsensusBlock",
+        ] {
+            assert!(forks.iter().any(|f| f == name), "missing {name}: {forks:?}");
+        }
+        let before = fork_names(&get_config(&c5150, 3_959), "current");
+        assert!(
+            !before.iter().any(|f| f == "pqV06SidecarBlock"),
+            "{before:?}"
+        );
+        let before_lean = get_config(&c5150, 31_049);
+        assert!(!fork_names(&before_lean, "current")
+            .iter()
+            .any(|f| f == "pqLeanSigV06Block"));
+        assert!(!pre(&before_lean).contains_key("PQ_VERIFY_SCHEME_0x0017"));
+
+        // Before pqBlock / pqVerifyBlock (5,400 on QNet) no PQ verify precompile is listed.
+        let early = get_config(&qnet_spec, 5_399);
+        let forks = fork_names(&early, "current");
+        assert!(!forks.iter().any(|f| f == "pqBlock"), "{forks:?}");
+        let p = pre(&early);
+        assert!(!p.contains_key("PQ_VERIFY"), "{p:?}");
+        assert!(schemes(&early).is_empty(), "{p:?}");
     }
 }

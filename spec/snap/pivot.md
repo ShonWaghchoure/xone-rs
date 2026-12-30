@@ -82,6 +82,14 @@ same peer; every peer may be a witness for the pin.
      `--snap.gap-rpc`: that error (`GapSource`, `GapRpcPruned`, `Gap`) is returned as it is. The switches reached are kept for the run: a pivot in the epoch of
      one is covered without a walk, and a re-pivot walks only the new epochs; the first walk from an old pin reads every header in between and proves one pool
      per epoch.
+   - A pivot whose switch is above every pin of the file is a claim of one peer, not a fact about the
+     chain: no signature is checked before the pin, and the certificate check cannot settle it, because the
+     masternode list comes from the same peer's header. The peer cools down as pivot source and another is
+     asked, peers outside the claimers' network groups first. `PinsStale` (exit 8) comes only when no peer of
+     this pivot wait showed a switch the pins cover, and either every connected snap/1 peer made the claim
+     and the claims come from two or more network groups of dialled, static or trusted peers, or the wait
+     ended with no connected snap/1 peer left unasked. Else the wait ends with `NoPivotPeer` (exit 9). The
+     state download never starts at a pivot the pins do not cover.
    The pin source (the file, or the peer ids and the hash they served) is in the log line of the pivot and in
    `<datadir>/xone/snap-pivot.txt`.
 5. A V1 pivot or a V1 gap pool (the first V2 epoch) is refused (`SnapSyncError::V1`).

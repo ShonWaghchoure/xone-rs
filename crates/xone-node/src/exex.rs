@@ -580,6 +580,25 @@ pub(crate) fn split_namespaces(api: &[String]) -> (Vec<String>, Vec<RpcExtension
     (builtin, ext)
 }
 
+/// Every RPC method this process has, whichever listener serves it: all built-in namespaces, the
+/// dev methods and the installed extensions.
+pub(crate) fn every_method() -> Result<xone_rpc::server::Registry, String> {
+    let all: Vec<String> = xone_rpc::policy::NAMESPACES
+        .iter()
+        .map(|n| (*n).to_owned())
+        .collect();
+    let mut reg = xone_rpc::policy::registry(&all).map_err(|e| e.to_string())?;
+    crate::devctl::register(&mut reg, &Arc::default());
+    let installed = RPC_EXTENSIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    for e in &installed {
+        apply_rpc_extension(&mut reg, e)?;
+    }
+    Ok(reg)
+}
+
 /// Adds the methods of `ext` to `reg`. Each must be `<namespace>_<name>` and new to `reg`.
 pub(crate) fn apply_rpc_extension(
     reg: &mut xone_rpc::server::Registry,

@@ -13,6 +13,7 @@ mod avx2;
 
 /// One rate block of Keccak-256 (136 bytes) from `msg` at `offset`, and whether this block
 /// finishes the message. A block that is full still leaves the padding block for the next call.
+#[cfg(any(target_arch = "x86_64", test))]
 pub(crate) fn take_block(msg: &[u8], offset: usize) -> ([u8; 136], usize, bool) {
     let mut block = [0u8; 136];
     let rest = msg.len().saturating_sub(offset);

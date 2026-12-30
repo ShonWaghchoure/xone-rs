@@ -17,7 +17,7 @@ the Ethereum rules are on only when `--chain` names an Ethereum network.
 
 | `--chain` | Chain id | Genesis hash | Forks after the Merge |
 | --- | --- | --- | --- |
-| `mainnet` | 1 | `0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3` | by timestamp (Shanghai, Cancun, Prague, ...) |
+| `mainnet` | 1 | `0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3` | by timestamp (Amsterdam at 1800974423) |
 | `sepolia` | 11155111 | `0x25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9` | by timestamp |
 | `hoodi` | 560048 | `0xbbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b` | by timestamp, from genesis (Amsterdam at 1797361944) |
 
@@ -105,7 +105,7 @@ following Hoodi there. The profile therefore pins `sigp/lighthouse:v8.4.0-rc.1` 
 | --- | --- | --- |
 | `hoodi` | `v8.4.0-rc.1` | Required for the fork on 2026-12-15 (above). |
 | `sepolia` | `v8.4.0-rc.1` (the profile default); `v8.3.0` or later also covers it | Gloas activated on Sepolia on 2026-10-06 13:53:36 UTC (epoch 353024); the v8.3.0 release notes list that fork, and v8.4.0-rc.1 includes v8.3.x. |
-| `mainnet` | `v8.3.3` (stable) | Gloas is not scheduled on mainnet; the v8.4.0-rc.1 notes say mainnet users do not need it. Set `LIGHTHOUSE_IMAGE` to the v8.3.3 line in `ops/compose/ethereum.env.sample`. |
+| `mainnet` | `v8.3.3` (pre-fork sample) | [Gloas epoch 505600](https://github.com/eth-clients/mainnet/pull/20) starts on 26 January 2027 at 14:40:23 UTC. Before then, set `LIGHTHOUSE_IMAGE` to a stable release that explicitly supports mainnet Gloas and pin its digest. |
 
 Image digests (the index digest of the multi-arch tag), read from the Docker Hub registry API with
 an anonymous token and checked with `docker buildx imagetools inspect`, on 2026-12-10:
@@ -206,7 +206,8 @@ not verified by us):
   and `admin_importEraHistory(dir, start, end, checksums?)` do the same as a background task, share
   the era1 export/import task flags, use the same "Started export task" / "Started import task"
   answers, and refuse an import while the node has peers. Relative paths are under `<datadir>/xone`.
-  `end` 0 is the head (export) or no bound (import).
+  `end` 0 is the head (export) or no bound (import). Both commands and both methods also work on
+  XDC networks ([archive](archive.md#xdc-history-retention)).
 - Consensus-layer `.era` files (`<network>-<era>-<root>.era`, as beacon-node mirrors serve them) carry post-merge history. `xone import-era-cl <dir> [--from] [--to]` rebuilds the
   execution block of each signed beacon block (Bellatrix through Fulu, detected from the SSZ
   layout), requires its hash to equal the payload's `block_hash` and to link to its parent, and

@@ -92,11 +92,17 @@ pub trait StorageProbe {
     fn has_storage(&mut self, _a: Address) -> bool {
         false
     }
+    fn slot_original(&self, _a: Address, _k: StorageKey) -> Option<StorageValue> {
+        None
+    }
 }
 
 impl<T: StorageProbe + ?Sized> StorageProbe for &mut T {
     fn has_storage(&mut self, a: Address) -> bool {
         (**self).has_storage(a)
+    }
+    fn slot_original(&self, a: Address, k: StorageKey) -> Option<StorageValue> {
+        (**self).slot_original(a, k)
     }
 }
 
@@ -111,6 +117,9 @@ pub struct WideJournal<DB: Database + StorageProbe> {
     pub fault: Option<WideBalanceError>,
     /// EIP-7610: a create into an address with storage is a collision (Ethereum rules).
     pub eip7610: bool,
+    /// EIP-4758 (`hegota-devnet-1`): `0xFF` is `SENDALL`, which moves the balance and deletes no
+    /// account.
+    pub(crate) sendall: bool,
     /// Canonical XDPoSChain v3 SELFDESTRUCT: the whole wide balance moves (see `selfdestruct`).
     pub wide_balance_fix: bool,
     /// EIP-7851 (XDC devnet row): the delegation indicators `SETSELFDELEGATE` recorded in this
@@ -126,6 +135,7 @@ pub struct WideJournal<DB: Database + StorageProbe> {
     /// The frame context at each open checkpoint: a reverted call forgets its `APPROVE` and its
     /// cross-frame refills (EELS `copy_frame_context`).
     approval_marks: Vec<Option<crate::frame_exec::FrameMark>>,
+    pub(crate) vouches: Option<crate::vouch::Vouches>,
 }
 
 static MAX: U256 = U256::MAX;
@@ -329,11 +339,13 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
             side: SideMap::default(),
             fault: None,
             eip7610: false,
+            sendall: false,
             wide_balance_fix: false,
             pending_delegations: Vec::new(),
             delegation_marks: Vec::new(),
             frame: None,
             approval_marks: Vec::new(),
+            vouches: None,
         }
     }
     fn db_and_state(&self) -> (&DB, &EvmState) {
@@ -357,7 +369,11 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
         v: StorageValue,
         s: bool,
     ) -> Result<StateLoad<SStoreResult>, JournalLoadError<DB::Error>> {
-        self.inner.sstore_skip_cold_load(a, k, v, s)
+        let mut r = self.inner.sstore_skip_cold_load(a, k, v, s)?;
+        if let Some(original) = self.inner.database.slot_original(a, k) {
+            r.data.original_value = original;
+        }
+        Ok(r)
     }
     fn tload(&mut self, a: Address, k: StorageKey) -> StorageValue {
         self.inner.tload(a, k)
@@ -385,6 +401,30 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
         target: Address,
         skip_cold_load: bool,
     ) -> Result<StateLoad<SelfDestructResult>, JournalLoadError<DB::Error>> {
+        if self.sendall {
+            let load =
+                self.inner
+                    .load_account_info_skip_cold_load(target, false, skip_cold_load)?;
+            let (is_cold, target_exists) = (load.is_cold, !load.is_empty);
+            let balance = self
+                .inner
+                .load_account(address)
+                .map_err(JournalLoadError::DBError)?
+                .data
+                .info
+                .balance;
+            // the caller's own balance cannot overdraw, and no sum of balances overflows
+            self.transfer(address, target, balance)
+                .map_err(JournalLoadError::DBError)?;
+            return Ok(StateLoad {
+                data: SelfDestructResult {
+                    had_value: !balance.is_zero(),
+                    target_exists,
+                    previously_destroyed: false,
+                },
+                is_cold,
+            });
+        }
         let old = self
             .true_balance(address)
             .map_err(JournalLoadError::DBError)?;
@@ -572,15 +612,24 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
         self.side.mark();
         self.delegation_marks.push(self.pending_delegations.len());
         self.mark_approvals();
+        if let Some(vouches) = self.vouches.as_mut() {
+            vouches.checkpoint();
+        }
         self.inner.checkpoint()
     }
     fn checkpoint_commit(&mut self) {
+        if let Some(vouches) = self.vouches.as_mut() {
+            vouches.finish(true);
+        }
         self.side.commit();
         self.delegation_marks.pop();
         self.approval_marks.pop();
         self.inner.checkpoint_commit()
     }
     fn checkpoint_revert(&mut self, cp: JournalCheckpoint) {
+        if let Some(vouches) = self.vouches.as_mut() {
+            vouches.finish(false);
+        }
         self.side.revert();
         if let Some(p) = self.delegation_marks.pop() {
             self.pending_delegations.truncate(p);
@@ -612,6 +661,9 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
         self.side.mark();
         self.delegation_marks.push(self.pending_delegations.len());
         self.mark_approvals();
+        if let Some(vouches) = self.vouches.as_mut() {
+            vouches.checkpoint();
+        }
         if let (Some(pre), false) = (pre, balance.is_zero()) {
             let new = pre
                 .checked_sub(balance)
@@ -624,11 +676,17 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
         self.inner.depth()
     }
     fn commit_tx(&mut self) {
+        if let Some(vouches) = self.vouches.as_mut() {
+            vouches.clear();
+        }
         self.side.clear_log();
         self.pending_delegations.clear();
         self.inner.commit_tx()
     }
     fn discard_tx(&mut self) {
+        if let Some(vouches) = self.vouches.as_mut() {
+            vouches.clear();
+        }
         self.fault = None;
         self.side.clear_log();
         self.pending_delegations.clear();
@@ -638,6 +696,9 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
         self.inner.discard_tx()
     }
     fn finalize(&mut self) -> EvmState {
+        if let Some(vouches) = self.vouches.as_mut() {
+            vouches.clear();
+        }
         self.side.clear_log();
         self.inner.finalize()
     }

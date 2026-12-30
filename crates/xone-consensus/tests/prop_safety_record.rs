@@ -62,6 +62,7 @@ fn record(r: BoxedStrategy<u64>) -> impl Strategy<Value = SafetyRecord> {
                 lock_qc,
                 highest_qc,
                 highest_tc,
+                leaf_marks: Default::default(),
             },
         )
 }

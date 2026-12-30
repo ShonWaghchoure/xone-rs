@@ -28,6 +28,7 @@ pub struct NodeBuilder {
     stamp: String,
     extras: Vec<Box<dyn Service>>,
     rpc_extensions: Vec<crate::exex::RpcExtension>,
+    tx_selector: Option<crate::txselect::Factory>,
 }
 
 impl NodeBuilder {
@@ -39,6 +40,7 @@ impl NodeBuilder {
             stamp: format!("xOne/library/{}", env!("CARGO_PKG_VERSION")),
             extras: vec![],
             rpc_extensions: vec![],
+            tx_selector: None,
         }
     }
 
@@ -83,9 +85,27 @@ impl NodeBuilder {
         self
     }
 
+    /// Registers a transaction selector for block production: `make` builds one per block. It may
+    /// skip transactions; sign and randomize transactions are never offered to it, and after
+    /// `--producer.tx-select-max-ms` the default fee order fills the rest of the block.
+    pub fn with_tx_selector(
+        mut self,
+        make: impl Fn() -> Box<dyn xone_builder::producer::select_hook::TxSelector>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.tx_selector = Some(std::sync::Arc::new(make));
+        self
+    }
+
     /// Resolves the chain from the config and datadir and assembles the node.
     pub fn build(self) -> Result<Built, String> {
         crate::exex::install_rpc_extensions(self.rpc_extensions)?;
+        crate::txselect::set_max_ms(self.cfg.mining.tx_select_max_ms);
+        if let Some(f) = self.tx_selector {
+            crate::txselect::install(f, self.cfg.mining.tx_select_max_ms);
+        }
         let (marker, spec, genesis) =
             datadir::prepare_chain(&self.cfg).map_err(|e| e.to_string())?;
         let mut built = services::build(&self.cfg, &marker, spec, &genesis, &self.stamp)?;

@@ -19,7 +19,12 @@
 //! ponytail: `txs.rlp` only (no unsigned `txs.json` with `secretKey`), `--state.reward` -1 or 0
 //! only, no tracing, and a rejected transaction's error text is xOne's, not geth's.
 
-use std::{collections::BTreeMap, path::PathBuf, process::ExitCode};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    process::ExitCode,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use alloy_primitives::{keccak256, Address, Bloom, Bytes, B256, U256};
 use clap::ArgMatches;
@@ -105,6 +110,14 @@ mod statetest;
 mod t9n;
 
 pub fn evm(m: &ArgMatches) -> ExitCode {
+    if let Some((_, s)) = m.subcommand() {
+        if matches!(
+            s.try_get_one::<bool>("state.hegota-devnet1"),
+            Ok(Some(true))
+        ) {
+            HEGOTA_DEVNET1.store(true, Ordering::Relaxed);
+        }
+    }
     if let Some(("statetest", s)) = m.subcommand() {
         return statetest::statetest(s);
     }
@@ -275,6 +288,10 @@ fn spec_with(
     Ok(if eth { cs.with_ethereum_rules() } else { cs })
 }
 
+/// `--state.hegota-devnet1`: Bogota fixtures run the `hegota-devnet-1` rules. The fixtures name the
+/// network `Bogota` in both Hegota releases, so the release is chosen on the command line.
+static HEGOTA_DEVNET1: AtomicBool = AtomicBool::new(false);
+
 /// The time of the second fork of an EEST transition network (`CancunToPragueAtTime15k`).
 const TRANSITION_TIME: u64 = 15_000;
 
@@ -311,6 +328,19 @@ fn network_spec(
     config: Option<&Value>,
     chain_id: u64,
     eth: bool,
+) -> Result<Option<(xone_chainspec::ChainSpec, &'static str)>, Fail> {
+    let devnet1 = HEGOTA_DEVNET1.load(Ordering::Relaxed);
+    network_spec_in(network, config, chain_id, eth, devnet1)
+}
+
+/// [`network_spec`] with the Hegota profile named: `devnet1` turns the `hegota-devnet-1` rows on at
+/// the time the network activates Bogota, and leaves a network without Bogota unchanged.
+fn network_spec_in(
+    network: &str,
+    config: Option<&Value>,
+    chain_id: u64,
+    eth: bool,
+    devnet1: bool,
 ) -> Result<Option<(xone_chainspec::ChainSpec, &'static str)>, Fail> {
     if let Some(r) = block_transition(network, chain_id, eth)? {
         return Ok(Some(r));
@@ -351,6 +381,11 @@ fn network_spec(
             return Ok(None);
         };
         time_forks.push((TRANSITION_TIME, later));
+    }
+    if devnet1 {
+        let bogota = time_forks.iter().find(|(_, n)| n == "bogota");
+        cs.hegota_devnet1_time = bogota.map(|(t, _)| *t);
+        cs.eip8151_base_2800_time = cs.hegota_devnet1_time;
     }
     let blob_schedule = config
         .and_then(|c| c.get("blobSchedule"))
@@ -730,8 +765,8 @@ impl Env for Pre {
     fn as_sync(&self) -> Option<&(dyn Env + Sync)> {
         Some(self)
     }
-    fn hash_of(&self, n: u64) -> Option<B256> {
-        self.hashes.get(&n).copied()
+    fn hash_of(&self, n: u64) -> Result<Option<B256>, xone_executor::ReadError> {
+        Ok(self.hashes.get(&n).copied())
     }
     fn block_ops(&self) -> bool {
         self.block_ops
@@ -742,8 +777,8 @@ impl Env for Pre {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         vec![]
     }
-    fn code(&self, h: B256) -> Option<Bytes> {
-        self.codes.get(&h).cloned()
+    fn code(&self, h: B256) -> Result<Option<Bytes>, xone_executor::ReadError> {
+        Ok(self.codes.get(&h).cloned())
     }
     fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
         None
@@ -909,6 +944,7 @@ fn apply_with_withdrawals(
             transactions: txs,
             uncles,
             withdrawals,
+            epoch_proof: None,
         };
         let executed = {
             // The guard ends before the post-state map below is built.
@@ -1024,6 +1060,7 @@ fn trace_3155(
         transactions: vec![raw],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     let kind = TraceKind::Struct(StructConfig {
         enable_memory: true,
@@ -1100,6 +1137,7 @@ fn run(
             transactions: txs.clone(),
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         match execute_unsealed(spec, &pre, &header, env.coinbase, &body, &parent, &pre) {
             Ok(o) => break o,
@@ -1342,6 +1380,7 @@ fn witness_export(m: &ArgMatches) -> Result<String, Fail> {
         transactions: txs,
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     let (wit, _) =
         xone_executor::export_witness(&spec, &pre, &header, env.coinbase, &body, &parent, &pre)
@@ -1669,6 +1708,45 @@ mod tests {
         assert!(cs.is_bogota_at(0, 0) && cs.is_amsterdam_at(0, 0));
         let (cs, _) = network_spec("Amsterdam", None, 1, true).unwrap().unwrap();
         assert!(!cs.is_bogota_at(0, u64::MAX));
+    }
+
+    #[test]
+    fn hegota_devnet1_profile_follows_bogota() {
+        use xone_evm::{frame::Profile, spec::frame_profile};
+        let at = |n: &str, devnet1: bool| {
+            let found = network_spec_in(n, None, 1, true, devnet1).unwrap();
+            found.unwrap().0
+        };
+        for n in [
+            "Bogota",
+            "BogotaBPOIncrease",
+            "BogotaBPODecrease",
+            "BogotaToBPOIncreaseAtTime15k",
+            "BogotaToBPODecreaseAtTime15k",
+        ] {
+            let one = at(n, true);
+            assert!(one.is_bogota_at(0, 0), "{n}");
+            assert_eq!(one.hegota_devnet1_time, Some(0), "{n}");
+            assert_eq!(one.eip8151_base_2800_time, Some(0), "{n}");
+            assert_eq!(frame_profile(&one, 0, 0), Profile::Hegota1, "{n}");
+            let zero = at(n, false);
+            assert_eq!(zero.hegota_devnet1_time, None, "{n}");
+            assert_eq!(zero.eip8151_base_2800_time, None, "{n}");
+            assert_eq!(frame_profile(&zero, 0, 0), Profile::Hegota0, "{n}");
+        }
+        let later = at("AmsterdamToBogotaAtTime15k", true);
+        assert_eq!(later.hegota_devnet1_time, Some(TRANSITION_TIME));
+        assert_eq!(later.eip8151_base_2800_time, Some(TRANSITION_TIME));
+        assert_eq!(
+            frame_profile(&later, 0, TRANSITION_TIME - 1),
+            Profile::Hegota0
+        );
+        assert_eq!(frame_profile(&later, 0, TRANSITION_TIME), Profile::Hegota1);
+        for n in ["Osaka", "Amsterdam", "AmsterdamBPOIncrease"] {
+            let cs = at(n, true);
+            assert_eq!(cs.hegota_devnet1_time, None, "{n}");
+            assert_eq!(cs.eip8151_base_2800_time, None, "{n}");
+        }
     }
 
     #[test]

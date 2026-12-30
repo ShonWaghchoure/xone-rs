@@ -120,6 +120,41 @@ impl LeanKey160 {
         self.sk.cache_to_bytes()
     }
 
+    /// Signs a 32-byte EVM registry Proof-of-Possession digest (`PQRegistry._verifyPq`) strictly
+    /// at leaf 0, right-zero-padded to the 40-byte leanXMSS-160 message width. Refuses any key
+    /// whose leaf range does not cover leaf 0.
+    pub fn sign_pop_digest_leaf0(&self, digest32: &[u8; 32]) -> Result<Vec<u8>, SignError> {
+        let (first, last) = self.key_range();
+        if !(first..=last).contains(&0) {
+            return Err(SignError::LeafOutsideRange {
+                leaf: 0,
+                first,
+                last,
+            });
+        }
+        let mut msg40 = [0u8; 40];
+        msg40[..32].copy_from_slice(digest32);
+        Ok(lean_xmss_160::sign(&self.sk, &msg40, 0).to_bytes().to_vec())
+    }
+
+    /// Verifies a 32-byte EVM registry Proof-of-Possession digest signed at leaf 0.
+    pub fn verify_pop_digest_leaf0(public_key: &[u8], digest32: &[u8; 32], sig: &[u8]) -> bool {
+        let Ok(pk_arr) = public_key.try_into() else {
+            return false;
+        };
+        let Ok(sig_arr) = sig.try_into() else {
+            return false;
+        };
+        let pk = lean_xmss_160::LeanXmssPublicKey::from_bytes(pk_arr);
+        let parsed = lean_xmss_160::LeanXmssSignature::from_bytes(sig_arr);
+        if parsed.leaf_index() != 0 {
+            return false;
+        }
+        let mut msg40 = [0u8; 40];
+        msg40[..32].copy_from_slice(digest32);
+        lean_xmss_160::verify(&pk, &msg40, &parsed)
+    }
+
     /// [`LeanKey160::pruned`] on `threads` threads, resumable: the same key byte for byte (public key and cache).
     /// `progress` gets a [`LeanBuildProgress`] after each batch of `2^10`-leaf blocks and returns `false` to stop;
     /// its [`LeanBuildProgress::checkpoint`] bytes (public tree nodes) resume a later call as `checkpoint`. A
@@ -527,6 +562,37 @@ mod tests {
         assert_eq!(
             LeanKey160::pruned_parallel(&[0x64; 32], first, last, 2, Some(&saved), quiet).err(),
             Some(LeanBuildError::OtherKey)
+        );
+    }
+
+    #[test]
+    fn lean160_pop_digest_signs_only_leaf_zero_and_refuses_nonzero_start() {
+        let seed = [0x42u8; 32];
+        let digest = [0x99u8; 32];
+        let key = LeanKey160::pruned(&seed, 0, 15).unwrap();
+        let sig = key.sign_pop_digest_leaf0(&digest).unwrap();
+        assert_eq!(&sig[..4], &[0u8; 4], "leaf-0 PoP must carry leaf index 0");
+        assert!(LeanKey160::verify_pop_digest_leaf0(
+            &key.public_key(),
+            &digest,
+            &sig
+        ));
+        let mut bad_digest = digest;
+        bad_digest[0] ^= 1;
+        assert!(!LeanKey160::verify_pop_digest_leaf0(
+            &key.public_key(),
+            &bad_digest,
+            &sig
+        ));
+
+        let no_zero = LeanKey160::pruned(&seed, 1, 15).unwrap();
+        assert_eq!(
+            no_zero.sign_pop_digest_leaf0(&digest),
+            Err(SignError::LeafOutsideRange {
+                leaf: 0,
+                first: 1,
+                last: 15,
+            })
         );
     }
 

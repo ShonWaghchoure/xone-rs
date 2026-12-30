@@ -20,7 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
 };
 
-use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use xone_chainspec::{ChainSpec, ForkBlock};
 use xone_consensus::{
     chain::{BlockReader, HeaderView, PenaltyHistory, SignTx},
@@ -41,8 +41,8 @@ use xone_db::{mdbx::T, segments::OsDir};
 use xone_executor::{code_cache::CodeCache, Env};
 use xone_primitives::pq_registry::Role;
 use xone_primitives::{Header, WideBalance};
-use xone_state::{system_contracts::validator_0x88 as v88, StateRead};
-use xone_sync::mdbx::StoreReader;
+use xone_state::{system_contracts::validator_0x88 as v88, Account, StateRead};
+use xone_sync::{mdbx::StoreReader, store::StoreError};
 
 /// The store read below the window.
 pub type Src = StoreReader<OsDir>;
@@ -161,11 +161,78 @@ impl StateRead for EqState<'_> {
 pub struct PqStore {
     pub dir: Option<std::path::PathBuf>,
     pub by_gap: BTreeMap<u64, PqGap>,
-    /// The `exclude`-mode equivocation offenders recorded in `0x...009b` slot 10
+    /// The `exclude`-mode equivocation offenders recorded in the `0x...009b` penalty map
     /// at the post-state of each block, by block number, with that block's hash. The epoch
     /// switch reads the entry of its parent block. Kept in
     /// `<datadir>/xone/pq-keys/eqpen-<number>-<hash>.json`.
     pub eq_penalties: BTreeMap<u64, (B256, Vec<Address>)>,
+    /// The leanSig activation switch block of the canonical chain and its r0 ([`LeanSigOrigin`]).
+    /// Kept in `<datadir>/xone/pq-keys/leansig-origin.json`, written and synced when that block
+    /// joins the canonical chain, so it survives restart and pruning. Mirrored into
+    /// `v2::hybrid::set_leansig_origin` for the verifiers.
+    pub leansig_origin: Option<LeanSigOrigin>,
+    /// The same record for leanSig `0x0018` (`pqLeanSigP2ConsensusBlock`): its own activation switch
+    /// block and r0', in `leansig-p2-origin.json`.
+    pub leansig_p2_origin: Option<LeanSigOrigin>,
+}
+
+/// Which leanSig scheme an origin record is of (`v2::hybrid::Lean` in a `pq-devnet` build).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeanLane {
+    /// `0x0017`, row `pqLeanSigConsensusBlock`.
+    V06,
+    /// `0x0018`, row `pqLeanSigP2ConsensusBlock`.
+    P2,
+}
+
+impl LeanLane {
+    const ALL: [Self; 2] = [Self::V06, Self::P2];
+
+    fn file(self) -> &'static str {
+        match self {
+            Self::V06 => "leansig-origin.json",
+            Self::P2 => "leansig-p2-origin.json",
+        }
+    }
+
+    fn row(self, spec: &ChainSpec) -> Option<u64> {
+        match match self {
+            Self::V06 => spec.pq_leansig_consensus_block,
+            Self::P2 => spec.pq_leansig_p2_consensus_block,
+        } {
+            xone_chainspec::ForkBlock::At(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn switch_origin(self, spec: &ChainSpec, h: &Header) -> Option<u64> {
+        match self {
+            Self::V06 => epoch_switch::leansig_switch_origin(spec, h),
+            Self::P2 => epoch_switch::leansig_p2_switch_origin(spec, h),
+        }
+    }
+}
+
+/// The activation switch block of leanSig consensus: the first epoch-switch block of the canonical
+/// chain at or above `pqLeanSigConsensusBlock`, and r0, the round of its quorum certificate plus one
+/// (`epoch_switch::leansig_switch_origin`). Every later node reads the same r0 from that one header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LeanSigOrigin {
+    pub number: u64,
+    pub hash: B256,
+    pub r0: u64,
+}
+
+/// What the canonical chain says about the leanSig activation switch block
+/// ([`HistInner::leansig_scan`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum LeanSigScan {
+    Found(LeanSigOrigin),
+    /// Every header from the row to the tip is held and none is an epoch switch (or the tip is
+    /// below the row): the next epoch-switch block is the one.
+    NotYet,
+    /// A header of the range is not held here, or no row is scheduled.
+    Unknown,
 }
 
 /// The keys of one epoch by role, and the gap block they were read at.
@@ -175,6 +242,20 @@ pub struct PqGap {
     pub seal: BTreeMap<Address, Bytes>,
     pub vote: BTreeMap<Address, Bytes>,
     pub timeout: BTreeMap<Address, Bytes>,
+    /// The masternode-set input of the epoch switch: each candidate's effective key of any
+    /// post-quantum scheme (`v2::hybrid::member_keys`). `None` in a file written before it and on a
+    /// chain without the v0.5 registry: the vote map stands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<BTreeMap<Address, Bytes>>,
+}
+
+#[cfg(feature = "pq-devnet")]
+pub struct SidecarCtx {
+    pub masternodes: Vec<Address>,
+    /// The epoch-switch block of the parent's epoch (`v2::hybrid::seal_leansig`).
+    pub parent_switch: u64,
+    pub vote_gap: u64,
+    pub keys: PqKeys,
 }
 
 /// Runs the callback on the state after a block and says whether that state exists.
@@ -194,6 +275,78 @@ pub struct PqTodo {
 impl PqStore {
     fn file(dir: &std::path::Path, gap: u64, hash: B256) -> std::path::PathBuf {
         dir.join(format!("{gap}-{hash}.json"))
+    }
+
+    /// Records the activation switch block and its r0: on disk first (synced), then in memory and
+    /// in the verifiers. `None` clears it (that block left the canonical chain).
+    pub fn set_leansig_origin(
+        &mut self,
+        chain_id: u64,
+        origin: Option<LeanSigOrigin>,
+    ) -> Result<(), String> {
+        self.set_lean_origin(LeanLane::V06, chain_id, origin)
+    }
+
+    /// The record of `lane`.
+    pub fn lean_origin(&self, lane: LeanLane) -> Option<LeanSigOrigin> {
+        match lane {
+            LeanLane::V06 => self.leansig_origin,
+            LeanLane::P2 => self.leansig_p2_origin,
+        }
+    }
+
+    /// [`Self::set_leansig_origin`] for the scheme `lane`, in its own file.
+    pub fn set_lean_origin(
+        &mut self,
+        lane: LeanLane,
+        chain_id: u64,
+        origin: Option<LeanSigOrigin>,
+    ) -> Result<(), String> {
+        if let Some(dir) = &self.dir {
+            let f = dir.join(lane.file());
+            match origin {
+                Some(o) => {
+                    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                    let body = serde_json::to_vec(&o).map_err(|e| e.to_string())?;
+                    let tmp = f.with_extension("tmp");
+                    (|| {
+                        use std::io::Write as _;
+                        let mut w = std::fs::File::create(&tmp)?;
+                        w.write_all(&body)?;
+                        w.sync_all()?;
+                        std::fs::rename(&tmp, &f)?;
+                        std::fs::File::open(dir)?.sync_all()
+                    })()
+                    .map_err(|e| format!("{}: {e}", f.display()))?;
+                }
+                None => match std::fs::remove_file(&f) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("{}: {e}", f.display())),
+                },
+            }
+        }
+        match lane {
+            LeanLane::V06 => self.leansig_origin = origin,
+            LeanLane::P2 => self.leansig_p2_origin = origin,
+        }
+        Self::publish_lean_origin(lane, chain_id, origin.map(|o| o.r0));
+        Ok(())
+    }
+
+    /// Hands r0 of `lane` to the verifiers and the signer (`v2::hybrid::lean_origin_of`).
+    fn publish_lean_origin(lane: LeanLane, chain_id: u64, r0: Option<u64>) {
+        #[cfg(feature = "pq-devnet")]
+        v2::hybrid::set_lean_origin(
+            chain_id,
+            match lane {
+                LeanLane::V06 => v2::hybrid::Lean::V06,
+                LeanLane::P2 => v2::hybrid::Lean::P2,
+            },
+            r0,
+        );
+        #[cfg(not(feature = "pq-devnet"))]
+        let _ = (lane, chain_id, r0);
     }
 
     /// Keeps the keys of gap block `gap`, on disk first (synced), then in memory.
@@ -235,6 +388,7 @@ pub struct HistInner {
     /// The first block pushed by this history: from it on every block has its undo recorded. The
     /// blocks below came from the store with the wide accounts of the tip only.
     pub undo_from: Option<u64>,
+    pub wide_unknown: bool,
     /// V1 snapshots after each of the last [`MEMORY_WINDOW`] blocks.
     pub snaps: BTreeMap<u64, Snapshot>,
     /// V2 candidate pools by gap block number, inside the window; every one is in `ConsensusSnapshot`.
@@ -253,6 +407,7 @@ pub struct HistInner {
     pub subnet_snaps: SnapshotStore,
     /// Devnet only: the registry keys of each epoch.
     pub pq: PqStore,
+    pub records_from: u64,
 }
 
 /// geth `XDPoS.IsEpochSwitch` (`consensus/XDPoS/xdpos_api.go:228-235`) at or below the V2 switch block, which
@@ -310,7 +465,7 @@ impl PenaltyHistory for HistInner {
             {
                 Some(vec![])
             }
-            Some(w) => Some(self.switch_penalties(w.number)),
+            Some(w) => self.switch_penalties(w.number),
             // Older than every kept switch: the data is gone, not skipped.
             None if self.switches.first().is_none_or(|f| want < f.epoch) => None,
             None => Some(vec![]),
@@ -322,8 +477,9 @@ impl Env for HistInner {
     fn as_sync(&self) -> Option<&(dyn Env + Sync)> {
         Some(self)
     }
-    fn hash_of(&self, number: u64) -> Option<B256> {
-        self.hash_at(number)
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, xone_executor::ReadError> {
+        self.read_hash_at(number)
+            .map_err(|e| xone_executor::ReadError(format!("the hash of block {number}: {e}")))
     }
     fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
         self.list_at(checkpoint)
@@ -331,14 +487,18 @@ impl Env for HistInner {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         self.wide.iter().map(|(a, w)| (*a, w.clone())).collect()
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, xone_executor::ReadError> {
         if let Some(c) = self.codes.get(&hash) {
-            return Some(c.clone());
+            return Ok(Some(c.clone()));
         }
         if let Some(c) = self.fork.as_ref().and_then(|f| f.code(hash)) {
-            return Some(c);
+            return Ok(Some(c));
         }
-        self.src.as_ref()?.code(hash).ok().flatten()
+        let Some(src) = &self.src else {
+            return Ok(None);
+        };
+        src.code(hash)
+            .map_err(|e| xone_executor::ReadError(format!("the code {hash}: {e}")))
     }
     /// The standby candidates of the epoch that switch block `switch` opens: its gap pool less the
     /// switch's masternodes and penalties (the replay harness's `Chain::standby_pool`).
@@ -419,7 +579,7 @@ impl Env for HistEnv<'_> {
     fn as_sync(&self) -> Option<&(dyn Env + Sync)> {
         Some(self)
     }
-    fn hash_of(&self, number: u64) -> Option<B256> {
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, xone_executor::ReadError> {
         self.hist.read().hash_of(number)
     }
     fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
@@ -428,7 +588,7 @@ impl Env for HistEnv<'_> {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         self.hist.read().wide_balances()
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, xone_executor::ReadError> {
         self.hist.read().code(hash)
     }
     fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
@@ -442,7 +602,7 @@ impl Env for HistEnv<'_> {
     }
 }
 
-fn at_gap(spec: &ChainSpec, n: u64) -> bool {
+pub(super) fn at_gap(spec: &ChainSpec, n: u64) -> bool {
     let x = &spec.xdpos;
     x.gap != 0 && x.gap <= x.epoch && n % x.epoch == x.epoch - x.gap
 }
@@ -512,13 +672,17 @@ impl HistInner {
 
     /// The canonical hash of block `number`: from the window, else from the store.
     pub fn hash_at(&self, number: u64) -> Option<B256> {
+        self.read_hash_at(number).ok()?
+    }
+
+    fn read_hash_at(&self, number: u64) -> Result<Option<B256>, StoreError> {
         if let Some(s) = self.at(number) {
-            return Some(s.hash);
+            return Ok(Some(s.hash));
         }
-        if number > self.tip_number() {
-            return None;
+        match &self.src {
+            Some(src) if number <= self.tip_number() => src.hash(number),
+            _ => Ok(None),
         }
-        self.src.as_ref()?.hash(number).ok()?
     }
 
     /// The number of canonical block `hash`: from the window, else from the store.
@@ -638,7 +802,7 @@ impl HistInner {
         Ok(())
     }
 
-    fn gap(&self, number: u64) -> Option<Cow<'_, SnapshotV2>> {
+    pub(super) fn gap(&self, number: u64) -> Option<Cow<'_, SnapshotV2>> {
         if let Some(g) = self.gaps.get(&number) {
             return Some(Cow::Borrowed(g));
         }
@@ -675,6 +839,7 @@ impl HistInner {
                 b.receipts.clear();
             }
         }
+        self.records_from = self.records_from.max(bodies_from).max(receipts_from);
         self.snaps = self.snaps.split_off(&base);
         self.gaps = self.gaps.split_off(&gaps_from);
         let keep = self
@@ -822,20 +987,31 @@ impl HistInner {
     }
 
     fn switch_list(&self, w: &Switch) -> Vec<Address> {
-        let Some(h) = self.header_at(w.number) else {
-            return vec![];
-        };
-        if self.v2_cfg().is_some_and(|v| v.switch_block == w.number) {
+        self.header_at(w.number)
+            .map(|h| self.header_list(&h))
+            .unwrap_or_default()
+    }
+
+    fn header_list(&self, h: &Header) -> Vec<Address> {
+        if self.v2_cfg().is_some_and(|v| v.switch_block == h.number) {
             masternodes_of(&h.extra_data).unwrap_or_default()
         } else {
             addresses(&h.validators)
         }
     }
 
-    fn switch_penalties(&self, number: u64) -> Vec<Address> {
-        self.header_at(number)
-            .map(|h| addresses(&h.penalties))
-            .unwrap_or_default()
+    fn switch_penalties(&self, number: u64) -> Option<Vec<Address>> {
+        let of = |h: &Header| addresses(&h.penalties);
+        Some(match (self.at(number), &self.src) {
+            (Some(s), _) => of(&s.header),
+            (None, Some(src)) if number <= self.tip_number() => src
+                .header(number)
+                .ok()?
+                .as_ref()
+                .map(of)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        })
     }
 
     /// Every epoch switch known: the `ConsensusEpoch` rows below the memory window, then the window's.
@@ -941,7 +1117,7 @@ impl HistInner {
     }
 
     fn round_of(&self, h: &Header) -> u64 {
-        h.extra_fields_v2().map_or(0, |f| f.round)
+        h.v2_or_v3_round().unwrap_or(0)
     }
 
     /// The pool of a switch block `number` in the first V2 epoch, from the V2 switch block's own
@@ -981,7 +1157,7 @@ impl HistInner {
             && p.penalty == xone_chainspec::PqEquivocationPenalty::Exclude
     }
 
-    /// Devnet only: the candidates whose slot-10 penalty flag is set in `s`, the post-state of
+    /// Devnet only: the candidates whose penalty flag (reserved slot 1024) is set in `s`, the post-state of
     /// block `number` (`hash`).
     #[cfg(feature = "pq-devnet")]
     pub fn eq_read(s: &dyn StateRead, number: u64, hash: B256) -> (u64, B256, Vec<Address>) {
@@ -1038,7 +1214,7 @@ impl HistInner {
         hash: B256,
         candidates: &[Address],
     ) -> Option<PqGap> {
-        use xone_consensus::v2::hybrid::registry_keys;
+        use xone_consensus::v2::hybrid::{member_keys, registry_keys};
         // An epoch whose switch block is before `pqConsensusBlock` stays classical, keys or not
         if !spec.is_pq_consensus_gap(gap) {
             return None;
@@ -1052,6 +1228,7 @@ impl HistInner {
             seal: keys(Role::Seal)?,
             vote: keys(Role::Vote)?,
             timeout: keys(Role::Timeout)?,
+            member: member_keys(spec, s, candidates, index),
         })
     }
 
@@ -1065,8 +1242,12 @@ impl HistInner {
     /// that epoch is refused until the keys are backfilled.
     #[cfg(feature = "pq-devnet")]
     pub fn pq_plan(&self) -> (Vec<PqTodo>, Vec<String>) {
+        self.pq_plan_at(self.tip_number(), self.tip().hash)
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    pub(super) fn pq_plan_at(&self, tip: u64, tip_hash: B256) -> (Vec<PqTodo>, Vec<String>) {
         let (epoch, gap) = (self.spec.xdpos.epoch, self.spec.xdpos.gap);
-        let (tip, tip_hash) = (self.tip_number(), self.tip().hash);
         let Some(sw) = self.switch_of(tip).map(|w| w.number) else {
             return (vec![], vec![]);
         };
@@ -1180,27 +1361,112 @@ impl HistInner {
                 self.pq.by_gap.insert(gap, k);
             }
         }
+        let stored = LeanLane::ALL.map(|lane| {
+            std::fs::read(dir.join(lane.file()))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<LeanSigOrigin>(&b).ok())
+        });
         self.pq.dir = Some(dir);
+        // a stored record counts while its block is canonical or below what this node still holds;
+        // a record of another rule or another branch is dropped and read again from the chain
+        let tip = self.tip_number();
+        for (lane, stored) in LeanLane::ALL.into_iter().zip(stored) {
+            let keep = stored.filter(|o| {
+                lane.row(&self.spec).is_some_and(|r| o.number >= r)
+                    && o.number <= tip
+                    && self.hash_at(o.number).is_none_or(|c| c == o.hash)
+            });
+            if let Err(e) = self.pq.set_lean_origin(lane, self.spec.chain_id, keep) {
+                tracing::error!(target: "pq", "leanSig r0 of {lane:?} not recorded: {e}");
+            }
+        }
+        self.leansig_refresh();
+    }
+
+    /// The first epoch-switch block of the canonical chain at or above the row, read from the
+    /// headers this node holds. An epoch has at most `epoch` blocks (one a round), so that block is
+    /// below `row + epoch`.
+    pub fn leansig_scan(&self) -> LeanSigScan {
+        self.lean_scan(LeanLane::V06)
+    }
+
+    /// [`Self::leansig_scan`] for the row of `lane`.
+    pub fn lean_scan(&self, lane: LeanLane) -> LeanSigScan {
+        let Some(row) = lane.row(&self.spec) else {
+            return LeanSigScan::Unknown;
+        };
+        let next = self.tip_number().saturating_add(1);
+        let end = row.saturating_add(self.spec.xdpos.epoch);
+        for number in row..end.min(next) {
+            let Some(h) = self.header_at(number) else {
+                return LeanSigScan::Unknown;
+            };
+            if let Some(r0) = lane.switch_origin(&self.spec, &h) {
+                let hash = h.hash();
+                return LeanSigScan::Found(LeanSigOrigin { number, hash, r0 });
+            }
+        }
+        match next < end {
+            true => LeanSigScan::NotYet,
+            false => LeanSigScan::Unknown,
+        }
+    }
+
+    /// Keeps r0 in step with the tip. With no record, the activation switch block is read from the
+    /// chain and recorded (synced). While the chain has none yet and the next block may be it, the
+    /// r0 that block will name (the tip's round plus one, the round of its quorum certificate plus
+    /// one) is published without a record, so the timeouts of the rounds that open the epoch are
+    /// signed and verified before the block exists. Anything else leaves r0 unset (fail closed).
+    fn leansig_refresh(&mut self) {
+        for lane in LeanLane::ALL {
+            self.lean_refresh(lane);
+        }
+    }
+
+    fn lean_refresh(&mut self, lane: LeanLane) {
+        let Some(row) = lane.row(&self.spec) else {
+            return;
+        };
+        let mut next = None;
+        if self.pq.lean_origin(lane).is_none() {
+            match self.lean_scan(lane) {
+                LeanSigScan::Found(o) => {
+                    if let Err(e) = self.pq.set_lean_origin(lane, self.spec.chain_id, Some(o)) {
+                        // fail closed: unset r0 refuses every leanSig signature
+                        tracing::error!(target: "pq", "leanSig r0 of block {} not recorded: {e}", o.number);
+                    }
+                }
+                LeanSigScan::NotYet if self.tip_number().saturating_add(1) >= row => {
+                    // the V2 switch block is round 0 (it has no V2 fields)
+                    let switch = self.v2_cfg().map(|v| v.switch_block);
+                    let tip = self.tip();
+                    next = tip
+                        .header
+                        .v2_or_v3_round()
+                        .ok()
+                        .or_else(|| (Some(tip.header.number) == switch).then_some(0))
+                        .map(|r| r + 1);
+                }
+                _ => {}
+            }
+        }
+        let r0 = self.pq.lean_origin(lane).map(|o| o.r0).or(next);
+        PqStore::publish_lean_origin(lane, self.spec.chain_id, r0);
     }
 
     /// Devnet only: whether a block `header` on the tip is sealed with the hybrid seal by `me`: the seal
     /// keys of its epoch hold `me`.
     pub fn pq_seals(&self, header: &Header, me: Address) -> bool {
-        let Some(v2c) = self.v2_cfg() else {
-            return false;
-        };
-        let own = match epoch_switch::of_header(v2c, self.spec.xdpos.epoch, header) {
-            Ok((true, _)) => header.number,
-            Ok(_) => match self.switch_of(header.number.saturating_sub(1)) {
-                Some(w) => w.number,
-                None => return false,
-            },
-            Err(_) => return false,
-        };
-        gap_snapshot::gap_number(own, self.spec.xdpos.epoch, self.spec.xdpos.gap)
-            .ok()
+        self.pq_seal_entry(header, me)
+            .is_some_and(|e| !e.is_empty())
+    }
+
+    /// Devnet only: the seal-key entry of `me` in the registry keys of the epoch of `header`.
+    pub fn pq_seal_entry(&self, header: &Header, me: Address) -> Option<Bytes> {
+        self.switch_of(header.number.saturating_sub(1))
+            .and_then(|w| epoch_switch::seal_gap(&self.spec, header, w.number).ok())
             .and_then(|g| self.pq_keys(Role::Seal, g))
-            .is_some_and(|k| k.contains_key(&me))
+            .and_then(|k| k.get(&me).cloned())
     }
 
     /// Devnet only: the vote keys of the parent's epoch (switch block `parent_switch`) and the seal
@@ -1224,6 +1490,9 @@ impl HistInner {
             Ok(PqKeys {
                 vote_keys: at(parent_switch, Role::Vote)?,
                 seal_keys: at(own_switch, Role::Seal)?,
+                // r0 of the recorded activation switch block (`PqStore::leansig_origin`)
+                leansig_origin: self.pq.leansig_origin.map(|o| o.r0),
+                leansig_p2_origin: self.pq.leansig_p2_origin.map(|o| o.r0),
             })
         }
         #[cfg(not(feature = "pq-devnet"))]
@@ -1231,6 +1500,62 @@ impl HistInner {
             let _ = (parent_switch, own_switch);
             Ok(PqKeys::default())
         }
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    pub fn sidecar_ctx(
+        &self,
+        header: &Header,
+        ahead: &[(Header, Body)],
+    ) -> Result<Option<SidecarCtx>, v2::Error> {
+        let (epoch, gap) = (self.spec.xdpos.epoch, self.spec.xdpos.gap);
+        let first = ahead.first().map_or(header, |(h, _)| h);
+        let fork = first.number.saturating_sub(1);
+        let opened = ahead
+            .iter()
+            .rev()
+            .map(|(h, _)| h)
+            .find(|h| epoch_switch::of_header_spec(&self.spec, h).is_ok_and(|s| s.0));
+        let (parent_switch, masternodes) = match opened {
+            Some(h) => (h.number, self.header_list(h)),
+            None => self
+                .switch_of(fork)
+                .map(|w| (w.number, self.switch_list(w)))
+                .filter(|(_, list)| !list.is_empty())
+                .ok_or(v2::Error::Missing {
+                    what: "epoch switch of the parent",
+                    number: fork,
+                })?,
+        };
+        let own = epoch_switch::seal_switch(&self.spec, header, parent_switch)?;
+        let vote_gap = gap_snapshot::gap_number(parent_switch, epoch, gap)?;
+        let seal_gap = gap_snapshot::gap_number(own, epoch, gap)?;
+        if [vote_gap, seal_gap]
+            .iter()
+            .any(|g| *g > fork && v2::hybrid::keys_required(&self.spec, *g))
+        {
+            return Ok(None);
+        }
+        let mut keys = self.pq_ctx(parent_switch, own)?;
+        // a branch not adopted yet that holds the activation switch block names its own r0
+        #[cfg(feature = "pq-devnet")]
+        if keys.leansig_origin.is_none() {
+            keys.leansig_origin = ahead
+                .iter()
+                .find_map(|(h, _)| epoch_switch::leansig_switch_origin(&self.spec, h));
+        }
+        #[cfg(feature = "pq-devnet")]
+        if keys.leansig_p2_origin.is_none() {
+            keys.leansig_p2_origin = ahead
+                .iter()
+                .find_map(|(h, _)| epoch_switch::leansig_p2_switch_origin(&self.spec, h));
+        }
+        Ok(Some(SidecarCtx {
+            masternodes,
+            parent_switch,
+            vote_gap,
+            keys,
+        }))
     }
 
     fn subnet_snap_hash(&self, number: u64) -> Option<alloy_primitives::B256> {
@@ -1295,6 +1620,9 @@ impl HistInner {
         }
         let v2c = self.v2_cfg().ok_or(HeaderError::NoV2Section)?;
         let derr = HeaderError::SwitchDerivation;
+        if let (Err(e), Err(_)) = (header.extra_fields_v2(), header.extra_fields_v3()) {
+            return Err(e.into());
+        }
         let epoch = self.spec.xdpos.epoch;
         let psw = self
             .switch_of(parent.number)
@@ -1304,13 +1632,9 @@ impl HistInner {
             }))?;
         let plist = self.switch_list(psw);
         let parent_masternodes = (parent.number != v2c.switch_block).then(|| plist.clone());
-        let (is_switch, _) = epoch_switch::of_header(v2c, epoch, header).map_err(derr)?;
-        let pq_keys = self
-            .pq_ctx(
-                psw.number,
-                if is_switch { header.number } else { psw.number },
-            )
-            .map_err(derr)?;
+        let own = epoch_switch::seal_switch(&self.spec, header, psw.number).map_err(derr)?;
+        let is_switch = own == header.number;
+        let pq_keys = self.pq_ctx(psw.number, own).map_err(derr)?;
         let (masternodes, penalties) = if is_switch {
             let q = SwitchQuery {
                 number: header.number,
@@ -1320,10 +1644,15 @@ impl HistInner {
                 parent_masternodes: plist,
             };
             let pool = self.pool(header.number).map_err(derr)?;
-            // the vote keys of the gap block's pool: the PQ readiness gate reads them (pq-devnet only)
+            // the keys of the gap block's pool: the PQ readiness gate and Deadline 1 read them
             let gap = gap_snapshot::gap_number(header.number, epoch, self.spec.xdpos.gap)
                 .map_err(derr)?;
-            let keys = self.pq_keys(Role::Vote, gap);
+            // (pq-devnet only); membership never depends on the key scheme
+            let keys = self
+                .pq
+                .by_gap
+                .get(&gap)
+                .map(|k| k.member.as_ref().unwrap_or(&k.vote));
             // Under policy `exclude`, every offender recorded in the
             // post-state of the parent block joins the switch penalties before masternode
             // calculation so the offender is excluded from both validators and penalties.
@@ -1387,7 +1716,11 @@ impl HistInner {
             .map_err(derr)?;
             (e.validators, e.penalties)
         } else {
-            (plist, self.switch_penalties(psw.number))
+            (
+                plist,
+                self.switch_penalties(psw.number)
+                    .ok_or(HeaderError::MissingPenaltyHeader(psw.number))?,
+            )
         };
         Ok(Context::V2(V2Context {
             masternodes,
@@ -1451,6 +1784,7 @@ impl HistInner {
             self.gaps.insert(g.number, g);
         }
         self.blocks.push_back(s);
+        self.leansig_refresh();
         // the body and receipts that leave the memory window are read from the store from now on
         if let Some(old) = n
             .checked_sub(MEMORY_WINDOW)
@@ -1460,6 +1794,7 @@ impl HistInner {
             old.body = Body::default();
             old.receipts = Vec::new();
         }
+        self.records_from = self.records_from.max((n + 1).saturating_sub(MEMORY_WINDOW));
         self.trim();
         switch
     }
@@ -1485,13 +1820,48 @@ impl HistInner {
             }
             out.push(s);
         }
+        self.records_from = self.records_from.min(number + 1);
         self.switches.retain(|w| w.number <= number);
         self.snaps.retain(|n, _| *n <= number);
         self.gaps.retain(|n, _| *n <= number);
         self.pq.by_gap.retain(|n, _| *n <= number);
         self.pq.eq_penalties.retain(|n, _| *n <= number);
+        for lane in LeanLane::ALL {
+            if self.pq.lean_origin(lane).is_some_and(|o| o.number > number) {
+                self.pq.set_lean_origin(lane, self.spec.chain_id, None)?;
+            }
+        }
+        self.leansig_refresh();
         out.reverse();
         Ok(out)
+    }
+
+    pub fn rebuild_wide_undo(
+        &mut self,
+        committed: Option<u64>,
+        mut rows: impl FnMut(u64) -> Option<Vec<(B256, Option<Account>)>>,
+        address: impl Fn(B256) -> Option<Address>,
+    ) -> u64 {
+        let tip = self.tip_number();
+        let lowest = committed.unwrap_or(0).max(self.base).saturating_add(1);
+        let mut held: BTreeMap<B256, (Address, WideBalance)> = self
+            .wide
+            .iter()
+            .map(|(a, w)| (keccak256(a), (*a, w.clone())))
+            .collect();
+        let mut from = tip.saturating_add(1);
+        for n in (lowest..=tip).rev() {
+            let Some(undo) = rows(n).and_then(|r| undo_of(r, &mut held, &address)) else {
+                break;
+            };
+            if !undo.is_empty() {
+                self.wide_undo.insert(n, undo);
+            }
+            from = n;
+        }
+        self.undo_from = Some(from);
+        self.wide_unknown = from > lowest;
+        tip.saturating_add(1) - from
     }
 
     /// Whether [`HistInner::pop_to`] can go back to `number` and the history then verify its child: inside the
@@ -1509,9 +1879,9 @@ impl HistInner {
         let undone = self
             .undo_from
             .is_some_and(|f| number >= f.saturating_sub(1));
-        if !undone && !self.wide.is_empty() {
+        if !undone && (self.wide_unknown || !self.wide.is_empty()) {
             return Err(format!(
-                "accounts above 2^256 are held and block {} has no undo of them (blocks from {} have)",
+                "accounts above 2^256 are held and block {} has no undo of them (blocks from {} have); a restart does not add it, `xone db unwind --below-committed --to <block>` rewinds from a state checkpoint",
                 number + 1,
                 self.undo_from.map_or_else(|| "none".into(), |f| f.to_string())
             ));
@@ -1560,9 +1930,18 @@ impl HistInner {
     }
 
     /// True when block `n`'s body and receipts are in memory; below the window they are in the store
-    /// only ([`MEMORY_WINDOW`]).
+    /// only ([`MEMORY_WINDOW`]), also after the tip moved back.
     pub fn in_memory(&self, n: u64) -> bool {
-        n + MEMORY_WINDOW > self.tip_number()
+        n >= self.records_from
+    }
+
+    pub(super) fn refill(&mut self, n: u64, body: Body, receipts: Vec<Bytes>) {
+        let slot = n
+            .checked_sub(self.base)
+            .and_then(|i| usize::try_from(i).ok());
+        if let Some(s) = slot.and_then(|i| self.blocks.get_mut(i)) {
+            (s.body, s.receipts) = (body, receipts);
+        }
     }
 
     /// The epoch switch of a block about to be appended, added to `switches`.
@@ -1592,16 +1971,63 @@ impl HistInner {
     }
 
     pub fn is_gap_block(&self, n: u64) -> bool {
-        self.v2_cfg().is_some_and(|v| n > v.switch_block) && at_gap(&self.spec, n)
+        // the first V2 epoch of a chain born at v0.6 has its gap block in the V1 segment
+        (self.v2_cfg().is_some_and(|v| n > v.switch_block)
+            || self.spec.pq_v06_native_first_gap() == Some(n))
+            && at_gap(&self.spec, n)
     }
 
     pub fn switch_masternodes(&self, w: &Switch) -> Vec<Address> {
         self.switch_list(w)
     }
 
-    pub fn switch_pen(&self, w: &Switch) -> Vec<Address> {
-        self.switch_penalties(w.number)
+    /// The candidates of the head's epoch: who may send a special transaction (to 0x89 or 0x90) at gas price 0.
+    /// geth's pool admits one from a signer of the head (`hasKnownSpecialCalldata`, `legacypool.go:924-939`,
+    /// with the signer set the backend keeps for the head, `eth/backend.go:474-485`): V2 the epoch's masternodes and
+    /// its candidate pool (standby and penalised included), V1 the masternodes of the snapshot.
+    pub fn special_senders(&self) -> Vec<Address> {
+        let n = self.tip_number();
+        if self.v2_cfg().is_some_and(|v| n >= v.switch_block) {
+            self.switch_of(n).map_or(vec![], |w| {
+                let mut v = self.switch_masternodes(w);
+                if let Ok(p) = self.pool(w.number) {
+                    v.extend(p.candidates);
+                }
+                v
+            })
+        } else {
+            self.snaps.get(&n).map_or(vec![], |s| s.get_signers())
+        }
     }
+
+    pub fn switch_pen(&self, w: &Switch) -> Vec<Address> {
+        self.switch_penalties(w.number).unwrap_or_default()
+    }
+}
+
+fn undo_of(
+    rows: Vec<(B256, Option<Account>)>,
+    held: &mut BTreeMap<B256, (Address, WideBalance)>,
+    address: &impl Fn(B256) -> Option<Address>,
+) -> Option<Vec<(Address, Option<WideBalance>)>> {
+    let mut undo = Vec::new();
+    for (ha, prior) in rows {
+        let before = prior.map(|a| a.balance).filter(WideBalance::is_wide);
+        let now = held.get(&ha);
+        if before.as_ref() == now.map(|(_, w)| w) {
+            continue;
+        }
+        let addr = match now {
+            Some((a, _)) => *a,
+            None => address(ha)?,
+        };
+        match &before {
+            Some(w) => held.insert(ha, (addr, w.clone())),
+            None => held.remove(&ha),
+        };
+        undo.push((addr, before));
+    }
+    Some(undo)
 }
 
 #[cfg(test)]
@@ -2206,6 +2632,7 @@ mod tests {
             wide: BTreeMap::new(),
             wide_undo: BTreeMap::new(),
             undo_from: None,
+            wide_unknown: false,
             snaps: BTreeMap::from([(0, Snapshot::new(0, B256::ZERO, []))]),
             gaps: BTreeMap::new(),
             switches: vec![],
@@ -2214,6 +2641,7 @@ mod tests {
             fork: None,
             subnet_snaps: SnapshotStore::default(),
             pq: Default::default(),
+            records_from: 0,
         }
     }
 
@@ -2248,6 +2676,270 @@ mod tests {
         h.push(s, BTreeMap::new(), wide, Some(snap), None);
     }
 
+    /// A chain born at v0.6 has the gap block of its first V2 epoch inside the V1 segment: its pool
+    /// is recorded there like any other gap block; without the row only gap blocks above the V2
+    /// switch block count.
+    #[test]
+    fn native_first_epoch_gap_block_is_a_gap_block() {
+        let mut h = bare();
+        h.spec.xdpos.epoch = 90;
+        h.spec.xdpos.gap = 45;
+        h.spec.xdpos.v2.as_mut().unwrap().switch_block = 90;
+        assert!(!h.is_gap_block(45), "no native row");
+        assert!(h.is_gap_block(135));
+        h.spec.pq_v06_native_block = ForkBlock::At(90);
+        assert!(h.is_gap_block(45));
+        assert!(h.is_gap_block(135));
+        assert!(!h.is_gap_block(44) && !h.is_gap_block(46));
+    }
+
+    /// A leanSig test chain: epoch 10, V2 from block 0, the row at block 20, its own chain id (r0 is
+    /// published per chain id and other tests run in this process).
+    fn leansig_hist(chain_id: u64, dir: &std::path::Path) -> HistInner {
+        let mut h = bare();
+        h.spec.chain_id = chain_id;
+        h.spec.xdpos.epoch = 10;
+        h.spec.xdpos.gap = 5;
+        h.spec.xdpos.v2.as_mut().unwrap().switch_block = 0;
+        h.spec.pq_leansig_consensus_block = ForkBlock::At(20);
+        let _ = std::fs::remove_dir_all(dir);
+        h.pq.dir = Some(dir.to_path_buf());
+        h
+    }
+
+    /// Pushes the next block in V2 round `round`; its quorum certificate is for the tip (round
+    /// `qc_round`). `salt` tells siblings apart.
+    fn push_v2(h: &mut HistInner, round: u64, qc_round: u64, salt: u8) -> B256 {
+        let tip = h.tip();
+        let extra = xone_primitives::ExtraFieldsV2 {
+            round,
+            quorum_cert: xone_primitives::QuorumCert {
+                proposed_block_info: xone_primitives::BlockInfo {
+                    hash: tip.hash,
+                    round: qc_round,
+                    number: tip.header.number,
+                },
+                signatures: vec![],
+                gap_number: 0,
+            },
+        };
+        let header = Header {
+            number: tip.header.number + 1,
+            parent_hash: tip.hash,
+            difficulty: U256::from(1),
+            mix_digest: B256::repeat_byte(salt),
+            extra_data: extra.encode_extra().into(),
+            ..Header::default()
+        };
+        let hash = header.hash();
+        h.push(
+            Stored {
+                hash,
+                header,
+                miner: Address::ZERO,
+                signs: vec![],
+                body: Body::default(),
+                receipts: vec![],
+            },
+            BTreeMap::new(),
+            vec![],
+            None,
+            None,
+        );
+        hash
+    }
+
+    /// Blocks `2..=to` on a chain where block `n` has round `n + drift`: with epoch 10 the epoch
+    /// switches are the blocks `10k - drift`.
+    fn grow(h: &mut HistInner, to: u64, drift: u64) {
+        while h.tip_number() < to {
+            let n = h.tip_number() + 1;
+            push_v2(h, n + drift, n - 1 + drift, 0);
+        }
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn published(h: &HistInner) -> Option<u64> {
+        v2::hybrid::leansig_origin_of(h.spec.chain_id)
+    }
+
+    /// The row (block 20) falls inside an epoch: epochs switch by round, three rounds ahead of the
+    /// block numbers, so the switch blocks are 17 and 27. Blocks 20 to 26 stay in the epoch of
+    /// block 17 and nothing is recorded for them; the activation switch block is 27 and r0 is the
+    /// round of its quorum certificate plus one. Before block 27 exists the same r0 is published
+    /// from the tip (the timeouts of the rounds that open the epoch need it) but not recorded.
+    #[test]
+    fn leansig_a_row_inside_an_epoch_activates_at_the_next_epoch_switch() {
+        let dir = std::env::temp_dir().join(format!("xone-leansig-mid-{}", std::process::id()));
+        let mut h = leansig_hist(990_018, &dir);
+        push_v2(&mut h, 1, 0, 0);
+        grow(&mut h, 18, 3);
+        assert_eq!(h.switch_of(18).map(|w| w.number), Some(17));
+        assert_eq!(h.leansig_scan(), LeanSigScan::NotYet);
+        #[cfg(feature = "pq-devnet")]
+        assert_eq!(published(&h), None, "the next block is below the row");
+        grow(&mut h, 26, 3);
+        assert_eq!(
+            h.pq.leansig_origin, None,
+            "the row block is no epoch switch"
+        );
+        assert_eq!(h.leansig_scan(), LeanSigScan::NotYet);
+        assert!(!dir.join(LeanLane::V06.file()).exists());
+        #[cfg(feature = "pq-devnet")]
+        assert_eq!(published(&h), Some(30), "the tip's round plus one");
+        let switch = push_v2(&mut h, 30, 29, 0);
+        let want = LeanSigOrigin {
+            number: 27,
+            hash: switch,
+            r0: 30,
+        };
+        assert_eq!(h.pq.leansig_origin, Some(want));
+        #[cfg(feature = "pq-devnet")]
+        assert_eq!(published(&h), Some(30));
+        // later epoch switches change nothing
+        grow(&mut h, 40, 3);
+        assert_eq!(h.pq.leansig_origin, Some(want));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The row is itself an epoch-switch block (rounds equal block numbers): it is the activation
+    /// switch block and r0 is its own round.
+    #[test]
+    fn leansig_a_row_on_an_epoch_switch_activates_there() {
+        let dir = std::env::temp_dir().join(format!("xone-leansig-on-{}", std::process::id()));
+        let mut h = leansig_hist(990_019, &dir);
+        push_v2(&mut h, 1, 0, 0);
+        grow(&mut h, 19, 0);
+        assert_eq!(h.pq.leansig_origin, None);
+        let switch = push_v2(&mut h, 20, 19, 0);
+        let want = LeanSigOrigin {
+            number: 20,
+            hash: switch,
+            r0: 20,
+        };
+        assert_eq!(h.pq.leansig_origin, Some(want));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `0x0018` row (block 40, inside an epoch as the block numbers drift three rounds)
+    /// gets its own record in its own file, from the first epoch-switch block at or above it (block
+    /// 47, r0' 50), beside the `0x0017` record (block 27, r0 30); a reorg below block 47 drops the
+    /// `0x0018` record only.
+    #[test]
+    fn leansig_p2_has_its_own_activation_record() {
+        let dir = std::env::temp_dir().join(format!("xone-leansig-p2-{}", std::process::id()));
+        let mut h = leansig_hist(990_030, &dir);
+        h.spec.pq_leansig_p2_consensus_block = ForkBlock::At(40);
+        push_v2(&mut h, 1, 0, 0);
+        grow(&mut h, 46, 3);
+        assert_eq!(
+            h.pq.leansig_origin.map(|o| (o.number, o.r0)),
+            Some((27, 30))
+        );
+        assert_eq!(h.pq.leansig_p2_origin, None, "block 40 is no epoch switch");
+        assert_eq!(h.lean_scan(LeanLane::P2), LeanSigScan::NotYet);
+        let switch = push_v2(&mut h, 50, 49, 0);
+        let want = LeanSigOrigin {
+            number: 47,
+            hash: switch,
+            r0: 50,
+        };
+        assert_eq!(h.pq.leansig_p2_origin, Some(want));
+        assert!(dir.join(LeanLane::P2.file()).exists());
+        assert!(dir.join(LeanLane::V06.file()).exists());
+        #[cfg(feature = "pq-devnet")]
+        {
+            assert_eq!(published(&h), Some(30));
+            assert_eq!(
+                v2::hybrid::lean_origin_of(h.spec.chain_id, v2::hybrid::Lean::P2),
+                Some(50)
+            );
+        }
+        grow(&mut h, 60, 3);
+        assert_eq!(h.pq.leansig_p2_origin, Some(want));
+        h.pop_to(46).unwrap();
+        assert_eq!(h.pq.leansig_p2_origin, None);
+        assert!(!dir.join(LeanLane::P2.file()).exists());
+        assert_eq!(h.pq.leansig_origin.map(|o| o.number), Some(27));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reorg across the activation switch block: the record goes (on disk too), and a sibling
+    /// switch block proposed on the same parent in a later round (the first one got no quorum
+    /// certificate and two rounds timed out) names the same r0, so no round gets a leaf it had under
+    /// the first. A restart reads the record even when the block is below what the node holds.
+    #[test]
+    fn leansig_r0_is_the_same_for_sibling_switch_blocks_and_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("xone-leansig-r0-{}", std::process::id()));
+        let mut h = leansig_hist(990_020, &dir);
+        push_v2(&mut h, 1, 0, 0);
+        grow(&mut h, 26, 3);
+        let first = push_v2(&mut h, 30, 29, 0);
+        assert_eq!(
+            h.pq.leansig_origin.map(|o| (o.hash, o.r0)),
+            Some((first, 30))
+        );
+
+        let restart = |tip: u64| {
+            let mut r = leansig_hist(990_021, &std::env::temp_dir().join("xone-leansig-unused"));
+            r.base = tip;
+            r.pq_load(dir.clone());
+            r.pq.leansig_origin
+        };
+        assert_eq!(restart(500).map(|o| (o.number, o.r0)), Some((27, 30)));
+
+        h.pop_to(26).unwrap();
+        assert_eq!(h.pq.leansig_origin, None);
+        assert_eq!(restart(500), None, "dropped on disk");
+        #[cfg(feature = "pq-devnet")]
+        assert_eq!(published(&h), Some(30), "from the tip again");
+        let second = push_v2(&mut h, 32, 29, 1);
+        assert_ne!(first, second);
+        assert_eq!(
+            h.pq.leansig_origin.map(|o| (o.hash, o.r0)),
+            Some((second, 30))
+        );
+        assert_eq!(restart(500).map(|o| (o.hash, o.r0)), Some((second, 30)));
+        // a record above the tip (the chain was unwound while the node was down) is dropped
+        assert_eq!(restart(26), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A node that starts above the activation switch block (snap sync) and has no record reads r0
+    /// from the headers it holds from the row on. When it does not hold them r0 stays unset: it is
+    /// never guessed from the tip.
+    #[test]
+    fn leansig_r0_is_read_from_the_headers_after_a_sync_past_the_switch() {
+        let dir = std::env::temp_dir().join(format!("xone-leansig-snap-{}", std::process::id()));
+        let mut full = leansig_hist(990_022, &dir);
+        push_v2(&mut full, 1, 0, 0);
+        grow(&mut full, 60, 3);
+        let want = full.pq.leansig_origin.unwrap();
+        assert_eq!((want.number, want.r0), (27, 30));
+
+        // the synced node: no record, its headers start at `from`
+        let synced = |from: u64, chain_id: u64| {
+            let d = dir.join(format!("synced-{from}"));
+            let mut s = leansig_hist(chain_id, &d);
+            s.pq.dir = None;
+            let skip = usize::try_from(from).unwrap();
+            s.blocks = full.blocks.iter().skip(skip).cloned().collect();
+            s.base = from;
+            s.pq_load(d);
+            s
+        };
+        let s = synced(20, 990_023);
+        assert_eq!(s.pq.leansig_origin, Some(want));
+        #[cfg(feature = "pq-devnet")]
+        assert_eq!(published(&s), Some(30));
+        let s = synced(28, 990_024);
+        assert_eq!(s.leansig_scan(), LeanSigScan::Unknown);
+        assert_eq!(s.pq.leansig_origin, None);
+        #[cfg(feature = "pq-devnet")]
+        assert_eq!(published(&s), None, "fail closed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// V-B9: the registry keys of a gap block come back after a restart from their file, only
     /// while that block is canonical; a reorg below it drops them.
     #[test]
@@ -2257,6 +2949,7 @@ mod tests {
         let mut h = bare();
         push_on(&mut h, 0, vec![]);
         let k = PqGap {
+            member: None,
             hash: h.hash_at(1).unwrap(),
             seal: BTreeMap::from([(Address::repeat_byte(1), Bytes::from(vec![1; 1952]))]),
             vote: BTreeMap::from([(Address::repeat_byte(2), Bytes::from(vec![2; 1952]))]),
@@ -2267,6 +2960,7 @@ mod tests {
         h.pq.put(
             1,
             PqGap {
+                member: None,
                 hash: B256::repeat_byte(9),
                 ..k.clone()
             },
@@ -2597,6 +3291,7 @@ mod tests {
             .map(|s| s.public_key)
             .unwrap();
         let vote = |who: &[u8]| PqGap {
+            member: None,
             hash: B256::ZERO,
             seal: BTreeMap::new(),
             vote: who
@@ -2642,7 +3337,7 @@ mod tests {
         }
     }
 
-    /// With policy `exclude`, an offender recorded in `0x...009b` slot 10
+    /// With policy `exclude`, an offender recorded in the `0x...009b` penalty map
     /// at the post-state of the parent block must be in the epoch-switch penalties that the
     /// history derives for the switch header.
     #[cfg(feature = "pq-devnet")]
@@ -2700,6 +3395,7 @@ mod tests {
             },
         );
         let keys = PqGap {
+            member: None,
             hash: B256::ZERO,
             seal: BTreeMap::new(),
             vote: BTreeMap::new(),
@@ -2817,6 +3513,7 @@ mod tests {
             },
         );
         let keys = PqGap {
+            member: None,
             hash: B256::ZERO,
             seal: BTreeMap::new(),
             vote: BTreeMap::new(),
@@ -2918,6 +3615,88 @@ mod tests {
         assert_eq!(h.wide, BTreeMap::from([(a, w(9))]));
     }
 
+    #[test]
+    fn a_rebuilt_wide_undo_stops_at_the_first_block_it_cannot_read() {
+        let a = Address::repeat_byte(1);
+        let w = |n| {
+            let mut be = [0u8; 33];
+            be[0] = 1;
+            be[32] = n;
+            WideBalance::from_be_bytes(&be)
+        };
+        let row = |balance| {
+            vec![(
+                keccak256(a),
+                Some(Account {
+                    balance,
+                    ..Account::default()
+                }),
+            )]
+        };
+        let built = |committed, pruned: u64, preimage: bool| {
+            let mut h = bare();
+            for _ in 0..4 {
+                push_on(&mut h, 0, vec![]);
+            }
+            h.wide.insert(a, w(9));
+            let walked = h.rebuild_wide_undo(
+                committed,
+                |n| match n {
+                    _ if n == pruned => None,
+                    4 => Some(row(w(8))),
+                    3 => Some(vec![]),
+                    _ => Some(row(w(7))),
+                },
+                |_| preimage.then_some(a),
+            );
+            (h, walked)
+        };
+
+        let (mut h, walked) = built(None, 0, true);
+        assert_eq!((walked, h.undo_from, h.wide_unknown), (4, Some(1), false));
+        h.pop_to(2).unwrap();
+        assert_eq!(h.wide, BTreeMap::from([(a, w(8))]));
+        h.pop_to(0).unwrap();
+        assert_eq!(h.wide, BTreeMap::from([(a, w(7))]));
+
+        let mut never = bare();
+        for _ in 0..4 {
+            push_on(&mut never, 0, vec![]);
+        }
+        never.undo_from = None;
+        assert!(never.can_pop_to(0).is_ok(), "no wide balance was ever held");
+        never.rebuild_wide_undo(None, |_| Some(vec![]), |_| None);
+        assert!(!never.wide_unknown && never.wide.is_empty());
+        assert!(never.can_pop_to(0).is_ok());
+
+        let (h, walked) = built(Some(2), 0, true);
+        assert_eq!((walked, h.undo_from, h.wide_unknown), (2, Some(3), false));
+
+        let (mut h, walked) = built(None, 2, true);
+        assert_eq!((walked, h.undo_from, h.wide_unknown), (2, Some(3), true));
+        assert!(h.can_pop_to(2).is_ok());
+        assert!(h.can_pop_to(1).unwrap_err().contains("no undo"));
+        h.wide.clear();
+        assert!(
+            h.can_pop_to(1).is_err(),
+            "nothing held does not make it safe"
+        );
+
+        let (_, walked) = built(None, 0, false);
+        assert_eq!(walked, 4, "a held account needs no preimage");
+
+        let mut gone = bare();
+        push_on(&mut gone, 0, vec![]);
+        assert_eq!(
+            gone.rebuild_wide_undo(None, |_| Some(row(w(7))), |_| None),
+            0
+        );
+        assert!(
+            gone.wide_unknown && gone.can_pop_to(0).is_err(),
+            "no preimage"
+        );
+    }
+
     /// CertiK XDC-30: `begin == end` at a switch block gives that block, not an empty list; the ends of a
     /// longer range are both included, a range below the first switch is empty.
     #[test]
@@ -2940,5 +3719,59 @@ mod tests {
         assert_eq!(run(901, 3599), vec![1800, 2700]);
         assert_eq!(run(0, 899), Vec::<u64>::new());
         assert_eq!(run(2700, 1800), Vec::<u64>::new(), "begin above end");
+    }
+
+    /// The penalty map must not alias `legacyOwnerBound` (slot 10), which `registerOwnerPQ`
+    /// sets to `1` for a self-owned validator: `eq_read` must list only candidates whose
+    /// reserved penalty flag (slot 1024) is set.
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn register_owner_pq_legacy_bound_is_not_an_eq_read_penalty() {
+        use alloy_primitives::keccak256;
+        use xone_consensus::v2::pq_equivocation::penalty_slot;
+        use xone_consensus::v2::pq_registry_a1::{mapping_address_slot, PQ_REGISTRY_A1_ADDRESS};
+        use xone_state::system_contracts::validator_0x88;
+
+        struct MapState(BTreeMap<(Address, B256), U256>);
+        impl StateRead for MapState {
+            fn account(&self, _: Address) -> Option<xone_state::Account> {
+                None
+            }
+            fn storage(&self, address: Address, slot: B256) -> U256 {
+                self.0.get(&(address, slot)).copied().unwrap_or(U256::ZERO)
+            }
+        }
+        let word = |n: u64| B256::from(U256::from(n).to_be_bytes::<32>());
+        let bound = Address::repeat_byte(0xa4); // registered its owner key, never equivocated
+        let offender = Address::repeat_byte(0xb5); // recorded by a real exclude-mode penalty
+        let mut st = MapState(BTreeMap::new());
+        let v88 = validator_0x88::ADDRESS;
+        st.0.insert((v88, word(8)), U256::from(2u64)); // candidates.length
+        let base = keccak256(word(8));
+        st.0.insert((v88, base), U256::from_be_slice(bound.as_slice()));
+        st.0.insert(
+            (
+                v88,
+                B256::from((U256::from_be_bytes(base.0) + U256::from(1u64)).to_be_bytes::<32>()),
+            ),
+            U256::from_be_slice(offender.as_slice()),
+        );
+        // registerOwnerPQ wrote legacyOwnerBound[bound] = true at slot 10.
+        st.0.insert(
+            (PQ_REGISTRY_A1_ADDRESS, mapping_address_slot(bound, 10)),
+            U256::from(1u64),
+        );
+        let (_, _, who) = HistInner::eq_read(&st, 719, B256::repeat_byte(0x07));
+        assert!(
+            who.is_empty(),
+            "a validator that only called registerOwnerPQ must not be read as penalised"
+        );
+        // A real penalty in the reserved slot is still read.
+        st.0.insert(
+            (PQ_REGISTRY_A1_ADDRESS, penalty_slot(offender)),
+            U256::from(1u64),
+        );
+        let (_, _, who) = HistInner::eq_read(&st, 719, B256::repeat_byte(0x07));
+        assert_eq!(who, vec![offender]);
     }
 }

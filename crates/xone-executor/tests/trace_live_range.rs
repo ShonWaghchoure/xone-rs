@@ -199,6 +199,7 @@ fn every_split_of_a_block_traces_like_one_serial_pass() {
             .collect(),
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     let n = body.transactions.len();
     let results = |o: Vec<LiveTxOutcome>| o.into_iter().map(|o| o.result).collect::<Vec<_>>();
@@ -259,6 +260,7 @@ fn an_empty_or_out_of_range_run_is_refused() {
         transactions: vec![signed(Address::repeat_byte(1), 0, spec.chain_id, &[])],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     for run in [0..0, 0..2, 1..2] {
         let hook: Rc<RefCell<dyn LiveHooks>> = Rc::new(RefCell::new(Recorder::default()));

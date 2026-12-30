@@ -68,9 +68,16 @@ pub fn record_bal(raw: &[u8]) {
 /// EIP-7928 `ITEM_COST`: gas-limit divisor of the list size cap.
 pub(crate) const ITEM_COST: u64 = 2000;
 
-/// EIP-7928 block validity: `bal_items <= gas_limit // ITEM_COST`. `Err((items, limit))` when over.
-pub(crate) fn within_cap(items: u64, gas_limit: u64) -> Result<(), (u64, u64)> {
-    let limit = gas_limit / ITEM_COST;
+/// EIP-8483 `BAL_SYSTEM_ITEMS` (EIPs `113fd339`): added to the cap on `hegota-devnet-1`.
+const HEGOTA1_BAL_SYSTEM_ITEMS: u64 = 12_000;
+
+/// EIP-7928 block validity: `bal_items <= gas_limit // ITEM_COST`, plus the EIP-8483 system items
+/// on `hegota-devnet-1`. `Err((items, limit))` when over.
+pub(crate) fn within_cap(items: u64, gas_limit: u64, hegota1: bool) -> Result<(), (u64, u64)> {
+    let mut limit = gas_limit / ITEM_COST;
+    if hegota1 {
+        limit += HEGOTA1_BAL_SYSTEM_ITEMS;
+    }
     if items > limit {
         Err((items, limit))
     } else {
@@ -446,15 +453,11 @@ pub const HINT_KEYS_MAX: usize = 16_384;
 const HINTS_HELD: usize = 4;
 
 /// What a verified block access list tells the executor before it runs a block (EIP-7928):
-/// the exact read set for the parent view and the exact write set for the state root worker.
+/// the exact read set for the parent view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hint {
     /// Every account the block touches, each followed by its slots read or written.
     pub reads: Vec<(Address, Option<B256>)>,
-    /// Accounts the block changes (balance, nonce, code or storage).
-    pub accounts: Vec<Address>,
-    /// Slots the block writes.
-    pub slots: Vec<(Address, B256)>,
 }
 
 impl Bal {
@@ -470,14 +473,6 @@ impl Bal {
                     h.reads.push((a, Some(*k)));
                 }
             }
-            if !x.writes.is_empty()
-                || !x.balance.is_empty()
-                || !x.nonce.is_empty()
-                || !x.code.is_empty()
-            {
-                h.accounts.push(a);
-            }
-            h.slots.extend(x.writes.keys().map(|k| (a, *k)));
         }
         h
     }
@@ -550,7 +545,7 @@ pub(crate) fn take_hint(hash: B256) -> Option<(Hint, Bal)> {
 /// The record width a registration runtime names (`PUSH1 width; MUL; PUSH0; RETURN`), when every
 /// such sequence names the same width. `None` when the sequence is absent or names two widths.
 /// The devnet-0 runtimes (sys-asm `fa4dbd67`) name 140 and 104. The devnet-1 runtimes
-/// (sys-asm#62 `bc5fa024`) name 150 and 108. Import uses this so a devnet-1 block is not counted
+/// (sys-asm `38c6ece0`) name 150 and 108. Import uses this so a devnet-1 block is not counted
 /// with the devnet-0 widths.
 pub fn registration_record_width(code: &[u8]) -> Option<u16> {
     let mut found = None;
@@ -772,12 +767,19 @@ mod tests {
     fn h0_8483_bal_01_full_dequeue_against_the_item_cap() {
         let items = full_dequeue().items();
         assert_eq!(items, 5_125 + 4_101);
-        assert_eq!(within_cap(items, 18_452_000), Ok(()));
-        assert_eq!(within_cap(items, 18_451_999), Err((9_226, 9_225)));
-        assert_eq!(within_cap(items, 60_000_000), Ok(()));
+        assert_eq!(within_cap(items, 18_452_000, false), Ok(()));
+        assert_eq!(within_cap(items, 18_451_999, false), Err((9_226, 9_225)));
+        assert_eq!(within_cap(items, 60_000_000, false), Ok(()));
     }
 
-    /// EIP-8483 devnet-1 (sys-asm#62 `bc5fa024`, not on devnet-0). The stride, the record size and
+    #[test]
+    fn hegota1_bal_cap_includes_exact_system_allowance() {
+        assert_eq!(within_cap(12_070, 141_999, true), Ok(()));
+        assert_eq!(within_cap(12_071, 141_999, true), Err((12_071, 12_070)));
+        assert_eq!(within_cap(12_070, 141_999, false), Err((12_070, 70)));
+    }
+
+    /// EIP-8483 devnet-1 (sys-asm `38c6ece0`, not on devnet-0). The stride, the record size and
     /// which of slots 0 and 1 the runtime touches are read from that bytecode. A full drain touches
     /// the inhibitor (slot 0), the queue head (2) and the tail (3), and not slot 1: three fixed keys,
     /// then 5 x 1,024 validator slots and 4 x 1,024 builder slots. One address per contract.
@@ -848,10 +850,10 @@ mod tests {
         let b_items = 1 + FIXED + u64::from(b.slots) * 1024;
         assert_eq!((v_items, b_items), (5_124, 4_100));
         let items = v_items + b_items;
-        assert_eq!(within_cap(items, 18_448_000), Ok(()));
-        assert_eq!(within_cap(items, 18_447_999), Err((9_224, 9_223)));
+        assert_eq!(within_cap(items, 18_448_000, false), Ok(()));
+        assert_eq!(within_cap(items, 18_447_999, false), Err((9_224, 9_223)));
         // the devnet-0 cap (9,226 items at 18,452,000) still holds this smaller list
-        assert_eq!(within_cap(items, 18_452_000), Ok(()));
+        assert_eq!(within_cap(items, 18_452_000, false), Ok(()));
     }
 
     /// H0-8483-BAL-02 (rule half): a list at the cap passes and one more item is refused. The
@@ -860,8 +862,8 @@ mod tests {
     fn h0_8483_bal_02_cap_boundary() {
         for gas_limit in [2_000u64, 18_452_000, 60_000_000] {
             let cap = gas_limit / ITEM_COST;
-            assert_eq!(within_cap(cap, gas_limit), Ok(()));
-            assert_eq!(within_cap(cap + 1, gas_limit), Err((cap + 1, cap)));
+            assert_eq!(within_cap(cap, gas_limit, false), Ok(()));
+            assert_eq!(within_cap(cap + 1, gas_limit, false), Err((cap + 1, cap)));
         }
     }
 }

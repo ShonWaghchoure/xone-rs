@@ -20,7 +20,7 @@ use xone_rpc::{
     exec,
     types::RpcError,
 };
-use xone_state::{OverlayRead, StateRead};
+use xone_state::{Missing, OverlayRead, StateRead};
 use xone_sync::{bootstrap::retention::Class, chain::ChainRead};
 
 use crate::config::PendingBlock;
@@ -177,6 +177,7 @@ pub fn snapshot(
         soft_gas_cap: 0,
         base_fee,
         max_sign_txs: max_sign_txs(&core.spec),
+        ethereum_rules: core.spec.ethereum_rules,
         fifo: false,
         priority: pool.priority_senders(),
     };
@@ -185,6 +186,7 @@ pub fn snapshot(
         transactions: Vec::new(),
         uncles: vec![],
         withdrawals: pending_withdrawals(&core.spec, header.number, header.timestamp),
+        epoch_proof: None,
     };
     let mut outcome = None;
     let author = header.coinbase;
@@ -233,6 +235,7 @@ pub fn snapshot(
             .withdrawals
             .as_ref()
             .map(|w| w.iter().cloned().map(xone_net::eth::Raw).collect()),
+        epoch_proof: body.epoch_proof.clone().map(xone_net::eth::Raw),
     });
     let view = BlockView {
         hash,
@@ -257,15 +260,11 @@ pub(super) fn execute_on(
     // is held across the execution, so a pending block does not delay a block import.
     let env = HistEnv::new(&core.hist);
     if let Some(view) = core.owned_state(parent.hash()) {
-        return Ok(execute_unsealed(
-            &core.spec,
-            &Dyn(&view),
-            header,
-            author,
-            body,
-            parent,
-            &env,
-        ));
+        let out = execute_unsealed(&core.spec, &Dyn(&view), header, author, body, parent, &env);
+        return match view.read_failed() {
+            true => Err(RpcError::server(Missing::ReadFailed.to_string())),
+            false => Ok(out),
+        };
     }
     // Disk state and `--dev.fork`: the store read lock is held across the run (the order of
     // `RpcState::with_block`: the store, then `History.inner` per lookup).
@@ -325,7 +324,11 @@ pub fn with_pending<R>(
         })
     };
     if let Some(owned) = core.owned_state(parent) {
-        return run(&owned).ok_or_else(|| RpcError::internal("pending state not read"));
+        let out = run(&owned);
+        if owned.read_failed() {
+            return Err(RpcError::server(Missing::ReadFailed.to_string()));
+        }
+        return out.ok_or_else(|| RpcError::internal("pending state not read"));
     }
     let mut out = None;
     core.chain

@@ -169,6 +169,9 @@ impl ChainSpec {
             shanghai: fork("shanghaiBlock"),
             effective: never,
             xdpos: disabled_xdpos(),
+            tip_foundation_wallet: ForkBlock::Never,
+            new_foundation_wallet: None,
+            tip_base_fee_burn: ForkBlock::Never,
             genesis_hash: B256::ZERO,
             genesis_state_root: genesis.state_root(),
             ethereum_rules: true,
@@ -183,14 +186,31 @@ impl ChainSpec {
             pq_consensus_block: ForkBlock::Never,
             pq_tx_block: ForkBlock::Never,
             pq_fixed_verify_block: ForkBlock::Never,
+            pq_measured_gas_block: ForkBlock::Never,
+            pq_extended_measured_gas_block: ForkBlock::Never,
+            pq_v06_sidecar_block: ForkBlock::Never,
+            pq_v06_seal_proof_block: ForkBlock::Never,
+            pq_stark_epoch_block: ForkBlock::Never,
             pq_verify_block: ForkBlock::Never,
             pq_v05_stage1_block: ForkBlock::Never,
             pq_v05_stage2_block: ForkBlock::Never,
             pq_v05_stage3_block: ForkBlock::Never,
             pq_v05_stage4_block: ForkBlock::Never,
+            pq_ecdsa_freeze_block: ForkBlock::Never,
+            pq_frame_ecdsa_freeze_block: ForkBlock::Never,
+            pq_gap_commit_spec_epoch_block: ForkBlock::Never,
+            pq_post_freeze_onboarding_block: ForkBlock::Never,
+            pq_devnet_treasury_fund_block: ForkBlock::Never,
+            pq_devnet_treasury_fund: None,
+            pq_devnet_treasury_funds: Vec::new(),
             pq_registry_upgrade_block: ForkBlock::Never,
             pq_registry_v2_upgrade_block: ForkBlock::Never,
             pq_verify_extended_block: ForkBlock::Never,
+            pq_leansig_v06_block: ForkBlock::Never,
+            pq_leansig_consensus_block: ForkBlock::Never,
+            pq_leansig_p2_block: ForkBlock::Never,
+            pq_v06_native_block: ForkBlock::Never,
+            pq_leansig_p2_consensus_block: ForkBlock::Never,
             pq_v05_deadline1_block: 0,
             pq_backup_switch_block: ForkBlock::Never,
             pq_readiness: None,
@@ -198,9 +218,12 @@ impl ChainSpec {
             restricted_ecrecover: ForkBlock::Never,
             set_self_delegate: ForkBlock::Never,
             receipt_gas_fix: ForkBlock::Never,
+            bn254_deprecation: ForkBlock::Never,
+            slh_dsa_cat3: ForkBlock::Never,
             frame_fee_burn: true,
             lean_sphincs_160: false,
             eip8151_base_2800_time: eip8151_base_2800_time(config, chain_id, true)?,
+            hegota_devnet1_time: hegota_devnet1_time(config, chain_id, true)?,
             eip8131_time: eip8131_time(config, chain_id, true)?,
             eip3298_time: eip3298_time(config, chain_id, true)?,
             eip7709_time: eip7709_time(config, chain_id, true)?,
@@ -296,6 +319,33 @@ pub(crate) fn eip8151_base_2800_time(
         Some(b) if b <= t => Ok(Some(t)),
         Some(_) => bad("before bogotaTime"),
         None => bad("needs bogotaTime: it changes the EIP-8151 ECRECOVER that Bogota adds"),
+    }
+}
+
+/// [`crate::HEGOTA_DEVNET1_TIME_KEY`] of a genesis `config`: the timestamp from which the
+/// `hegota-devnet-1` EIP-8141 frame profile applies, or `None` when the key is absent or null.
+/// Only on an Ethereum-rules devnet (`ethereum`) whose `bogotaTime` is set and not later;
+/// refused on [`NO_DEVNET_EIP_ROWS`].
+pub(crate) fn hegota_devnet1_time(
+    config: &serde_json::Map<String, Value>,
+    chain_id: u64,
+    ethereum: bool,
+) -> Result<Option<u64>, Error> {
+    let key = crate::HEGOTA_DEVNET1_TIME_KEY;
+    let Some(v) = config.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let bad = |why: &str| Err(Error::invalid(key, &format!("{v} ({why})")));
+    if !ethereum || NO_DEVNET_EIP_ROWS.contains(&chain_id) {
+        return bad("a devnet row: Ethereum-rules devnets only, never a public network or XDC");
+    }
+    let Some(t) = qty(Some(v)) else {
+        return bad("a timestamp");
+    };
+    match qty(config.get("bogotaTime")) {
+        Some(b) if b <= t => Ok(Some(t)),
+        Some(_) => bad("before bogotaTime"),
+        None => bad("needs bogotaTime: it selects the hegota-devnet-1 frame profile"),
     }
 }
 
@@ -515,6 +565,96 @@ pub fn merge_block(spec: &crate::ChainSpec) -> u64 {
     }
 }
 
+/// An EIP-4444 history cut point (`--history.chain`): bodies and receipts below it may go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryCut {
+    /// The Prague activation block of a known Ethereum network.
+    Prague,
+    /// The Osaka activation block of a known Ethereum network.
+    Osaka,
+    /// A block number and the canonical hash it must have.
+    At(u64, B256),
+}
+
+impl std::str::FromStr for HistoryCut {
+    type Err = String;
+    /// `postprague`, `postosaka` or `<number>:<0x-hash>`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "postprague" => Ok(Self::Prague),
+            "postosaka" => Ok(Self::Osaka),
+            _ => {
+                let (n, h) = s
+                    .split_once(':')
+                    .ok_or("expected postprague, postosaka or <number>:<hash>")?;
+                let n = n
+                    .parse::<u64>()
+                    .map_err(|_| "the block number is not a number")?;
+                let h = h
+                    .parse::<B256>()
+                    .map_err(|_| "the hash is not 32 bytes of hex")?;
+                Ok(Self::At(n, h))
+            }
+        }
+    }
+}
+
+/// First block at or after each fork time, with its canonical hash, read from public nodes.
+/// (chain id, Prague, Osaka).
+type Pin = (u64, &'static str);
+const FORK_CUTS: [(u64, Pin, Pin); 3] = [
+    (
+        1,
+        (
+            22_431_084,
+            "0x50c8cab760b2948349c590461b166773c45d8f4858cccf5a43025ab2960152e8",
+        ),
+        (
+            23_935_694,
+            "0x8281db4990564caca17e620a70847c7b001ad70cd7bb5e64aa78adea16747677",
+        ),
+    ),
+    (
+        11_155_111,
+        (
+            7_836_331,
+            "0xe6571beb68bf24dbd8a6ba354518996920c55a3f8d8fdca423e391b8ad071f22",
+        ),
+        (
+            9_408_577,
+            "0xae5366ffdd520588a2a1c01e179c127903eac47e781602368ff88308a5583208",
+        ),
+    ),
+    (
+        560_048,
+        (
+            60_412,
+            "0x1562792812ef418eaafc8f1f093d84d9634971e9dd6b0771302eb5b9fd4d2c46",
+        ),
+        (
+            1_507_304,
+            "0xff88199acc4b4e29b6129b2fe691e4c84c1bfde3b75727eba2ec2dde89847d24",
+        ),
+    ),
+];
+
+impl HistoryCut {
+    /// The block number and hash of the cut point on chain `chain_id`.
+    pub fn resolve(&self, chain_id: u64) -> Result<(u64, B256), String> {
+        let row = FORK_CUTS.iter().find(|c| c.0 == chain_id);
+        let (n, h) = match self {
+            Self::At(n, h) => return Ok((*n, *h)),
+            Self::Prague => row.map(|c| c.1),
+            Self::Osaka => row.map(|c| c.2),
+        }
+        .ok_or_else(|| format!("no pinned fork block for chain {chain_id}; use <number>:<hash>"))?;
+        let h = h
+            .parse::<B256>()
+            .map_err(|_| format!("the pinned hash for chain {chain_id} is malformed"))?;
+        Ok((n, h))
+    }
+}
+
 pub fn official_ttd(net: EthereumNetwork) -> U256 {
     match net {
         EthereumNetwork::Mainnet => U256::from(58_750_000_000_000_000_000_000u128),
@@ -527,6 +667,28 @@ pub fn official_ttd(net: EthereumNetwork) -> U256 {
 mod tests {
     use super::*;
     use crate::Network;
+
+    #[test]
+    fn history_cuts_parse_and_the_pins_are_well_formed() {
+        assert_eq!("postprague".parse(), Ok(HistoryCut::Prague));
+        assert!("postosaka".parse::<HistoryCut>().is_ok());
+        let h = format!("{:#x}", B256::repeat_byte(7));
+        assert_eq!(
+            format!("12:{h}").parse(),
+            Ok(HistoryCut::At(12, B256::repeat_byte(7)))
+        );
+        for bad in ["", "postmerge", "12", "x:0x00", "12:0x00"] {
+            assert!(bad.parse::<HistoryCut>().is_err(), "{bad}");
+        }
+        for id in [1, 11_155_111, 560_048] {
+            for c in [HistoryCut::Prague, HistoryCut::Osaka] {
+                let (n, h) = c.resolve(id).unwrap();
+                assert!(n > 0 && !h.is_zero(), "{id} {c:?}");
+            }
+        }
+        assert_eq!(HistoryCut::Prague.resolve(1).unwrap().0, 22_431_084);
+        assert!(HistoryCut::Osaka.resolve(50).is_err());
+    }
 
     #[test]
     fn official_genesis_hashes_match_geth() {
@@ -562,6 +724,9 @@ mod tests {
         assert_eq!(main.time_fork("cancun"), Some(1_710_338_135));
         assert_eq!(main.time_fork("prague"), Some(1_746_612_311));
         assert_eq!(main.time_fork("osaka"), Some(1_764_798_551));
+        assert_eq!(main.time_fork("amsterdam"), Some(1_800_974_423));
+        assert!(!main.is_amsterdam_at(30_000_000, 1_800_974_422));
+        assert!(main.is_amsterdam_at(30_000_000, 1_800_974_423));
         let e = main.eip7910.as_ref().expect("eip7910");
         assert_eq!(
             e.deposit_contract,
@@ -616,6 +781,26 @@ mod tests {
         );
         assert_eq!(e.blob_schedule["cancun"].max, 6);
         assert_eq!(e.blob_schedule["prague"].max, 9);
+    }
+
+    #[test]
+    fn mainnet_amsterdam_override_replaces_the_bundled_time() {
+        let net = EthereumNetwork::Mainnet;
+        let later = 1_900_000_000;
+        let overrides = std::collections::BTreeMap::from([("amsterdam".to_owned(), later)]);
+        let (json, changes) = apply_time_overrides(net.genesis_json(), &overrides).unwrap();
+        assert_eq!(
+            changes,
+            vec![("amsterdam".into(), Some(1_800_974_423), later)]
+        );
+        let spec = ChainSpec::from_ethereum_genesis_json(&json).unwrap();
+        assert_eq!(spec.genesis_hash, net.official_genesis_hash());
+        assert!(!spec.is_amsterdam_at(30_000_000, 1_800_974_423));
+        assert!(spec.is_amsterdam_at(30_000_000, later));
+        let id = spec
+            .fork_schedule
+            .id(spec.genesis_hash, 30_000_000, 1_800_974_423);
+        assert_eq!((u32::from_be_bytes(id.hash), id.next), (0x07c9_462e, later));
     }
 
     #[test]
@@ -835,6 +1020,54 @@ mod tests {
                 "{}",
                 n.name()
             );
+        }
+    }
+
+    /// `hegotaDevnet1Time` is a devnet row: read on an Ethereum-rules devnet at or after
+    /// `bogotaTime`, refused without Bogota, before it, on a public network or XDC, and part of the
+    /// fork id.
+    #[test]
+    fn the_hegota_devnet1_row_is_an_ethereum_devnet_row_only() {
+        let at = |t: &str| {
+            ChainSpec::from_genesis_json(&zero_nonce_genesis(&format!(
+                r#","hegotaDevnet1Time":{t}"#
+            )))
+        };
+        // zero_nonce_genesis sets bogotaTime 100
+        let none = ChainSpec::from_genesis_json(&zero_nonce_genesis("")).unwrap();
+        let with = at("150").unwrap();
+        assert_eq!(with.hegota_devnet1_time, Some(150));
+        assert!(at("50").is_err(), "before bogotaTime");
+        assert_eq!(at("null").unwrap().hegota_devnet1_time, None);
+        assert_eq!(none.hegota_devnet1_time, None);
+        assert!(at(r#""x""#).is_err());
+        assert_ne!(
+            with.fork_schedule.id(with.genesis_hash, 0, 120),
+            none.fork_schedule.id(none.genesis_hash, 0, 120)
+        );
+        let cfg =
+            |json: &str| -> serde_json::Map<String, Value> { serde_json::from_str(json).unwrap() };
+        let row = cfg(r#"{"bogotaTime":10,"hegotaDevnet1Time":20}"#);
+        assert_eq!(hegota_devnet1_time(&row, 1337, true).unwrap(), Some(20));
+        assert!(hegota_devnet1_time(
+            &cfg(r#"{"bogotaTime":30,"hegotaDevnet1Time":20}"#),
+            1337,
+            true
+        )
+        .is_err());
+        assert!(hegota_devnet1_time(&cfg(r#"{"hegotaDevnet1Time":20}"#), 1337, true).is_err());
+        assert!(hegota_devnet1_time(&row, 551, false).is_err());
+        for id in NO_DEVNET_EIP_ROWS {
+            assert!(
+                hegota_devnet1_time(&row, id, true).is_err(),
+                "chain id {id}"
+            );
+        }
+        for n in EthereumNetwork::ALL {
+            assert_eq!(n.spec().unwrap().hegota_devnet1_time, None, "{}", n.name());
+        }
+        for n in [Network::Mainnet, Network::Apothem, Network::Qnet] {
+            assert_eq!(n.spec().hegota_devnet1_time, None, "{n:?}");
         }
     }
 

@@ -60,6 +60,7 @@ pub fn parts(b: &WireBlock) -> (Header, Body) {
                 .withdrawals
                 .as_ref()
                 .map(|w| w.iter().map(|r| r.0.clone()).collect()),
+            epoch_proof: None,
         },
     )
 }

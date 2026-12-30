@@ -139,8 +139,9 @@ fn a_stored_access_list_survives_a_restart_and_an_unwind_removes_it() {
     let s = open(&dir);
     assert_eq!(s.head().0, 12);
     assert_eq!(s.bal(12, h).unwrap(), Some(raw(12)), "after a restart");
-    // a datadir made by this version: TrieNodes DUP_SORT, variable-length paths and packed branches
-    assert_eq!(schema(&s), 6);
+    // a datadir made by this version: TrieNodes DUP_SORT, variable-length paths and packed branches and no
+    // derivable leaf rows
+    assert_eq!(schema(&s), 12);
     let _ = std::fs::remove_dir_all(d0);
     let _ = std::fs::remove_dir_all(dir);
 }

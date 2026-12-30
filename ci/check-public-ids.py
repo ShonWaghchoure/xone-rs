@@ -36,6 +36,9 @@ Fails on:
   - an IPv4 literal (a dotted quad of four decimal octets 0 to 255 without leading zeros, set off from other
     word characters and dots, so a longer dotted number such as an OID is not read as an address), unless it is
     in an address block no public host sits at or is a documented exception (see the allowlist)
+  - --full only: the same references built by joining constant strings: Python + and adjacent literals,
+    Python f-strings and constant variables, Rust concat! and format!, and shell quoted fragments and
+    constant variables. A multiline join is reported at its first line. The original text is still checked.
   - an internal host name: a host under the project's own domain with at least one label before it (the bare
     domain and a mail address on it are not host names), and a short numbered lab host token (the three-letter
     chain prefix, a zero and one or two digits, as a whole word). A long hex string that starts the same way
@@ -57,12 +60,15 @@ Allowlist (keep it short; each entry says why):
     audit-id exemption that ci/check-commits.sh tests
   - files: this script and ci/tests/test_check_public_ids.py, whose fixtures are the patterns
     themselves (synthetic repository names and numbers only)
+  - ci/tests/test_check_public_export.py: the joined synthetic issue references in six exact fixture lines
+    (JOIN_ALLOW), which test that the release-export gate finds or leaves out private references; direct references
+    and other joined references in that file are still reported
   - IPv4 literals: the IANA special-purpose blocks (loopback, 0.0.0.0/8, the broadcast address, private 10/8,
     172.16/12 and 192.168/16, link-local 169.254/16, shared 100.64/10, 192.0.0.0/24, benchmarking 198.18/15,
     the documentation ranges 192.0.2/24, 198.51.100/24 and 203.0.113/24, multicast 224/4, reserved 240/4): no
     public host sits there. Also two public DNS resolvers (1.1.1.1, 8.8.8.8) and the placeholder block 1.2.3.0/24,
     which tests and examples use, and the values of IP_ALLOW_FILE keyed by file and exact text (test prefixes of
-    the ASN-map tests, a /24 next to the documentation range, a BSI section number written as a dotted quad).
+    the ASN-map tests, a /24 next to the documentation range, a BSI section number written as a dotted quad, and RFC 5053 section numbers).
     The published bootnode lists (BOOTNODE_LISTS) may carry an address only as the host of an enode URL (a
     bootnode must name its address); a mention in a comment of those files is a hit. Lock files are not scanned
     for IPv4 literals (third-party version numbers and hashes); host names are still checked there.
@@ -75,6 +81,7 @@ Usage: check-public-ids.py [--root DIR] [--git-dir DIR] [--full [--exclude PATH]
 Exit 0: clean. Exit 1: hits, one `path:line: kind: text` per hit. Exit 2: usage or no git history.
 """
 import argparse, fnmatch, ipaddress, os, re, subprocess, sys
+from bisect import bisect_right
 
 PREFIX = re.compile(r"(?<![A-Za-z0-9-])(?:GAP|SEC|PERF|XSC|XB|XA|TB|SYNC|XOR-[A-Z]+)-\d{1,5}\b")
 UPSTREAM = r"(?<!geth-XDC )(?<!XDPoSChain )(?<!go-ethereum )(?<!nethermind )(?<!headers )(?<!block )(?<!geth )(?<!Besu )(?<!reth )(?<!Nethermind )(?<!erigon )(?<!Lighthouse )(?<!PQAI )"
@@ -116,6 +123,7 @@ IP_ALLOW_FILE = {
     "crates/xone-node/tests/p2p_asmap.rs": {"1.0.0.0", "128.0.0.0"},  # ASN-map test prefixes
     "docs/ops/asmap.md": {"1.0.0.0"},  # the ASN-map file format example
     "docs/pq/standards.md": {"5.3.4.1"},  # a section number of a BSI guideline
+    "crates/xone-net/src/monad/raptor.rs": {"5.4.4.1", "5.4.4.2", "5.4.4.3", "5.4.2.3"},  # RFC 5053 section numbers
 }
 # published bootnode lists: an address may be the host of an enode URL there, and nowhere else in those files
 BOOTNODE_LISTS = ("ops/bootnodes/*.txt", "crates/xone-node/src/bootnodes/*/*.txt")
@@ -127,6 +135,18 @@ HOST_ALLOW = [
     ("ops/integrations/stereum/xone-follower.yaml", "xone.xdcindia.com", "an apiVersion group name, not a host that is dialled"),
 ]
 ALLOW_FILES = {"ci/check-public-ids.py", "ci/tests/test_check_public_ids.py"}
+# Synthetic joined fixtures of the release-export test: only the named issue reference, assembled on one of
+# these exact lines of this file. Every other reference, in this file or elsewhere, is still reported.
+JOIN_ALLOW = {
+    "ci/tests/test_check_public_export.py": {
+        'self.write("docs/plans/plan.md", "Private " + "#" + "1234\\n")': '#1234',
+        'self.write("crates/a/tests/revert_mutants_a.rs", "// " + "#" + "1234\\n")': '#1234',
+        'self.write("conformance/hive/results/run.txt", "#" + "1234\\n")': '#1234',
+        'self.write("ops/update-private.sh", "#" + "1234\\n")': '#1234',
+        'self.write("crates/a/tests/other.rs", "// " + "#" + "1234\\n")': '#1234',
+        'self.write("README.md", "Private " + "#" + "4321\\n")': '#4321',
+    },
+}
 ALLOW_COMMITS = set()  # empty: no private commit is public
 SUFFIXES = (".md", ".json", ".1", ".fish", ".bash", ".zsh")
 BARE_NUMBER_NAME = re.compile(r"[1-9]\d{0,4}")  # the stem of a file named only with an issue number
@@ -233,6 +253,198 @@ def private_commits(git_dir, tokens):
     return {t for t, o in zip(toks, out) if not o.endswith(("missing", "ambiguous"))}
 
 
+# --full also checks references assembled from constant strings. No scanned code is executed.
+_Q = r"""(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')"""
+_LIT = r"(?<![\w\\])(?:[fFrR]{1,2})?" + _Q
+_LIT_RE = re.compile(_LIT)
+_PY_SEP = r"(?:[ \t]*\+[ \t\n]*|[ \t]+|[ \t]*\n[ \t]*)"
+_PY_JOIN = re.compile(_LIT + "(?:" + _PY_SEP + _LIT + ")+")
+_CONCAT = re.compile(r"\bconcat!\s*\(([^()]*)\)")
+_ASSIGN = re.compile(r"^\s*(?:(?:pub|const|static|let)\s+)*(?:mut\s+)?([A-Za-z_]\w*)(?:\s*:\s*[^=;]+?)?\s*(\+?=)(?!=)\s*(.*?)\s*;?\s*$")
+_SIMPLE = re.compile(r"""(?:("(?:\\.|[^"\\\n])*"|'[^'\n]*')|([0-9]+))\s*(?:#.*|//.*)?""")
+_FSTRING = re.compile(r"(?<![\w])(?:[fF][rR]?|[rR][fF])(" + _Q + r")")
+_ATOM = "(?:" + _LIT + r"|(?<![\w.])[A-Za-z_]\w*)"
+_ATOM_RE = re.compile(_ATOM)
+_VAR_JOIN = re.compile(_ATOM + r"(?:[ \t]*\+[ \t]*" + _ATOM + ")+")
+_FORMAT = re.compile(r"\bformat!\s*\(([^()]*)\)")
+_SHELL_CHARS = r"""[^\s"'\x60;&|()<>]"""
+_SHELL_PIECE = r"""(?:"[^"\n]*"|'[^'\n]*'|""" + _SHELL_CHARS + "+)"
+_SHELL_WORD = re.compile(_SHELL_PIECE + "+")
+_SHELL_PART = re.compile(r'''"([^"\n]*)"|'([^'\n]*)'|(''' + _SHELL_CHARS + "+)")
+_SHELL_VAR = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+_SHELL_ASSIGN = re.compile(r"([A-Za-z_]\w*)(\+?=)(.*)")
+_BARRIER = "\x01"
+
+
+def _unquote(s):
+    i = 0
+    while i < len(s) and s[i] not in "\"'":
+        i += 1
+    return s[i + 1:-1]
+
+
+def joined_texts(rel, content):
+    """Yield (first line, last line, normalized text) for constant joins in Python, Rust and shell."""
+    ext = os.path.splitext(rel)[1]
+    first = content.split("\n", 1)[0] if content.startswith("#!") else ""
+    if ext == ".py" or (not ext and "python" in first):
+        lang = "py"
+    elif ext == ".rs":
+        lang = "rs"
+    elif ext in (".sh", ".bash", ".zsh") or (not ext and re.search(r"(?:/|\s)(?:sh|bash|zsh)\b", first)):
+        lang = "sh"
+    else:
+        return
+
+    if lang == "sh":
+        yield from _shell_joins(content)
+        return
+
+    lines = content.split("\n")
+    starts = [0]
+    for m in re.finditer("\n", content):
+        starts.append(m.end())
+
+    def context(start, end, value):
+        n = bisect_right(starts, start)
+        stop = content.find("\n", end)
+        suffix = content[end:] if stop < 0 else content[end:stop]
+        return n, bisect_right(starts, end), content[starts[n - 1]:start] + value + suffix
+
+    if lang == "py":
+        for m in _PY_JOIN.finditer(content):
+            parts = [_unquote(p.group(0)) for p in _LIT_RE.finditer(m.group(0))]
+            yield context(m.start(), m.end(), '"' + "".join(parts) + '"')
+    else:
+        for m in _CONCAT.finditer(content):
+            body = m.group(1)
+            parts = list(_LIT_RE.finditer(body))
+            if len(parts) >= 2 and not _LIT_RE.sub("", body).replace(",", "").strip():
+                value = "".join(_unquote(p.group(0)) for p in parts)
+                yield context(m.start(), m.end(), '"' + value + '"')
+
+    constants = {}
+    for n, line in enumerate(lines, 1):
+        if "=" in line:
+            a = _ASSIGN.match(line)
+            if a:
+                name, op, rhs = a.groups()
+                simple = _SIMPLE.fullmatch(rhs)
+                if op == "=" and simple:
+                    constants[name] = _unquote(simple.group(1)) if simple.group(1) is not None else simple.group(2)
+                else:
+                    constants.pop(name, None)
+
+        if lang == "py":
+            if "+" in line and constants:
+                for m in _VAR_JOIN.finditer(line):
+                    atoms = [a.group(0) for a in _ATOM_RE.finditer(m.group(0))]
+                    values = []
+                    for atom in atoms:
+                        if _LIT_RE.fullmatch(atom):
+                            values.append(_unquote(atom))
+                        elif atom in constants:
+                            values.append(constants[atom])
+                        else:
+                            break
+                    else:
+                        if any(not _LIT_RE.fullmatch(atom) for atom in atoms) and any(_LIT_RE.fullmatch(atom) for atom in atoms):
+                            yield n, n, line[:m.start()] + '"' + "".join(values) + '"' + line[m.end():]
+            if "{" in line:
+                for m in _FSTRING.finditer(line):
+                    value, resolved = _interpolate(_unquote(m.group(0)), constants, None)
+                    if resolved:
+                        yield n, n, line[:m.start()] + '"' + value + '"' + line[m.end():]
+        elif "format!" in line:
+            for m in _FORMAT.finditer(line):
+                body = m.group(1).lstrip()
+                template = _LIT_RE.match(body)
+                if not template:
+                    continue
+                rest = body[template.end():].strip()
+                if rest and not rest.startswith(","):
+                    continue
+                args = [a.strip() for a in rest[1:].split(",")] if rest else []
+                value, resolved = _interpolate(_unquote(template.group(0)), constants, args)
+                if resolved:
+                    yield n, n, line[:m.start()] + '"' + value + '"' + line[m.end():]
+
+
+def _interpolate(template, constants, args):
+    resolved = False
+    position = 0
+
+    def field(m):
+        nonlocal resolved, position
+        key = m.group(1)
+        value = None
+        if args is not None and (not key or key.isdigit()):
+            index = int(key) if key else position
+            if not key:
+                position += 1
+            if index < len(args):
+                arg = args[index]
+                if _LIT_RE.fullmatch(arg):
+                    value = _unquote(arg)
+                elif arg.isdigit():
+                    value = arg
+                else:
+                    value = constants.get(arg)
+        elif args is None and key.isdigit():
+            value = key
+        else:
+            value = constants.get(key)
+        if value is None:
+            return _BARRIER
+        resolved = True
+        return value
+
+    value = re.sub(r"\{\{|\}\}", _BARRIER, template)
+    value = re.sub(r"\{\s*([A-Za-z_]\w*|[0-9]*)\s*\}", field, value)
+    value = re.sub(r"\{[^{}]*\}", _BARRIER, value)
+    return value, resolved
+
+
+def _shell_joins(content):
+    constants = {}
+    for n, line in enumerate(content.split("\n"), 1):
+        if not any(c in line for c in ("'", '"', "=", "$")) or line.lstrip().startswith("#"):
+            continue
+
+        def word(m):
+            parts = list(_SHELL_PART.finditer(m.group(0)))
+            values = []
+
+            def expand(v):
+                name = v.group(1) or v.group(2)
+                return constants.get(name, v.group(0))
+
+            for p in parts:
+                if p.group(2) is not None:
+                    values.append(p.group(2))
+                else:
+                    text = p.group(1) if p.group(1) is not None else p.group(3)
+                    values.append(_SHELL_VAR.sub(expand, text) if constants else text)
+            value = "".join(values)
+            a = _SHELL_ASSIGN.fullmatch(value)
+            if a:
+                name, op, rhs = a.groups()
+                if re.fullmatch(r"[A-Za-z0-9_#./:@%+\-]*", rhs):
+                    if op == "=":
+                        constants[name] = rhs
+                    elif name in constants:
+                        constants[name] += rhs
+                else:
+                    constants.pop(name, None)
+            if len(parts) > 1:
+                return value
+            return value if "$" in m.group(0) and constants else m.group(0)
+
+        normalized = _SHELL_WORD.sub(word, line)
+        if normalized != line:
+            yield n, n, normalized
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -258,6 +470,9 @@ def main():
         text = read_text(os.path.join(root, rel))
         if text is None:
             continue
+        content = text if a.full else ""
+        first_hit = len(hits)
+        first_hex = len(hexes)
         lines = text.split("\n")
         for n, line in enumerate(lines, 1):
             for path, text in ALLOW_TEXT:
@@ -273,6 +488,40 @@ def main():
                 t = m.group(0)
                 if re.search("[a-f]", t) and re.search("[0-9]", t) and t not in ALLOW_COMMITS:
                     hexes.append((rel, n, t))
+        if a.full:
+            seen = None
+            fixture_lines = content.split("\n") if rel in JOIN_ALLOW else []
+            for n, last, line in joined_texts(rel, content):
+                if seen is None:
+                    seen = {(h[1], h[2], h[3]) for h in hits[first_hit:]}
+                    seen_hex = {(h[1], h[2]) for h in hexes[first_hex:]}
+                for path, allowed in ALLOW_TEXT:
+                    if path in (None, rel):
+                        line = line.replace(allowed, "")
+                def already(kind, value):
+                    return any((i, kind, value) in seen for i in range(n, last + 1))
+                for kind, rx in (("tracker id", PREFIX), ("issue ref", ISSUE), ("issue ref", WORDREF),
+                                 ("issue ref", SHORTREF), ("private repo ref", REPOREF), ("private repo", PRIVREPO)):
+                    for m in rx.finditer(line):
+                        key = (n, kind, m.group(0))
+                        if rel in JOIN_ALLOW and kind == "issue ref" and n == last:
+                            original = fixture_lines[n - 1].strip()
+                            if JOIN_ALLOW[rel].get(original) == m.group(0):
+                                continue
+                        if not already(kind, m.group(0)):
+                            hits.append((rel, n, kind, m.group(0)))
+                            seen.add(key)
+                for kind, finder in (("ipv4 literal", ipv4_hits), ("internal host name", host_hits)):
+                    for t in finder(rel, line):
+                        key = (n, kind, t)
+                        if not already(kind, t):
+                            hits.append((rel, n, kind, t))
+                            seen.add(key)
+                for m in HEX.finditer(line):
+                    t = m.group(0)
+                    if re.search("[a-f]", t) and re.search("[0-9]", t) and t not in ALLOW_COMMITS and not any((i, t) in seen_hex for i in range(n, last + 1)):
+                        hexes.append((rel, n, t))
+                        seen_hex.add((n, t))
     priv = private_commits(git_dir, {t for _, _, t in hexes})
     hits += [(rel, n, "private commit", t) for rel, n, t in hexes if t in priv]
     for rel, n, kind, text in sorted(hits):

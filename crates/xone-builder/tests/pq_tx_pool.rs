@@ -1272,8 +1272,8 @@ fn the_pool_prices_ml_dsa_87_and_44_at_the_fixed_verify_block() {
     );
 }
 
-/// ML-DSA-65 is not moved by the row: the pool asks for the same gas at the next blocks [`F`] - 1, [`F`]
-/// and [`F`] + 1.
+/// ML-DSA-65 is not moved by `pqFixedVerifyBlock`: the pool asks for the same gas at the next
+/// blocks [`F`] - 1, [`F`] and [`F`] + 1.
 #[test]
 fn the_pool_prices_ml_dsa_65_the_same_across_the_fixed_verify_block() {
     let k = key(2);
@@ -1284,6 +1284,29 @@ fn the_pool_prices_ml_dsa_65_the_same_across_the_fixed_verify_block() {
         assert_eq!(need_of(&short[0]), MODE0_GAS, "head {head}");
         assert_eq!(
             add(&mut p, &s, &[raw(&k, opt(0, MODE_REGISTER, MODE0_GAS))]),
+            vec![Ok(())]
+        );
+    }
+}
+
+/// `pqMeasuredGasBlock` reprices ML-DSA-65 in the pool by +4,000 across `M - 1 / M / M + 1`.
+#[test]
+fn the_pool_reprices_ml_dsa_65_across_the_measured_gas_block() {
+    const M: u64 = F + 10;
+    let mut sp = fixed_spec();
+    sp.pq_measured_gas_block = ForkBlock::At(M);
+    let k = key(2);
+    let s = funded(&[&k]);
+    for (head, need) in [
+        (M - 2, MODE0_GAS),
+        (M - 1, MODE0_GAS + 4_000),
+        (M, MODE0_GAS + 4_000),
+    ] {
+        let mut p = pool_on(sp.clone(), head, Authority::Syncing);
+        let short = add(&mut p, &s, &[raw(&k, opt(0, MODE_REGISTER, need - 1))]);
+        assert_eq!(need_of(&short[0]), need, "head {head}");
+        assert_eq!(
+            add(&mut p, &s, &[raw(&k, opt(0, MODE_REGISTER, need))]),
             vec![Ok(())]
         );
     }
@@ -1658,7 +1681,7 @@ fn peers_without_an_address_share_one_bucket() {
     );
 }
 
-/// under Amsterdam the EIP-7623 floor binds regular gas only, so a mode 0
+/// Under Amsterdam the EIP-7623 floor binds regular gas only, so a mode 0
 /// registration with calldata needs `max(intrinsic + PQ regular + PQ state, floor + PQ regular)`,
 /// as the block charges it. The pool asks for that, not the floor plus the PQ state gas.
 #[test]

@@ -138,10 +138,16 @@ impl Queue {
     }
 
     /// `queue.add`: the replaced transaction's hash, if any.
-    pub(crate) fn add(&mut self, tx: &Tx, bump: u64, now: u64) -> Result<Option<B256>, Error> {
+    pub(crate) fn add(
+        &mut self,
+        tx: &Tx,
+        bump: u64,
+        xdc: bool,
+        now: u64,
+    ) -> Result<Option<B256>, Error> {
         let from = tx.from();
         let l = self.queued.entry(from).or_insert_with(|| List::new(false));
-        match l.add(tx, bump) {
+        match l.add(tx, bump, xdc) {
             Add::Rejected => {
                 // geth leaves an empty list behind here; it only exists when the insert was the first.
                 if l.is_empty() {
@@ -259,7 +265,9 @@ impl Pool {
         tx: &Tx,
         add_all: bool,
     ) -> Result<bool, Error> {
-        let replaced = self.queue.add(tx, self.cfg.price_bump, self.now)?;
+        let replaced =
+            self.queue
+                .add(tx, self.cfg.price_bump, !self.spec.ethereum_rules, self.now)?;
         if let Some(h) = replaced {
             self.remove_tx(state, h, true);
             self.replaced.note(h, tx.hash);

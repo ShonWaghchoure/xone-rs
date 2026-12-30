@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use alloy_primitives::B256;
 use serde_json::Value;
+use xone_rpc::api::BeaconLightStatus;
 use xone_sync::beacon_light::{verify_bootstrap, Store};
 
 use super::{core::Core, gaprpc::beacon_get_with};
@@ -83,6 +84,7 @@ impl Service for BeaconFollowService {
         let root: B256 = self.checkpoint.parse().map_err(|_| {
             ServiceError("--beacon.light needs --beacon.checkpoint <0x root>".into())
         })?;
+        publish(&self.core, BeaconLightStatus::default());
         let (core, url, stop) = (self.core.clone(), self.url.clone(), self.stop.clone());
         let head = self.head;
         let beacon = Beacon::new(&url, self.headers.clone());
@@ -190,6 +192,39 @@ fn sleep_unless_stopped(stop: &AtomicBool, d: Duration) {
     }
 }
 
+// Hashing, verification, I/O and JSON serialization all run outside this lock.
+fn publish(core: &Core, status: BeaconLightStatus) {
+    *core
+        .beacon_light
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status);
+}
+
+fn snapshot(
+    store: &Store,
+    checkpoint: B256,
+    updated: u64,
+    error: Option<String>,
+) -> BeaconLightStatus {
+    let finalized = &store.finalized;
+    // The store retains an old optimistic header when finality catches it.
+    let head = store
+        .optimistic
+        .as_ref()
+        .filter(|h| h.beacon.slot > finalized.beacon.slot);
+    BeaconLightStatus {
+        checkpoint_root: Some(checkpoint),
+        finalized_slot: Some(finalized.beacon.slot),
+        finalized_root: Some(B256::from(finalized.beacon.hash_tree_root())),
+        finalized_execution_block: Some(finalized.execution.block_number),
+        optimistic_slot: head.map(|h| h.beacon.slot),
+        optimistic_root: head.map(|h| B256::from(h.beacon.hash_tree_root())),
+        sync_committee_period: Some(store.period()),
+        last_update_unix: Some(updated),
+        last_error: error,
+    }
+}
+
 fn follow(core: &Core, beacon: &Beacon, flag_root: [u8; 32], head: bool, stop: &AtomicBool) {
     // a verified checkpoint saved by an earlier run is newer than the flag's; when its
     // bootstrap is no longer served, the flag's root is used
@@ -209,7 +244,7 @@ fn follow(core: &Core, beacon: &Beacon, flag_root: [u8; 32], head: bool, stop: &
         let (h, c) = verify_bootstrap(root, &boot["data"]).map_err(|e| e.to_string())?;
         Ok((Store::new(h, c), gvr, forks))
     };
-    let (mut store, gvr, forks) = 'boot: loop {
+    let ((mut store, gvr, forks), checkpoint) = 'boot: loop {
         for root in &roots {
             match setup(*root) {
                 Ok(s) => {
@@ -222,12 +257,22 @@ fn follow(core: &Core, beacon: &Beacon, flag_root: [u8; 32], head: bool, stop: &
                         },
                         B256::from(*root)
                     );
-                    break 'boot s;
+                    break 'boot (s, B256::from(*root));
                 }
-                Err(e) => eprintln!(
-                    "beacon-follow: bootstrap from {} failed: {e}",
-                    B256::from(*root)
-                ),
+                Err(e) => {
+                    // The upstream error may contain a URL or response body.
+                    publish(
+                        core,
+                        BeaconLightStatus {
+                            last_error: Some("beacon bootstrap failed".into()),
+                            ..Default::default()
+                        },
+                    );
+                    eprintln!(
+                        "beacon-follow: bootstrap from {} failed: {e}",
+                        B256::from(*root)
+                    );
+                }
             }
         }
         sleep_unless_stopped(stop, POLL);
@@ -253,6 +298,8 @@ fn follow(core: &Core, beacon: &Beacon, flag_root: [u8; 32], head: bool, stop: &
             eprintln!("beacon-follow: checkpoint not saved: {err}");
         }
     };
+    let mut updated = super::core::now();
+    publish(core, snapshot(&store, checkpoint, updated, None));
     hand_off(&store);
     let version = |data: &Value| {
         let slot = data["signature_slot"]
@@ -262,42 +309,63 @@ fn follow(core: &Core, beacon: &Beacon, flag_root: [u8; 32], head: bool, stop: &
         fork_version_at(&forks, slot.saturating_sub(1))
     };
     while !stop.load(Ordering::Relaxed) {
+        // Keep a failure visible even if a later request in this poll succeeds.
+        let mut error = None;
         if store.next_committee().is_none() {
             let path = format!(
                 "/eth/v1/beacon/light_client/updates?start_period={}&count=1",
                 store.period()
             );
-            if let Ok(Value::Array(ups)) = beacon.get(&path) {
-                for u in ups {
-                    if let Some(v) = version(&u["data"]) {
-                        if let Err(e) = store.apply_update(&u["data"], v, gvr, MIN_PARTICIPANTS) {
-                            eprintln!("beacon-follow: update refused: {e}");
-                            beacon.rotate();
+            match beacon.get(&path) {
+                Ok(Value::Array(ups)) => {
+                    for u in ups {
+                        let Some(v) = version(&u["data"]) else {
+                            error = Some("committee update missing fork version".into());
+                            continue;
+                        };
+                        match store.apply_update(&u["data"], v, gvr, MIN_PARTICIPANTS) {
+                            Ok(()) => updated = super::core::now(),
+                            Err(e) => {
+                                eprintln!("beacon-follow: update refused: {e}");
+                                error = Some(format!("committee update refused: {e}"));
+                                beacon.rotate();
+                            }
                         }
                     }
                 }
+                _ => error = Some("committee request failed".into()),
             }
         }
-        if let Ok(u) = beacon.get("/eth/v1/beacon/light_client/finality_update") {
-            let before = store.finalized.beacon.slot;
-            match version(&u["data"])
-                .map(|v| store.apply_finality_update(&u["data"], v, gvr, MIN_PARTICIPANTS))
-            {
-                Some(Ok(())) if store.finalized.beacon.slot > before => hand_off(&store),
-                Some(Err(e)) => {
-                    eprintln!("beacon-follow: finality update refused: {e}");
-                    beacon.rotate();
+        match beacon.get("/eth/v1/beacon/light_client/finality_update") {
+            Ok(u) => {
+                let before = store.finalized.beacon.slot;
+                match version(&u["data"])
+                    .map(|v| store.apply_finality_update(&u["data"], v, gvr, MIN_PARTICIPANTS))
+                {
+                    Some(Ok(())) => {
+                        updated = super::core::now();
+                        if store.finalized.beacon.slot > before {
+                            hand_off(&store);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        eprintln!("beacon-follow: finality update refused: {e}");
+                        error = Some(format!("finality update refused: {e}"));
+                        beacon.rotate();
+                    }
+                    None => error = Some("finality update missing fork version".into()),
                 }
-                _ => {}
             }
+            Err(_) => error = Some("finality request failed".into()),
         }
         if head {
-            if let Ok(u) = beacon.get("/eth/v1/beacon/light_client/optimistic_update") {
-                match version(&u["data"])
+            match beacon.get("/eth/v1/beacon/light_client/optimistic_update") {
+                Ok(u) => match version(&u["data"])
                     .map(|v| store.apply_optimistic_update(&u["data"], v, gvr, MIN_PARTICIPANTS))
                 {
-                    Some(Ok(true)) => {
-                        if let Some(o) = &store.optimistic {
+                    Some(Ok(moved)) => {
+                        updated = super::core::now();
+                        if let Some(o) = store.optimistic.as_ref().filter(|_| moved) {
                             let e = &o.execution;
                             eprintln!(
                                 "beacon-follow: head slot {} execution block {} {}",
@@ -310,12 +378,15 @@ fn follow(core: &Core, beacon: &Beacon, flag_root: [u8; 32], head: bool, stop: &
                     }
                     Some(Err(e)) => {
                         eprintln!("beacon-follow: optimistic update refused: {e}");
+                        error = Some(format!("optimistic update refused: {e}"));
                         beacon.rotate();
                     }
-                    _ => {}
-                }
+                    None => error = Some("optimistic update missing fork version".into()),
+                },
+                Err(_) => error = Some("optimistic request failed".into()),
             }
         }
+        publish(core, snapshot(&store, checkpoint, updated, error));
         sleep_unless_stopped(stop, POLL);
     }
 }
@@ -323,6 +394,36 @@ fn follow(core: &Core, beacon: &Beacon, flag_root: [u8; 32], head: bool, stop: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beacon_light_status_clears_a_head_overtaken_by_finality() {
+        let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/vectors/beacon-light");
+        let root: B256 = std::fs::read_to_string(vectors.join("bootstrap_root.txt"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let boot: Value =
+            serde_json::from_slice(&std::fs::read(vectors.join("bootstrap.json")).unwrap())
+                .unwrap();
+        let (h, committee) = verify_bootstrap(root.0, &boot["data"]).unwrap();
+        let mut store = Store::new(h, committee);
+        let before = snapshot(&store, root, 100, Some("finality request failed".into()));
+        assert_eq!(before.sync_committee_period, Some(541));
+        // Model a later finalized slot and period without changing verification rules.
+        store.optimistic = Some(store.finalized.clone());
+        store.finalized.beacon.slot = 542 * 8192;
+        store.finalized.execution.block_number += 1;
+        let after = snapshot(&store, root, 101, None);
+        assert_eq!(after.checkpoint_root, Some(root));
+        assert_eq!(after.sync_committee_period, Some(542));
+        assert_ne!(after.finalized_root, before.finalized_root);
+        assert_eq!(after.finalized_execution_block, Some(4_074_057));
+        assert_eq!((after.optimistic_root, after.optimistic_slot), (None, None));
+        assert_eq!(after.last_update_unix, Some(101));
+        assert_eq!(after.last_error, None);
+    }
 
     #[test]
     fn the_fork_version_is_the_last_scheduled_at_or_before_the_epoch() {

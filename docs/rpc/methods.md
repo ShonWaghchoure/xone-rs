@@ -115,6 +115,7 @@ Errors every method can return:
 | `eth_uninstallFilter` | C1 (5 units, 10 s) |
 | `rpc.discover` | C0 (1 units, 2 s) |
 | `rpc_modules` | C0 (1 units, 2 s) |
+| `xone_pqAccountStatus` | C1 (5 units, 10 s) |
 
 ## `xdc`: the `xdc_` prefix geth-XDC serves for the eth block-chain methods
 
@@ -212,6 +213,7 @@ Errors every method can return:
 | `admin_addTrustedPeer` | C0 (1 units, 2 s) |
 | `admin_banPeer` | C0 (1 units, 2 s) |
 | `admin_bannedPeers` | C0 (1 units, 2 s) |
+| `admin_beaconLightStatus` | C0 (1 units, 2 s) |
 | `admin_chainStatus` | C0 (1 units, 2 s) |
 | `admin_changeLogLevel` | C0 (1 units, 2 s) |
 | `admin_clearTxPool` | C1 (5 units, 10 s) |
@@ -239,8 +241,9 @@ Errors every method can return:
 | `admin_nodeInfo` | C0 (1 units, 2 s) |
 | `admin_pauseBlockProcessing` | C1 (5 units, 10 s) |
 | `admin_peerDiagnostics` | C0 (1 units, 2 s) |
+| `admin_peerScores` | C1 (5 units, 10 s) |
 | `admin_peers` | C1 (5 units, 10 s) |
-| `admin_prune` | C0 (1 units, 2 s) |
+| `admin_prune` | C1 (5 units, 10 s) |
 | `admin_quit` | C0 (1 units, 2 s) |
 | `admin_removePeer` | C0 (1 units, 2 s) |
 | `admin_removePendingTransaction` | C1 (5 units, 10 s) |
@@ -261,6 +264,7 @@ Errors every method can return:
 | `admin_stopNetwork` | C0 (1 units, 2 s) |
 | `admin_stopRPC` | C0 (1 units, 2 s) |
 | `admin_stopWS` | C0 (1 units, 2 s) |
+| `admin_storageStats` | C1 (5 units, 10 s) |
 | `admin_syncDiagnostics` | C0 (1 units, 2 s) |
 | `admin_txPoolGeneration` | C0 (1 units, 2 s) |
 | `admin_unbanPeer` | C0 (1 units, 2 s) |
@@ -313,6 +317,7 @@ Errors every method can return:
 | `debug_dumpBlock` | C2 (20 units, 10 s) |
 | `debug_executionWitness` | C3 (100 units, 30 s) |
 | `debug_executionWitnessByBlockHash` | C3 (100 units, 30 s) |
+| `debug_executionWitnesses` | C3 (100 units, 30 s) |
 | `debug_freeOSMemory` | C0 (1 units, 2 s) |
 | `debug_gcStats` | C0 (1 units, 2 s) |
 | `debug_getAccessibleState` | C1 (5 units, 10 s) |
@@ -439,6 +444,15 @@ Errors every method can return:
 |---|---|
 | `overlay_callConstructor` | C3 (100 units, 30 s) |
 | `overlay_getLogs` | C3 (100 units, 30 s) |
+| `rpc.discover` | C0 (1 units, 2 s) |
+| `rpc_modules` | C0 (1 units, 2 s) |
+
+## `logindex`: `logIndex_*` diagnostics: what the log index covers and the blocks it names for a filter (never enabled by default)
+
+| Method | Class |
+|---|---|
+| `logIndex_blockNumbers` | C2 (20 units, 10 s) |
+| `logIndex_status` | C0 (1 units, 2 s) |
 | `rpc.discover` | C0 (1 units, 2 s) |
 | `rpc_modules` | C0 (1 units, 2 s) |
 

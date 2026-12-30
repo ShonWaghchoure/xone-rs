@@ -37,11 +37,19 @@ rand = { version = "0.9", optional = true }
 tokio-util = { version = "0.7", features = ["codec"], optional = true }
 pin-project = { version = "1", optional = true }
 zeroize = { workspace = true, optional = true }
+blake3 = { version = "=1.8.2", default-features = false, features = ["std", "pure"], optional = true }
+aegis = { version = "=0.9.23", default-features = false, features = ["pure-rust"], optional = true }
+# Monad consensus ledger reader, as a stream source (monad feature only).
+xone-monad-adapter = { path = "../xone-monad-adapter", optional = true }
+# The database the statesync socket serves from (monad feature only).
+xone-monad-triedb = { path = "../xone-monad-triedb", optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
+xone-monad-adapter = { path = "../xone-monad-adapter", features = ["testkit"] }
 
 # `rlpx-pq` (default off, in no release profile): BEP-708 RLPx v5 hybrid handshake, experimental and
 # devnet-only (docs/pq/hybrid-kem.md). It swaps `reth-ecies` for the vendored copy in
@@ -56,6 +64,9 @@ rlpx-pq = [
 # Devnet-only, default off: VOTE/TIMEOUT/SYNC_INFO caps and SyncInfo QC/TC checks follow
 # the PQ limits the node activates for a `pq_devnet` chain spec. No dependency.
 pq-devnet = ["xone-primitives/pq-devnet"]
+# Monad networking codecs (C9): peer identity, discovery and block/state request messages.
+# Off by default; changes nothing on XDC chains. blake3 is already in Cargo.lock.
+monad = ["dep:aegis", "dep:blake3", "secp256k1/recovery", "dep:xone-monad-adapter", "xone-monad-adapter/monad", "dep:xone-monad-triedb", "xone-monad-triedb/monad"]
 
 [[bin]]
 name = "xone-enrtree"

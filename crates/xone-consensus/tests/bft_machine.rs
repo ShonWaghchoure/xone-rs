@@ -16,7 +16,7 @@ use std::time::Instant;
 use alloy_primitives::{Address, Bytes, B256};
 use bft_common::{keys, row, v2, Key, TestChain};
 use xone_chainspec::V2Config;
-use xone_consensus::unit::UnitError;
+use xone_consensus::unit::{SigningMode, UnitError, NO_KEY_IDS};
 use xone_consensus::v2::{
     bft::{drive::drive, Bft, Config, Effect, Event, Offence, Outbound, VOTE_LOOKAHEAD},
     cert::{vote_digest, Scheme, Secp},
@@ -562,7 +562,7 @@ fn enough_timeouts_make_a_tc_move_the_round_and_send_syncinfo() {
     for who in [1, 2] {
         assert!(step(&mut m, &n, Event::Timeout(n.timeout(who, 1), Some(5))).is_empty());
     }
-    // a timeout of another round is not counted
+    // a timeout of the next round is not counted in this one
     assert!(step(&mut m, &n, Event::Timeout(n.timeout(3, 2), Some(5))).is_empty());
     let fx = step(&mut m, &n, Event::Timeout(n.timeout(3, 1), Some(5)));
     assert_eq!(rounds(&fx), [(2, 2)]);
@@ -575,8 +575,8 @@ fn enough_timeouts_make_a_tc_move_the_round_and_send_syncinfo() {
     );
     assert_eq!(
         m.pooled().1,
-        0,
-        "the timeout pool is cleared with the round"
+        1,
+        "the round's timeouts are dropped; the one of round 2 is kept for it"
     );
     assert_eq!(m.record().highest_tc, 1);
 }
@@ -1488,6 +1488,82 @@ impl xone_consensus::unit::Sealer for Fenced {
     }
 }
 
+/// A unit that records the signing mode of every signature.
+struct Modes(Address, Vec<SigningMode>);
+
+impl xone_consensus::unit::Sealer for Modes {
+    fn address(&self) -> Address {
+        self.0
+    }
+    fn signed_up_to(&self, _: Kind) -> u64 {
+        0
+    }
+    fn sign(&mut self, _: Intent) -> Result<xone_primitives::Signature, UnitError> {
+        Err(UnitError::Sign("only sign_payload".into()))
+    }
+    fn sign_payload(
+        &mut self,
+        _: Intent,
+        _: &[u8],
+        _: Option<&xone_consensus::v2::safety::SafetyRecord>,
+        mode: SigningMode,
+    ) -> Result<xone_primitives::Signature, UnitError> {
+        self.1.push(mode);
+        Ok(xone_primitives::Signature {
+            algorithm: xone_primitives::AlgorithmId::Secp256k1Keccak,
+            bytes: Bytes::from(vec![0u8; 65]),
+        })
+    }
+    fn cosign_v1(&mut self, _: u64, _: B256) -> Result<xone_primitives::Signature, UnitError> {
+        Err(UnitError::Sign("unused".into()))
+    }
+    fn sign_tx(&mut self, _: &B256) -> Result<xone_primitives::Signature, UnitError> {
+        Err(UnitError::Sign("unused".into()))
+    }
+}
+
+/// The effects of one step that send a vote of one epoch and a timeout of the next are each
+/// signed in the family of their own gap, not the first message's.
+#[test]
+fn drive_signs_each_message_in_the_family_of_its_own_epoch() {
+    let n = net(4);
+    let m = n.machine(0);
+    let fx = vec![
+        Effect::Sign(Intent::new(Kind::Vote, 5, B256::repeat_byte(1))),
+        Effect::Send(Outbound::Vote {
+            info: xone_primitives::BlockInfo {
+                hash: B256::repeat_byte(3),
+                round: 5,
+                number: 5,
+            },
+            gap: 450,
+        }),
+        Effect::Sign(Intent::new(Kind::Timeout, 5, B256::repeat_byte(2))),
+        Effect::Send(Outbound::Timeout { round: 5, gap: 900 }),
+    ];
+    let mut unit = Modes(n.keys[0].address(), vec![]);
+    let mode_of = |o: &Outbound| match o {
+        Outbound::Vote { gap: 450, .. } => SigningMode::HybridPrimary,
+        Outbound::Timeout { gap: 900, .. } => SigningMode::LeanSig {
+            origin: Some(5),
+            keys: NO_KEY_IDS,
+        },
+        _ => SigningMode::Classical,
+    };
+    let d = drive(&m, &mut unit, fx, mode_of).unwrap();
+    assert_eq!((d.votes.len(), d.timeouts.len()), (1, 1));
+    assert_eq!(
+        unit.1,
+        [
+            SigningMode::HybridPrimary,
+            SigningMode::LeanSig {
+                origin: Some(5),
+                keys: NO_KEY_IDS
+            }
+        ]
+    );
+}
+
 /// a timer that fires inside the closed quiet window sends no timeout, but the next timer is
 /// still armed (geth `countdown.Reset`); the refused step was dropped whole and the node never timed out again.
 #[test]
@@ -1497,7 +1573,8 @@ fn a_closed_fence_refuses_the_timeout_but_keeps_the_next_timer() {
     let tok = timer(&step(&mut m, &n, Event::Synced));
     let fx = step(&mut m, &n, Event::Timer(tok));
     let mut unit = Fenced(n.keys[0].address());
-    let d = drive(&m, &mut unit, fx).expect("a closed fence is a skip, not a fault");
+    let d = drive(&m, &mut unit, fx, |_| SigningMode::HybridPrimary)
+        .expect("a closed fence is a skip, not a fault");
     assert!(d.timeouts.is_empty(), "nothing was signed: {d:?}");
     assert_eq!(d.fenced, Some(1));
     let (tok2, _) = d.timer.expect("the next timer is armed");
@@ -1552,20 +1629,388 @@ fn a_timeout_with_a_wrong_gap_is_not_verified() {
 }
 
 /// geth `VerifyTimeoutMessage` refuses only an older round: a signed timeout of a later round is verified,
-/// so it is relayed to the peers that are ahead, but it is not pooled and does not move the round.
+/// so it is relayed to the peers that are ahead. Past the next round it is not kept and does not move the round.
 #[test]
-fn a_signed_timeout_of_a_later_round_is_verified_but_not_pooled() {
+fn a_signed_timeout_past_the_next_round_is_verified_but_not_kept() {
     let n = net(4);
     let mut m = n.machine(0);
     step(&mut m, &n, Event::Synced);
     assert_eq!(m.round(), 1);
-    for who in 1..4 {
-        step(&mut m, &n, Event::Timeout(n.timeout(who, 5), Some(1)));
-        assert!(m.verified(), "a later-round timeout is relayed");
+    for round in [3, 5] {
+        for who in 1..4 {
+            step(&mut m, &n, Event::Timeout(n.timeout(who, round), Some(1)));
+            assert!(m.verified(), "a later-round timeout is verified");
+        }
     }
-    assert_eq!(
-        m.round(),
-        1,
-        "a quorum of later-round timeouts is not pooled"
+    assert_eq!(m.round(), 1);
+    assert_eq!(m.pooled().1, 0, "only the next round is kept");
+}
+
+fn time_out_round(m: &mut Bft, n: &Net, round: u64) -> Vec<Effect> {
+    [1, 2, 3]
+        .into_iter()
+        .flat_map(|who| step(m, n, Event::Timeout(n.timeout(who, round), Some(1))))
+        .collect()
+}
+
+#[test]
+fn a_timeout_of_the_next_round_counts_when_that_round_starts() {
+    let n = net(4);
+    let mut m = n.machine(0);
+    step(&mut m, &n, Event::Synced);
+    for who in [1, 2] {
+        assert!(step(&mut m, &n, Event::Timeout(n.timeout(who, 2), Some(1))).is_empty());
+    }
+    assert_eq!(m.round(), 1);
+    time_out_round(&mut m, &n, 1);
+    assert_eq!(m.round(), 2, "two of four are not a quorum");
+    assert_eq!(m.pooled().1, 2, "the kept timeouts are in the pool");
+    let fx = step(&mut m, &n, Event::Timeout(n.timeout(3, 2), Some(1)));
+    assert_eq!(rounds(&fx), [(3, 2)], "one more timeout completes the TC");
+    assert_eq!(m.highest_tc().round, 2);
+}
+
+#[test]
+fn a_kept_quorum_makes_its_tc_as_soon_as_its_round_starts() {
+    let n = net(4);
+    let mut m = n.machine(0);
+    step(&mut m, &n, Event::Synced);
+    assert!(time_out_round(&mut m, &n, 2).is_empty());
+    assert_eq!(m.round(), 1, "a later quorum does not move the round");
+    let tc = n.chain.tc(1, &n.keys, &[1, 2, 3]);
+    let si = sync_info(&n, m.highest_qc().clone(), tc);
+    let fx = step(&mut m, &n, Event::SyncInfo(si, Some(1)));
+    assert_eq!(rounds(&fx), [(2, 2), (3, 2)]);
+    assert_eq!(m.highest_tc().round, 2);
+    assert_eq!(m.pooled().1, 0);
+    assert!(
+        sends(&fx)
+            .iter()
+            .any(|o| matches!(o, Outbound::SyncInfo(si) if si.highest_timeout_cert.round == 2)),
+        "the TC is sent: {fx:?}"
     );
+}
+
+#[test]
+fn a_kept_timeout_is_dropped_when_its_round_is_passed() {
+    let n = net(4);
+    let mut m = n.machine(0);
+    step(&mut m, &n, Event::Synced);
+    time_out_round(&mut m, &n, 2);
+    assert_eq!(m.pooled().1, 3);
+    let tc = n.chain.tc(4, &n.keys, &[1, 2, 3]);
+    let si = sync_info(&n, m.highest_qc().clone(), tc);
+    step(&mut m, &n, Event::SyncInfo(si, Some(1)));
+    assert_eq!(m.round(), 5);
+    assert_eq!(m.pooled().1, 0);
+}
+
+#[test]
+fn one_signer_fills_one_slot_of_the_next_round_whatever_it_sends() {
+    let n = net(4);
+    let who = n.keys[1].address();
+    let mut m = n.machine_with(
+        0,
+        &[(0, row(10, 3, 2))],
+        Variants(n.chain.masternodes.clone()),
+    );
+    step(&mut m, &n, Event::Synced);
+    for i in 0..10_000u64 {
+        let mut sig = who.to_vec();
+        sig.extend_from_slice(&i.to_be_bytes());
+        for round in [2, 3 + i] {
+            let t = Timeout {
+                round,
+                signature: sig.clone().into(),
+                gap_number: 0,
+            };
+            assert!(step(&mut m, &n, Event::Timeout(t, Some(2))).is_empty());
+        }
+        assert_eq!(m.pooled().1, 1);
+    }
+    assert_eq!(m.round(), 1);
+}
+
+#[test]
+fn only_the_first_message_of_a_signer_round_and_scope_is_relayed() {
+    let mut n = net(4);
+    let b1 = n.block(n.switch, 1, &[], 0);
+    let info = n.chain.info(b1);
+    let who = n.keys[1].address();
+    let mut m = n.machine_with(
+        0,
+        &[(0, row(10, 3, 2))],
+        Variants(n.chain.masternodes.clone()),
+    );
+    step(&mut m, &n, Event::Synced);
+    let sig = |nonce: u8| Bytes::from([who.as_slice(), &[nonce]].concat());
+    let timeout = |round, gap_number, nonce| {
+        let signature = sig(nonce);
+        Event::Timeout(
+            Timeout {
+                round,
+                signature,
+                gap_number,
+            },
+            Some(1),
+        )
+    };
+    let vote = |salt, nonce| {
+        let proposed_block_info = BlockInfo {
+            hash: B256::repeat_byte(salt),
+            ..info.clone()
+        };
+        let signature = sig(nonce);
+        Event::Vote(
+            Vote {
+                proposed_block_info,
+                signature,
+                gap_number: 0,
+            },
+            Some(1),
+        )
+    };
+    let forged = Timeout {
+        round: 1,
+        signature: vec![0x55; 65].into(),
+        gap_number: 0,
+    };
+    let mut relayed = |ev| {
+        step(&mut m, &n, ev);
+        (m.verified(), m.relayable())
+    };
+    assert_eq!(relayed(Event::Timeout(forged, Some(1))), (false, false));
+    assert_eq!(relayed(timeout(1, 0, 1)), (true, true));
+    assert_eq!(relayed(timeout(1, 0, 1)), (true, true), "the same again");
+    assert_eq!(relayed(timeout(1, 0, 2)), (true, false), "a variant");
+    assert_eq!(relayed(timeout(1, 900, 2)), (true, true), "another gap");
+    assert_eq!(relayed(timeout(2, 0, 2)), (true, true), "another round");
+    assert_eq!(relayed(timeout(11, 0, 2)), (true, true), "ten ahead");
+    assert_eq!(relayed(timeout(12, 0, 2)), (true, false), "eleven ahead");
+    assert_eq!(relayed(vote(1, 1)), (true, true));
+    assert_eq!(relayed(vote(1, 1)), (true, true));
+    assert_eq!(relayed(vote(2, 1)), (true, false), "a second block");
+}
+
+/// Two masternodes, one vote lost: A holds the QC of round 2 and B only that of round 1, so they sit
+/// one round apart and no TC can form. A's SyncInfo also carries a TC from before an epoch switch
+/// whose gap B's epoch no longer allows (5150 halt at 36,184, 24 Dec: QC 36409 with TC 36181 of gap
+/// 35865). The TC was refused and the valid newer QC with it, so B never caught up. The QC is checked
+/// on its own: B takes it and moves to round 3, where A already is.
+#[test]
+fn two_masternodes_one_round_apart_catch_up_from_a_syncinfo_whose_tc_does_not_verify() {
+    let mut n = net(2);
+    let b1 = n.block(n.switch, 1, &[], 0);
+    let b2 = n.block(b1, 2, &[0, 1], 0);
+    let mut b = n.machine(1);
+    step(&mut b, &n, Event::Synced);
+    step(&mut b, &n, Event::Proposal(b2));
+    assert_eq!(b.highest_qc().proposed_block_info.round, 1);
+    // A's QC of round 2 (both signed; B's copy of A's vote was lost)
+    let qc2 = n.chain.qc(&n.chain.info(b2), &n.keys, &[0, 1]);
+    // A's TC of an older round with a gap B's epoch does not allow
+    n.chain.timeout_gaps = Some(vec![n.chain.gap]);
+    let d = xone_consensus::v2::cert::timeout_digest(1, 7);
+    let old_tc = TimeoutCert {
+        round: 1,
+        signatures: [0, 1].iter().map(|i| n.keys[*i].sign(&d)).collect(),
+        gap_number: 7,
+    };
+    let fx = step(
+        &mut b,
+        &n,
+        Event::SyncInfo(sync_info(&n, qc2, old_tc), Some(5)),
+    );
+    assert_eq!(b.highest_qc().proposed_block_info.round, 2, "{fx:?}");
+    assert_eq!(b.round(), 3, "{fx:?}");
+    assert_eq!(
+        b.highest_tc().round,
+        0,
+        "the TC that does not verify is not taken"
+    );
+}
+
+#[test]
+fn a_saved_tc_is_used_when_the_block_of_the_saved_qc_is_missing() {
+    let n = net(4);
+    let mut m = n.machine(0);
+    step(&mut m, &n, Event::Synced);
+    let unknown = BlockInfo {
+        hash: B256::repeat_byte(9),
+        round: 9,
+        number: 109,
+    };
+    let saved = |tc_signers: &[usize]| {
+        sync_info(
+            &n,
+            n.chain.qc(&unknown, &n.keys, &[0, 1, 2]),
+            n.chain.tc(12, &n.keys, tc_signers),
+        )
+    };
+    let before = state(&m);
+    for (si, from) in [(saved(&[1, 2, 3]), Some(5)), (saved(&[1]), None)] {
+        assert!(step(&mut m, &n, Event::SyncInfo(si, from)).is_empty());
+        assert_eq!(state(&m), before);
+    }
+    let fx = step(&mut m, &n, Event::SyncInfo(saved(&[1, 2, 3]), None));
+    assert_eq!(rounds(&fx), [(13, 2)]);
+    assert_eq!(m.highest_tc().round, 12);
+    assert_eq!(m.highest_qc().proposed_block_info.round, 0);
+}
+
+#[test]
+fn a_saved_qc_is_used_when_the_saved_tc_does_not_verify() {
+    let mut n = net(4);
+    let b1 = n.block(n.switch, 1, &[], 0);
+    let mut m = n.machine(0);
+    step(&mut m, &n, Event::Synced);
+    let info = n.chain.info(b1);
+    let forged_tc = n.chain.tc(5, &n.keys, &[1]);
+    let forged_qc = n.chain.qc(&info, &n.keys, &[1]);
+    let before = state(&m);
+    let si = sync_info(&n, forged_qc, forged_tc.clone());
+    assert!(step(&mut m, &n, Event::SyncInfo(si, None)).is_empty());
+    assert_eq!(state(&m), before);
+    let si = sync_info(&n, n.chain.qc(&info, &n.keys, &[0, 1, 2]), forged_tc);
+    let fx = step(&mut m, &n, Event::SyncInfo(si, None));
+    assert_eq!(rounds(&fx), [(2, 2)]);
+    assert_eq!(m.highest_qc().proposed_block_info, info);
+    assert_eq!(m.highest_tc().round, 0);
+}
+
+fn stale_gap_tc(n: &Net, round: u64) -> TimeoutCert {
+    let d = xone_consensus::v2::cert::timeout_digest(round, 7);
+    TimeoutCert {
+        round,
+        signatures: [0, 1, 2].iter().map(|i| n.keys[*i].sign(&d)).collect(),
+        gap_number: 7,
+    }
+}
+
+#[test]
+fn a_syncinfo_whose_tc_gap_does_not_fit_is_judged_on_its_qc_and_scores_nobody() {
+    let mut n = net(4);
+    n.chain.timeout_gaps = Some(vec![n.chain.gap]);
+    let b1 = n.block(n.switch, 1, &[], 0);
+    let b2 = n.block(b1, 2, &[0, 1, 2], 0);
+    let b3 = n.block(b2, 3, &[0, 1, 2], 0);
+    let info3 = n.chain.info(b3);
+    let qc3 = n.chain.qc(&info3, &n.keys, &[0, 1, 2]);
+    let stale = sync_info(&n, qc3.clone(), stale_gap_tc(&n, 50));
+
+    let mut behind = n.machine(0);
+    step(&mut behind, &n, Event::Synced);
+    let fx = step(&mut behind, &n, Event::SyncInfo(stale.clone(), Some(5)));
+    assert_eq!(behind.highest_qc().proposed_block_info.round, 3, "{fx:?}");
+    assert_eq!(behind.highest_tc().round, 0);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::ScorePeer { .. })));
+    assert!(behind.relayable(), "the newer QC is relayed");
+    assert!(behind.tc_dropped(), "without its certificate");
+
+    let before = state(&behind);
+    let fx = step(&mut behind, &n, Event::SyncInfo(stale, Some(2)));
+    assert_eq!(fx, [], "a caught-up node does not score the sender");
+    assert_eq!(state(&behind), before);
+    assert!(!behind.relayable());
+
+    let good = sync_info(&n, qc3.clone(), n.chain.tc(5, &n.keys, &[1, 2, 3]));
+    step(&mut behind, &n, Event::SyncInfo(good, Some(5)));
+    assert_eq!(behind.highest_tc().round, 5);
+    assert!(behind.relayable() && !behind.tc_dropped());
+}
+
+#[test]
+fn a_syncinfo_with_a_bad_certificate_is_still_scored_beside_a_tc_gap_that_does_not_fit() {
+    let mut n = net(4);
+    n.chain.timeout_gaps = Some(vec![n.chain.gap]);
+    let b1 = n.block(n.switch, 1, &[], 0);
+    let info1 = n.chain.info(b1);
+    let mut m = n.machine(0);
+    step(&mut m, &n, Event::Synced);
+    let before = state(&m);
+    let mut wrong_gap = n.chain.qc(&info1, &n.keys, &[0, 1, 2]);
+    wrong_gap.gap_number += 900;
+    let mut many = stale_gap_tc(&n, 50);
+    many.signatures = vec![many.signatures[0].clone(); 151];
+    let good = n.chain.qc(&info1, &n.keys, &[0, 1, 2]);
+    for (name, si, offence) in [
+        (
+            "an under-threshold QC",
+            sync_info(&n, n.chain.qc(&info1, &n.keys, &[0]), stale_gap_tc(&n, 50)),
+            Offence::Invalid,
+        ),
+        (
+            "a QC with a wrong gap",
+            sync_info(&n, wrong_gap, stale_gap_tc(&n, 50)),
+            Offence::Invalid,
+        ),
+        (
+            "an under-threshold TC whose gap fits",
+            sync_info(&n, good.clone(), n.chain.tc(3, &n.keys, &[1])),
+            Offence::Invalid,
+        ),
+        (
+            "a TC over the signature cap",
+            sync_info(&n, good, many),
+            Offence::Oversized,
+        ),
+    ] {
+        let fx = step(&mut m, &n, Event::SyncInfo(si, Some(9)));
+        assert_eq!(fx, [Effect::ScorePeer { peer: 9, offence }], "{name}");
+        assert_eq!(state(&m), before, "{name}");
+        assert!(!m.relayable(), "{name}");
+    }
+}
+
+#[test]
+fn a_caught_up_node_does_not_score_a_syncinfo_whose_tc_gap_does_not_fit() {
+    let mut n = net(4);
+    n.chain.timeout_gaps = Some(vec![n.chain.gap]);
+    let b1 = n.block(n.switch, 1, &[], 0);
+    let qc1 = n.chain.qc(&n.chain.info(b1), &n.keys, &[0, 1, 2]);
+    let mut m = n.machine(0);
+    step(&mut m, &n, Event::Synced);
+    let first = sync_info(&n, qc1.clone(), blank());
+    step(&mut m, &n, Event::SyncInfo(first, Some(1)));
+    assert_eq!(m.highest_qc().proposed_block_info.round, 1);
+    let before = state(&m);
+    let stale = sync_info(&n, qc1, stale_gap_tc(&n, 50));
+    assert_eq!(step(&mut m, &n, Event::SyncInfo(stale, Some(2))), []);
+    assert_eq!(state(&m), before);
+    assert!(!m.relayable());
+}
+
+#[test]
+fn a_syncinfo_whose_tc_epoch_or_snapshot_is_not_here_is_judged_on_its_qc() {
+    type Lack = fn(&mut TestChain);
+    let cases: [(&str, Lack); 3] = [
+        ("no epoch switch", |c| {
+            c.round_epoch_error = Some(|| Error::Missing {
+                what: "epoch switch",
+                number: 5,
+            });
+        }),
+        ("no header of the epoch", |c| {
+            c.round_epoch_error = Some(|| Error::MissingHeader { hash: B256::ZERO });
+        }),
+        ("an empty snapshot", |c| c.candidates = Vec::new().into()),
+    ];
+    for (name, lack) in cases {
+        let mut n = net(4);
+        let b1 = n.block(n.switch, 1, &[], 0);
+        let qc1 = n.chain.qc(&n.chain.info(b1), &n.keys, &[0, 1, 2]);
+        let info = sync_info(&n, qc1, n.chain.tc(5, &n.keys, &[1, 2, 3]));
+        let mut m = n.machine(0);
+        step(&mut m, &n, Event::Synced);
+        lack(&mut n.chain);
+        let fx = step(&mut m, &n, Event::SyncInfo(info.clone(), Some(5)));
+        let scored = |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::ScorePeer { .. }));
+        assert_eq!(m.highest_qc().proposed_block_info.round, 1, "{name}");
+        assert_eq!((m.round(), m.highest_tc().round), (2, 0), "{name}");
+        assert!(!scored(&fx), "{name}: {fx:?}");
+        assert!(m.relayable() && m.tc_dropped(), "{name}");
+        let fx = step(&mut m, &n, Event::SyncInfo(info, Some(6)));
+        assert_eq!(fx, [], "{name}: the QC is not newer now");
+        assert!(!m.relayable(), "{name}");
+    }
 }

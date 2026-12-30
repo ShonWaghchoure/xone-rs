@@ -69,7 +69,7 @@ pub fn rewards_record(
     parent_root: B256,
 ) -> Result<(RewardMap, Record), Error> {
     let v2 = spec.xdpos.v2.as_ref().ok_or(Error::NoV2)?;
-    let foundation = spec.xdpos.foundation_wallet;
+    let foundation = spec.foundation_wallet_at(number);
     if foundation.is_zero() {
         return Err(Error::NoFoundation);
     }

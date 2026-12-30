@@ -1,8 +1,22 @@
 # Post-quantum readiness, track A
 
-Work item the PQ track A crypto inventory and interfaces issue: cryptographic inventory, threat model and versioned crypto interfaces. Where PQ is active: on QNet (chain 5051, devnet) only. The ML-DSA-65 (`0x0113`) and SLH-DSA-SHA2-128s (`0x0115`) verify precompiles are active there from `pqBlock` 1801 ([precompile-devnet.md](precompile-devnet.md)). From `pqConsensusBlock` 2700 every QNet seal, vote, timeout and QC carries a hybrid ECDSA plus ML-DSA-65 signature ([hybrid.md](hybrid.md), [qc-format.md](qc-format.md)). QNet validators run the hybrid RLPx handshake ([hybrid-kem.md](hybrid-kem.md)). User transactions on QNet stay ECDSA: QNet sets no `pqTxBlock` ([pq-tx-type.md](pq-tx-type.md)). Nothing is active on XDC mainnet, Apothem, Ethereum or any other network, and the default release build turns nothing on. Everything else in this directory is research and compatible interface work. The no-activation rule below covers the default release build and every network except QNet.
+Track A covers the cryptographic inventory, threat model and versioned interfaces for post-quantum migration. Security depends on the assumptions behind each scheme and implementation.
 
-The goal is post-quantum research and migration groundwork under stated assumptions, not a guarantee: no language and no single library can promise resistance to all future attacks.
+## QNet schedule
+
+Chain ID 5051 has been reused. Check the [block zero hash](../../crates/xone-chainspec/genesis/qnet-forks.json) (prefix `0x49c4c492`) before using these heights. The table shows selected rules from the [built-in QNet genesis](../../crates/xone-chainspec/genesis/qnet.json) for a `pq-devnet` build. See the [run record](../ops/qnet-run-record.md) for what the public endpoint actually returned and which checks remain open.
+
+| Genesis row | Block | Effect |
+|---|---:|---|
+| `pqBlock` | 5,400 | Enable the ML-DSA-65 (`0x0113`) and SLH-DSA-SHA2-128s (`0x0115`) [verification precompiles](precompile-devnet.md). |
+| `pqConsensusBlock` | 6,300 | Begin [hybrid signatures](hybrid.md) for seals, votes and timeouts at the epoch switch. See [votes and QCs](qc-format.md). |
+| `pqMeasuredGasBlock` | 12,600 | Switch `0x0113` and `0x0115` to [measured base prices](precompile-devnet.md#measured-verify-gas) and reprice the core schemes at `0x0101`. |
+| `pqV06SidecarBlock` | 16,200 | [Compact headers](../../spec/consensus/pq-v06-block-format.md) carry a seal hash. The sidecar carries the signatures. |
+| `pqV06SealProofBlock` | 105,300 | Require the v0.6 seal proof. |
+| `pqLeanSigV06Block` | 107,100 | Allow scheme `0x0017`. See the [activation record](v06-activation-record.md) for both v0.6 rows. |
+| `pqTxBlock` | unset | [Transaction type `0x50`](pq-tx-type.md) stays disabled. [Frame transactions](../ops/pq-v05-stage1-4-manual-testing.md) have separate rules. |
+
+[Hybrid RLPx](hybrid-kem.md) is a transport handshake. These QNet rules do not activate PQ features in the default release build or on XDC mainnet, Apothem or Ethereum. The no-activation rule below applies to the default release build.
 
 ## No-activation rule
 
@@ -18,6 +32,7 @@ The goal is post-quantum research and migration groundwork under stated assumpti
 |---|---|---|
 | [`inventory.md`](inventory.md) | One row per cryptographic use and authority: 56 on-chain rows (T01-T56) and 18 planned rows (P01-P18), each with algorithm, key owner, public-key exposure, message domain, consensus-critical flag, and geth file and line at the pin; section E and [`ci/crypto-assets.toml`](../../ci/crypto-assets.toml) hold the machine-readable CBOM source | the PQ track A crypto inventory and interfaces issue |
 | [`threat-model.md`](threat-model.md) | Harvest-now-forge-later per signature class, exposed and reused keys, legacy balances, downgrade paths, standards state with errata, and the decisions left to Track B | the PQ track A crypto inventory and interfaces issue |
+| [`bn254-threat-note.md`](bn254-threat-note.md) | Where BN254 is used (EVM precompiles 0x06 to 0x08 only, none in consensus), the threat, and the optional `bn254DeprecationBlock` row | BN254 threat note |
 | [`hash-assessment.md`](hash-assessment.md) | Every hash use from the inventory with the NIST IR 8547 ipd category where NIST gives one for the exact function; Keccak-256 against FIPS 202 SHA3-256; the 160-bit address truncation; a verdict per row, "sourced" or "not assessed" | the hash strength issue |
 | [`precompile-lab.md`](precompile-lab.md) | EIP-8355 ML-DSA and EIP-8052 Falcon-512 verify precompiles in the lab build: vectors, time per call, gas against ECRECOVER | the PQ verify precompile measurement issue |
 | [`lab-results-2026-11-27-leanvm.md`](lab-results-2026-11-27-leanvm.md) | leanXMSS sign and verify, and leanVM aggregation proofs for 8 to 108 signers at the pq-devnet-0 pin, against the list QC | the leanXMSS aggregated-QC option issue |
@@ -52,6 +67,8 @@ The goal is post-quantum research and migration groundwork under stated assumpti
 | [`lab-results-2026-12-15-leanxmss160.md`](lab-results-2026-12-15-leanxmss160.md) | Parameters, sources and key build cost of the 160-bit leanXMSS lab profile (144 vs 160) | the 160-bit leanXMSS lab profile |
 | [`proposals/README.md`](proposals/README.md) | Index of the PQ track B research proposals | the PQ account and transport migration research issues |
 | [`precompile-devnet.md`](precompile-devnet.md) | Devnet decision on PQ verify precompiles, including addresses and input layouts | the PQ verify precompile issue |
+| [`chain-5150-vs-wp-v06.md`](chain-5150-vs-wp-v06.md) | Every difference between chain 5150 and WP v0.6 (hash, leaf 0, domain tag, epoch proofs, history, epoch length), with reasons and status | the 5150 against paper record |
+| [`v06-activation-record.md`](v06-activation-record.md) | White paper v0.6 activations on chains 5150 and 5051: fork rows, checks at each row, the runbook used to schedule and take the rows, incidents with client fixes, open gaps | the WP v0.6 activation record |
 | [`networks-compare.md`](networks-compare.md) | Chains 5051 to 5059: scheme, sizes, measured headers, activation, fee rule, and sync | comparison note |
 | [`eth-aligned-network-proposal.md`](eth-aligned-network-proposal.md) | Profile adopted on 16 Dec 2026 for the next signature network: Hegota frame accounts, leanXMSS votes, EIP-8051 as a precompile | adopted 16 Dec 2026 |
 

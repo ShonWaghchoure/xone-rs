@@ -209,6 +209,7 @@ fn p2p_decode_uses_the_subnet_layout_only_when_asked() {
         transactions: vec![],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     let pkt = NewBlock {
         block,

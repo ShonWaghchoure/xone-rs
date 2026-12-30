@@ -58,6 +58,7 @@ proptest! {
                 transactions: raws(counts[b]),
                 uncles: vec![],
                 withdrawals: withdrawals.then(|| raws(counts[bodies + b])),
+                epoch_proof: None,
             })
             .collect();
         let charged = bodies.len() + counts.iter().sum::<usize>();
@@ -93,6 +94,7 @@ proptest! {
             transactions: raws(counts[0]),
             uncles: vec![],
             withdrawals: withdrawals.then(|| raws(counts[1])),
+            epoch_proof: None,
         };
         let msg = Message::NewBlock(Box::new(NewBlock { block, td: U256::from(1) }));
         let (_, wire) = eth::encode(Framing::Bare, &msg).unwrap();
@@ -131,6 +133,7 @@ proptest! {
                 transactions: raws(txs),
                 uncles: vec![],
                 withdrawals: withdrawals.then(|| raws(ws)),
+                epoch_proof: None,
             }],
         };
         let (_, mut wire) = eth::encode(Framing::Bare, &msg).unwrap();

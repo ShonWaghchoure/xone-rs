@@ -1,21 +1,18 @@
-//! End-to-end Wave 23 verification matrix for XDPoS PQ Consensus v0.5 on QNet 5051.
-//!
-//! Covers:
-//! 1. QNet 5051 schedule alignment (Type `0x50` remains off; Stage 4 at 7,560; extended
-//!    `0x0101` at 55,000) and post-46,500 `0x009b` `PQRegistry` runtime bytecode pinning
-//!    (18,938 bytes + pinned keccak256).
-//! 2. All 19 enabled `0x0101` `PQ_VERIFY` scheme IDs (`0x0002`, `0x0003`, `0x0004`, `0x0006`,
-//!    `0x0008`, and `0x0009..=0x0016`) across the `pqVerifyExtendedBlock` (55,000) boundary.
+//! QNet 5051 v0.5 schedule, registry bytecode and all 19 generic verifier prices.
+//! Compare the parameter table with executed calls on both sides of each measured gas fork.
 
 #![cfg(feature = "pq-devnet")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use alloy_primitives::{hex, keccak256, Address, B256};
-use xone_chainspec::{ForkBlock, Network, QNET_PQ_VERIFY_EXTENDED_BLOCK};
+use xone_chainspec::{ForkBlock, Network};
 use xone_evm::precompiles::{row, Outcome};
 use xone_evm::spec::rules;
 use xone_primitives::pq_scheme::SCHEMES;
 
+const VERIFY_BLOCK: u64 = 5_400;
+const MEASURED_BLOCK: u64 = 12_600;
+const EXTENDED_MEASURED_BLOCK: u64 = 14_400;
 const PQ_VERIFY: Address = Address::new([
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01,
 ]);
@@ -51,71 +48,116 @@ fn encode_0101(scheme_id: u16, pk: &[u8], msg: &[u8], sig: &[u8]) -> Vec<u8> {
 fn qnet_5051_v05_schedule_and_registry_pinned() {
     let spec = Network::Qnet.spec();
     assert_eq!(spec.chain_id, 5051);
-    assert_eq!(QNET_PQ_VERIFY_EXTENDED_BLOCK, 55_000);
     assert_eq!(
         spec.pq_tx_block,
         ForkBlock::Never,
         "Type 0x50 must remain permanently OFF on QNet 5051"
     );
+    assert_eq!(spec.pq_verify_block, ForkBlock::At(VERIFY_BLOCK));
+    assert_eq!(spec.pq_verify_extended_block, ForkBlock::At(VERIFY_BLOCK));
+    assert_eq!(spec.pq_measured_gas_block, ForkBlock::At(MEASURED_BLOCK));
     assert_eq!(
-        spec.pq_verify_extended_block,
-        ForkBlock::At(55_000),
-        "pqVerifyExtendedBlock must be scheduled at block 55,000 on QNet 5051"
+        spec.pq_extended_measured_gas_block,
+        ForkBlock::At(EXTENDED_MEASURED_BLOCK)
     );
 
-    // Historical block-46,500 (18,938 bytes) and v2 (19,102 bytes) 0x009b PQRegistry pins
+    // 0x009b PQRegistry pins: historical v1 (18,938 bytes, legacy height 46,500) and current v0.6
+    // (22,267 bytes). The historical 19,102-byte v2 runtime is not read here.
     let v1_hex = include_str!("../../xone-consensus/contracts/PQRegistry.v1.bin-runtime").trim();
     let v1_bytes = hex::decode(v1_hex).expect("valid hex in PQRegistry.v1.bin-runtime");
     assert_eq!(v1_bytes.len(), 18_938, "block-46500 v1 PQRegistry length");
     let hex_str = include_str!("../../xone-consensus/contracts/PQRegistry.bin-runtime").trim();
     let bytecode = hex::decode(hex_str).expect("valid hex in PQRegistry.bin-runtime");
-    assert_eq!(bytecode.len(), 19_102, "v2 PQRegistry length");
-    let expected_hash: B256 = "0xeca256fd298e5f67bf718b914477cc3bb6e9a6acb440ed768e69a9bce928e263"
+    assert_eq!(bytecode.len(), 22_267, "v2 PQRegistry length");
+    let expected_hash: B256 = "0xbe312cedfc41afc81ac6a5f9ec5103663f338fb2f95f24d1a327021ba3c3ef7e"
         .parse()
         .unwrap();
     assert_eq!(
         keccak256(&bytecode),
         expected_hash,
-        "post-46500 PQRegistry keccak256 must match live 5051"
+        "v2 PQRegistry keccak256 must match the pinned runtime"
     );
 }
 
 #[test]
 fn wave23_all_19_pq_schemes_registered_and_routed_on_0101() {
-    let expected_ids: [u16; 19] = [
+    let expected_ids: [u16; 21] = [
         0x0002, 0x0003, 0x0004, 0x0006, 0x0008, 0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x000e,
-        0x000f, 0x0010, 0x0011, 0x0012, 0x0013, 0x0014, 0x0015, 0x0016,
+        0x000f, 0x0010, 0x0011, 0x0012, 0x0013, 0x0014, 0x0015, 0x0016, 0x0017, 0x0018,
     ];
 
     let spec = Network::Qnet.spec();
-    let pre_n = QNET_PQ_VERIFY_EXTENDED_BLOCK - 1;
-    let post_n = QNET_PQ_VERIFY_EXTENDED_BLOCK;
-    let pre_row = row(&spec, &rules(&spec, pre_n).unwrap(), pre_n);
-    let post_row = row(&spec, &rules(&spec, post_n).unwrap(), post_n);
-    assert!(!pre_row.pq_verify_extended);
-    assert!(post_row.pq_verify_extended);
+    let at = |n| row(&spec, &rules(&spec, n).unwrap(), n);
+    let pre_row = at(VERIFY_BLOCK - 1);
+    let post_row = at(VERIFY_BLOCK);
+    assert!(!pre_row.pq_verify && !pre_row.pq_verify_extended);
+    assert!(post_row.pq_verify && post_row.pq_verify_extended);
 
-    let msg = b"xone-5051-wave23-extended-matrix";
-    for sid in expected_ids {
-        let info = SCHEMES
-            .iter()
-            .find(|s| s.id == sid)
-            .unwrap_or_else(|| panic!("scheme 0x{sid:04x} missing from pq_scheme::SCHEMES"));
-        let pk = vec![0x11u8; info.public_key];
-        let sig = vec![0x22u8; info.signature];
-        let input = encode_0101(sid, &pk, msg, &sig);
+    let table = include_str!("../../../spec/consensus/pq-v05-params.md")
+        .split_once("### 1.3 ")
+        .expect("scheme table section")
+        .1
+        .split_once("### 1.4 ")
+        .expect("end of scheme table section")
+        .0;
+    let rows: Vec<_> = table
+        .lines()
+        .filter(|line| line.starts_with("| `0x"))
+        .collect();
+    assert_eq!(rows.len(), expected_ids.len());
+    assert_eq!(SCHEMES.map(|s| s.id), expected_ids);
 
-        let post = post_row.call(&PQ_VERIFY, &input, 10_000_000);
-        assert!(
-            matches!(post, Some(Outcome::Success(_, ref out)) if out.len() == 32 && out[31] == 0),
-            "post-fork invalid probe for scheme 0x{sid:04x} must return 0, got {post:?}"
+    let msg = &[0x33; 32];
+    for (info, line) in SCHEMES.iter().zip(rows) {
+        let sid = info.id;
+        let cells: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
+        let [id, _, _, key, signature, initial, core, extended] = cells.as_slice() else {
+            panic!("unexpected scheme row: {line}");
+        };
+        assert_eq!(*id, format!("`0x{sid:04x}`"));
+        assert_eq!(
+            key.replace(',', ""),
+            format!("{} B", info.public_key),
+            "{id}"
+        );
+        assert_eq!(
+            signature.replace(',', ""),
+            format!("{} B", info.signature),
+            "{id}"
         );
 
-        if (0x0009..=0x0016).contains(&sid) {
-            let pre = pre_row.call(&PQ_VERIFY, &input, 10_000_000);
+        // A nonempty message distinguishes the 5,000 base plus one word from flat rejection.
+        let pk = vec![0x11; info.public_key];
+        let sig = vec![0x22; info.signature];
+        let input = encode_0101(sid, &pk, msg, &sig);
+        assert!(pre_row.call(&PQ_VERIFY, &input, 10_000_000).is_none());
+        // Both IDs cost a flat 5,000 to reject at the sampled heights. QNet enables
+        // 0x0017 later at 107,100 and has no activation scheduled for 0x0018.
+        if sid == 0x0017 || sid == 0x0018 {
+            assert_eq!([*initial, *core, *extended], ["reject"; 3], "{id}");
+            for n in [VERIFY_BLOCK, MEASURED_BLOCK, EXTENDED_MEASURED_BLOCK + 1] {
+                let result = at(n).call(&PQ_VERIFY, &input, 10_000_000);
+                assert!(
+                    matches!(result, Some(Outcome::Success(5_000, ref out)) if out.as_ref() == [0; 32]),
+                    "{id} at block {n}: {result:?}"
+                );
+            }
+            continue;
+        }
+        for (n, price) in [
+            (VERIFY_BLOCK, initial),
+            (MEASURED_BLOCK - 1, initial),
+            (MEASURED_BLOCK, core),
+            (MEASURED_BLOCK + 1, core),
+            (EXTENDED_MEASURED_BLOCK - 1, core),
+            (EXTENDED_MEASURED_BLOCK, extended),
+            (EXTENDED_MEASURED_BLOCK + 1, extended),
+        ] {
+            let base = price.replace(',', "").parse::<u64>().expect("base gas");
+            let result = at(n).call(&PQ_VERIFY, &input, 10_000_000);
             assert!(
-                matches!(pre, Some(Outcome::Success(5_000, ref out)) if out.len() == 32 && out[31] == 0),
-                "pre-fork 0x0101 must reject extended scheme 0x{sid:04x} at 5,000 gas, got {pre:?}"
+                matches!(result, Some(Outcome::Success(g, ref out)) if g == base + 6 && out.as_ref() == [0; 32]),
+                "{id} at block {n}: expected {base} + 6 gas and false, got {result:?}"
             );
         }
     }

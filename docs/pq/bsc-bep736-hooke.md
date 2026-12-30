@@ -26,8 +26,9 @@ bsc#3927 files read: `core/vm/contracts_pq.go`, `core/vm/contracts.go` (`precomp
   EIP-8355 rows do).
 - The `22dab0ff` rows stay: the `0x0101` ML-DSA-44 devnet verifier (`pqFixedVerifyBlock`,
   [precompile-devnet.md](precompile-devnet.md)), the `pq_bep736_verify` fuzz target and the verify cache use them.
-- `0x0115` is not a BEP-736 address: it is Polygon Bor's SLH-DSA address (0xPolygon/bor#2516), and QNet
-  (chain 5051) executes it from block 1801 at 60,000 + 6 per word. It does not change here.
+- `0x0115` is Polygon Bor's SLH-DSA address (0xPolygon/bor#2516). The Hooke proposal leaves it unchanged.
+  On chain 5051, see `pqBlock` in the [QNet schedule](README.md#qnet-schedule) for availability and
+  [the precompile gas table](precompile-devnet.md) for prices before and after `pqMeasuredGasBlock`.
 - `crates/xone-evm/tests/pq_address_reservations.rs` adds `0x71` and `0x72` to the candidates no XDC
   network row may execute (passes with and without `pq-devnet`).
 

@@ -14,10 +14,10 @@ Close as superseded. The work now exists on `main`: a tracked devnet script, an 
 - Fault scenarios (restart, handoff, rotation, F8, F9) are B0 items. The launch of the devnet runs is on HOLD.
 - Owner rule: XDPoS PQ has two lab profiles (leanXMSS and ML-DSA-65), no default, and Mainnet is on HOLD. A devnet run is not evidence. A new item that only repeats tracked work adds no value.
 - Upstream: Ethereum mode is byte-exact with Ethereum and follows only what Ethereum schedules. This item adds nothing to that. Draft EIPs outside a scheduled fork or the pinned Hegota devnet-0 scope are not adopted; for example [EIP-8483](https://eips.ethereum.org/EIPS/eip-8483) is a tool only.
-- Nightly CI: GitHub Actions is on billing hold, so the job would not run.
+- Nightly CI: gates run locally, so the nightly job is not used.
 
 ## What would reopen it
 
 - A fault scenario that S1 to S10 and the B0 items do not cover.
-- GitHub Actions billing restored and the owner asks for a nightly run.
+- The nightly CI job is enabled and the owner asks for a nightly run.
 - The owner authorizes the devnet launch or the large runs and a gap shows in the scenario list.

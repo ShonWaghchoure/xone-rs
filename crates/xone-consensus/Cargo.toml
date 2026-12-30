@@ -10,6 +10,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# Feature `monad` only: the Phase 1 adapter's ledger reader and consensus-header codec (live diff source).
+xone-monad-adapter = { path = "../xone-monad-adapter", optional = true }
+# Feature `monad` only: the hash under a consensus message author signature (same pin as the adapter).
+blake3 = { version = "=1.8.2", default-features = false, features = ["std", "pure"], optional = true }
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 alloy-trie.workspace = true
@@ -36,20 +40,31 @@ fips205 = { version = "=0.5.0", optional = true, default-features = false, featu
 # Feature `pq-profiles-lab` only: the post-quantum signature profile library (typed message, pair verify).
 # Optional and off by default: no default or release build reaches it.
 xone-pq-profile = { path = "../xone-pq-profile", optional = true }
+# Feature `monad` only: reads the readable copy of a forkpoint (`forkpoint.toml`, src/monad_forkpoint.rs).
+toml = { workspace = true, optional = true }
 
 [dev-dependencies]
+# tests/monad_diff_ledger.rs (feature `monad`): ledger directory writer and header encoder.
+xone-monad-adapter = { path = "../xone-monad-adapter", features = ["testkit"] }
 proptest.workspace = true
 # the shared test fakes: testkit::MemChain here, testkit::MemState in xone-state
 xone-consensus = { path = ".", features = ["testkit"] }
 xone-state = { workspace = true, features = ["testkit"] }
 # v2::hybrid tests (feature `pq-devnet`) sign ML-DSA-65 with a second implementation; dev-only, same pin as labs/pq.
-fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-65"] }
+fips204 = { version = "=0.5.2", default-features = false, features = ["ml-dsa-65"] }
 # v2::hybrid kill-switch tests sign the SLH-DSA-SHA2-128s backup; dev-only, same pin as labs/pq.
 fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-128s"] }
 # tests/pq_remote_signer.rs: the private socket and state directory of the reference signer.
 tempfile = "3"
+# tests/monad_sim.rs (feature `monad`): the simulated validators execute Finalized blocks with the Monad block
+# executor on an in-memory state. Same crates and pins as xone-evm; test builds only.
+xone-evm = { workspace = true, features = ["monad"] }
+revm = { version = "=43.0.3", default-features = false, features = ["std"] }
 
 [features]
+# Monad finality verification (src/monad_bft.rs). Verification only; no signing. Off by default.
+# Monad Phase 2 differential harness (sidecar vs native MonadBFT). Off by default; XDC unaffected.
+monad = ["dep:blake3", "dep:xone-monad-adapter", "xone-monad-adapter/monad", "xone-evm/monad", "dep:toml"]
 # The shared in-memory BlockReader of the tests (testkit::MemChain). Not for a release artifact.
 testkit = []
 # Devnet only: the hybrid ECDSA + ML-DSA-65 scheme (`v2::hybrid`), verified through xone-evm's
@@ -61,3 +76,4 @@ pq-devnet = ["dep:ml-dsa", "dep:zeroize", "dep:fips205", "xone-evm/pq-devnet", "
 # under the post-quantum signature profile row of a chain spec (`v2::profile`), and their signing (`v2::profile_sign`,
 # `unit`). No built-in network has a row.
 pq-profiles-lab = ["dep:xone-pq-profile", "xone-evm/pq-profiles-lab", "xone-chainspec/pq-profiles-lab", "xone-primitives/pq-profiles-lab", "xone-signer/pq-profiles-lab"]
+

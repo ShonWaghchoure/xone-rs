@@ -66,6 +66,9 @@ pub enum Sub {
     /// xpre/1, xOne's preimage extension (`spec/snap/preimages.md`): 2 messages. Not in geth;
     /// a peer that does not offer it never sees its codes.
     Xpre,
+    /// xpre/3 (`spec/snap/state-chunks.md`): the 2 messages of xpre/1, then GetStateChunks and
+    /// StateChunks. Offered next to xpre/1; negotiated only when both sides offer version 3.
+    Xpre3,
 }
 
 impl Sub {
@@ -75,12 +78,13 @@ impl Sub {
     pub fn cap(self) -> Cap {
         let name = match self {
             Sub::Snap | Sub::Snap2 => "snap",
-            Sub::Xpre => "xpre",
+            Sub::Xpre | Sub::Xpre3 => "xpre",
         };
         Cap {
             name: name.into(),
             version: match self {
                 Sub::Snap2 => 2,
+                Sub::Xpre3 => 3,
                 _ => 1,
             },
         }
@@ -90,6 +94,8 @@ impl Sub {
     pub fn offer(self) -> Vec<Cap> {
         match self {
             Sub::Snap2 => vec![self.cap(), Sub::Snap.cap()],
+            // xpre/3 next to xpre/1: a peer without xpre/3 still shares xpre/1
+            Sub::Xpre => vec![Sub::Xpre3.cap(), self.cap()],
             // snap/1 only by default: two xOne nodes must keep snap/1 so GetTrieNodes
             // healing still works. Hive / Ethereum testers opt in via Config.offer_snap2.
             _ => vec![self.cap()],
@@ -97,7 +103,12 @@ impl Sub {
     }
 
     pub fn is_xpre(self) -> bool {
-        matches!(self, Sub::Xpre)
+        matches!(self, Sub::Xpre | Sub::Xpre3)
+    }
+
+    /// The peer shares xpre/3 state chunks.
+    pub fn is_xpre3(self) -> bool {
+        matches!(self, Sub::Xpre3)
     }
 
     /// Number of message codes.
@@ -106,6 +117,7 @@ impl Sub {
             Sub::Snap => 8,
             Sub::Snap2 => 10,
             Sub::Xpre => 2,
+            Sub::Xpre3 => 4,
         }
     }
 
@@ -268,6 +280,14 @@ pub fn shared_subs(local: &[Cap], remote: &[Cap]) -> Vec<(Sub, u64)> {
             }
             continue;
         }
+        if s == Sub::Xpre {
+            let v3 = Sub::Xpre3.cap();
+            if local.contains(&v3) && remote.contains(&v3) {
+                out.push((Sub::Xpre3, base));
+                base += Sub::Xpre3.codes();
+                continue;
+            }
+        }
         let c = s.cap();
         if local.contains(&c) && remote.contains(&c) {
             out.push((s, base));
@@ -411,6 +431,16 @@ pub fn encode_frame(code: u64, body: &[u8], snappy: bool) -> Result<bytes::Bytes
         out.extend_from_slice(body);
     }
     Ok(out.into())
+}
+
+/// Decompressed-body cap for frame `code` on a session of eth `version`: the base protocol cap
+/// below [`BASE_LEN`], else the eth cap of that version ([`eth::codes::max_size_af`], which also
+/// applies the version-110 and version-111 caps on 0xe5..=0xec before the body is decompressed).
+pub fn frame_body_limit(version: u64, code: u64) -> usize {
+    match code.checked_sub(BASE_LEN) {
+        Some(eth_code) => eth::codes::max_size_af(version, eth_code),
+        None => BASE_MAX,
+    }
 }
 
 /// Inverse of [`encode_frame`]. `limit(code)` is the cap on the decompressed body of that code;
@@ -692,10 +722,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Conn<Io> {
             let raw = self.io.next().await.ok_or(NetError::Closed)??;
             self.last_rx = Instant::now();
             let (code, body) =
-                decode_frame(&raw, self.snappy, |c| match c.checked_sub(BASE_LEN) {
-                    Some(eth_code) => eth::codes::max_size_for(self.eth_version, eth_code),
-                    None => BASE_MAX,
-                })?;
+                decode_frame(&raw, self.snappy, |c| frame_body_limit(self.eth_version, c))?;
             if let Some(m) = &self.meter {
                 m.rx(
                     crate::peers::meter::protocol_of(code, BASE_LEN, &self.subs),
@@ -964,9 +991,201 @@ mod tests {
     }
 
     #[test]
+    fn xpre3_negotiation_keeps_older_peer_codes() {
+        let mut ours = vec![Cap::eth(101), Sub::Snap.cap()];
+        ours.extend(Sub::Xpre.offer());
+        // Both offer xpre/3 + xpre/1 -> share xpre/3 (4 codes) after eth and snap
+        assert_eq!(
+            shared_subs(&ours, &ours),
+            vec![(Sub::Snap, 229), (Sub::Xpre3, 237)]
+        );
+        assert_eq!(Sub::Xpre3.codes(), 4);
+        assert!(Sub::Xpre3.is_xpre());
+        assert!(Sub::Xpre3.is_xpre3());
+        assert!(!Sub::Xpre.is_xpre3());
+        // Peer offering xpre/1 only -> shares xpre/1 (2 codes), eth and snap unchanged
+        let v1 = [Cap::eth(101), Sub::Snap.cap(), Sub::Xpre.cap()];
+        assert_eq!(
+            shared_subs(&ours, &v1),
+            vec![(Sub::Snap, 229), (Sub::Xpre, 237)]
+        );
+        // Peer offering old xpre/2 + xpre/1 -> ignores xpre/2, shares xpre/1
+        let v2_v1 = [
+            Cap::eth(101),
+            Sub::Snap.cap(),
+            Cap {
+                name: "xpre".into(),
+                version: 2,
+            },
+            Sub::Xpre.cap(),
+        ];
+        assert_eq!(
+            shared_subs(&ours, &v2_v1),
+            vec![(Sub::Snap, 229), (Sub::Xpre, 237)]
+        );
+        // Peer offering only old xpre/2 -> shares no xpre, snap code unchanged
+        let v2_only = [
+            Cap::eth(101),
+            Sub::Snap.cap(),
+            Cap {
+                name: "xpre".into(),
+                version: 2,
+            },
+        ];
+        assert_eq!(shared_subs(&ours, &v2_only), vec![(Sub::Snap, 229)]);
+        // Peer offering no xpre -> shares snap at 229
+        let no_xpre = [Cap::eth(101), Sub::Snap.cap()];
+        assert_eq!(shared_subs(&ours, &no_xpre), vec![(Sub::Snap, 229)]);
+    }
+
+    #[test]
     fn hive_snap2_negotiates_ten_codes() {
         let ours = [Cap::eth(72), Sub::Snap2.cap(), Sub::Snap.cap()];
         let theirs = [Cap::eth(72), Sub::Snap2.cap()];
         assert_eq!(shared_subs(&ours, &theirs), vec![(Sub::Snap2, 22)]);
+    }
+
+    /// A snappy frame whose header declares `declared` decompressed bytes but carries no data.
+    fn declared_frame(code: u64, declared: usize) -> bytes::Bytes {
+        let mut out = Vec::new();
+        code.encode(&mut out);
+        let mut v = declared;
+        while v >= 0x80 {
+            out.push(u8::try_from(v & 0x7f).unwrap() | 0x80);
+            v >>= 7;
+        }
+        out.push(u8::try_from(v).unwrap());
+        out.into()
+    }
+
+    #[tokio::test]
+    async fn version_111_session_caps_frames_before_decompression() {
+        let hello = |caps: Vec<Cap>| LocalHello {
+            name: "t".into(),
+            caps,
+        };
+        let key = |n: u8| SecretKey::from_secret_bytes([n; 32]).unwrap();
+        let sidecar = 128 * 1024 + 128;
+        let proof = 512 * 1024;
+        let vote_gossip = 16 * 1024 + 128;
+        let plain = crate::eth::codes::MAX_MESSAGE;
+        // (version, caps offered by the server, caps offered by the client)
+        let all = vec![Cap::eth(111), Cap::eth(110), Cap::eth(101)];
+        let no111: Vec<Cap> = all.iter().filter(|c| c.version != 111).cloned().collect();
+        let sessions = [
+            (111u64, all.clone(), all.clone()),
+            (110, no111.clone(), no111.clone()),
+            (101, vec![Cap::eth(101)], all.clone()),
+        ];
+        for (version, caps_a, caps_b) in sessions {
+            for eth_code in 0xe5..=0xecu64 {
+                let capped = match (version, eth_code) {
+                    (111, 0xe5) | (110, 0xe5) => Some(sidecar),
+                    (111, 0xe6..=0xe8) | (110, 0xe6..=0xe8) => Some(proof),
+                    (111, 0xe9..=0xeb) => Some(vote_gossip),
+                    (111, 0xec) => Some(128),
+                    _ => None,
+                };
+                // declared size: one over the version cap where there is one, else one over a
+                // small cap but far below the plain 10 MiB cap
+                let declared = capped.unwrap_or(vote_gossip) + 1;
+                assert!(declared < plain);
+                // fresh session per frame: a refused frame ends the read
+                let (a, b) = tokio::io::duplex(4 * 1024 * 1024);
+                let (ha, hb, k1) = (
+                    hello(caps_a.clone()),
+                    hello(caps_b.clone()),
+                    peer_id(&key(1)),
+                );
+                let (server, client) = tokio::join!(
+                    Conn::accept(a, key(1), &ha),
+                    Conn::connect(b, key(2), k1, &hb),
+                );
+                let (mut server, mut client) = (server.unwrap(), client.unwrap());
+                assert_eq!(server.eth_version, version);
+                client
+                    .io
+                    .send(declared_frame(BASE_LEN + eth_code, declared))
+                    .await
+                    .unwrap();
+                let r = server.recv().await;
+                if capped.is_some() {
+                    assert!(
+                        matches!(r, Err(NetError::TooLarge { len, max, .. }) if len == declared && max == declared - 1),
+                        "{version} 0x{eth_code:x}: {r:?}"
+                    );
+                } else {
+                    // no cap for this code on this version: the frame is read and fails to
+                    // decompress, so it is not refused as too large
+                    assert!(r.is_err(), "{version} 0x{eth_code:x}: {r:?}");
+                    assert!(
+                        !matches!(r, Err(NetError::TooLarge { .. })),
+                        "{version} 0x{eth_code:x}: {r:?}"
+                    );
+                }
+                // a real body at the cap passes the frame layer on version 111
+                if version == 111 {
+                    let (a, b) = tokio::io::duplex(4 * 1024 * 1024);
+                    let (ha, hb, k1) = (
+                        hello(caps_a.clone()),
+                        hello(caps_b.clone()),
+                        peer_id(&key(1)),
+                    );
+                    let (server, client) = tokio::join!(
+                        Conn::accept(a, key(1), &ha),
+                        Conn::connect(b, key(2), k1, &hb),
+                    );
+                    let (mut server, mut client) = (server.unwrap(), client.unwrap());
+                    client
+                        .send(eth_code, &vec![7u8; declared - 1])
+                        .await
+                        .unwrap();
+                    let got = server.recv().await.unwrap();
+                    assert_eq!(got, (eth_code, vec![7u8; declared - 1]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn version_111_frame_caps_apply_before_decompression() {
+        use crate::eth::codes;
+        let sidecar = 128 * 1024 + 128;
+        let proof = 512 * 1024;
+        let vote_gossip = 16 * 1024 + 128;
+        let cases = [
+            (0xe5, sidecar),
+            (0xe6, proof),
+            (0xe7, proof),
+            (0xe8, proof),
+            (0xe9, vote_gossip),
+            (0xea, vote_gossip),
+            (0xeb, vote_gossip),
+            (0xec, 128),
+        ];
+        for (eth_code, cap) in cases {
+            let code = BASE_LEN + eth_code;
+            assert_eq!(frame_body_limit(111, code), cap, "0x{eth_code:x}");
+            for snappy in [false, true] {
+                // a body at the cap passes the frame layer
+                let ok = encode_frame(code, &vec![7u8; cap], snappy).unwrap();
+                let (c, body) = decode_frame(&ok, snappy, |c| frame_body_limit(111, c)).unwrap();
+                assert_eq!((c, body.len()), (code, cap));
+                // one byte over the cap is refused by the frame layer
+                let over = encode_frame(code, &vec![7u8; cap + 1], snappy).unwrap();
+                assert!(matches!(
+                    decode_frame(&over, snappy, |c| frame_body_limit(111, c)),
+                    Err(NetError::TooLarge { .. })
+                ));
+            }
+        }
+        // version 110 keeps its own caps on 0xe5..=0xe8 and gives 0xe9..=0xec the plain cap
+        assert_eq!(frame_body_limit(110, BASE_LEN + 0xe5), sidecar);
+        assert_eq!(
+            frame_body_limit(110, BASE_LEN + 0xe9),
+            codes::max_size(0xe9)
+        );
+        // base-protocol frames keep the base cap
+        assert_eq!(frame_body_limit(111, PING), BASE_MAX);
     }
 }

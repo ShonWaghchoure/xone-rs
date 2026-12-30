@@ -187,6 +187,23 @@ pub fn register(r: &mut Registry) {
         };
         Ok(json!(c.be.net.quit(force, &caller)?))
     });
+    r.add("admin_beaconLightStatus", Cost::C0, |c, _| {
+        let Some(s) = c.be.chain.beacon_light_status() else {
+            return Ok(json!({"enabled": false}));
+        };
+        Ok(json!({
+            "enabled": true,
+            "checkpointRoot": s.checkpoint_root,
+            "finalizedSlot": s.finalized_slot,
+            "finalizedRoot": s.finalized_root,
+            "finalizedExecutionBlock": s.finalized_execution_block,
+            "optimisticSlot": s.optimistic_slot,
+            "optimisticRoot": s.optimistic_root,
+            "syncCommitteePeriod": s.sync_committee_period,
+            "lastUpdateUnix": s.last_update_unix,
+            "lastError": s.last_error,
+        }))
+    });
     r.add("admin_chainStatus", Cost::C0, |c, _| {
         let s = c.be.chain.chain_status();
         let gaps = s
@@ -298,6 +315,15 @@ pub fn register(r: &mut Registry) {
     });
     r.add("admin_bannedPeers", Cost::C0, |c, _| {
         Ok(json!(c.be.net.banned_peers()))
+    });
+    r.add("admin_peerScores", Cost::C1, |c, _| {
+        Ok(Value::Array(
+            c.be.net
+                .peer_scores()
+                .into_iter()
+                .map(|p| json!({"id": p.id, "score": p.score, "trusted": p.trusted, "banUntil": p.ban_until}))
+                .collect(),
+        ))
     });
     r.add("admin_startHTTP", Cost::C0, |c, p| {
         Ok(json!(c.be.net.start_http(

@@ -19,6 +19,7 @@ use xone_evm::spec::rules;
 const ETHLIB: &str = include_str!("data/ethlib.tsv");
 const XMSS: u16 = 0x0006;
 const BASE: u64 = 25_000;
+const MEASURED_BASE: u64 = 5_000;
 const WORD_GAS: u64 = 6;
 const REJECT_GAS: u64 = 5_000;
 const MAX_INPUT: usize = 24 * 1024;
@@ -267,6 +268,32 @@ fn revm_and_evm2_agree_on_leanxmss_at_0x0101() {
         assert_eq!(
             r.call(&pc, &good, limit),
             xone_evm::evm2_precompiles::call(&r, &pc, &good, limit)
+        );
+    }
+}
+
+/// Before `pqMeasuredGasBlock`, `0x0006` keeps its 25,000 placeholder; at and after
+/// `pqMeasuredGasBlock`, it drops to the measured 5,000 base gas.
+#[test]
+fn measured_gas_fork_drops_leanxmss_from_25000_to_5000() {
+    const FORK: u64 = 23_400;
+    let mut s: ChainSpec = Network::Net2040.spec();
+    s.pq_verify_block = ForkBlock::At(1802);
+    s.pq_measured_gas_block = ForkBlock::At(FORK);
+    let pc = addr(0x0101);
+    let (pk, msg, sig) = case("verify_valid_known_answer");
+    let input = abi_encode(XMSS, &pk, &msg, &sig);
+    let words = u64::try_from(msg.len()).unwrap().div_ceil(32);
+    for (n, base) in [
+        (FORK - 1, BASE),
+        (FORK, MEASURED_BASE),
+        (FORK + 1, MEASURED_BASE),
+    ] {
+        let r = row(&s, &rules(&s, n).unwrap(), n);
+        assert_eq!(
+            word(&r.call(&pc, &input, 1 << 24)),
+            (base + WORD_GAS * words, 1),
+            "block {n}"
         );
     }
 }

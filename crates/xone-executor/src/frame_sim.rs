@@ -48,8 +48,11 @@ pub fn simulate_prefix<V: StateRead, E: Env>(
     deploy: Option<usize>,
 ) -> Result<(), String> {
     let checked = xone_evm::frame::validate(f).map_err(|e| e.to_string())?;
-    let rules =
+    let mut rules =
         rules_at(spec, head.number, head.timestamp, U256::ZERO).map_err(|e| e.to_string())?;
+    // Pool admission drops secp256k1 claims from Stage 3, as it refuses `0x00`-`0x04`;
+    // a block does so only from `pqFrameEcdsaFreezeBlock`.
+    rules.frame_ecdsa_freeze = rules.ecdsa_freeze;
     let block = XdcBlock {
         number: head.number,
         timestamp: head.timestamp,

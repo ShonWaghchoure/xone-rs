@@ -1,10 +1,16 @@
 //! Pure-Rust verifier for 160-bit leanXMSS (`0x0016`, `leanEthereum/leanVM#1182`, feature `pq-devnet`).
 //!
 //! Parameters: single XMSS tree of height `h = 32` over WOTS+C keys with `n = 20` bytes (160-bit),
-//! `w = 4` (`W = 2` bits/digit), `v = 80` chains, target digit sum `T = 160`, 40-byte public key
-//! (`merkle_root[20] || public_param[20]`), 2,264-byte signature (`leaf_index_le[4] || randomizer[20]
-//! || chain_values[80*20] || path[32*20]`), and 40-byte message (32-byte EVM digests and 36-byte
-//! consensus messages are right-zero-padded to 40 bytes, matching `xone-pq-profile::pair::msg40`).
+//! `w = 4` (`W = 2` bits/digit), `v = 80` chains, target digit sum `T = 160`, 40-byte public key,
+//! 2,264-byte signature (`leaf_index[4] || randomizer[20] || chain_values[80*20] || path[32*20]`), and
+//! 40-byte message (32-byte EVM digests and 36-byte consensus messages are right-zero-padded to 40
+//! bytes, matching `xone-pq-profile::pair::msg40`).
+//!
+//! Two byte layouts ([`Layout`]). `Leanvm1182` (leanVM#1182, the `0x0016` precompile and the
+//! profiles): key `merkle_root[20] || public_param[20]`, little-endian leaf index, context
+//! `leanXMSS:h32w4T160`. `Bindings025` (leanVM `bindings-v0.25.0`, `lean-xmss@627950c`,
+//! hegota-devnet-1): key `public_param[20] || merkle_root[20]`, big-endian leaf index, context
+//! `leanXMSS:160-v1` then 3 zero bytes. The hashes are the same in both.
 //!
 //! Side-channel note: all inputs are public on-chain calldata; no secret key is handled here.
 
@@ -30,17 +36,21 @@ const ADRS_CHAIN: u8 = 0;
 const ADRS_WOTS_PK: u8 = 1;
 const ADRS_TREE: u8 = 2;
 
-const CONTEXT: [u8; 18] = *b"leanXMSS:h32w4T160";
-const FRAME: [u8; 20] = {
+const CONTEXT_1182: [u8; 18] = *b"leanXMSS:h32w4T160";
+const CONTEXT_V025: [u8; 18] = *b"leanXMSS:160-v1\0\0\0";
+const FRAME_1182: [u8; 20] = frame(&CONTEXT_1182);
+const FRAME_V025: [u8; 20] = frame(&CONTEXT_V025);
+
+const fn frame(context: &[u8; 18]) -> [u8; 20] {
     let mut out = [0u8; 20];
     out[1] = 18;
     let mut k = 0;
     while k < 18 {
-        out[2 + k] = CONTEXT[k];
+        out[2 + k] = context[k];
         k += 1;
     }
     out
-};
+}
 
 const _: () = assert!(LEAF_INDEX_LEN + RANDOMIZER_LEN + V * N + LOG_LIFETIME * N == SIGNATURE_LEN);
 
@@ -90,6 +100,17 @@ fn codeword(digest: &[u8; 32]) -> Option<[u8; V]> {
 /// Accepts a 40-byte message directly, or a 32-byte (EVM) / 36-byte (consensus) message
 /// right-zero-padded to 40 bytes.
 pub(crate) fn verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    verify_layout(Layout::Leanvm1182, pk, msg, sig)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum Layout {
+    Leanvm1182,
+    Bindings025,
+}
+
+pub(crate) fn verify_layout(layout: Layout, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     if pk.len() != PUBLIC_KEY_LEN || sig.len() != SIGNATURE_LEN {
         return false;
     }
@@ -99,12 +120,20 @@ pub(crate) fn verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         _ => return false,
     }
 
+    let (root_at, pp_at, frame) = match layout {
+        Layout::Leanvm1182 => (0, N, &FRAME_1182),
+        Layout::Bindings025 => (N, 0, &FRAME_V025),
+    };
     let mut root = [0u8; N];
     let mut pp = [0u8; N];
-    root.copy_from_slice(&pk[..N]);
-    pp.copy_from_slice(&pk[N..]);
+    root.copy_from_slice(&pk[root_at..root_at + N]);
+    pp.copy_from_slice(&pk[pp_at..pp_at + N]);
 
-    let leaf_index = u32::from_le_bytes([sig[0], sig[1], sig[2], sig[3]]);
+    let index_bytes = [sig[0], sig[1], sig[2], sig[3]];
+    let leaf_index = match layout {
+        Layout::Leanvm1182 => u32::from_le_bytes(index_bytes),
+        Layout::Bindings025 => u32::from_be_bytes(index_bytes),
+    };
     let mut randomizer = [0u8; RANDOMIZER_LEN];
     randomizer.copy_from_slice(&sig[4..4 + RANDOMIZER_LEN]);
 
@@ -115,7 +144,7 @@ pub(crate) fn verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         &randomizer[..],
         &pp[..],
         &root[..],
-        &FRAME[..],
+        &frame[..],
         &msg40[..],
         &leaf_index.to_be_bytes()[..],
     ] {
@@ -199,5 +228,116 @@ mod tests {
         assert!(!verify(&pk[..39], &msg, &sig));
         assert!(!verify(&pk, &msg[..31], &sig));
         assert!(!verify(&pk, &msg, &sig[..SIGNATURE_LEN - 1]));
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        hex::decode(s).expect("valid hex")
+    }
+
+    fn v025_known_answer() -> (Vec<u8>, [u8; 40], Vec<u8>) {
+        let mut lines =
+            include_str!("../../../conformance/pq-sig/leanxmss160-v025/known_answer.hex").lines();
+        let pk = unhex(lines.next().expect("pk line"));
+        let sig = unhex(lines.next().expect("sig line"));
+        let msg: [u8; 40] = core::array::from_fn(|i| u8::try_from((7 * i + 3) & 0xff).unwrap_or(0));
+        (pk, msg, sig)
+    }
+
+    #[test]
+    fn bindings_v025_known_answer_verifies_only_in_its_layout() {
+        let (pk, msg, sig) = v025_known_answer();
+        assert!(verify_layout(Layout::Bindings025, &pk, &msg, &sig));
+        assert!(
+            !verify(&pk, &msg, &sig),
+            "the leanVM#1182 layout refuses a v0.25.0 signature"
+        );
+        assert!(!verify_layout(Layout::Leanvm1182, &pk, &msg, &sig));
+
+        let (old_pk, old_sig) = (unhex(KAT_PK), unhex(KAT_SIG));
+        assert!(verify_layout(Layout::Leanvm1182, &old_pk, &msg, &old_sig));
+        assert!(!verify_layout(Layout::Bindings025, &old_pk, &msg, &old_sig));
+
+        let mut swapped = pk[N..].to_vec();
+        swapped.extend_from_slice(&pk[..N]);
+        assert!(!verify_layout(Layout::Bindings025, &swapped, &msg, &sig));
+        let mut le = sig.clone();
+        le[..4].reverse();
+        assert_ne!(le[..4], sig[..4]);
+        assert!(!verify_layout(Layout::Bindings025, &pk, &msg, &le));
+    }
+
+    #[test]
+    fn bindings_v025_known_answer_rejects() {
+        let text =
+            include_str!("../../../conformance/pq-sig/leanxmss160-v025/known_answer_rejects.hex");
+        let mut n = 0;
+        for line in text
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let p: Vec<&str> = line.split(' ').collect();
+            assert_eq!(p.len(), 4, "{line}");
+            let (pk, msg, sig) = (unhex(p[1]), unhex(p[2]), unhex(p[3]));
+            assert!(
+                !verify_layout(Layout::Bindings025, &pk, &msg, &sig),
+                "{}",
+                p[0]
+            );
+            n += 1;
+        }
+        assert_eq!(n, 11);
+    }
+
+    #[test]
+    fn lean_xmss_627950c_reference_verdicts() {
+        let text = include_str!("../../../conformance/pq-sig/leanxmss160-v025/reference.hex");
+        let mut cases: Vec<(String, bool, [Vec<u8>; 3])> = Vec::new();
+        for line in text
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let p: Vec<&str> = line.split(' ').collect();
+            let fields = match p[2].strip_prefix('@') {
+                None => [unhex(p[2]), unhex(p[3]), unhex(p[4])],
+                Some(base) => {
+                    let mut fields = cases
+                        .iter()
+                        .find(|c| c.0 == base)
+                        .expect("base case")
+                        .2
+                        .clone();
+                    for (field, patch) in fields
+                        .iter_mut()
+                        .zip(&p[3..])
+                        .filter(|(_, patch)| **patch != "-")
+                    {
+                        for run in patch.split(',') {
+                            let (offset, bytes) = run.split_once(':').expect("offset:hex");
+                            let offset = usize::from_str_radix(offset, 16).expect("hex offset");
+                            let bytes = unhex(bytes);
+                            field[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                        }
+                    }
+                    fields
+                }
+            };
+            cases.push((p[0].into(), p[1] == "accept", fields));
+        }
+        assert_eq!((cases.len(), cases.iter().filter(|c| c.1).count()), (33, 6));
+        for (name, accept, [pk, msg, sig]) in &cases {
+            assert_eq!(
+                verify_layout(Layout::Bindings025, pk, msg, sig),
+                *accept,
+                "{name}"
+            );
+            if *accept {
+                assert!(!verify(pk, msg, sig), "{name}");
+            }
+        }
+        let (_, _, [_, _, sig]) = cases
+            .iter()
+            .find(|c| c.0 == "python_key2_4")
+            .expect("key2_4");
+        assert_eq!(sig[..4], 0x0403_0201u32.to_be_bytes());
     }
 }

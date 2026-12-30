@@ -24,7 +24,10 @@ use xone_consensus::verify::Body;
 use super::ckpt_bin;
 use xone_db::segments::{OsDir, BLOCKS_PER_FILE};
 use xone_primitives::{Header, WideBalance};
-use xone_state::{Account, FlatRead, FlatWrite, MemFlat};
+use xone_state::{
+    trie::{flat_root, root_of_sorted_rows},
+    Account, FlatRead, FlatWrite, MemFlat,
+};
 use xone_sync::{
     mdbx::{Config, MdbxStore},
     store::Store,
@@ -58,6 +61,28 @@ pub fn open(
         xone_sync::mdbx::diskflat::DEFAULT_CACHE_MB,
         0,
         xone_db::mdbx::Geometry::default(),
+        xone_db::segments::DEFAULT_CHUNK_BYTES,
+        xone_sync::mdbx::Preimages::All,
+        xone_db::ReadAhead::Auto,
+    )
+}
+
+/// [`open`] with the configured database geometry and the other defaults unchanged.
+pub fn open_with_geometry(
+    dir: &Path,
+    retention: u64,
+    group_commit: Option<std::time::Duration>,
+    disk_state: bool,
+    geometry: xone_db::mdbx::Geometry,
+) -> Result<NodeStore, FileError> {
+    open_tuned(
+        dir,
+        retention,
+        group_commit,
+        disk_state,
+        xone_sync::mdbx::diskflat::DEFAULT_CACHE_MB,
+        0,
+        geometry,
         xone_db::segments::DEFAULT_CHUNK_BYTES,
         xone_sync::mdbx::Preimages::All,
         xone_db::ReadAhead::Auto,
@@ -211,6 +236,25 @@ pub fn records(store: &NodeStore, l: &Loaded, n: u64) -> Result<(Body, Vec<Bytes
     })
 }
 
+fn account(nonce: u64, balance: &[u8], code_hash: B256) -> Account {
+    Account {
+        nonce,
+        balance: WideBalance::from_be_bytes(balance),
+        code_hash,
+        ..Default::default()
+    }
+}
+
+/// The state root of `flat` and its accounts above 2^256.
+pub fn root_and_wide(flat: &impl FlatRead) -> (B256, Vec<(B256, Account)>) {
+    (
+        flat_root(flat),
+        flat.hashed_accounts()
+            .filter(|(_, a)| a.balance.is_wide())
+            .collect(),
+    )
+}
+
 /// The state checkpoint of the replay harness (`conformance/harness/src/replay.rs`), plus the V2 gap
 /// pools. `signs` are the sign transactions of each block as its own execution saw them.
 #[derive(Serialize, Deserialize)]
@@ -246,34 +290,45 @@ impl Ckpt {
     pub fn flat(&mut self) -> MemFlat {
         let mut f = MemFlat::default();
         for (a, nonce, bal, code_hash) in std::mem::take(&mut self.accounts) {
-            f.set_account(
-                a,
-                Some(Account {
-                    nonce,
-                    balance: WideBalance::from_be_bytes(&bal),
-                    code_hash,
-                    ..Default::default()
-                }),
-            );
+            f.set_account(a, Some(account(nonce, &bal, code_hash)));
         }
         for (a, k, v) in std::mem::take(&mut self.storage) {
             f.set_slot(a, k, v);
         }
         for (h, nonce, bal, code_hash) in std::mem::take(&mut self.haccounts) {
-            f.set_hashed_account(
-                h,
-                Some(Account {
-                    nonce,
-                    balance: WideBalance::from_be_bytes(&bal),
-                    code_hash,
-                    ..Default::default()
-                }),
-            );
+            f.set_hashed_account(h, Some(account(nonce, &bal, code_hash)));
         }
         for (h, k, v) in std::mem::take(&mut self.hstorage) {
             f.set_hashed_slot(h, k, v);
         }
         f
+    }
+
+    /// The state root and the accounts above 2^256 of the rows, taken out. Rows in key order, as
+    /// the node writes them, are hashed where they are; others are built into a state first.
+    pub fn take_root_and_wide(&mut self) -> (B256, Vec<(B256, Account)>) {
+        let in_order = self.accounts.is_empty()
+            && self.storage.is_empty()
+            && self.haccounts.windows(2).all(|w| w[0].0 < w[1].0)
+            && self
+                .hstorage
+                .windows(2)
+                .all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1));
+        if !in_order {
+            return root_and_wide(&self.flat());
+        }
+        let accounts: Vec<_> = std::mem::take(&mut self.haccounts)
+            .into_iter()
+            .map(|(h, nonce, bal, code_hash)| (h, account(nonce, &bal, code_hash)))
+            .collect();
+        let root = root_of_sorted_rows(&accounts, &std::mem::take(&mut self.hstorage));
+        (
+            root,
+            accounts
+                .into_iter()
+                .filter(|(_, a)| a.balance.is_wide())
+                .collect(),
+        )
     }
 
     /// A checkpoint without state rows: the node's own, with `--state.disk` (the rows are in the store).
@@ -324,6 +379,19 @@ pub fn save_ckpt(dir: &Path, c: &Ckpt) -> Result<(), FileError> {
     save_ckpt_with(dir, c, |c, w| ckpt_bin::write_file(c, w))
 }
 
+/// [`save_ckpt`] of `c` with its hashed rows read from `rows` while the file is written, so that
+/// no list of the state is built.
+pub fn save_ckpt_rows(dir: &Path, c: &Ckpt, rows: &dyn FlatRead) -> Result<(), FileError> {
+    save_ckpt_with(dir, c, |c, w| ckpt_bin::write_file_of(c, Some(rows), w))
+}
+
+/// Whether the binary checkpoint of block `number` with `hash` is on disk and whole. Unlike
+/// [`load_ckpt`] it holds no rows.
+pub fn holds_ckpt(dir: &Path, number: u64, hash: B256) -> bool {
+    File::open(ckpt_dir(dir).join(format!("ckpt-{number:08}.bin")))
+        .is_ok_and(|f| ckpt_bin::verify_file(std::io::BufReader::new(f), number, hash))
+}
+
 /// [`save_ckpt`] with the byte writer given: the crash harness (P5) passes one that fails
 /// after `k` bytes, the write index of a kill inside the file write.
 #[doc(hidden)]
@@ -366,6 +434,10 @@ pub fn drop_ckpts_below(dir: &Path, number: u64) {
             }
         }
     }
+}
+
+pub fn remove_ckpt(dir: &Path, number: u64) {
+    let _ = fs::remove_file(ckpt_dir(dir).join(format!("ckpt-{number:08}.bin")));
 }
 
 /// Highest durable checkpoint block number at or below `upto` (`ckpt-<n>.bin` or `.json.gz`),

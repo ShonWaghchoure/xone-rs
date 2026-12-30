@@ -1,6 +1,6 @@
 use alloy_primitives::{Address, B256, U256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::atomic::{AtomicUsize, Ordering},
 };
 use xone_consensus::verify::Body;
@@ -17,6 +17,7 @@ use crate::executor::{BlockExecutor, ExecError, Execution};
 pub struct VectorExecutor {
     table: HashMap<B256, Recorded>,
     calls: AtomicUsize,
+    pub forgotten: HashSet<B256>,
 }
 
 #[derive(Clone)]
@@ -32,6 +33,7 @@ impl Clone for VectorExecutor {
         Self {
             table: self.table.clone(),
             calls: AtomicUsize::new(0),
+            forgotten: self.forgotten.clone(),
         }
     }
 }
@@ -61,6 +63,10 @@ impl VectorExecutor {
 }
 
 impl BlockExecutor for VectorExecutor {
+    fn holds_record(&self, hash: B256) -> bool {
+        !self.forgotten.contains(&hash)
+    }
+
     fn execute(
         &self,
         parent: &dyn StateRead,
@@ -74,12 +80,12 @@ impl BlockExecutor for VectorExecutor {
             .ok_or_else(|| ExecError::Failed(format!("no recording for {}", header.hash())))?;
         for (a, want) in &r.pre_accounts {
             if parent.account(*a) != *want {
-                return Err(ExecError::Failed(format!("parent state differs at {a}")));
+                return Err(ExecError::Invalid(format!("parent state differs at {a}")));
             }
         }
         for ((a, s), want) in &r.pre_slots {
             if parent.storage(*a, *s) != *want {
-                return Err(ExecError::Failed(format!(
+                return Err(ExecError::Invalid(format!(
                     "parent state differs at {a} {s}"
                 )));
             }

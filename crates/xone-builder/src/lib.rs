@@ -5,5 +5,9 @@
 //! passes the head state (`xone_state::StateRead`) and the time of the call.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "monad")]
+pub mod monad_assemble;
+#[cfg(feature = "monad")]
+pub mod monad_pool;
 pub mod producer;
 pub mod txpool;

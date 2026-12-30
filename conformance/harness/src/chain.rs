@@ -375,8 +375,8 @@ impl Headers for Chain {
 }
 
 impl Env for Chain {
-    fn hash_of(&self, number: u64) -> Option<B256> {
-        Some(self.get(number)?.hash)
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, xone_executor::ReadError> {
+        Ok(self.get(number).map(|b| b.hash))
     }
     fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
         self.list_of(checkpoint)
@@ -384,8 +384,8 @@ impl Env for Chain {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         self.wide.iter().map(|(a, w)| (*a, w.clone())).collect()
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
-        self.codes.get(&hash).cloned()
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, xone_executor::ReadError> {
+        Ok(self.codes.get(&hash).cloned())
     }
     fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
         let h = &self.get(switch)?.header;

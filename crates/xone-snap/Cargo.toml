@@ -21,6 +21,7 @@ alloy-trie.workspace = true
 thiserror.workspace = true
 xone-primitives.workspace = true
 xone-state.workspace = true
+zstd = "0.14"
 
 [dev-dependencies]
 proptest.workspace = true

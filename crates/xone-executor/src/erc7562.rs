@@ -22,7 +22,7 @@ use crate::trace::{CallTracer, Frame, MAX_TRACE_BYTES};
 
 /// geth `erc7562TracerConfig`. `stackTopItemsSize` is accepted and unused: geth reads only the
 /// top item of the stack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Erc7562Config {
     pub with_log: bool,
     /// The opcodes that `usedOpcodes` leaves out, one bit per opcode byte.
@@ -196,7 +196,7 @@ impl Erc7562 {
     /// The result of the transaction just run (the top frame carries the gas limit and the gas used);
     /// resets the tracer.
     pub fn finish(&mut self, gas_limit: u64, gas_used: u64) -> Option<Erc7562Frame> {
-        let root = self.call.finish(gas_limit, gas_used)?;
+        let root = self.call.finish(gas_limit, gas_used, None)?;
         let mut extras = std::mem::take(&mut self.all).into_iter();
         let mut out = build(root, &mut extras)?;
         if std::mem::take(&mut self.capped) && out.call.error.is_none() {

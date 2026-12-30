@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use common::scratch;
 use secp256k1::SecretKey;
 use serde_json::{json, Value};
@@ -60,6 +60,8 @@ enum Relay {
     Standby,
     /// A masternode key whose production the operator paused (`miner_stop`).
     Paused,
+    /// The same key, producing: its own machine handles the messages.
+    Active,
 }
 
 struct Node {
@@ -93,7 +95,7 @@ fn start(kind: Relay, tag: &str) -> Node {
         datadir: dir.join("node"),
         ..Config::default()
     };
-    if let Relay::Paused = kind {
+    if let Relay::Paused | Relay::Active = kind {
         let pw = dir.join("password");
         std::fs::write(&pw, "pw\n").unwrap();
         std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -470,6 +472,127 @@ fn validators_behind_one_follower_exchange_votes_and_form_a_qc() {
     });
 }
 
+/// Another valid signature of masternode `i`: the same key and digest, another nonce.
+fn variant(i: usize, digest: &B256, nonce: u8) -> Bytes {
+    let h = keccak256(
+        [
+            b"xone-dev-validator\0".as_slice(),
+            &0u32.to_be_bytes(),
+            format!("bft-relay-masternode-{i}").as_bytes(),
+        ]
+        .concat(),
+    );
+    let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable_with_noncedata(
+        secp256k1::Message::from_digest(digest.0),
+        &SecretKey::from_secret_bytes(h.0).unwrap(),
+        &[nonce; 32],
+    );
+    let (id, rs) = sig.serialize_compact();
+    let mut b = rs.to_vec();
+    b.push(u8::from(id));
+    b.into()
+}
+
+fn timeout_variant(i: usize, round: u64, nonce: u8) -> BftMessage {
+    BftMessage::Timeout(Timeout {
+        round,
+        signature: variant(i, &timeout_digest(round, 0), nonce),
+        gap_number: 0,
+    })
+}
+
+async fn reaches(m: &mut Fake, want: &BftMessage) -> bool {
+    let until = Instant::now() + ms(700);
+    while let Some(got) = m
+        .recv_within(until.saturating_duration_since(Instant::now()))
+        .await
+    {
+        if got == wire(want) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn one_per_signer_scenario(kind: Relay) {
+    let r = start(kind, &format!("one-per-signer-{kind:?}"));
+    let mut v = Fake::join(&r, SecretKey::from_secret_bytes([0x81; 32]).unwrap()).await;
+    let mut m = Fake::join(&r, SecretKey::from_secret_bytes([0x82; 32]).unwrap()).await;
+    let k0 = masternode(0);
+
+    let mut forged = timeout_msg(&k0, 1);
+    forged.signature = vec![0x55; 65].into();
+    let forged = BftMessage::Timeout(forged);
+    v.send(&forged).await;
+    assert!(!reaches(&mut m, &forged).await, "{kind:?}: forged");
+    let honest = BftMessage::Timeout(timeout_msg(&k0, 1));
+    v.send(&honest).await;
+    assert!(
+        reaches(&mut m, &honest).await,
+        "{kind:?}: a forged timeout held up the honest one"
+    );
+
+    for nonce in 1..4 {
+        let other = timeout_variant(0, 1, nonce);
+        assert_ne!(wire(&other), wire(&honest));
+        v.send(&other).await;
+        assert!(
+            !reaches(&mut m, &other).await,
+            "{kind:?}: a second timeout of one signer and round was relayed"
+        );
+    }
+
+    let next = timeout_variant(0, 2, 1);
+    v.send(&next).await;
+    assert!(reaches(&mut m, &next).await, "{kind:?}: another round");
+    let peer = timeout_variant(1, 1, 1);
+    v.send(&peer).await;
+    assert!(reaches(&mut m, &peer).await, "{kind:?}: another signer");
+
+    let first = vote(&k0, &block(1));
+    v.send(&first).await;
+    assert!(reaches(&mut m, &first).await, "{kind:?}: a vote");
+    let mut b = block(1);
+    b.hash = B256::repeat_byte(0x99);
+    let second = vote(&k0, &b);
+    v.send(&second).await;
+    assert!(
+        !reaches(&mut m, &second).await,
+        "{kind:?}: a second vote of one signer and round was relayed"
+    );
+
+    let edge = BftMessage::Timeout(timeout_msg(&k0, 11));
+    v.send(&edge).await;
+    assert!(reaches(&mut m, &edge).await, "{kind:?}: ten rounds ahead");
+    let far = BftMessage::Timeout(timeout_msg(&k0, 12));
+    v.send(&far).await;
+    assert!(
+        !reaches(&mut m, &far).await,
+        "{kind:?}: eleven rounds ahead"
+    );
+}
+
+#[test]
+fn a_standby_node_relays_one_message_per_signer_and_round() {
+    Runtime::new()
+        .unwrap()
+        .block_on(one_per_signer_scenario(Relay::Standby));
+}
+
+#[test]
+fn a_paused_signer_relays_one_message_per_signer_and_round() {
+    Runtime::new()
+        .unwrap()
+        .block_on(one_per_signer_scenario(Relay::Paused));
+}
+
+#[test]
+fn a_producing_signer_relays_one_message_per_signer_and_round() {
+    Runtime::new()
+        .unwrap()
+        .block_on(one_per_signer_scenario(Relay::Active));
+}
+
 /// Eight peers flood R with timeouts it cannot judge (their gap block is not imported, within two epochs of
 /// its head, so the far-ahead drop keeps them), each sending its own 32 again and again, while V1..V4 vote.
 /// The votes reach M within one round (2 s), no junk reaches M, and every flooding peer loses its session for
@@ -574,4 +697,79 @@ fn eight_flooding_peers_do_not_hold_up_honest_votes_and_lose_their_sessions() {
         assert_eq!(peers.peer_count(), 5, "V1..V4 and M keep their sessions");
         assert!(m.recv_within(ms(300)).await.is_none(), "junk reached M");
     });
+}
+
+async fn stale_tc_scenario(kind: Relay) {
+    let r = start(kind, &format!("stale-tc-{kind:?}"));
+    let mut v = Fake::join(&r, SecretKey::from_secret_bytes([0x10; 32]).unwrap()).await;
+    let mut m = Fake::join(&r, SecretKey::from_secret_bytes([0x20; 32]).unwrap()).await;
+    let all: Vec<LocalSigner> = (0..5).map(masternode).collect();
+    let genesis = BlockInfo {
+        hash: r.built.core.genesis,
+        round: 0,
+        number: 0,
+    };
+    let qc = QuorumCert {
+        proposed_block_info: genesis.clone(),
+        signatures: all
+            .iter()
+            .map(|k| {
+                k.sign(Domain::VoteV2, &vote_digest(&genesis, 0))
+                    .unwrap()
+                    .bytes
+            })
+            .collect(),
+        gap_number: 0,
+    };
+    let si = |tc| {
+        BftMessage::SyncInfo(SyncInfo {
+            highest_quorum_cert: qc.clone(),
+            highest_timeout_cert: tc,
+        })
+    };
+    let stale = |round| TimeoutCert {
+        round,
+        signatures: all
+            .iter()
+            .map(|k| {
+                k.sign(Domain::TimeoutV2, &timeout_digest(round, 7))
+                    .unwrap()
+                    .bytes
+            })
+            .collect(),
+        gap_number: 7,
+    };
+    let blanked = si(TimeoutCert {
+        round: 0,
+        signatures: vec![],
+        gap_number: 0,
+    });
+    v.send(&si(stale(50))).await;
+    assert!(
+        reaches(&mut m, &blanked).await,
+        "{kind:?}: the QC did not reach M without the certificate"
+    );
+    for round in 51..80 {
+        v.send(&si(stale(round))).await;
+    }
+    let last = vote(&all[0], &block(1));
+    v.send(&last).await;
+    assert!(
+        reaches(&mut m, &last).await,
+        "{kind:?}: the sender lost its session"
+    );
+}
+
+#[test]
+fn a_standby_node_relays_a_sync_info_without_a_tc_whose_gap_does_not_fit() {
+    Runtime::new()
+        .unwrap()
+        .block_on(stale_tc_scenario(Relay::Standby));
+}
+
+#[test]
+fn a_producing_signer_relays_a_sync_info_without_a_tc_whose_gap_does_not_fit() {
+    Runtime::new()
+        .unwrap()
+        .block_on(stale_tc_scenario(Relay::Active));
 }

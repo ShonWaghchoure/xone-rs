@@ -18,6 +18,7 @@ use producer_common::{KeySealer, TestKey};
 use xone_builder::{
     producer::{
         build::{select, Cand, Commit, Params},
+        select_hook::{hook, TxDecision, TxSelector},
         signtx,
     },
     txpool::{PoolTx, Trc21Fees},
@@ -35,6 +36,7 @@ fn params(gas_limit: u64) -> Params {
         soft_gas_cap: 0,
         base_fee: Some(12 * GWEI),
         max_sign_txs: 4,
+        ethereum_rules: false,
         fifo: false,
         priority: Default::default(),
     }
@@ -95,6 +97,47 @@ fn special_transactions_go_first_and_outside_the_price_check() {
         vec![(a.tx(CHAIN, 0, 0, 21_000, to, &[]), 1)],
     )]);
     assert!(select(p, &params(10_000_000), declared).is_empty());
+}
+
+/// On Ethereum rules a transaction to 0x89 or 0x90 is packed by its tip like any other: no front
+/// place, no calldata rule, no cap on their number, and none below the base fee.
+#[test]
+fn ethereum_rules_pack_transactions_to_0x89_and_0x90_like_any_other() {
+    let (a, b, c, d) = (
+        TestKey::new(1),
+        TestKey::new(2),
+        TestKey::new(3),
+        TestKey::new(4),
+    );
+    let (to, randomize) = (Address::repeat_byte(0xee), Address::with_last_byte(0x90));
+    let one = |k: &TestKey, price: u128, to: Address, data: &[u8]| {
+        (
+            k.address(),
+            vec![(k.tx(CHAIN, 0, price * GWEI, 200_000, to, data), 1)],
+        )
+    };
+    let queued = || {
+        pending(vec![
+            one(&a, 30, to, &[]),
+            one(&b, 20, BLOCK_SIGNERS, &[]),
+            one(&c, 25, randomize, &[]),
+            one(&d, 0, BLOCK_SIGNERS, &sign_data(50)),
+        ])
+    };
+    let eth = Params {
+        max_sign_txs: 0,
+        ethereum_rules: true,
+        ..params(10_000_000)
+    };
+    assert_eq!(
+        order(&select(queued(), &eth, declared)),
+        [(a.address(), 0), (c.address(), 0), (b.address(), 0)]
+    );
+    assert_eq!(
+        order(&select(queued(), &params(10_000_000), declared)),
+        [(c.address(), 0), (d.address(), 0), (a.address(), 0)],
+        "XDC rules"
+    );
 }
 
 #[test]
@@ -464,7 +507,7 @@ fn priority_senders_go_first_after_the_special_transactions() {
     assert!(select(low, &prio, declared).is_empty());
 }
 
-/// the producer keeps a running TRC21 capacity, so a call to a registered token the
+/// The producer keeps a running TRC21 capacity, so a call to a registered token the
 /// capacity left cannot pay (`gas * price`, the executor's check) is skipped at selection, not
 /// refused by an execution of the whole body. Capacity for two calls takes two of three; a
 /// zero-capacity token takes none; a plain transfer is taken.
@@ -530,4 +573,92 @@ fn token_calls_the_capacity_left_cannot_pay_are_skipped() {
         vec![(a.address(), 0), (b.address(), 0), (e.address(), 0)]
     );
     assert_eq!(fees.caps[&token], alloy_primitives::U256::ZERO);
+}
+
+/// Skips every sender in `deny`; counts what it saw.
+struct Deny {
+    deny: Vec<Address>,
+    seen: usize,
+    used: u64,
+}
+
+impl TxSelector for Deny {
+    fn evaluate(&mut self, tx: &PoolTx) -> TxDecision {
+        self.seen += 1;
+        if self.deny.contains(&tx.from()) {
+            TxDecision::Skip
+        } else {
+            TxDecision::Take
+        }
+    }
+    fn on_selected(&mut self, _: &PoolTx, gas: u64) {
+        self.used += gas;
+    }
+}
+
+fn hook_queue() -> (BTreeMap<Address, Vec<Cand>>, [Address; 3]) {
+    let (a, b, s) = (TestKey::new(1), TestKey::new(2), TestKey::new(3));
+    let to = Address::repeat_byte(0xee);
+    let q = pending(vec![
+        (
+            a.address(),
+            vec![(a.tx(CHAIN, 0, 900 * GWEI, 21_000, to, &[]), 1)],
+        ),
+        (
+            b.address(),
+            vec![(b.tx(CHAIN, 0, 625 * GWEI, 21_000, to, &[]), 2)],
+        ),
+        (
+            s.address(),
+            vec![(s.tx(CHAIN, 0, 0, 200_000, BLOCK_SIGNERS, &sign_data(50)), 3)],
+        ),
+    ]);
+    (q, [a.address(), b.address(), s.address()])
+}
+
+#[test]
+fn a_selector_skips_normal_transactions_but_never_a_sign_transaction() {
+    let (q, [a, b, s]) = hook_queue();
+    // the selector denies every sender, the sign transaction comes from `s`
+    let mut sel = Deny {
+        deny: vec![a, s],
+        seen: 0,
+        used: 0,
+    };
+    let (mut timed_out, mut never) = (false, || false);
+    let out = select(
+        q,
+        &params(10_000_000),
+        hook(&mut sel, &mut never, &mut timed_out, true, declared),
+    );
+    assert_eq!(order(&out), [(s, 0), (b, 0)]);
+    assert!(!timed_out);
+    // the sign transaction was not offered
+    assert_eq!(sel.seen, 2);
+    assert_eq!(sel.used, 21_000);
+}
+
+#[test]
+fn a_selector_out_of_time_is_not_called_again_and_the_default_order_goes_on() {
+    let (q, [a, b, s]) = hook_queue();
+    let mut sel = Deny {
+        deny: vec![a, b],
+        seen: 0,
+        used: 0,
+    };
+    let (mut timed_out, mut expired) = (false, || true);
+    let out = select(
+        q,
+        &params(10_000_000),
+        hook(&mut sel, &mut expired, &mut timed_out, true, declared),
+    );
+    assert!(timed_out);
+    assert_eq!(sel.seen, 0);
+    // identical to a build with no selector
+    let (q2, _) = hook_queue();
+    assert_eq!(
+        order(&out),
+        order(&select(q2, &params(10_000_000), declared))
+    );
+    assert_eq!(order(&out), [(s, 0), (a, 0), (b, 0)]);
 }

@@ -14,6 +14,17 @@ use crate::rlpx::PeerId;
 /// then the ban expiring soonest.
 const MAX_TRACKED: usize = 8192;
 
+/// One tracked peer as `admin_peerScores` reports it. The peer manager adds the trusted flag,
+/// which this scoreboard does not keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerScore {
+    pub id: PeerId,
+    /// Penalty points after decay at the snapshot time, rounded down.
+    pub points: u64,
+    /// End of an active ban on the scoreboard clock; `None` when not banned or already expired.
+    pub ban_until_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Keep,
@@ -98,6 +109,34 @@ impl Scoreboard {
     #[cfg(test)]
     fn tracked_budgets(&self) -> usize {
         self.budgets.len()
+    }
+
+    /// Read-only view of every tracked peer at `now_ms`, in no particular order. Nothing is
+    /// changed: decayed scores are computed here, and expired bans are reported as `None`.
+    pub fn snapshot(&self, now_ms: u64) -> Vec<PeerScore> {
+        let active_ban = |id: &PeerId| self.bans.get(id).copied().filter(|until| *until > now_ms);
+        let mut out: Vec<PeerScore> = self
+            .budgets
+            .iter()
+            .map(|(id, b)| PeerScore {
+                id: *id,
+                points: b.decayed_points(now_ms),
+                ban_until_ms: active_ban(id),
+            })
+            .collect();
+        out.extend(
+            self.bans
+                .keys()
+                .filter(|id| !self.budgets.contains_key(*id))
+                .filter_map(|id| {
+                    active_ban(id).map(|until| PeerScore {
+                        id: *id,
+                        points: 0,
+                        ban_until_ms: Some(until),
+                    })
+                }),
+        );
+        out
     }
 
     pub fn is_banned(&mut self, id: &PeerId, now_ms: u64) -> bool {
@@ -234,5 +273,65 @@ mod tests {
             s.record(decay_ms, &recent, Offence::Malformed, false),
             Verdict::Disconnect { .. }
         ));
+    }
+
+    #[test]
+    fn snapshot_shows_scored_and_banned_peers_and_is_read_only() {
+        let mut s = Scoreboard::new(PeerLimits::default());
+        // a scored peer, one malformed offence, not banned
+        s.record(1_000, &id(3), Offence::Malformed, false);
+        // a banned peer: ten malformed offences at the same instant
+        for _ in 0..10 {
+            s.record(1_000, &id(4), Offence::Malformed, false);
+        }
+        let until = 1_000 + 30 * 60 * 1000;
+        let before = format!("{:?}", s.snapshot(1_000));
+        let mut rows = s.snapshot(1_000);
+        rows.sort_by_key(|r| r.id);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].id, id(3));
+        assert_eq!(rows[0].points, u64::from(PeerLimits::default().malformed));
+        assert_eq!(rows[0].ban_until_ms, None);
+        assert_eq!(rows[1].id, id(4));
+        assert_eq!(rows[1].ban_until_ms, Some(until));
+        // two reads in a row give the same state, and reading changes no score or ban
+        assert_eq!(format!("{:?}", s.snapshot(1_000)), before);
+        assert!(s.is_banned(&id(4), 1_001));
+    }
+
+    #[test]
+    fn snapshot_reports_decayed_points_without_storing_them() {
+        let mut s = Scoreboard::new(PeerLimits::default());
+        let limits = PeerLimits::default();
+        s.record(0, &id(5), Offence::Malformed, false);
+        // half of the decay time later, the points are partly gone
+        let decay_ms =
+            (u64::from(limits.malformed) * 60_000).div_ceil(u64::from(limits.decay_per_min));
+        let half = s.snapshot(decay_ms / 2);
+        assert_eq!(half.len(), 1);
+        assert!(
+            half[0].points < u64::from(limits.malformed) && half[0].points > 0,
+            "{half:?}"
+        );
+        // a read at the later time did not store the decay: an early read still sees the full score
+        assert_eq!(s.snapshot(0)[0].points, u64::from(limits.malformed));
+        // after full decay the points are zero but the entry is still listed
+        assert_eq!(s.snapshot(decay_ms * 2)[0].points, 0);
+    }
+
+    #[test]
+    fn snapshot_drops_an_expired_ban() {
+        let mut s = Scoreboard::new(PeerLimits::default());
+        for _ in 0..10 {
+            s.record(0, &id(6), Offence::Malformed, false);
+        }
+        let until = PeerLimits::default().ban_ms;
+        let active = s.snapshot(until - 1);
+        assert_eq!(active[0].ban_until_ms, Some(until));
+        let expired = s.snapshot(until);
+        assert!(
+            expired.iter().all(|r| r.ban_until_ms.is_none()),
+            "{expired:?}"
+        );
     }
 }

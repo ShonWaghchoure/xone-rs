@@ -186,6 +186,7 @@ fn run(
         transactions: txs.into_iter().map(Into::into).collect(),
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     execute_unsealed(spec, w, &header, Address::ZERO, &body, &parent, w)
 }

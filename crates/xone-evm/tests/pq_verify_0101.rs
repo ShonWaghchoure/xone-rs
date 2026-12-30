@@ -108,17 +108,18 @@ fn fork_key_off_on_all_named_networks_and_before_fork_block() {
     let pc = addr(0x0101);
     for net in Network::ALL {
         let s = net.spec();
-        // QNet (chain 5051) is the v0.5 chain: `pqVerifyBlock` 1 in a `pq-devnet` build
-        let qnet_v05 = net == Network::Qnet && cfg!(feature = "pq-devnet");
-        let want_row = if qnet_v05 {
-            ForkBlock::At(1)
+        let want_row = if net == Network::Qnet {
+            ForkBlock::At(5_400)
         } else {
             ForkBlock::Never
         };
         assert_eq!(s.pq_verify_block, want_row, "{net:?}");
-        for n in [0u64, 1, 1801, 19_800, 100_000_000] {
-            let Ok(r) = rules(&s, n) else { continue };
-            let live = qnet_v05 && n >= 1;
+        for n in [0u64, 1, 1801, 5_399, 5_400, 19_800, 100_000_000] {
+            let Ok(r) = rules(&s, n) else {
+                assert_ne!(net, Network::Qnet, "missing QNet rules at {n}");
+                continue;
+            };
+            let live = want_row.is_active(n);
             assert_eq!(r.pq_verify, live, "{net:?} at {n}");
             let pr = row(&s, &r, n);
             assert_eq!(pr.executing().contains(&pc), live, "{net:?} at {n}");
@@ -137,40 +138,43 @@ fn fork_key_off_on_all_named_networks_and_before_fork_block() {
 #[test]
 fn valid_and_invalid_signatures_charge_exact_scheme_gas() {
     big_stack(|| {
-        let r = row_on();
+        let pre = row_on();
+        let post = PrecompileRow {
+            pq_measured_gas: true,
+            pq_extended_measured_gas: false,
+            ..pre
+        };
         let pc = addr(0x0101);
         let cases = [
-            (0x0008, 13_000, wycheproof_valid("44")),
-            (0x0002, 16_000, wycheproof_valid("65")),
-            (0x0003, 30_000, wycheproof_valid("87")),
-            (0x0004, 60_000, slhdsa_valid()),
+            (0x0008, 13_000, 13_000, wycheproof_valid("44")),
+            (0x0002, 16_000, 20_000, wycheproof_valid("65")),
+            (0x0003, 30_000, 30_000, wycheproof_valid("87")),
+            (0x0004, 60_000, 105_000, slhdsa_valid()),
         ];
-        for (id, base, (pk, msg, sig)) in cases {
+        for (id, pre_base, post_base, (pk, msg, sig)) in cases {
             let words = u64::try_from(msg.len()).unwrap().div_ceil(32);
-            let want_gas = base + WORD_GAS * words;
             let good = abi_encode(id, &pk, &msg, &sig);
             assert!(good.len() <= MAX_INPUT);
-            assert_eq!(
-                word(&r.call(&pc, &good, 1 << 30)),
-                (want_gas, 1),
-                "id {id:#06x}"
-            );
-
-            // Tampered signature returns 0 at the same verify gas, never reverts
             let mut bad_sig = sig.clone();
             bad_sig[0] ^= 1;
             let bad = abi_encode(id, &pk, &msg, &bad_sig);
-            assert_eq!(
-                word(&r.call(&pc, &bad, 1 << 30)),
-                (want_gas, 0),
-                "bad sig {id:#06x}"
-            );
-
-            // Gas shortfall (one gas below exact charge) halts
-            assert!(matches!(
-                r.call(&pc, &good, want_gas - 1),
-                Some(Outcome::Halt)
-            ));
+            for (label, r, base) in [("pre", &pre, pre_base), ("measured", &post, post_base)] {
+                let want_gas = base + WORD_GAS * words;
+                assert_eq!(
+                    word(&r.call(&pc, &good, 1 << 30)),
+                    (want_gas, 1),
+                    "{label} id {id:#06x}"
+                );
+                assert_eq!(
+                    word(&r.call(&pc, &bad, 1 << 30)),
+                    (want_gas, 0),
+                    "{label} bad sig {id:#06x}"
+                );
+                assert!(matches!(
+                    r.call(&pc, &good, want_gas - 1),
+                    Some(Outcome::Halt)
+                ));
+            }
         }
     });
 }

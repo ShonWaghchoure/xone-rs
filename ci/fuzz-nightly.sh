@@ -33,6 +33,8 @@ if [ -n "$missing" ]; then
   for m in $missing; do echo "fuzz-nightly: FAIL: fuzz/Cargo.toml [[bin]] ${m%%:*} points at ${m#*:}, which is not in this tree" >&2; done
   exit 1
 fi
+feat="${feat:+$feat,}"
+feat="${feat:---features }monad" # monad_decode
 secs="${1:-300}"
 shift || true
 tc="${FUZZ_TOOLCHAIN:-nightly}"

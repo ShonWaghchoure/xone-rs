@@ -27,18 +27,16 @@ use crate::pq_tx::word;
 /// executes it (`crates/xone-evm/tests/pq_address_reservations.rs`).
 pub const PQ_ROLE_REGISTRY_ADDRESS: Address = address!("0000000000000000000000000000000000005051");
 
-/// Runtime bytecode (hex, no `0x`) of `contracts/PqRoleRegistry.sol`, the code a devnet genesis
-/// puts at [`PQ_ROLE_REGISTRY_ADDRESS`] (`xone network init --pq` installs the same runtime).
-/// Compiled with solc `0.8.28+commit.7893614a` (static Linux binary, sha256 `9a0fb7e0db2c0641...`,
-/// as listed in binaries.soliditylang.org `list.json`), flags `--optimize --optimize-runs 200
-/// --evm-version paris --bin-runtime --metadata-hash none`.
-/// - source sha256: `57cbcac4060bcc201e99be473bba6d3ad42d579271aedd7b2ea2780b618b0ec9`
+/// Runtime bytecode (hex, no `0x`) of `contracts/PqRoleRegistry.sol`. Legacy `xone network init --pq`
+/// installs it at [`PQ_ROLE_REGISTRY_ADDRESS`]. The `--pq-v05` path uses a separate registry.
+/// Reproduce with solc `0.8.28+commit.7893614a`, flags `--optimize --optimize-runs 200
+/// --evm-version paris --bin-runtime --metadata-hash none`. Paris avoids PUSH0 and MCOPY.
+/// The original Linux compiler binary has sha256 prefix `9a0fb7e0db2c0641` (binaries.soliditylang.org).
+/// - source sha256: `2a53a039559e2df105e0c6620e17a3f05775c88d48afef03536fab11b39cb6ee`
 /// - this hex text sha256: `0af60effc57722a5fd110b27b314c270d5d7de8ea0c520313aa377a4b1856faf`
 /// - runtime bytes sha256: `e0875ca35f6a464bbb0159c22a81f83de202e5732d1740525c7edcf2523d8daa`
 ///
-/// The source's "NOT YET COMPILED" header predates this output; the file is kept byte-identical
-/// to the compiled input so its pinned sha256 holds. Behaviour tests: V-B10 to V-B13 in
-/// `crates/xone-evm/tests/pq_devnet_registry.rs`.
+/// Behaviour tests V-B10 to V-B13 are in `crates/xone-evm/tests/pq_devnet_registry.rs`.
 pub const PQ_ROLE_REGISTRY_RUNTIME_HEX: &str =
     include_str!("../contracts/PqRoleRegistry.bin-runtime");
 
@@ -369,7 +367,7 @@ mod tests {
         assert!(hex.ends_with("a164736f6c634300081c000a"));
         assert_eq!(
             sha256_hex(include_bytes!("../contracts/PqRoleRegistry.sol")),
-            "57cbcac4060bcc201e99be473bba6d3ad42d579271aedd7b2ea2780b618b0ec9"
+            "2a53a039559e2df105e0c6620e17a3f05775c88d48afef03536fab11b39cb6ee"
         );
     }
 

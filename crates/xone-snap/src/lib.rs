@@ -11,6 +11,9 @@
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod chunkcodes;
+pub mod chunks;
+pub mod chunksync;
 pub mod client;
 pub mod codec;
 pub mod gauge;

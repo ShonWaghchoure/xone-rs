@@ -16,7 +16,7 @@ use revm::{
     context_interface::Database,
     interpreter::{
         interpreter::EthInterpreter,
-        interpreter_types::{InputsTr, LoopControl},
+        interpreter_types::{InputsTr, LoopControl, RuntimeFlag},
         Host, InstructionContext, InstructionExecResult, InstructionResult, InterpreterAction,
     },
 };
@@ -106,6 +106,12 @@ pub fn approve<DB: Database + StorageProbe>(cx: Cx<'_, '_, DB>) -> InstructionEx
     }
     let f = cx_frame(&cx)?;
     let frame = f.frame();
+    if f.tx.profile.length_prefixed_claims()
+        && cx.interpreter.runtime_flag.is_static()
+        && frame.mode != Mode::Verify
+    {
+        return Err(InstructionResult::StateChangeDuringStaticCall);
+    }
     if cx.interpreter.input.target_address() != f.tx.target(frame) {
         return Err(InstructionResult::Revert);
     }
@@ -153,10 +159,8 @@ pub fn txparam<DB: Database + StorageProbe>(mut cx: Cx<'_, '_, DB>) -> Instructi
         3 => t.max_priority_fee(),
         4 => t.max_fee(),
         7 => U256::from(t.blob_hashes.len()),
-        // TXPARAM(8), the signature hash, is removed on the 160-bit profile only
-        8 if t.profile != crate::frame::Profile::Hegota0Lean160 => {
-            U256::from_be_bytes(f.signature_hash.0)
-        }
+        // TXPARAM(8), the signature hash, is removed on the 160-bit and devnet-1 profiles
+        8 if !t.profile.uses_shake256_40() => U256::from_be_bytes(f.signature_hash.0),
         9 => U256::from(t.frames.len()),
         10 => U256::from(f.current),
         11 => U256::from(pool),
@@ -235,12 +239,41 @@ pub fn frameparam<DB: Database + StorageProbe>(mut cx: Cx<'_, '_, DB>) -> Instru
 /// `HASCLAIM` (0xB4 on the proof profile): `1` when the transaction proves the claim
 /// `(verifier, key, msg)`, operands from the top of the stack. Gas 3.
 pub fn hasclaim<DB: Database + StorageProbe>(mut cx: Cx<'_, '_, DB>) -> InstructionExecResult {
+    if cx
+        .host
+        .journaled_state
+        .frame
+        .as_deref()
+        .is_some_and(|f| f.tx.profile.length_prefixed_claims())
+    {
+        return hasclaim_in_memory(cx);
+    }
     let Some([verifier, key, msg]) = cx.interpreter.stack.popn() else {
         return Err(InstructionResult::StackUnderflow);
     };
     charge(&mut cx, VERY_LOW)?;
     let f = cx_frame(&cx)?;
     let v = f.claims.has(verifier, key, msg);
+    push(&mut cx, U256::from(u8::from(v)))
+}
+
+fn hasclaim_in_memory<DB: Database + StorageProbe>(
+    mut cx: Cx<'_, '_, DB>,
+) -> InstructionExecResult {
+    let Some([verifier, offset, len]) = cx.interpreter.stack.popn() else {
+        return Err(InstructionResult::StackUnderflow);
+    };
+    let claim = if (U256::from(66)..=U256::from(130)).contains(&len) {
+        match copy_charge(&mut cx, offset, len)? {
+            Some((at, len)) => cx.interpreter.memory.slice_len(at, len).to_vec(),
+            None => Vec::new(),
+        }
+    } else {
+        charge(&mut cx, VERY_LOW)?;
+        Vec::new()
+    };
+    let f = cx_frame(&cx)?;
+    let v = f.claims.has_encoded(verifier, &claim, &f.signature_hash_40);
     push(&mut cx, U256::from(u8::from(v)))
 }
 

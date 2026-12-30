@@ -90,6 +90,7 @@ fn header_from_json(v: &Value) -> Header {
         requests_hash: opt(v, "requestsHash", |v, k| get!(v, k)),
         block_access_list_hash: opt(v, "blockAccessListHash", |v, k| get!(v, k)),
         slot_number: opt(v, "slotNumber", qty),
+        epoch_proof_hash: None,
         layout: xone_primitives::HeaderLayout::Xdc,
         next_validators: Bytes::new(),
     }
@@ -1322,7 +1323,12 @@ fn every_rule_lookback_matches_the_hand_derivation_at_every_apothem_discontinuit
     let spec = Network::Apothem.spec();
     let points = apothem_discontinuities(&spec);
     assert!(points.len() > 40, "{}", points.len());
-    let all: Vec<Rule> = Rule::CONSENSUS.into_iter().collect();
+    // the devnet leanSig row is on no named network: its rule has its own test
+    // (`plan_past_the_leansig_row_holds_the_headers_from_the_row`)
+    let all: Vec<Rule> = Rule::CONSENSUS
+        .into_iter()
+        .filter(|r| *r != Rule::LeanSigOrigin)
+        .collect();
     let mut seen: BTreeMap<Rule, usize> = BTreeMap::new();
     for &n in &points {
         for &rule in &all {
@@ -1614,6 +1620,26 @@ fn plan_at_a_gap_block_holds_that_gap_snapshot() {
     assert_eq!(range(&plan, Class::Header), Some((p + 1 - 4500, p)));
 }
 
+/// A sync past the leanSig consensus row holds every header from the row: r0 is read from the
+/// first epoch-switch header at or above it, and a node finds that header by reading them.
+#[test]
+fn plan_past_the_leansig_row_holds_the_headers_from_the_row() {
+    let mut spec = Network::Apothem.spec();
+    let p = 85_000_050;
+    let usual = range(&plan_at(&spec, p).unwrap(), Class::Header);
+    let row = p - 90_000;
+    spec.pq_leansig_consensus_block = ForkBlock::At(row);
+    let plan = plan_at(&spec, p).unwrap();
+    assert_eq!(range(&plan, Class::Header), Some((row, p)));
+    assert_eq!(
+        plan.of(Class::Header).next().unwrap().rule,
+        Some(Rule::LeanSigOrigin)
+    );
+    // a row the chain has not reached adds nothing
+    spec.pq_leansig_consensus_block = ForkBlock::At(p + 90_000);
+    assert_eq!(range(&plan_at(&spec, p).unwrap(), Class::Header), usual);
+}
+
 #[test]
 fn plan_at_the_v2_switch_reaches_into_v1() {
     let spec = Network::Apothem.spec();
@@ -1686,7 +1712,9 @@ fn mainnet_needs_two_epochs_of_blocks_today() {
 
 #[test]
 fn outside_the_window_is_the_typed_error_for_every_rule() {
-    let apothem = Network::Apothem.spec();
+    let mut apothem = Network::Apothem.spec();
+    // the devnet leanSig row, set here so its rule runs (no named network schedules it)
+    apothem.pq_leansig_consensus_block = ForkBlock::At(83_999_000);
     // every rule, on a block that runs it
     let cases = [
         (Rule::V1Reward, 20_000_000u64),
@@ -1700,6 +1728,7 @@ fn outside_the_window_is_the_typed_error_for_every_rule() {
         (Rule::QcEpoch, 84_000_000),
         (Rule::ThreeChain, 84_000_000),
         (Rule::TcWalk, 84_000_000),
+        (Rule::LeanSigOrigin, 84_000_000),
         (Rule::RpcMasternodes, 84_000_000),
         (Rule::RpcMissedRounds, 84_000_000),
         (Rule::RpcGetLogs, 84_000_000),
@@ -2086,4 +2115,483 @@ fn a_pin_chain_refuses_a_round_that_does_not_rise() {
             parent: R0
         })
     );
+}
+
+#[cfg(feature = "pq-devnet")]
+mod hybrid_anchor_tests {
+    use super::*;
+    use xone_consensus::v2::cert::vote_payload;
+    use xone_consensus::v2::hybrid::{message as hybrid_message, PqKey, ML_DSA_65};
+    use xone_primitives::{
+        compute_sigs_root, encode_signer_bitmap, Domain, ExtraFieldsV3, QuorumCertV3,
+    };
+    use xone_sync::bootstrap::{verify_anchor_pq, AnchorSidecar, PqAnchorContext};
+
+    fn hybrid_spec(v06_fork: ForkBlock) -> ChainSpec {
+        let mut spec = Network::Apothem.spec();
+        spec.pq_block = ForkBlock::At(0);
+        spec.pq_consensus_block = ForkBlock::At(0);
+        spec.pq_v06_sidecar_block = v06_fork;
+        spec
+    }
+
+    fn hybrid_validators(
+        n: usize,
+    ) -> (
+        Vec<SigningKey>,
+        Vec<PqKey>,
+        Vec<Address>,
+        BTreeMap<Address, Bytes>,
+    ) {
+        let mut ecdsa = Vec::with_capacity(n);
+        let mut pq = Vec::with_capacity(n);
+        let mut addrs = Vec::with_capacity(n);
+        let mut vote_keys = BTreeMap::new();
+        for i in 0..n {
+            let sk = SigningKey::from_bytes(&[(i as u8) + 11; 32].into()).unwrap();
+            let addr = address_of(&sk);
+            let mut seed = [0u8; 32];
+            seed[0] = (i as u8) + 41;
+            seed[31] = 0x55;
+            let pk = PqKey::from_seed_for(ML_DSA_65, &seed).unwrap();
+            vote_keys.insert(addr, pk.public_key());
+            ecdsa.push(sk);
+            pq.push(pk);
+            addrs.push(addr);
+        }
+        (ecdsa, pq, addrs, vote_keys)
+    }
+
+    fn sign_hybrid_vote(
+        spec: &ChainSpec,
+        sk: &SigningKey,
+        pk: &PqKey,
+        info: &BlockInfo,
+        gap: u64,
+    ) -> (Bytes, [u8; 65], Bytes) {
+        let payload = vote_payload(info, gap);
+        let msg = hybrid_message(Domain::VoteV2, spec, &payload);
+        let ec = sign(sk, &keccak256(&msg));
+        let mut ec_arr = [0u8; 65];
+        ec_arr.copy_from_slice(&ec);
+        let pq_sig = Bytes::from(pk.sign(&msg).unwrap());
+        let mut combined = Vec::with_capacity(65 + pq_sig.len());
+        combined.extend_from_slice(&ec);
+        combined.extend_from_slice(&pq_sig);
+        (Bytes::from(combined), ec_arr, pq_sig)
+    }
+
+    #[test]
+    fn hybrid_qc_anchor_verifies_and_rejects_missing_or_forged_keys() {
+        let spec = hybrid_spec(ForkBlock::Never);
+        let (ecdsa, pq, addrs, vote_keys) = hybrid_validators(4);
+        let sw_num = 84_954_600u64;
+        let cp_num = sw_num + 2;
+        let gap = gap_snapshot::gap_number(sw_num, E, G).unwrap();
+        let base_round = R0;
+
+        let build = |signers: &[usize]| -> Anchor {
+            let mut headers = Vec::new();
+            let mut parent_hash = B256::repeat_byte(0xaa);
+            let mut prev_round = base_round - 1;
+            for offset in 0..=5u64 {
+                let num = sw_num + offset;
+                let round = base_round + offset;
+                let mut h = Header {
+                    parent_hash,
+                    number: num,
+                    state_root: B256::repeat_byte(0x11),
+                    ..Header::default()
+                };
+                if offset == 0 {
+                    h.validators = list_of(&addrs);
+                }
+                let info = BlockInfo {
+                    hash: parent_hash,
+                    round: prev_round,
+                    number: num - 1,
+                };
+                let sigs = if offset > 2 {
+                    signers
+                        .iter()
+                        .map(|&idx| sign_hybrid_vote(&spec, &ecdsa[idx], &pq[idx], &info, gap).0)
+                        .collect()
+                } else {
+                    vec![]
+                };
+                h.extra_data = ExtraFieldsV2 {
+                    round,
+                    quorum_cert: QuorumCert {
+                        proposed_block_info: info,
+                        signatures: sigs,
+                        gap_number: gap,
+                    },
+                }
+                .encode_extra()
+                .into();
+                parent_hash = h.hash();
+                prev_round = round;
+                headers.push(h);
+            }
+            let cp = &headers[2];
+            let sw = &headers[0];
+            Anchor {
+                version: FORMAT_VERSION,
+                chain_id: spec.chain_id,
+                genesis_hash: spec.genesis_hash,
+                number: cp_num,
+                hash: cp.hash(),
+                state_root: cp.state_root,
+                created_at: 1_000,
+                max_age: 3_600,
+                provenance: Provenance {
+                    switch_number: sw.number,
+                    switch_hash: sw.hash(),
+                    validators: addrs.clone(),
+                },
+                headers,
+            }
+        };
+
+        let anchor = build(&[0, 1, 2]);
+        let pins = [(
+            anchor.provenance.switch_number,
+            anchor.provenance.switch_hash,
+        )];
+        let ctx = Context {
+            now: 1_100,
+            pins: &pins,
+            max_age_cap: 3_600,
+        };
+
+        // Fail closed when PQ vote keys are not supplied.
+        assert_eq!(
+            verify_anchor(&spec, &anchor, &ctx),
+            Err(AnchorError::MissingPqKeys(gap))
+        );
+
+        // Valid hybrid QC 3-chain verifies cleanly.
+        assert_eq!(
+            verify_anchor_pq(
+                &spec,
+                &anchor,
+                &ctx,
+                PqAnchorContext {
+                    vote_keys: Some(&vote_keys),
+                    sidecars: None,
+                },
+            ),
+            Ok(())
+        );
+
+        // Tampering with one byte of an ML-DSA signature is rejected.
+        let mut forged = anchor.clone();
+        let mut extra = forged.headers[3].extra_fields_v2().unwrap();
+        let mut bad_sig = extra.quorum_cert.signatures[0].to_vec();
+        *bad_sig.last_mut().unwrap() ^= 0x01;
+        extra.quorum_cert.signatures[0] = Bytes::from(bad_sig);
+        forged.headers[3].extra_data = extra.encode_extra().into();
+        for i in 4..forged.headers.len() {
+            forged.headers[i].parent_hash = forged.headers[i - 1].hash();
+        }
+        assert!(matches!(
+            verify_anchor_pq(
+                &spec,
+                &forged,
+                &ctx,
+                PqAnchorContext {
+                    vote_keys: Some(&vote_keys),
+                    sidecars: None,
+                },
+            ),
+            Err(AnchorError::ForgedCertificate(_))
+        ));
+
+        // Under-threshold hybrid QC (2 of 4 when 3 needed) is rejected.
+        let under = build(&[0, 1]);
+        let under_pins = [(under.provenance.switch_number, under.provenance.switch_hash)];
+        let under_ctx = Context {
+            now: 1_100,
+            pins: &under_pins,
+            max_age_cap: 3_600,
+        };
+        assert_eq!(
+            verify_anchor_pq(
+                &spec,
+                &under,
+                &under_ctx,
+                PqAnchorContext {
+                    vote_keys: Some(&vote_keys),
+                    sidecars: None,
+                },
+            ),
+            Err(AnchorError::UnderThreshold {
+                unique: 2,
+                required: 3,
+                masternodes: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn wp_v06_extra_v3_sidecar_anchor_verifies_and_rejects_forged_sidecars() {
+        let sw_num = 84_954_600u64;
+        let cp_num = sw_num + 2;
+        let spec = hybrid_spec(ForkBlock::At(sw_num));
+        let (ecdsa, pq, addrs, vote_keys) = hybrid_validators(4);
+        let gap = gap_snapshot::gap_number(sw_num, E, G).unwrap();
+        let base_round = R0;
+
+        let build = |slots: &[usize],
+                     bitmap_override: Option<[u8; 14]>|
+         -> (Anchor, BTreeMap<B256, AnchorSidecar>) {
+            let mut headers = Vec::new();
+            let mut sidecars = BTreeMap::new();
+            let mut parent_hash = B256::repeat_byte(0xbb);
+            let mut prev_round = base_round - 1;
+            for offset in 0..=5u64 {
+                let num = sw_num + offset;
+                let round = base_round + offset;
+                let info = BlockInfo {
+                    hash: parent_hash,
+                    round: prev_round,
+                    number: num - 1,
+                };
+                let seal_sig = Bytes::from(vec![u8::try_from(offset + 1).unwrap(); 64]);
+                let (qc_sigs, ecdsa_qc_sigs) = if offset > 2 {
+                    let mut pq_s = Vec::new();
+                    let mut ec_s = Vec::new();
+                    for &idx in slots {
+                        let (_, ec_arr, pq_sig) = sign_hybrid_vote(
+                            &spec,
+                            &ecdsa[idx % ecdsa.len()],
+                            &pq[idx % pq.len()],
+                            &info,
+                            gap,
+                        );
+                        pq_s.push(pq_sig);
+                        ec_s.push(ec_arr);
+                    }
+                    (pq_s, Some(ec_s))
+                } else {
+                    (vec![], None)
+                };
+                let bitmap = if offset > 2 {
+                    bitmap_override.unwrap_or_else(|| encode_signer_bitmap(slots).unwrap())
+                } else {
+                    [0u8; 14]
+                };
+                let sigs_root = compute_sigs_root(&qc_sigs, &seal_sig);
+                let mut h = Header {
+                    parent_hash,
+                    number: num,
+                    state_root: B256::repeat_byte(0x22),
+                    validator: Bytes::copy_from_slice(keccak256(&seal_sig).as_slice()),
+                    ..Header::default()
+                };
+                if offset == 0 {
+                    h.validators = list_of(&addrs);
+                }
+                h.extra_data = ExtraFieldsV3 {
+                    round,
+                    quorum_cert: QuorumCertV3 {
+                        proposed_block_info: info,
+                        gap_number: gap,
+                        signer_bitmap: bitmap,
+                        sigs_root,
+                    },
+                }
+                .encode_extra();
+                let hash = h.hash();
+                if offset > 2 {
+                    sidecars.insert(
+                        hash,
+                        AnchorSidecar {
+                            qc_sigs,
+                            seal_sig,
+                            ecdsa_qc_sigs,
+                            ecdsa_seal_sig: None,
+                        },
+                    );
+                }
+                parent_hash = hash;
+                prev_round = round;
+                headers.push(h);
+            }
+            let cp = &headers[2];
+            let sw = &headers[0];
+            let anchor = Anchor {
+                version: FORMAT_VERSION,
+                chain_id: spec.chain_id,
+                genesis_hash: spec.genesis_hash,
+                number: cp_num,
+                hash: cp.hash(),
+                state_root: cp.state_root,
+                created_at: 1_000,
+                max_age: 3_600,
+                provenance: Provenance {
+                    switch_number: sw.number,
+                    switch_hash: sw.hash(),
+                    validators: addrs.clone(),
+                },
+                headers,
+            };
+            (anchor, sidecars)
+        };
+
+        let (anchor, sidecars) = build(&[0, 1, 2], None);
+        let pins = [(
+            anchor.provenance.switch_number,
+            anchor.provenance.switch_hash,
+        )];
+        let ctx = Context {
+            now: 1_100,
+            pins: &pins,
+            max_age_cap: 3_600,
+        };
+
+        // Valid WP v0.6 Extra v3 + sidecar 3-chain verifies cleanly.
+        assert_eq!(
+            verify_anchor_pq(
+                &spec,
+                &anchor,
+                &ctx,
+                PqAnchorContext {
+                    vote_keys: Some(&vote_keys),
+                    sidecars: Some(&sidecars),
+                },
+            ),
+            Ok(())
+        );
+
+        // Missing sidecars is rejected.
+        assert!(matches!(
+            verify_anchor_pq(
+                &spec,
+                &anchor,
+                &ctx,
+                PqAnchorContext {
+                    vote_keys: Some(&vote_keys),
+                    sidecars: None,
+                },
+            ),
+            Err(AnchorError::MissingSidecar { .. })
+        ));
+
+        // Missing PQ vote keys is rejected.
+        assert_eq!(
+            verify_anchor_pq(
+                &spec,
+                &anchor,
+                &ctx,
+                PqAnchorContext {
+                    vote_keys: None,
+                    sidecars: Some(&sidecars),
+                },
+            ),
+            Err(AnchorError::MissingPqKeys(gap))
+        );
+
+        // Tampered sidecar seal_sig breaks sigs_root / validator binding.
+        let mut bad_sidecars = sidecars.clone();
+        let target_hash = anchor.headers[3].hash();
+        bad_sidecars.get_mut(&target_hash).unwrap().seal_sig = Bytes::from(vec![0xff; 64]);
+        assert!(matches!(
+            verify_anchor_pq(
+                &spec,
+                &anchor,
+                &ctx,
+                PqAnchorContext {
+                    vote_keys: Some(&vote_keys),
+                    sidecars: Some(&bad_sidecars),
+                },
+            ),
+            Err(AnchorError::SidecarMismatch { .. })
+        ));
+
+        // Tampered QC signature in sidecar (even if re-committed in sigs_root) is rejected.
+        let mut forged_sidecars = sidecars.clone();
+        let mut forged_anchor = anchor.clone();
+        let target_sc = forged_sidecars.remove(&target_hash).unwrap();
+        let mut bad_sc = target_sc.clone();
+        let mut bad_pq = bad_sc.qc_sigs[0].to_vec();
+        bad_pq[0] ^= 0x80;
+        bad_sc.qc_sigs[0] = Bytes::from(bad_pq);
+        let mut e3 = forged_anchor.headers[3].extra_fields_v3().unwrap();
+        e3.quorum_cert.sigs_root = compute_sigs_root(&bad_sc.qc_sigs, &bad_sc.seal_sig);
+        forged_anchor.headers[3].extra_data = e3.encode_extra();
+        let new_h3 = forged_anchor.headers[3].hash();
+        forged_sidecars.insert(new_h3, bad_sc);
+        for i in 4..forged_anchor.headers.len() {
+            forged_anchor.headers[i].parent_hash = forged_anchor.headers[i - 1].hash();
+        }
+        assert!(matches!(
+            verify_anchor_pq(
+                &spec,
+                &forged_anchor,
+                &ctx,
+                PqAnchorContext {
+                    vote_keys: Some(&vote_keys),
+                    sidecars: Some(&forged_sidecars),
+                },
+            ),
+            Err(AnchorError::ForgedCertificate(_))
+        ));
+
+        // Out-of-range signer bitmap slot is rejected.
+        let bad_bm = encode_signer_bitmap(&[0, 1, 99]).unwrap();
+        let (slot_anchor, slot_sidecars) = build(&[0, 1, 2], Some(bad_bm));
+        let slot_pins = [(
+            slot_anchor.provenance.switch_number,
+            slot_anchor.provenance.switch_hash,
+        )];
+        let slot_ctx = Context {
+            now: 1_100,
+            pins: &slot_pins,
+            max_age_cap: 3_600,
+        };
+        assert_eq!(
+            verify_anchor_pq(
+                &spec,
+                &slot_anchor,
+                &slot_ctx,
+                PqAnchorContext {
+                    vote_keys: Some(&vote_keys),
+                    sidecars: Some(&slot_sidecars),
+                },
+            ),
+            Err(AnchorError::UnknownSignerSlot {
+                number: slot_anchor.headers[3].number,
+                slot: 99,
+            })
+        );
+
+        // Under-threshold bitmap (2 of 4 signers) is rejected.
+        let (under_anchor, under_sidecars) = build(&[0, 1], None);
+        let under_pins = [(
+            under_anchor.provenance.switch_number,
+            under_anchor.provenance.switch_hash,
+        )];
+        let under_ctx = Context {
+            now: 1_100,
+            pins: &under_pins,
+            max_age_cap: 3_600,
+        };
+        assert_eq!(
+            verify_anchor_pq(
+                &spec,
+                &under_anchor,
+                &under_ctx,
+                PqAnchorContext {
+                    vote_keys: Some(&vote_keys),
+                    sidecars: Some(&under_sidecars),
+                },
+            ),
+            Err(AnchorError::UnderThreshold {
+                unique: 2,
+                required: 3,
+                masternodes: 4,
+            })
+        );
+    }
 }

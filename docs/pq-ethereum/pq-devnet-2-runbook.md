@@ -22,10 +22,15 @@ Extra data stays `xOne.Sh` on the EL and graffiti `xOne.sh` on the CL, so block 
 
 ## Notes watch (`conformance/pq-devnet-2/notes-watch.sh`)
 
-Reads the ethPandaOps notes listing and the raw text of the notes that matter to us: slug `pq-*` or `daisugi-*`,
-"onboard" or "schedule" in the title or slug, and every note that last returned HTTP 403. It takes a sha256 of each
-text, compares with `notes-state.json` and writes `records/notes-<UTC stamp>.md` with new notes, changed notes and
-notes that went from 403 to text. Needs bash, curl, jq and sha256sum.
+The script reads the ethPandaOps listing and fetches notes with a `pq-*` or `daisugi-*` slug, “onboard” or
+“schedule” in the title or slug, or a previous HTTP 403 response. It also fetches each `[[note]]` in
+`networks.toml`, even when the listing omits it.
+
+It compares each response status and content hash with `notes-state.json`. The report in
+`records/notes-<UTC stamp>.md` lists new notes, edits and changes in access. For manifest notes, the
+“Changed notes” section includes transitions to or from HTTP 404. Repeated 404 responses are unchanged.
+
+The script requires Bash 4.4+, GNU date, curl, jq, sha256sum and Python 3.11+ for the manifest.
 
 ```
 cd conformance/pq-devnet-2 && ./notes-watch.sh

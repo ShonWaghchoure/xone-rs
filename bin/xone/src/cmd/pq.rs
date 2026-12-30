@@ -10,7 +10,7 @@
 //!
 //! `xone pq signer`: the reference remote signer of a PQ devnet. One process holds the validator's
 //! ECDSA key and its three ML-DSA-65 role keys and serves the signing envelope of
-//! `--signer.remote` on a Unix socket (`xone_signer::custody`), so the node holds no key.
+//! `--signer.remote` on a Unix socket (`xone_node::pq_signer`), so the node holds no key.
 //!
 //! `xone pq account-keygen` and `xone pq send`: a type `0x50` account key of any scheme the PQ
 //! keystore stores, and one type `0x50` transaction signed with it (mode 0 registers the key, mode
@@ -124,6 +124,28 @@ pub fn pq(m: &ArgMatches) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        #[cfg(feature = "pq-devnet")]
+        Some(("leansig-rotate", s)) => match super::pq_onboarding::leansig_rotate(s) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xone pq leansig-rotate: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        #[cfg(feature = "pq-devnet")]
+        Some(("mldsa-rotate", s)) => match super::pq_onboarding::mldsa_rotate(s) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xone pq mldsa-rotate: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some(("account-keygen", s)) => match account_keygen(s) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -193,6 +215,66 @@ pub fn pq(m: &ArgMatches) -> ExitCode {
             }
         },
         Some((name @ ("v05" | "exit-path2" | "vault"), s)) => super::pq_v05::dispatch(name, s),
+        Some(("register-candidate", s)) => match super::pq_onboarding::register_candidate(s) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xone pq register-candidate: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(("leaf-export", s)) => match super::pq_onboarding::leaf_export(s) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xone pq leaf-export: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(("leaf-import", s)) => match super::pq_onboarding::leaf_import(s) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xone pq leaf-import: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(("frame-address", s)) => match super::pq_frame::frame_address(s) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xone pq frame-address: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(("frame-send", s)) => match super::pq_frame::frame_send(s) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xone pq frame-send: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(("onboard-newcomer", s)) => match super::pq_frame::onboard_newcomer(s) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xone pq onboard-newcomer: {e}");
+                ExitCode::FAILURE
+            }
+        },
         _ => ExitCode::from(2),
     }
 }
@@ -459,40 +541,20 @@ fn derive_seed_cmd(m: &ArgMatches) -> Result<String, String> {
     let seed_path = m
         .get_one::<String>("seed-file")
         .ok_or_else(|| "--seed-file is required".to_string())?;
-    let raw = std::fs::read(seed_path).map_err(|e| format!("{seed_path}: {e}"))?;
-    let trimmed = std::str::from_utf8(&raw).ok().map(str::trim);
-    let seed_bytes: Vec<u8> = if let Some(s) = trimmed.and_then(|t| t.strip_prefix("0x")) {
-        alloy_primitives::hex::decode(s).map_err(|e| format!("{seed_path}: invalid hex: {e}"))?
-    } else {
-        raw
-    };
-    let scheme_str = m
-        .get_one::<String>("scheme")
-        .map_or("ml-dsa-65", String::as_str);
-    let scheme = xone_signer::pq_hkdf::PqScheme::parse(scheme_str).map_err(|e| e.to_string())?;
-    let index: u32 = m
-        .get_one::<String>("index")
-        .map_or("0", String::as_str)
-        .parse()
-        .map_err(|_| "--index must be a u32".to_string())?;
-    let interchange = match m.get_one::<String>("interchange") {
-        Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?),
-        None => None,
-    };
-    let derived = xone_signer::pq_hkdf::derive_for_restore(
-        &seed_bytes,
-        scheme,
-        index,
-        interchange.as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
+    let r = xone_node::keystore::pq_seed_report(
+        seed_path,
+        m.get_one::<String>("scheme")
+            .map_or("ml-dsa-65", String::as_str),
+        m.get_one::<String>("index").map_or("0", String::as_str),
+        m.get_one::<String>("interchange").map(String::as_str),
+    )?;
     Ok(serde_json::json!({
-        "scheme": derived.scheme.name(),
-        "algorithmId": format!("{:#06x}", derived.scheme.algorithm_id()),
-        "path": derived.path,
-        "fingerprint": format!("0x{}", alloy_primitives::hex::encode(derived.fingerprint)),
-        "seedBytes": derived.seed.len(),
-        "stateful": derived.scheme.is_stateful(),
+        "scheme": r.scheme,
+        "algorithmId": format!("{:#06x}", r.algorithm_id),
+        "path": r.path,
+        "fingerprint": format!("0x{}", alloy_primitives::hex::encode(r.fingerprint)),
+        "seedBytes": r.seed_bytes,
+        "stateful": r.stateful,
     })
     .to_string())
 }
@@ -693,31 +755,42 @@ fn policy_report(json: &str) -> Result<String, String> {
     Ok(s)
 }
 
-#[cfg(not(feature = "pq-devnet"))]
-fn keygen(_: &ArgMatches) -> Result<(), String> {
-    Err("this build has no pq-devnet feature".into())
-}
-
-/// `xone pq keygen`: three new ML-DSA-65 role keys (seal, vote, timeout), each from its own
-/// operating-system random seed, as `<prefix>-{seal,vote,timeout}.json` (`xone-pq-2`, mode 0600)
-/// under one password. An existing file is never overwritten. Prints each file and the keccak256
-/// of its public key, never a seed or the password.
-#[cfg(feature = "pq-devnet")]
+/// `xone pq keygen`: generates either three ML-DSA role keys (`mldsa65`/`mldsa87`, `pq-devnet`)
+/// or an encrypted EIP-8310 stateful XMSS/leanSig candidate keystore (`xmss`/`leanxmss160`,
+/// `pq-profiles-lab`), mode 0600, never overwriting existing files.
 fn keygen(m: &ArgMatches) -> Result<(), String> {
-    use std::path::Path;
-    let arg = |k: &str| m.get_one::<String>(k).cloned().unwrap_or_default();
-    let (prefix, password) = (arg("out"), arg("password"));
-    let id = keygen_scheme(&arg("scheme"))?;
-    let files = xone_node::keystore::pq_keygen_role_files_for(
-        id,
-        Path::new(&password),
-        &prefix,
-        m.get_flag("lightkdf"),
-    )?;
-    for ((path, hash), role) in files.iter().zip(xone_node::keystore::PQ_ROLE_NAMES) {
-        println!("{role:<8} {} key-keccak256={hash}", path.display());
+    let scheme = m
+        .get_one::<String>("scheme")
+        .map(String::as_str)
+        .unwrap_or("mldsa65");
+    if matches!(scheme, "xmss" | "leanxmss160") {
+        return super::pq_onboarding::keygen_xmss(m);
     }
-    Ok(())
+    #[cfg(feature = "pq-devnet")]
+    {
+        use std::path::Path;
+        let arg = |k: &str| m.get_one::<String>(k).cloned().unwrap_or_default();
+        let (prefix, password) = (arg("out"), arg("password"));
+        let id = keygen_scheme(scheme)?;
+        let files = xone_node::keystore::pq_keygen_role_files_for(
+            id,
+            Path::new(&password),
+            &prefix,
+            m.get_flag("lightkdf"),
+        )?;
+        for ((path, hash), role) in files.iter().zip(xone_node::keystore::PQ_ROLE_NAMES) {
+            println!("{role:<8} {} key-keccak256={hash}", path.display());
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "pq-devnet"))]
+    {
+        let _ = m;
+        Err(
+            "this build has no pq-devnet feature (use --scheme xmss in a pq-profiles-lab build)"
+                .into(),
+        )
+    }
 }
 
 /// The PQ id of `xone pq keygen --scheme`: `mldsa65` (the default) or `mldsa87`.
@@ -755,70 +828,32 @@ fn signer(_: &ArgMatches) -> Result<(), String> {
     Err("this build has no pq-devnet feature".into())
 }
 
-/// The chain ids that the PQ devnet tools refuse: Ethereum mainnet and the two XDC networks.
 #[cfg(feature = "pq-devnet")]
-fn refuse_live_chain(chain_id: u64, why: &str) -> Result<(), String> {
-    if matches!(chain_id, 1 | 50 | 51) {
-        return Err(format!("refused on chain id {chain_id}: {why}"));
-    }
-    Ok(())
-}
-
-/// The ECDSA key of `xone pq signer`, from the validator's keystore file.
-#[cfg(feature = "pq-devnet")]
-struct Ecdsa(xone_signer::LocalSigner);
-
-#[cfg(feature = "pq-devnet")]
-impl xone_signer::custody::KeyBackend for Ecdsa {
-    fn address(&self) -> Address {
-        self.0.address()
-    }
-    fn sign_rs(&self, digest: &B256) -> Result<[u8; 64], xone_primitives::CryptoError> {
-        let s = xone_primitives::Signer::sign(&self.0, xone_primitives::Domain::VoteV2, digest)?;
-        let mut rs = [0u8; 64];
-        rs.copy_from_slice(
-            s.bytes
-                .get(..64)
-                .ok_or(xone_primitives::CryptoError::Sign)?,
-        );
-        Ok(rs)
-    }
-}
+use xone_node::pq_signer::refuse_live_chain;
 
 /// `xone pq signer`: serves the validator's ECDSA key and its three ML-DSA-65 role keys on a Unix
-/// socket until the process stops. Refused on chain ids 1, 50 and 51 (software keys). A missing
-/// fence file is refused unless `--init-fence`, as for the custody service.
+/// socket until the process stops ([`xone_node::pq_signer::serve`]).
 #[cfg(feature = "pq-devnet")]
 fn signer(m: &ArgMatches) -> Result<(), String> {
     use std::path::Path;
-    use xone_signer::custody;
     let arg = |k: &str| m.get_one::<String>(k).cloned().unwrap_or_default();
     let chain_id: u64 = arg("chainid")
         .parse()
         .map_err(|_| format!("--chainid {}: not a number", arg("chainid")))?;
-    refuse_live_chain(chain_id, "this signer holds software keys")?;
-    let (keystore, password) = (arg("keystore"), arg("password"));
-    let key = xone_signer::local_keystore::load(Path::new(&keystore), Path::new(&password))
-        .map_err(|e| format!("--keystore {keystore}: {e}"))?;
-    let me = key.address();
-    let mut roles = role_keys(m)?.into_iter();
-    let mut next = |role: Role| match roles.next() {
-        Some((r, k)) if r == role => Ok(k),
-        _ => Err("--pq.keyfile: the role keys are not in seal, vote, timeout order".to_string()),
+    let (keystore, password, seal) = (arg("keystore"), arg("password"), arg("pq.keyfile"));
+    let (state, sock) = (arg("state-dir"), arg("socket"));
+    let c = xone_node::pq_signer::Config {
+        chain_id,
+        keystore: Path::new(&keystore),
+        password_file: Path::new(&password),
+        seal_key_file: &seal,
+        state_dir: Path::new(&state),
+        init_fence: m.get_flag("init-fence"),
+        socket: Path::new(&sock),
     };
-    let (seal, vote, timeout) = (next(Role::Seal)?, next(Role::Vote)?, next(Role::Timeout)?);
-    let pq = xone_consensus::v2::hybrid::RoleKeys::new(vote, timeout, seal)?;
-    let state = std::path::PathBuf::from(arg("state-dir"));
-    custody::check_fence_file(&state, me, m.get_flag("init-fence"))
-        .map_err(|e| format!("--state-dir {}: {e}", state.display()))?;
-    let c = custody::Custody::open(Ecdsa(key), &state)
-        .map_err(|e| format!("--state-dir {}: {e}", state.display()))?
-        .with_pq(Box::new(pq));
-    let sock = arg("socket");
-    let listener = custody::bind_unix(Path::new(&sock))?;
-    println!("validator {me}: ECDSA and ML-DSA-65 vote, timeout and seal keys on unix:{sock}");
-    custody::serve_unix(std::sync::Arc::new(c), listener)
-        .map_err(|e| format!("--socket {sock}: {e}"))
+    xone_node::pq_signer::serve(&c, |me| {
+        println!("validator {me}: ECDSA and ML-DSA-65 vote, timeout and seal keys on unix:{sock}");
+    })
 }
 
 #[cfg(not(feature = "pq-devnet"))]
@@ -1049,7 +1084,7 @@ fn account_keygen(m: &ArgMatches) -> Result<(), String> {
         Path::new(&out),
         m.get_flag("lightkdf"),
     )?;
-    let name = xone_signer::pq_keystore::algorithm_name(id).unwrap_or("?");
+    let name = xone_node::pq_account::scheme_name(id);
     println!("{out}: {name} ({id:#06x}), public key {len} bytes, key-keccak256={hash}");
     Ok(())
 }
@@ -1243,10 +1278,7 @@ fn send(m: &ArgMatches) -> Result<(), String> {
 fn role_keys(m: &ArgMatches) -> Result<Vec<(Role, xone_consensus::v2::hybrid::PqKey)>, String> {
     let arg = |k: &str| m.get_one::<String>(k).cloned().unwrap_or_default();
     let (password, seal) = (arg("password"), arg("pq.keyfile"));
-    let prefix = seal
-        .strip_suffix("-seal.json")
-        .ok_or_else(|| format!("--pq.keyfile {seal}: not a <prefix>-seal.json file"))?;
-    xone_node::keystore::pq_open_role_keys(std::path::Path::new(&password), prefix)
+    xone_node::keystore::pq_open_role_keys_of(std::path::Path::new(&password), &seal)
 }
 
 #[cfg(feature = "pq-devnet")]
@@ -1860,11 +1892,21 @@ mod tests {
     #[cfg(feature = "pq-devnet")]
     #[test]
     fn signer_refuses_chain_ids_1_50_and_51() {
-        let cmd = ["chainid", "keystore", "password"]
-            .into_iter()
-            .fold(clap::Command::new("signer"), |c, a| {
-                c.arg(clap::Arg::new(a).long(a))
-            });
+        let init = clap::Arg::new("init-fence")
+            .long("init-fence")
+            .action(clap::ArgAction::SetTrue);
+        let cmd = [
+            "chainid",
+            "keystore",
+            "password",
+            "pq.keyfile",
+            "state-dir",
+            "socket",
+        ]
+        .into_iter()
+        .fold(clap::Command::new("signer").arg(init), |c, a| {
+            c.arg(clap::Arg::new(a).long(a))
+        });
         let run = |id: &str| signer(&cmd.clone().get_matches_from(["signer", "--chainid", id]));
         for id in ["1", "50", "51"] {
             assert_eq!(

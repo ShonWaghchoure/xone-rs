@@ -1310,9 +1310,15 @@
     "mergeBlock": 600,
     "osakaBlock": 3600,
     "petersburgBlock": 600,
+    "pqBackupSwitchBlock": null,
     "pqBlock": 5400,
     "pqConsensusBlock": 6300,
+    "pqEcdsaFreezeBlock": 28800,
+    "pqV06SealProofBlock": 105300,
+    "pqLeanSigV06Block": 107100,
+    "pqExtendedMeasuredGasBlock": 14400,
     "pqFixedVerifyBlock": 5400,
+    "pqMeasuredGasBlock": 12600,
     "pqRegistryUpgradeBlock": 5400,
     "pqRegistryV2UpgradeBlock": 5400,
     "pqV05EquivocationPolicy": {
@@ -1323,9 +1329,11 @@
     "pqV05Stage2Block": 6300,
     "pqV05Stage3Block": 7200,
     "pqV05Stage4Block": 8100,
+    "pqV06SidecarBlock": 16200,
     "pqVerifyBlock": 5400,
     "pqVerifyExtendedBlock": 5400,
     "pragueBlock": 2700,
+    "restrictedEcrecoverBlock": 7200,
     "shanghaiBlock": 600,
     "tip2019Block": 1,
     "tipFixedRewardBlock": 2700,
@@ -1341,7 +1349,26 @@
     "tipXDCXLendingBlock": 400,
     "tipXDCXMinerDisableBlock": 900,
     "tipXDCXReceiverDisableBlock": 1350,
-    "xdcFrameFeeRule": "burn"
+    "xdcFrameFeeRule": "burn",
+    "pqPostFreezeOnboardingBlock": 18250,
+    "pqDevnetTreasuryFundBlock": 23100,
+    "pqDevnetTreasuryFundFrom": "0xa5ea57bd2238f517b2eb6488b4b6e7bbd4ef18ab",
+    "pqDevnetTreasuryFundTo": "0xb5bfaa2a1fe847591821928bbbc8aa8784548518",
+    "pqDevnetTreasuryFundAmount": "20000000000000000000000000",
+    "pqDevnetTreasuryFunds": [
+      {
+        "block": 62200,
+        "from": "0xa5ea57bd2238f517b2eb6488b4b6e7bbd4ef18ab",
+        "to": "0xb5bfaa2a1fe847591821928bbbc8aa8784548518",
+        "amount": "18719000000000000000000000000"
+      },
+      {
+        "block": 110700,
+        "from": "0xa5ea57bd2238f517b2eb6488b4b6e7bbd4ef18ab",
+        "to": "0x3534a04b204d8f5c1879150d4503e49c5dcf0b90",
+        "amount": "1000000000000000000000000"
+      }
+    ]
   },
   "difficulty": "0x1",
   "extraData": "0x0000000000000000000000000000000000000000000000000000000000000000e6d239300826936b9b67efe47f382a103934afdfde79e807df10d076179116490986ec095b2b2eb9abf804fa586c45be8cd2884526d79dc728722c658597278280346ba7269bea72bca1678ffbd2423e0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -1351,5 +1378,5 @@
   "nonce": "0x0",
   "number": "0x0",
   "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
-  "timestamp": "0x6935dd77"
+  "timestamp": "0x6b2b8c4f"
 }

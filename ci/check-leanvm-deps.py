@@ -9,7 +9,14 @@ check keeps it so:
    a field, an aggregation or a VM package fails here, with the file and the package.
 2. Among the workspace crates, only `crates/xone-pq-profile` names a leanVM git dependency in its manifest.
 
-A change of the allowed set is a decision of the owner: edit ALLOWED_PACKAGES and ALLOWED_MANIFESTS in this file and say why.
+leanVM was named leanMultisig before, and GitHub still serves it under that name, so both names count as leanVM here.
+
+One lab is exempt from check 1: `labs/pq/stark-epoch` (the STARK epoch proof prototype) takes the leanMultisig aggregator at
+`e2592df4`, the KoalaBear line that aggregates leanSig 0x0017. It is its own workspace with its own lockfile, behind its
+`pq-devnet` feature, and no node or release build links it.
+
+A change of the allowed set is a decision of the owner: edit ALLOWED_PACKAGES, ALLOWED_MANIFESTS and ALLOWED_LAB_LOCKS in
+this file and say why.
 Usage: ci/check-leanvm-deps.py [root]
 """
 import pathlib
@@ -19,7 +26,8 @@ import tomllib
 
 ALLOWED_PACKAGES = {"lean_xmss", "keccak256"}
 ALLOWED_MANIFESTS = {"crates/xone-pq-profile/Cargo.toml"}
-SOURCE = re.compile(r"^git\+https://github\.com/(leanEthereum|AnilChinchawaleXDC)/leanVM[?#]", re.I)
+ALLOWED_LAB_LOCKS = {"labs/pq/stark-epoch/Cargo.lock"}
+SOURCE = re.compile(r"^git\+https://github\.com/(leanEthereum|AnilChinchawaleXDC)/(leanVM|leanMultisig)[?#]", re.I)
 MANIFEST_DEP = re.compile(r"git\s*=\s*\"https://github\.com/(leanEthereum|AnilChinchawaleXDC)/leanVM\"", re.I)
 SKIP = {"target", ".git", "node_modules"}
 
@@ -34,6 +42,8 @@ def check(root: pathlib.Path) -> list[str]:
     bad = []
     for lock in walk(root, "Cargo.lock"):
         rel = lock.relative_to(root)
+        if rel.as_posix() in ALLOWED_LAB_LOCKS:
+            continue
         for pkg in tomllib.loads(lock.read_text()).get("package", []):
             if SOURCE.match(pkg.get("source", "")) and pkg["name"] not in ALLOWED_PACKAGES:
                 bad.append(f"{rel}: package {pkg['name']} {pkg.get('version', '')} comes from leanVM; only {sorted(ALLOWED_PACKAGES)} may")

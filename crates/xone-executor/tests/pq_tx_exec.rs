@@ -75,7 +75,7 @@ fn prague() -> ChainSpec {
     s
 }
 
-/// The devnet spec with Amsterdam from block 0, as QNet (chain 5051) has from block 1,750:
+/// The devnet spec with Amsterdam from block 0 enables
 /// EIP-8037 state gas and EIP-8038 access prices.
 fn amsterdam() -> ChainSpec {
     let mut s = prague();
@@ -247,6 +247,7 @@ fn run_on(
         transactions: txs,
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     execute_unsealed(spec, w, &header, Address::ZERO, &body, &parent, w)
 }
@@ -1499,7 +1500,7 @@ fn a_chain_with_pq_tx_block_and_no_fixed_verify_row_keeps_the_placeholder_prices
     }
 }
 
-/// ML-DSA-65 is not moved by the row: the same gas at [`F`] - 1, [`F`] and [`F`] + 1.
+/// ML-DSA-65 is not moved by `pqFixedVerifyBlock`: the same gas at [`F`] - 1, [`F`] and [`F`] + 1.
 #[test]
 fn ml_dsa_65_costs_the_same_at_the_fixed_verify_block() {
     let k = key(1);
@@ -1512,7 +1513,23 @@ fn ml_dsa_65_costs_the_same_at_the_fixed_verify_block() {
     }
 }
 
-/// the least gas a mode 0 registration with 4,096 non-zero calldata bytes needs in
+/// `pqMeasuredGasBlock` moves ML-DSA-65 from 16,000 to 20,000 (+4,000) across `M - 1 / M / M + 1`.
+#[test]
+fn ml_dsa_65_reprices_at_the_measured_gas_block() {
+    const M: u64 = F + 10;
+    let mut sp = fixed_spec();
+    sp.pq_measured_gas_block = ForkBlock::At(M);
+    let k = key(1);
+    let base = mode0_gas(&k);
+    let w = world(&[&k]);
+    for (n, delta) in [(M - 1, 0), (M, 4_000), (M + 1, 4_000)] {
+        let tx = pq(&k, 0, MODE_REGISTER, TO, 2_000_000);
+        let out = run_on(&sp, &w, vec![tx], n).unwrap();
+        assert_eq!(out.receipts[0].gas_used, base + delta, "block {n}");
+    }
+}
+
+/// The least gas a mode 0 registration with 4,096 non-zero calldata bytes needs in
 /// an Amsterdam block (EIP-8037: registry words are intrinsic state gas, the EIP-7623 floor binds
 /// the regular part only). The pool asks for the same (`pq_tx_pool.rs`
 /// `MODE0_CALLDATA_GAS_AMSTERDAM`).

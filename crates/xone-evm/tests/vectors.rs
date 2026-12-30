@@ -66,7 +66,7 @@ fn load<R: for<'a> Deserialize<'a>>(name: &str) -> File<R> {
     f
 }
 
-/// The four built-in networks and devnet551 with EIP-1559 active at genesis.
+/// The built-in networks and devnet551 with EIP-1559 active at genesis.
 fn specs() -> Vec<(&'static str, ChainSpec)> {
     let mut at_genesis = Network::Devnet551.spec();
     at_genesis.eip1559 = ForkBlock::At(0);
@@ -75,23 +75,20 @@ fn specs() -> Vec<(&'static str, ChainSpec)> {
     v
 }
 
-/// The devnet verify precompiles ML-DSA-65 (0x0113) and SLH-DSA-SHA2-128s (0x0115) that QNet runs
-/// from its `pqBlock` in a `pq-devnet` build. geth-XDC has neither, so the oracle rows do not hold
-/// them; they are added to the oracle's sets here, from literals (not from the chain spec), so
-/// every other address still has to equal geth's and a change to QNet's row fails the test.
+// Keep the reset boundary and verifier list independent of the chain spec under test.
+// The pinned geth-XDC oracle only supplies the classical precompiles.
+const QNET_PQ_BLOCK: u64 = 5_400;
+
 fn qnet_pq_verifiers(name: &str, n: u64) -> BTreeSet<Address> {
-    const QNET_PQ_BLOCK: u64 = 1;
     if cfg!(feature = "pq-devnet") && name == "qnet" && n >= QNET_PQ_BLOCK {
-        pq_pair()
+        pq_verifiers()
     } else {
         BTreeSet::new()
     }
 }
 
-/// 0x0101 (generic `PQ_VERIFY`, from `pqVerifyBlock` 1) and 0x0113 and 0x0115, the devnet verify
-/// precompiles.
-fn pq_pair() -> BTreeSet<Address> {
-    [0x0101u16, 0x0113, 0x0115]
+fn pq_verifiers() -> BTreeSet<Address> {
+    [0x0026u16, 0x0101, 0x0113, 0x0114, 0x0115]
         .into_iter()
         .map(|a| {
             let mut b = [0u8; 20];
@@ -101,12 +98,10 @@ fn pq_pair() -> BTreeSet<Address> {
         .collect()
 }
 
-/// The oracle's set plus the PQ verifiers. The oracle comes from the pinned XDC reference client, which has no PQ
-/// precompile, so a row that lists 0x0101, 0x0113 or 0x0115 is wrong and fails here rather than
-/// vanish in the union.
+/// Reject stray PQ entries before taking the union so the overlay cannot hide them.
 fn oracle_plus(oracle: BTreeSet<Address>, pq: &BTreeSet<Address>, what: &str) -> BTreeSet<Address> {
-    let pair = pq_pair();
-    let stray: Vec<_> = oracle.intersection(&pair).collect();
+    let verifiers = pq_verifiers();
+    let stray: Vec<_> = oracle.intersection(&verifiers).collect();
     assert!(
         stray.is_empty(),
         "oracle {what} lists a PQ precompile: {stray:?}"
@@ -121,6 +116,13 @@ fn addrs(v: &[String]) -> BTreeSet<Address> {
 #[test]
 fn precompile_sets_equal_geth_at_every_fork_row() {
     let f: File<PcRow> = load("precompiles.json");
+    let qnet = &f.networks["qnet"].rows;
+    for height in [QNET_PQ_BLOCK - 1, QNET_PQ_BLOCK, QNET_PQ_BLOCK + 1] {
+        assert!(
+            qnet.iter().any(|r| r.number == height),
+            "missing qnet oracle row at {height}"
+        );
+    }
     let (mut rows, mut probed) = (0, 0);
     for (name, spec) in specs() {
         let n = &f.networks[name];

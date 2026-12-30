@@ -257,7 +257,7 @@ fn pq_is_refused_without_the_pq_devnet_feature() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
-/// `--upgrades private-latest --pq` puts `pqBlock` 1801 and `pqConsensusBlock` 2700 in the genesis
+/// `--upgrades private-latest --pq` puts `pqBlock` 5400 and `pqConsensusBlock` 6300 in the genesis
 /// `config`, writes a keystore per masternode and role that opens with the generated password, prefills the
 /// registry with the same public keys from the hybrid epoch on, and names the seal key in each node config.
 #[cfg(feature = "pq-devnet")]
@@ -280,8 +280,8 @@ fn private_latest_pq_writes_the_keys_the_registry_and_the_rows() {
     spec.read_pq_rows_from_genesis(&json, &xone_chainspec::Genesis::from_json(&json).unwrap())
         .unwrap();
     spec.check_pq_rows().unwrap();
-    assert_eq!(spec.pq_block, ForkBlock::At(1801));
-    assert_eq!(spec.pq_consensus_block, ForkBlock::At(2700));
+    assert_eq!(spec.pq_block, ForkBlock::At(5400));
+    assert_eq!(spec.pq_consensus_block, ForkBlock::At(6300));
     let g: serde_json::Value = serde_json::from_str(&json).unwrap();
     let storage =
         &g["alloc"][alloy_primitives::hex::encode(reg::PQ_ROLE_REGISTRY_ADDRESS)]["storage"];
@@ -292,7 +292,7 @@ fn private_latest_pq_writes_the_keys_the_registry_and_the_rows() {
     };
     assert_eq!(sload(B256::ZERO), U256::from(900), "epoch slot");
     let pw = xone_signer::Password::new(std::fs::read(out.join("pq/password")).unwrap());
-    let hybrid = reg::epoch_index(2700, 900);
+    let hybrid = reg::epoch_index(6300, 900);
     for a in &made.masternodes {
         let stem = alloy_primitives::hex::encode(a.as_slice());
         for (name, role) in [
@@ -343,8 +343,8 @@ fn pq_pair_mldsa87_writes_id_3_keys_and_the_policy_row() {
         spec.pq_policy().unwrap().consensus.pair,
         xone_chainspec::PolicyPair::EcdsaMlDsa87
     );
-    assert_eq!(spec.pq_block, ForkBlock::At(1801));
-    assert_eq!(spec.pq_consensus_block, ForkBlock::At(2700));
+    assert_eq!(spec.pq_block, ForkBlock::At(5400));
+    assert_eq!(spec.pq_consensus_block, ForkBlock::At(6300));
     assert_eq!(
         spec.genesis_hash,
         made.genesis_hash.parse::<B256>().unwrap()
@@ -358,7 +358,7 @@ fn pq_pair_mldsa87_writes_id_3_keys_and_the_policy_row() {
             .map_or(U256::ZERO, |v| v.parse().unwrap())
     };
     let pw = xone_signer::Password::new(std::fs::read(out.join("pq/password")).unwrap());
-    let hybrid = reg::epoch_index(2700, 900);
+    let hybrid = reg::epoch_index(6300, 900);
     let a = made.masternodes[0];
     let stem = alloy_primitives::hex::encode(a.as_slice());
     let open = |name: &str| PqKey::open(&out.join(format!("pq/{stem}-{name}.json")), &pw).unwrap();
@@ -497,14 +497,14 @@ fn keys_dir_gives_the_validators_and_pq_sets() {
     {
         use xone_primitives::pq_registry::{self as reg, KeyState, Role, PQ_ROLE_REGISTRY_ADDRESS};
         let genesis: serde_json::Value = serde_json::from_str(&g).unwrap();
-        assert_eq!(genesis["config"]["pqBlock"], serde_json::json!(1801));
+        assert_eq!(genesis["config"]["pqBlock"], serde_json::json!(5400));
         let st = &genesis["alloc"][hex::encode(PQ_ROLE_REGISTRY_ADDRESS)]["storage"];
         let sload = |slot: alloy_primitives::B256| {
             st[slot.to_string()]
                 .as_str()
                 .map_or(alloy_primitives::U256::ZERO, |v| v.parse().unwrap())
         };
-        let hybrid = reg::epoch_index(2700, 900);
+        let hybrid = reg::epoch_index(6300, 900);
         for (a, r, pk) in &pks {
             let role = [Role::Seal, Role::Vote, Role::Timeout][*r];
             match reg::read(*a, role, hybrid, sload) {
@@ -654,6 +654,10 @@ fn private_latest_genesis_differs_from_mainnet_only_where_intended() {
             "a zero hash on mainnet; no rule reads it",
         ),
         ("~timestamp", "the devnet genesis time"),
+        (
+            "~gaslimit",
+            "420,000,000, XDC mainnet's block 1 gas limit, from the devnet genesis on",
+        ),
         ("+basefeepergas", "the devnet genesis base fee field"),
         (
             "~alloc.0000000000000000000000000000000000000099.storage",
@@ -687,9 +691,44 @@ fn private_latest_genesis_differs_from_mainnet_only_where_intended() {
         .filter(|(k, _)| !xone_node::dev::PRIVATE_LATEST_GENESIS.contains(k))
         .map(|(k, _)| format!("+config.{}", k.to_lowercase()))
         .collect();
+    // a `pq-devnet` build writes the canonical PQ ladder into the genesis `config` (and the v0.5
+    // PQRegistry 0x...009b into the alloc); a build without it writes none of these
+    let pq_rows: Vec<String> = if cfg!(feature = "pq-devnet") {
+        [
+            "bogotaTime",
+            "pqBlock",
+            "pqConsensusBlock",
+            "pqEcdsaFreezeBlock",
+            "pqExtendedMeasuredGasBlock",
+            "pqFixedVerifyBlock",
+            "pqFrameEcdsaFreezeBlock",
+            "pqGapCommitSpecEpochBlock",
+            "pqMeasuredGasBlock",
+            "pqPostFreezeOnboardingBlock",
+            "pqRegistryUpgradeBlock",
+            "pqRegistryV2UpgradeBlock",
+            "pqV05EquivocationPolicy",
+            "pqV05Stage1Block",
+            "pqV05Stage2Block",
+            "pqV05Stage3Block",
+            "pqV05Stage4Block",
+            "pqVerifyBlock",
+            "pqVerifyExtendedBlock",
+            "restrictedEcrecoverBlock",
+            "xdcFrameFeeRule",
+        ]
+        .iter()
+        .map(|k| format!("+config.{}", k.to_lowercase()))
+        .chain(["+alloc.000000000000000000000000000000000000009b".to_string()])
+        .collect()
+    } else {
+        vec![]
+    };
     let unlisted: Vec<&String> = got
         .iter()
-        .filter(|d| !ALLOWED.iter().any(|(p, _)| p == d) && !rows.contains(d))
+        .filter(|d| {
+            !ALLOWED.iter().any(|(p, _)| p == d) && !rows.contains(d) && !pq_rows.contains(d)
+        })
         .collect();
     assert!(
         unlisted.is_empty(),
@@ -699,6 +738,7 @@ fn private_latest_genesis_differs_from_mainnet_only_where_intended() {
         .iter()
         .map(|(p, _)| *p)
         .chain(rows.iter().map(String::as_str))
+        .chain(pq_rows.iter().map(String::as_str))
         .filter(|p| !got.iter().any(|d| d == p))
         .collect();
     assert!(
@@ -733,8 +773,10 @@ fn private_latest_genesis_differs_from_mainnet_only_where_intended() {
     ] {
         assert_eq!(ours["config"][k], mainnet["config"][k], "{k}");
     }
+    // the canonical genesis starts at 420,000,000 (see `~gaslimit` above), not mainnet's genesis 4,700,000
+    assert_eq!(ours["gasLimit"], serde_json::json!("0x1908b100"));
+    assert_eq!(mainnet["gasLimit"], serde_json::json!("0x47b760"));
     for k in [
-        "gasLimit",
         "difficulty",
         "nonce",
         "mixHash",
@@ -850,9 +892,27 @@ fn private_latest_genesis_alone_reads_as_genesis_with_the_fork_table() {
     }
     assert_eq!(gx["v2"]["allConfigs"], tx["v2"]["allConfigs"]);
     // the flag `pqDevnet` is not written: the PQ rows are the switch (a genesis that sets it beside
-    // them is refused), and without `--pq` there is none
+    // them is refused). A `pq-devnet` build writes the canonical PQ ladder into every private-latest
+    // genesis, so the genesis alone is a PQ chain there; a build without it writes no PQ row
     assert!(genesis["config"].get("pqDevnet").is_none());
-    assert!(!alone.pq_devnet());
+    assert_eq!(alone.pq_devnet(), cfg!(feature = "pq-devnet"));
+    #[cfg(feature = "pq-devnet")]
+    {
+        use xone_chainspec::ForkBlock;
+        assert_eq!(alone.pq_block, ForkBlock::At(xone_node::dev::PQ_BLOCK));
+        assert_eq!(
+            alone.pq_consensus_block,
+            ForkBlock::At(xone_node::dev::PQ_CONSENSUS_BLOCK)
+        );
+        // the table carries no PQ row: a node started with `--chainspec` reads them from the genesis
+        let mut paired = table.clone();
+        paired
+            .read_pq_rows_from_genesis(&g, &xone_chainspec::Genesis::from_json(&g).unwrap())
+            .unwrap();
+        assert_eq!(alone.pq_block, paired.pq_block);
+        assert_eq!(alone.pq_consensus_block, paired.pq_consensus_block);
+        assert_eq!(alone.pq_v05_stage1_block, paired.pq_v05_stage1_block);
+    }
 }
 
 /// 100 nodes (the spacing of the port ranges) get distinct ports; 101 are refused.
@@ -887,11 +947,14 @@ fn a_hundred_masternodes_fit_the_port_ranges() {
     );
 }
 
-/// `--pq --pq-backup`: `pqBackupSwitchBlock` 5400 in the genesis `config`, an SLH-DSA-SHA2-128s
-/// keystore per masternode beside its role keys, and a registry entry per masternode that the
-/// verifier turns into `BACKUP_ALG || C`. A quorum of backup votes made with the generated keys is
-/// refused in the epoch before the switch and accepted from the switch epoch; a bad switch block and
-/// `--pq-backup` without `--pq` are refused, and `--pq` alone writes no backup.
+/// `--pq --pq-backup`: `pqBackupSwitchBlock` 7200 in the genesis `config`, an SLH-DSA-SHA2-128s
+/// keystore per masternode beside its role keys, and a backup commitment per masternode in the legacy
+/// role-key registry 0x...5051. The generated private-latest chain also schedules the v0.5
+/// `PQRegistry` 0x...009b, so the BFT key reader reads 0x...009b only and never falls back to the
+/// legacy backup commitments: in the backup epoch every validator maps to an empty key. A quorum of
+/// backup votes made with the generated keys verifies against the `BACKUP_ALG || C` entries built
+/// from the legacy commitments and is refused against the keys the reader returns; a bad switch block
+/// and `--pq-backup` without `--pq` are refused, and `--pq` alone writes no backup.
 #[cfg(feature = "pq-devnet")]
 #[test]
 fn pq_backup_writes_the_keys_the_commitments_and_the_switch_row() {
@@ -899,6 +962,7 @@ fn pq_backup_writes_the_keys_the_commitments_and_the_switch_row() {
     use xone_chainspec::ForkBlock;
     use xone_consensus::v2::cert;
     use xone_consensus::v2::hybrid::{registry_keys, verify_qc, BackupKey, Family, BACKUP_ENTRY};
+    use xone_consensus::v2::pq_registry_a1::v05_registry_scheduled;
     use xone_primitives::pq_registry::{self as reg, Role, BACKUP_ALG, PQ_ROLE_REGISTRY_ADDRESS};
     use xone_primitives::{BlockInfo, Domain, QuorumCert};
     let tmp = tempfile::tempdir().unwrap();
@@ -911,7 +975,7 @@ fn pq_backup_writes_the_keys_the_commitments_and_the_switch_row() {
         let _ = std::fs::remove_dir_all(&out);
     }
     let mut no_pq = pq_plan(4);
-    (no_pq.pq, no_pq.upgrades, no_pq.pq_backup) = (false, Upgrades::PrivateLatest, Some(5400));
+    (no_pq.pq, no_pq.upgrades, no_pq.pq_backup) = (false, Upgrades::PrivateLatest, Some(7200));
     assert!(init(&out, &no_pq).is_err(), "--pq-backup needs --pq");
     let _ = std::fs::remove_dir_all(&out);
     // `--pq` alone: no backup file, no row
@@ -927,14 +991,14 @@ fn pq_backup_writes_the_keys_the_commitments_and_the_switch_row() {
     std::fs::remove_dir_all(&out).unwrap();
 
     let mut plan = pq_plan(4);
-    plan.pq_backup = Some(5400);
+    plan.pq_backup = Some(7200);
     let made = init(&out, &plan).unwrap();
     let json = std::fs::read_to_string(out.join("genesis.json")).unwrap();
     let table = std::fs::read_to_string(out.join("forks.json")).unwrap();
     let mut spec = xone_chainspec::load_custom(&table).unwrap();
     spec.read_pq_rows_from_genesis(&json, &xone_chainspec::Genesis::from_json(&json).unwrap())
         .unwrap();
-    assert_eq!(spec.pq_backup_switch_block, ForkBlock::At(5400));
+    assert_eq!(spec.pq_backup_switch_block, ForkBlock::At(7200));
     let g: serde_json::Value = serde_json::from_str(&json).unwrap();
     let storage = g["alloc"][alloy_primitives::hex::encode(PQ_ROLE_REGISTRY_ADDRESS)]["storage"]
         .as_object()
@@ -946,16 +1010,31 @@ fn pq_backup_writes_the_keys_the_commitments_and_the_switch_row() {
     }));
     let pw = xone_signer::Password::new(std::fs::read(out.join("pq/password")).unwrap());
     let list = &made.masternodes;
-    let (pre, post) = (reg::epoch_index(4500, 900), reg::epoch_index(5400, 900));
+    assert!(
+        v05_registry_scheduled(&spec),
+        "the canonical ladder schedules pqV05Stage1Block"
+    );
+    assert!(
+        !g["alloc"][alloy_primitives::hex::encode(PQ_ROLE_REGISTRY_ADDRESS)].is_null(),
+        "`--pq --pq-backup` installs the legacy registry 0x...5051"
+    );
+    let sload = |slot: B256| {
+        st.slots
+            .get(&(PQ_ROLE_REGISTRY_ADDRESS, slot))
+            .copied()
+            .unwrap_or(U256::ZERO)
+    };
+    let (pre, post) = (reg::epoch_index(6300, 900), reg::epoch_index(7200, 900));
     let pre_keys = registry_keys(&spec, &st, list, Role::Vote, pre).unwrap();
     let post_keys = registry_keys(&spec, &st, list, Role::Vote, post).unwrap();
-    assert_eq!(post_keys.len(), 4);
+    // the key map the legacy reader would build from the backup commitments in 0x...5051
+    let mut legacy_backup = std::collections::BTreeMap::new();
     let info = BlockInfo {
         hash: B256::repeat_byte(7),
         round: 9,
-        number: 5401,
+        number: 7201,
     };
-    let payload = cert::vote_payload(&info, 4950);
+    let payload = cert::vote_payload(&info, 6750);
     let m = xone_evm::fees::hybrid_message_for(&spec, Domain::VoteV2, BACKUP_ALG, &payload);
     let mut votes = vec![];
     for (k, a) in list.iter().enumerate() {
@@ -963,13 +1042,34 @@ fn pq_backup_writes_the_keys_the_commitments_and_the_switch_row() {
         let path = out.join(format!("pq/{stem}-backup.json"));
         let key = BackupKey::open(&path, &pw).unwrap();
         let c = reg::backup_commitment(BACKUP_ALG, &key.public_key());
-        let entry = &post_keys[a];
-        assert_eq!(entry.len(), BACKUP_ENTRY);
         assert_eq!(
-            entry[..],
-            [&BACKUP_ALG.to_be_bytes()[..], c.as_slice()].concat()[..]
+            reg::read_backup(*a, post, sload),
+            Some(c),
+            "the backup commitment of {a} in 0x...5051"
         );
-        assert_eq!(pre_keys[a].len(), 1_952, "ML-DSA-65 before the switch");
+        assert_eq!(
+            reg::read_backup(*a, pre, sload),
+            Some(c),
+            "the backup commitment is written from epoch 0"
+        );
+        let entry = Bytes::from([&BACKUP_ALG.to_be_bytes()[..], c.as_slice()].concat());
+        assert_eq!(entry.len(), BACKUP_ENTRY);
+        legacy_backup.insert(*a, entry);
+        // the legacy role key is in 0x...5051 before the switch
+        match reg::read(*a, Role::Vote, pre, sload) {
+            reg::KeyState::Active(rk) => {
+                assert_eq!(rk.public_key.len(), 1_952, "ML-DSA-65 before the switch");
+            }
+            other => panic!("{a}: legacy vote key before the switch: {other:?}"),
+        }
+        // the v0.5 reader never falls back to 0x...5051: nothing counts in the backup epoch,
+        // and no candidate key is registered on 0x...009b before it
+        assert_eq!(
+            post_keys.get(a),
+            Some(&Bytes::new()),
+            "no legacy backup fallback on a v0.5 chain"
+        );
+        assert_eq!(pre_keys.get(a), None, "no candidate key on 0x...009b");
         let hex = std::fs::read_to_string(node_dir(&out, k + 1).join("validator.key")).unwrap();
         let ec = k256::ecdsa::SigningKey::from_slice(
             &alloy_primitives::hex::decode(hex.trim()).unwrap(),
@@ -987,12 +1087,15 @@ fn pq_backup_writes_the_keys_the_commitments_and_the_switch_row() {
     let qc = QuorumCert {
         proposed_block_info: info,
         signatures: votes[..3].to_vec(),
-        gap_number: 4950,
+        gap_number: 6750,
     };
+    // the generated backup keys open their commitments
     assert_eq!(
-        verify_qc(&spec, Family::Backup, &post_keys, &qc, list, 0.667),
+        verify_qc(&spec, Family::Backup, &legacy_backup, &qc, list, 0.667),
         Ok(())
     );
+    // on the generated chain the reader returns empty backup entries, so the quorum does not count
+    assert!(verify_qc(&spec, Family::Backup, &post_keys, &qc, list, 0.667).is_err());
     assert!(verify_qc(&spec, Family::MlDsa, &pre_keys, &qc, list, 0.667).is_err());
     std::fs::remove_dir_all(&out).unwrap();
 }
@@ -1019,8 +1122,8 @@ fn pq_v05_installs_009b_and_not_the_legacy_registry() {
     let mut spec = xone_chainspec::load_custom(&table).unwrap();
     spec.read_pq_rows_from_genesis(&json, &xone_chainspec::Genesis::from_json(&json).unwrap())
         .unwrap();
-    assert_eq!(spec.pq_v05_stage1_block, ForkBlock::At(2700));
-    assert_eq!(spec.pq_verify_block, ForkBlock::At(2700));
+    assert_eq!(spec.pq_v05_stage1_block, ForkBlock::At(5400));
+    assert_eq!(spec.pq_verify_block, ForkBlock::At(5400));
     assert!(v05_registry_scheduled(&spec));
     let g: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert!(g["alloc"][alloy_primitives::hex::encode(PQ_ROLE_REGISTRY_ADDRESS)].is_null());
@@ -1044,11 +1147,629 @@ fn pq_v05_installs_009b_and_not_the_legacy_registry() {
             assert_eq!(keys.get(a), Some(&seal.public_key()), "{role:?} {a}");
         }
     }
-    // `--pq` alone: legacy registry only
+    // `--pq` alone: the legacy registry 0x...5051 with the role keys, and, on the canonical ladder,
+    // the v0.5 PQRegistry 0x...009b as well
     let out2 = tmp.path().join("netgen-pq");
     init(&out2, &pq_plan(4)).unwrap();
     let g: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out2.join("genesis.json")).unwrap()).unwrap();
     assert!(!g["alloc"][alloy_primitives::hex::encode(PQ_ROLE_REGISTRY_ADDRESS)].is_null());
-    assert!(g["alloc"][alloy_primitives::hex::encode(PQ_REGISTRY_A1_ADDRESS)].is_null());
+    assert!(!g["alloc"][alloy_primitives::hex::encode(PQ_REGISTRY_A1_ADDRESS)].is_null());
+}
+
+/// `--pq-v05` with `--pq-backup` writes each masternode's SLH-DSA backup key into slot 15
+/// of 0x...009b, active from the switch epoch, with the switch row, and the keystore opens.
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn pq_v05_with_backup_writes_slot_15_and_the_switch_row() {
+    use alloy_primitives::{B256, U256};
+    use xone_chainspec::ForkBlock;
+    use xone_consensus::v2::hybrid::BackupKey;
+    use xone_consensus::v2::pq_registry_a1::{read_candidate_backup_key, PQ_REGISTRY_A1_ADDRESS};
+    use xone_primitives::pq_registry::BACKUP_ALG;
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("netgen-v05-backup");
+    let mut plan = pq_plan(4);
+    plan.pq_v05 = true;
+    plan.pq_backup = Some(7200);
+    let made = init(&out, &plan).unwrap();
+    let json = std::fs::read_to_string(out.join("genesis.json")).unwrap();
+    let table = std::fs::read_to_string(out.join("forks.json")).unwrap();
+    let mut spec = xone_chainspec::load_custom(&table).unwrap();
+    spec.read_pq_rows_from_genesis(&json, &xone_chainspec::Genesis::from_json(&json).unwrap())
+        .unwrap();
+    assert_eq!(spec.pq_backup_switch_block, ForkBlock::At(7200));
+    let g: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let storage = g["alloc"][alloy_primitives::hex::encode(PQ_REGISTRY_A1_ADDRESS)]["storage"]
+        .as_object()
+        .unwrap();
+    let slots: std::collections::BTreeMap<B256, U256> = storage
+        .iter()
+        .map(|(k, v)| (k.parse().unwrap(), v.as_str().unwrap().parse().unwrap()))
+        .collect();
+    let sload = |s: B256| slots.get(&s).copied().unwrap_or(U256::ZERO);
+    let pw = xone_signer::Password::new(std::fs::read(out.join("pq/password")).unwrap());
+    for a in &made.masternodes {
+        let stem = alloy_primitives::hex::encode(a.as_slice());
+        let key = BackupKey::open(&out.join(format!("pq/{stem}-backup.json")), &pw).unwrap();
+        let rec = read_candidate_backup_key(*a, sload).expect("slot 15 backup key");
+        assert_eq!(rec.scheme_id, BACKUP_ALG);
+        assert_eq!(rec.activation_epoch, 8);
+        assert_eq!(rec.public_key.as_ref(), key.public_key().as_ref());
+    }
+}
+
+/// The generator with v0.5 writes the seal key into the vote and timeout files of every
+/// masternode, because PQRegistry 0x...009b checks all three roles against that one key.
+/// Without v0.5 it still writes one key per role.
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn pq_v05_writes_the_seal_key_for_every_role() {
+    use std::path::Path;
+    use xone_consensus::v2::hybrid::PqKey;
+    let tmp = tempfile::tempdir().unwrap();
+    let open_all = |out: &Path| {
+        let pw = xone_signer::Password::new(std::fs::read(out.join("pq/password")).unwrap());
+        let mut rows = Vec::new();
+        for entry in std::fs::read_dir(out.join("pq")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            if let Some(addr) = name.strip_suffix("-seal.json") {
+                let k = |role: &str| {
+                    PqKey::open(&out.join(format!("pq/{addr}-{role}.json")), &pw)
+                        .unwrap()
+                        .public_key()
+                };
+                rows.push((k("seal"), k("vote"), k("timeout")));
+            }
+        }
+        rows
+    };
+    let out = tmp.path().join("netgen-v05-roles");
+    let mut plan = pq_plan(4);
+    plan.pq_v05 = true;
+    init(&out, &plan).unwrap();
+    let rows = open_all(&out);
+    assert_eq!(rows.len(), 4);
+    for (seal, vote, timeout) in &rows {
+        assert_eq!(vote, seal, "v0.5 vote file holds the seal key");
+        assert_eq!(timeout, seal, "v0.5 timeout file holds the seal key");
+    }
+    let out2 = tmp.path().join("netgen-pq-roles");
+    init(&out2, &pq_plan(4)).unwrap();
+    let rows = open_all(&out2);
+    assert_eq!(rows.len(), 4);
+    assert!(
+        rows.iter()
+            .all(|(seal, vote, timeout)| vote != seal && timeout != seal),
+        "legacy pq networks keep one key per role"
+    );
+}
+
+/// `network init --pq-v06-native --devnet` (chain 5151): one network of 3 masternodes, 2^17
+/// leaves and light kdf, shared by the tests below (the leanSig keys take the time).
+#[cfg(feature = "pq-devnet")]
+mod v06_native {
+    use std::{collections::BTreeMap, path::PathBuf, sync::OnceLock};
+
+    use alloy_primitives::{Address, B256, U256};
+    use serde_json::Value;
+    use xone_chainspec::{ChainSpec, ForkBlock};
+    use xone_consensus::v2::pq_registry_a1 as a1;
+    use xone_node::netgen::{init_v06_native, Made, NativeV06, Plan};
+
+    struct Net {
+        _tmp: tempfile::TempDir,
+        out: PathBuf,
+        made: Made,
+    }
+
+    fn net() -> &'static Net {
+        static NET: OnceLock<Net> = OnceLock::new();
+        NET.get_or_init(|| build(false))
+    }
+
+    /// The same network with `--first-v2`.
+    fn net_first() -> &'static Net {
+        static NET: OnceLock<Net> = OnceLock::new();
+        NET.get_or_init(|| build(true))
+    }
+
+    fn build(first_v2: bool) -> Net {
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = tmp.path().join("net5151");
+            let plan = Plan {
+                masternodes: 3,
+                period: 2,
+                chain_id: 5151,
+                base_port: 31600,
+                switch_block: None,
+                upgrades: xone_node::dev::Upgrades::PrivateLatest,
+                pq: false,
+                pq_mldsa87: false,
+                keys: None,
+                faucet: None,
+                supply: xone_node::dev::Supply::treasury(Address::repeat_byte(0x7e)),
+                pq_backup: None,
+                pq_v05: false,
+            };
+            let native = NativeV06 {
+                devnet: true,
+                leaves_log2: 17,
+                genesis_time: Some(1_800_000_000),
+                stage4: None,
+                light_kdf: true,
+                first_v2,
+                leansig_p2_switch: None,
+            };
+            let made = init_v06_native(&out, &plan, &native).unwrap();
+            Net {
+                _tmp: tmp,
+                out,
+                made,
+            }
+        }
+    }
+
+    fn read(name: &str) -> String {
+        std::fs::read_to_string(net().out.join(name)).unwrap()
+    }
+
+    fn json(name: &str) -> Value {
+        serde_json::from_str(&read(name)).unwrap()
+    }
+
+    fn word(v: &Value) -> U256 {
+        let s = v.as_str().unwrap().trim_start_matches("0x");
+        U256::from_str_radix(s, 16).unwrap()
+    }
+
+    /// The storage of the genesis account `a`.
+    fn storage(g: &Value, a: Address) -> BTreeMap<B256, U256> {
+        let k = alloy_primitives::hex::encode(a.as_slice());
+        g["alloc"][&k]["storage"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(s, v)| (s.parse::<B256>().unwrap(), word(v)))
+            .collect()
+    }
+
+    /// Test 1: the genesis loads as a ChainSpec (alone and beside forks.json) with the rows of
+    /// the devnet profile; no absent key is in it; forks.json carries its hash.
+    #[test]
+    fn genesis_loads_with_the_devnet_rows() {
+        let n = net();
+        let text = read("genesis.json");
+        let g: Value = serde_json::from_str(&text).unwrap();
+        let c = &g["config"];
+        let rows: &[(&str, u64)] = &[
+            ("homesteadBlock", 1),
+            ("tip2019Block", 1),
+            ("dynamicGasLimitBlock", 1),
+            ("eip150Block", 2),
+            ("eip155Block", 3),
+            ("eip158Block", 3),
+            ("byzantiumBlock", 4),
+            ("tipSigningBlock", 10),
+            ("tipRandomizeBlock", 20),
+            ("tipIncreaseMasternodesBlock", 30),
+            ("denylistBlock", 40),
+            ("tipNoHalvingMNRewardBlock", 40),
+            ("tipTRC21FeeBlock", 40),
+            ("tipXDCXBlock", 40),
+            ("tipXDCXCancellationFeeBlock", 40),
+            ("tipXDCXLendingBlock", 40),
+            ("berlinBlock", 60),
+            ("constantinopleBlock", 60),
+            ("istanbulBlock", 60),
+            ("londonBlock", 60),
+            ("mergeBlock", 60),
+            ("petersburgBlock", 60),
+            ("shanghaiBlock", 60),
+            ("gas50xBlock", 90),
+            ("tipXDCXMinerDisableBlock", 90),
+            ("tipXDCXReceiverDisableBlock", 91),
+            ("eip1559Block", 91),
+            ("cancunBlock", 91),
+            ("pragueBlock", 91),
+            ("gas2500xBlock", 91),
+            ("tipFixedRewardBlock", 91),
+            ("tipUpgradePenaltyBlock", 91),
+            ("tipProportionalRewardBlock", 91),
+            ("osakaBlock", 91),
+            ("amsterdamBlock", 91),
+            ("pqBlock", 91),
+            ("pqVerifyBlock", 91),
+            ("pqFixedVerifyBlock", 91),
+            ("pqVerifyExtendedBlock", 91),
+            ("pqLeanSigV06Block", 91),
+            ("pqV06SidecarBlock", 91),
+            ("pqV06SealProofBlock", 91),
+            ("pqEcdsaFreezeBlock", 91),
+            ("pqFrameEcdsaFreezeBlock", 91),
+            ("restrictedEcrecoverBlock", 91),
+            ("pqV05Stage1Block", 91),
+            ("pqV05Stage2Block", 91),
+            ("pqV05Stage3Block", 91),
+            ("pqConsensusBlock", 180),
+            ("pqLeanSigConsensusBlock", 180),
+        ];
+        for (k, v) in rows {
+            assert_eq!(c[*k].as_u64(), Some(*v), "{k}");
+        }
+        for k in [
+            "pqV05Stage4Block",
+            "pqMeasuredGasBlock",
+            "pqExtendedMeasuredGasBlock",
+            "pqPostFreezeOnboardingBlock",
+            "pqRegistryUpgradeBlock",
+            "pqRegistryV2UpgradeBlock",
+            "pqGapCommitSpecEpochBlock",
+            "pqBackupSwitchBlock",
+            "pqV05EquivocationPolicy",
+            "tipFoundationWalletBlock",
+        ] {
+            assert!(c.get(k).is_none(), "{k} must be absent");
+        }
+        let cfg = c.as_object().unwrap();
+        assert!(
+            !cfg.keys().any(|k| k.starts_with("pqDevnetTreasuryFund")),
+            "no treasury funding row"
+        );
+        let ts = word(&g["timestamp"]).to::<u64>();
+        assert_eq!(ts, 1_800_000_000);
+        assert_eq!(c["bogotaTime"].as_u64(), Some(ts + 600));
+        assert_eq!(c["xdcFrameFeeRule"], "burn");
+        assert_eq!(g["gasLimit"], "0x1908b100");
+        let x = &c["XDPoS"];
+        assert_eq!(x["period"].as_u64(), Some(2));
+        assert_eq!(x["epoch"].as_u64(), Some(90));
+        assert_eq!(x["gap"].as_u64(), Some(45));
+        assert_eq!(x["rewardCheckpoint"].as_u64(), Some(90));
+        assert_eq!(x["reward"].as_u64(), Some(5000));
+        assert_eq!(x["v2"]["switchBlock"].as_u64(), Some(90));
+        let all = x["v2"]["allConfigs"].as_object().unwrap();
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["0", "180"]);
+        assert_eq!(all["180"]["switchRound"].as_u64(), Some(180));
+        assert_eq!(all["180"]["minimumSigningTx"].as_u64(), Some(3));
+
+        // the genesis alone
+        let spec = ChainSpec::from_genesis_json(&text).unwrap();
+        assert_eq!(spec.chain_id, 5151);
+        assert_eq!(spec.xdpos.epoch, 90);
+        assert_eq!(spec.pq_block, ForkBlock::At(91));
+        assert_eq!(spec.pq_consensus_block, ForkBlock::At(180));
+        assert_eq!(spec.pq_leansig_v06_block, ForkBlock::At(91));
+        assert_eq!(spec.pq_leansig_consensus_block, ForkBlock::At(180));
+        assert_eq!(spec.pq_v05_stage4_block, ForkBlock::Never);
+        assert_eq!(spec.eip1559, ForkBlock::At(91));
+        // forks.json and the genesis rows, as a node started with --chainspec reads them
+        let table = read("forks.json");
+        let mut t = xone_chainspec::load_custom(&table).unwrap();
+        t.read_pq_rows_from_genesis(&text, &xone_chainspec::Genesis::from_json(&text).unwrap())
+            .unwrap();
+        assert_eq!(t.fork_rows(), spec.fork_rows());
+        assert_eq!(t.xdpos.epoch, 90);
+        assert_eq!(t.pq_leansig_consensus_block, ForkBlock::At(180));
+        assert_eq!(t.genesis_hash, spec.genesis_hash);
+        assert_eq!(t.genesis_state_root, spec.genesis_state_root);
+        assert_eq!(n.made.genesis_hash, format!("{:#x}", spec.genesis_hash));
+        // schedule.json names every row above
+        let s = json("schedule.json");
+        for (k, v) in rows {
+            assert_eq!(s[*k].as_u64(), Some(*v), "schedule.json {k}");
+        }
+    }
+
+    /// `--first-v2`: one native row at the V2 switch block, no stage rows and no consensus rows in
+    /// the genesis; the loaded spec derives them; the first V2 epoch has its gap block (45) in the
+    /// V1 segment; its leanSig keys are in the genesis registry from epoch 0.
+    #[test]
+    fn first_v2_genesis_has_the_native_row_and_no_stage_rows() {
+        let n = net_first();
+        let text = std::fs::read_to_string(n.out.join("genesis.json")).unwrap();
+        let g: Value = serde_json::from_str(&text).unwrap();
+        let c = &g["config"];
+        assert_eq!(c["pqV06NativeBlock"].as_u64(), Some(90));
+        // the sidecar and the seal proof start with the first V2 block, whose seal is leanSig
+        assert_eq!(c["pqV06SidecarBlock"].as_u64(), Some(91));
+        assert_eq!(c["pqV06SealProofBlock"].as_u64(), Some(91));
+        for k in [
+            "pqV05Stage1Block",
+            "pqV05Stage2Block",
+            "pqV05Stage3Block",
+            "pqV05Stage4Block",
+            "pqConsensusBlock",
+            "pqLeanSigConsensusBlock",
+        ] {
+            assert!(c.get(k).is_none(), "{k} must be absent");
+        }
+        let spec = ChainSpec::from_genesis_json(&text).unwrap();
+        assert_eq!(spec.pq_v06_native_block, ForkBlock::At(90));
+        assert_eq!(spec.pq_leansig_consensus_block, ForkBlock::At(90));
+        assert_eq!(spec.pq_v05_stage1_block, ForkBlock::At(1));
+        assert_eq!(spec.pq_v05_stage3_block, ForkBlock::At(91));
+        assert_eq!(spec.pq_v06_native_first_gap(), Some(45));
+        // beside forks.json, as a node started with --chainspec reads it
+        let mut t = xone_chainspec::load_custom(
+            &std::fs::read_to_string(n.out.join("forks.json")).unwrap(),
+        )
+        .unwrap();
+        t.read_pq_rows_from_genesis(&text, &xone_chainspec::Genesis::from_json(&text).unwrap())
+            .unwrap();
+        assert_eq!(t.fork_rows(), spec.fork_rows());
+        assert_eq!(t.pq_v06_native_first_gap(), Some(45));
+        // the registry key of every masternode counts from epoch 1, the first V2 epoch
+        let reg = storage(&g, a1::PQ_REGISTRY_A1_ADDRESS);
+        let sload = |s: B256| reg.get(&s).copied().unwrap_or_default();
+        for a in &n.made.masternodes {
+            let rec = a1::read_candidate_record(*a, sload);
+            assert_eq!(rec.effective_at(1).unwrap().scheme_id, 0x0017);
+        }
+    }
+
+    /// Test 2: the registry alloc: slot 0, one leanSig key per masternode effective at registry
+    /// epochs 1 and 2, the registered owner as in 0x88; the leanSig runtime; the frame helper
+    /// contracts; the four funded accounts and an unchanged supply.
+    #[test]
+    fn registry_holds_a_leansig_key_per_masternode() {
+        let n = net();
+        let g = json("genesis.json");
+        let reg = storage(&g, a1::PQ_REGISTRY_A1_ADDRESS);
+        let sload = |s: B256| reg.get(&s).copied().unwrap_or_default();
+        let cfg = a1::read_config(sload);
+        assert_eq!(
+            (
+                cfg.epoch_len,
+                cfg.gap_len,
+                cfg.freeze_block,
+                cfg.deadline1_block
+            ),
+            (90, 45, 91, 0)
+        );
+        let v88 = storage(
+            &g,
+            alloy_primitives::address!("0000000000000000000000000000000000000088"),
+        );
+        assert_eq!(n.made.masternodes.len(), 3);
+        for a in &n.made.masternodes {
+            let rec = a1::read_candidate_record(*a, sload);
+            for epoch in [1, 2] {
+                let k = rec.effective_at(epoch).unwrap();
+                assert_eq!(k.scheme_id, 0x0017);
+                assert_eq!(k.public_key.len(), 52);
+                assert_eq!(k.key_hash, a1::key_hash(0x0017, &k.public_key));
+            }
+            // validatorsState[a].owner, slot 1 mapping of 0x88
+            let mut key = [0u8; 64];
+            key[12..32].copy_from_slice(a.as_slice());
+            key[63] = 1;
+            let owner = v88[&alloy_primitives::keccak256(key)];
+            assert_eq!(
+                rec.registered_owner
+                    .map(|o| U256::from_be_slice(o.as_slice())),
+                Some(owner)
+            );
+        }
+        let code = |a: Address| {
+            g["alloc"][alloy_primitives::hex::encode(a.as_slice())]["code"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let lean = xone_executor::pq_registry_leansig_code().unwrap();
+        assert_eq!(
+            code(a1::PQ_REGISTRY_A1_ADDRESS),
+            format!("0x{}", alloy_primitives::hex::encode(&lean))
+        );
+        use xone_evm::pq_frame_account as fa;
+        assert_eq!(
+            code(fa::CREATE2_DEPLOYER_ADDRESS),
+            format!(
+                "0x{}",
+                alloy_primitives::hex::encode(fa::CREATE2_DEPLOYER_CODE)
+            )
+        );
+        assert_eq!(
+            code(fa::PQ_FRAME_VERIFIER_ADDRESS),
+            format!(
+                "0x{}",
+                alloy_primitives::hex::encode(fa::pq_frame_verifier_code())
+            )
+        );
+        // the four test accounts at their frame addresses
+        let accounts = json("accounts.json");
+        let xdc = |n: u128| U256::from(n) * U256::from(10u128.pow(18));
+        let want = [
+            ("relayer", xdc(10_000_000)),
+            ("faucet", xdc(10_000_000)),
+            ("test-1", xdc(1_000_000)),
+            ("test-2", xdc(1_000_000)),
+        ];
+        assert_eq!(accounts.as_array().unwrap().len(), 4);
+        for ((name, bal), a) in want.iter().zip(accounts.as_array().unwrap()) {
+            assert_eq!(a["name"], *name);
+            let addr: Address = a["frameAddress"].as_str().unwrap().parse().unwrap();
+            let k = alloy_primitives::hex::encode(addr.as_slice());
+            assert_eq!(word(&g["alloc"][&k]["balance"]), *bal, "{name}");
+            let file = net().out.join(format!("accounts/{name}.json"));
+            let pk =
+                xone_signer::pq_keystore::stored_public_key(&std::fs::read(file).unwrap()).unwrap();
+            let id = u16::try_from(a["scheme"].as_u64().unwrap()).unwrap();
+            assert_eq!(
+                fa::derive_pq_frame_account_address(fa::pq_key_hash(id, &pk), B256::ZERO),
+                addr
+            );
+        }
+        // the supply is mainnet's: the treasury paid the test accounts
+        let total: U256 = g["alloc"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|e| e.get("balance").map_or(U256::ZERO, word))
+            .sum();
+        let tk = xone_chainspec::tokenomics::Tokenomics::mainnet().unwrap();
+        assert_eq!(total, tk.supply);
+    }
+
+    /// Test 3: each proof of possession in pop.json verifies over its digest, at leaf 0.
+    #[test]
+    fn pop_json_verifies_at_leaf_0() {
+        let n = net();
+        let pop = json("pop.json");
+        let rows = pop.as_array().unwrap();
+        assert_eq!(rows.len(), n.made.masternodes.len());
+        for (r, a) in rows.iter().zip(&n.made.masternodes) {
+            let hex = |k: &str| alloy_primitives::hex::decode(r[k].as_str().unwrap()).unwrap();
+            assert_eq!(
+                r["candidate"].as_str().unwrap().parse::<Address>().unwrap(),
+                *a
+            );
+            let (pk, sig) = (hex("publicKey"), hex("signature"));
+            let kh = a1::key_hash(0x0017, &pk);
+            assert_eq!(r["keyHash"].as_str().unwrap().parse::<B256>().unwrap(), kh);
+            let mut payload = U256::from(0x0017u16).to_be_bytes::<32>().to_vec();
+            payload.extend_from_slice(kh.as_slice());
+            let digest = a1::framed_digest(
+                "XDC-PQ-V05-POP-CAND",
+                5151,
+                a1::PQ_REGISTRY_A1_ADDRESS,
+                *a,
+                0,
+                &payload,
+            )
+            .unwrap();
+            assert_eq!(
+                r["popDigest"].as_str().unwrap().parse::<B256>().unwrap(),
+                digest
+            );
+            assert!(xone_evm::pq_leansig::verify(&pk, digest.as_slice(), &sig));
+            assert_eq!(xone_evm::pq_leansig::signature_leaf(&sig), Some(0));
+        }
+    }
+
+    /// Test 4: key files 0600 in 0700 directories; no secret in the printed lines or in a public
+    /// file (keystore ciphertext, PQ secret, ECDSA validator or node key).
+    #[test]
+    fn key_files_are_private_and_nothing_secret_is_printed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let n = net();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mut secrets = Vec::new();
+        let pw = xone_signer::Password::new(std::fs::read(n.out.join("pq/password")).unwrap());
+        struct Echo(Vec<u8>);
+        impl xone_signer::pq_keystore::PairCheck for Echo {
+            fn public_key(&self, _: u16, _: &[u8]) -> Option<Vec<u8>> {
+                Some(self.0.clone())
+            }
+        }
+        let mut leansig = 0;
+        for dir in ["pq", "accounts"] {
+            assert_eq!(mode(&n.out.join(dir)), 0o700, "{dir}");
+            for e in std::fs::read_dir(n.out.join(dir)).unwrap() {
+                let p = e.unwrap().path();
+                assert_eq!(mode(&p), 0o600, "{}", p.display());
+                if p.extension().is_some_and(|x| x == "json") {
+                    let raw = std::fs::read(&p).unwrap();
+                    let v: Value = serde_json::from_slice(&raw).unwrap();
+                    secrets.push(v["crypto"]["ciphertext"].as_str().unwrap().to_owned());
+                    let pk = xone_signer::pq_keystore::stored_public_key(&raw).unwrap();
+                    let s =
+                        xone_signer::pq_keystore::decrypt_checked(&raw, &pw, &Echo(pk)).unwrap();
+                    secrets.push(alloy_primitives::hex::encode(&s.secret[..32]));
+                    leansig += usize::from(p.to_str().unwrap().ends_with("-leansig.json"));
+                }
+            }
+        }
+        assert_eq!(leansig, 3);
+        for k in 1..=3 {
+            let d = xone_node::netgen::node_dir(&n.out, k);
+            assert_eq!((mode(&d), mode(&d.join("data"))), (0o700, 0o700));
+            for f in [d.join("validator.key"), d.join("data/nodekey")] {
+                assert_eq!(mode(&f), 0o600);
+                secrets.push(std::fs::read_to_string(f).unwrap().trim().to_owned());
+            }
+        }
+        let mut public = n.made.notes.join("\n");
+        for f in [
+            "genesis.json",
+            "forks.json",
+            "schedule.json",
+            "pop.json",
+            "accounts.json",
+            "static-nodes.json",
+        ] {
+            public.push_str(&read(f));
+        }
+        assert!(!n.made.notes.is_empty());
+        for s in &secrets {
+            assert!(
+                s.len() >= 32 && !public.contains(s.as_str()),
+                "a secret is in the output"
+            );
+        }
+        // no ML-DSA key anywhere
+        assert!(!std::fs::read_dir(n.out.join("pq")).unwrap().any(|e| {
+            let p = e.unwrap().path();
+            p.to_str().unwrap().ends_with("-seal.json")
+        }));
+    }
+
+    /// Test 5: the genesis denylistBlock 40 wins over the chain-id default of 5151 (block 0).
+    #[test]
+    fn denylist_row_wins_over_the_5151_default() {
+        assert_eq!(xone_chainspec::default_denylist_block(5151), 0);
+        let text = read("genesis.json");
+        let spec = ChainSpec::from_genesis_json(&text).unwrap();
+        assert_eq!(spec.denylist_block(), Some(40));
+        let mut t = xone_chainspec::load_custom(&read("forks.json")).unwrap();
+        t.read_pq_rows_from_genesis(&text, &xone_chainspec::Genesis::from_json(&text).unwrap())
+            .unwrap();
+        assert_eq!(t.denylist_block(), Some(40));
+        assert!(!t.is_denylist(39) && t.is_denylist(40));
+    }
+    /// The genesis config is explicit: every scheduled row of forks.json is in it with the same
+    /// value, every base row above 90 is 91, pqBlock <= pqConsensusBlock, and the full XDPoS
+    /// section with both V2 configs (every field of the fork table's) is written.
+    #[test]
+    fn genesis_config_is_explicit_and_linear() {
+        let g = json("genesis.json");
+        let c = &g["config"];
+        let t = json("forks.json");
+        let (_, net) = t["networks"].as_object().unwrap().iter().next().unwrap();
+        for (k, v) in net["blocks"].as_object().unwrap() {
+            let Some(b) = v.as_str() else { continue };
+            let b: u64 = b.parse().unwrap();
+            assert_eq!(
+                c[k].as_u64(),
+                Some(b),
+                "{k} of forks.json missing or different in genesis"
+            );
+            if b > 90 {
+                assert_eq!(b, 91, "{k} above 90 must be 91");
+            }
+        }
+        assert!(c["pqBlock"].as_u64().unwrap() <= c["pqConsensusBlock"].as_u64().unwrap());
+        let x = &c["XDPoS"];
+        for k in [
+            "period",
+            "epoch",
+            "gap",
+            "reward",
+            "rewardCheckpoint",
+            "foudationWalletAddr",
+        ] {
+            assert!(!x[k].is_null(), "XDPoS.{k}");
+        }
+        let (ga, ta) = (&x["v2"]["allConfigs"], &net["xdpos"]["v2"]["allConfigs"]);
+        for r in ["0", "180"] {
+            let fields = ta[r].as_object().unwrap();
+            assert!(fields.len() > 5, "{r}");
+            for (k, v) in fields {
+                assert_eq!(&ga[r][k], v, "allConfigs.{r}.{k}");
+            }
+        }
+    }
 }

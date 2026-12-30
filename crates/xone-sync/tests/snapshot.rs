@@ -217,6 +217,7 @@ fn fixture_with(signer: Signer<'_>, withdrawals: bool) -> Fix {
             receipts: vec![],
             diff: Default::default(),
             aux: Default::default(),
+            codes: Default::default(),
         };
         store.commit_block(&rec, None).unwrap();
     }
@@ -888,6 +889,7 @@ fn start_refuses_a_datadir_that_holds_less_than_the_rules_need() {
                         receipts: vec![],
                         diff: Default::default(),
                         aux: Default::default(),
+                        codes: Default::default(),
                     })
                     .collect(),
                 state: xone_sync::store::StateRows {
@@ -1094,7 +1096,7 @@ mod property {
                     head += 1;
                     let h = plain(head, parent, store.head_flat().hashed_accounts().next().map_or(B256::ZERO, |_| flat_root(store.head_flat())));
                     parent = h.hash();
-                    let rec = Record { block: Block::new(h, Body::default()), receipts: vec![], diff: Default::default(), aux: Default::default() };
+                    let rec = Record { block: Block::new(h, Body::default()), receipts: vec![], diff: Default::default(), aux: Default::default(), codes: Default::default() };
                     store.commit_block(&rec, None).unwrap();
                 }
                 // a chain with a committed block (V2) keeps it a fixed distance behind the head

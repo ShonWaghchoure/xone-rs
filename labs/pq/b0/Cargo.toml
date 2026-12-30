@@ -21,7 +21,7 @@ k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa", "st
 # leanXMSS: leanVM release tag `bindings-v0.23.0-beta.3`, the hegota-devnet-0 pin.
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "c61a17c4349fc810cb3715cf6d7ae71a871da365" }
 # ML-DSA-65: the same exact versions the pq-lab crate pins. fips204 signs; ml-dsa cross-verifies.
-fips204 = { version = "=0.5.1", default-features = false, features = ["default-rng", "ml-dsa-65"] }
+fips204 = { version = "=0.5.2", default-features = false, features = ["default-rng", "ml-dsa-65"] }
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
 tempfile = "3" # per-test scratch directories
 

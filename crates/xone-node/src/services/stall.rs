@@ -83,6 +83,30 @@ impl Watch {
     }
 }
 
+/// The last time the sync advanced, for `xone_sync_progress_age_seconds`: the head number, or
+/// the snap accounts, slots, codes or heal nodes stored. Unlike the head-age warning it also
+/// watches the initial sync, where the head does not move while the state downloads. A snap
+/// phase change or a pivot move is not an advance, so repeated re-pivots that store nothing
+/// keep ageing.
+#[derive(Debug, Default)]
+pub struct Advance {
+    seen: Option<[u64; 5]>,
+}
+
+impl Advance {
+    /// Records `mark` (head, accounts, slots, codes, heal nodes) at `now` and returns the Unix
+    /// seconds of the last advance.
+    pub fn observe(&mut self, now: u64, mark: [u64; 5]) -> u64 {
+        let at = crate::observe::metrics::SYNC_PROGRESS_AT.load(Relaxed);
+        if self.seen != Some(mark) || at == 0 {
+            self.seen = Some(mark);
+            crate::observe::metrics::SYNC_PROGRESS_AT.store(now.max(1), Relaxed);
+            return now.max(1);
+        }
+        at
+    }
+}
+
 /// Seconds since `at` (Unix seconds), or `never` for 0.
 fn ago(now: u64, at: u64) -> String {
     if at == 0 {
@@ -96,6 +120,7 @@ fn ago(now: u64, at: u64) -> String {
 pub async fn run(stats: Arc<NodeStats>, period_secs: u64) {
     let limit = limit_secs(period_secs);
     let mut w = Watch::default();
+    let mut adv = Advance::default();
     let mut t = tokio::time::interval(TICK);
     loop {
         t.tick().await;
@@ -105,6 +130,8 @@ pub async fn run(stats: Arc<NodeStats>, period_secs: u64) {
             (h.number, h.timestamp)
         };
         let now = super::core::now();
+        let s = xone_snap::gauge::snapshot();
+        adv.observe(now, [head, s.accounts, s.slots, s.codes, s.heal_nodes]);
         match w.tick(now, head, head_ts, stats.initial_sync_done(), limit) {
             Say::Nothing => {}
             Say::Warn { age } => {
@@ -169,6 +196,19 @@ mod tests {
         let _ = w.tick(1_000, 5, 900, true, L);
         let _ = w.tick(1_010, 6, 1_009, true, L);
         assert_eq!(w.tick(1_100, 6, 1_009, true, L), Say::Warn { age: 91 });
+    }
+
+    #[test]
+    fn the_progress_age_follows_advances_and_ignores_repeats() {
+        let mut a = Advance::default();
+        assert_eq!(a.observe(1_000, [0, 10, 0, 0, 0]), 1_000);
+        // nothing stored since: the last advance stays, whatever the snap phase does
+        assert_eq!(a.observe(1_600, [0, 10, 0, 0, 0]), 1_000);
+        // a stored storage batch is an advance
+        assert_eq!(a.observe(1_630, [0, 10, 5, 0, 0]), 1_630);
+        // so is a new head
+        assert_eq!(a.observe(1_660, [1, 10, 5, 0, 0]), 1_660);
+        assert_eq!(a.observe(1_900, [1, 10, 5, 0, 0]), 1_660);
     }
 
     #[test]

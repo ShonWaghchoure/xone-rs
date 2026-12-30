@@ -867,6 +867,144 @@ fn pq_rows_keep_their_order_and_the_consensus_row_is_an_epoch_switch_after_v2() 
     }
 }
 
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn pq_v06_sidecars_require_eip1559_at_the_fork() {
+    use xone_chainspec::{PQ_V06_SIDECAR_BLOCK_KEY, UNSCHEDULED_BLOCK};
+
+    let fork = 1_800u64;
+    let mut g = net2040();
+    g["config"][PQ_V06_SIDECAR_BLOCK_KEY] = fork.into();
+
+    for base_fee in [
+        None,
+        Some(Value::Null),
+        Some((fork + 1).into()),
+        Some(UNSCHEDULED_BLOCK.into()),
+    ] {
+        let config = g["config"].as_object_mut().unwrap();
+        if let Some(value) = &base_fee {
+            config.insert("eip1559Block".into(), value.clone());
+        } else {
+            config.remove("eip1559Block");
+        }
+        let result = load(&g);
+        assert!(
+            matches!(&result, Err(Error::InvalidValue { field, value })
+                if *field == PQ_V06_SIDECAR_BLOCK_KEY && value.contains("eip1559Block")),
+            "eip1559Block {base_fee:?}: {result:?}"
+        );
+    }
+
+    for base_fee in [fork - 1, fork] {
+        g["config"]["eip1559Block"] = base_fee.into();
+        let spec = load(&g).unwrap();
+        assert_eq!(spec.pq_v06_sidecar_block, ForkBlock::At(fork));
+    }
+
+    g["config"]["eip1559Block"] = Value::Null;
+    g["config"][PQ_V06_SIDECAR_BLOCK_KEY] = Value::Null;
+    assert_eq!(load(&g).unwrap().pq_v06_sidecar_block, ForkBlock::Never);
+}
+
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn pq_v06_sidecars_in_a_paired_genesis_follow_the_fork_table() {
+    use xone_chainspec::PQ_V06_SIDECAR_BLOCK_KEY;
+
+    let fork = 1_800u64;
+    let mut g = net2040();
+    g["config"]["eip1559Block"] = fork.into();
+    g["config"]["PQV06SidecarBlock"] = fork.into();
+    let json = g.to_string();
+    let genesis = Genesis::from_json(&json).unwrap();
+
+    let mut spec = Network::Net2040.spec();
+    spec.eip1559 = ForkBlock::At(fork + 1);
+    let result = spec.read_pq_rows_from_genesis(&json, &genesis);
+    assert!(
+        matches!(&result, Err(Error::InvalidValue { field, value })
+            if *field == PQ_V06_SIDECAR_BLOCK_KEY && value.contains("eip1559Block")),
+        "{result:?}"
+    );
+
+    spec.eip1559 = ForkBlock::At(fork);
+    spec.read_pq_rows_from_genesis(&json, &genesis).unwrap();
+    assert_eq!(spec.pq_v06_sidecar_block, ForkBlock::At(fork));
+}
+
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn pq_gap_commit_spec_epoch_block_parses_and_defaults_to_never() {
+    use xone_chainspec::PQ_GAP_COMMIT_SPEC_EPOCH_BLOCK_KEY;
+
+    let mut g = net2040();
+    assert_eq!(
+        load(&g).unwrap().pq_gap_commit_spec_epoch_block,
+        ForkBlock::Never
+    );
+
+    g["config"][PQ_GAP_COMMIT_SPEC_EPOCH_BLOCK_KEY] = Value::Null;
+    assert_eq!(
+        load(&g).unwrap().pq_gap_commit_spec_epoch_block,
+        ForkBlock::Never
+    );
+
+    g["config"][PQ_GAP_COMMIT_SPEC_EPOCH_BLOCK_KEY] = 0u64.into();
+    assert!(matches!(
+        load(&g),
+        Err(Error::InvalidValue { field, .. }) if field == PQ_GAP_COMMIT_SPEC_EPOCH_BLOCK_KEY
+    ));
+
+    g["config"][PQ_GAP_COMMIT_SPEC_EPOCH_BLOCK_KEY] = 900u64.into();
+    assert_eq!(
+        load(&g).unwrap().pq_gap_commit_spec_epoch_block,
+        ForkBlock::At(900)
+    );
+
+    let json = g.to_string();
+    let genesis = Genesis::from_json(&json).unwrap();
+    let mut spec = Network::Net2040.spec();
+    spec.read_pq_rows_from_genesis(&json, &genesis).unwrap();
+    assert_eq!(spec.pq_gap_commit_spec_epoch_block, ForkBlock::At(900));
+}
+
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn pq_post_freeze_onboarding_block_parses_and_defaults_to_never() {
+    use xone_chainspec::PQ_POST_FREEZE_ONBOARDING_BLOCK_KEY;
+
+    let mut g = net2040();
+    assert_eq!(
+        load(&g).unwrap().pq_post_freeze_onboarding_block,
+        ForkBlock::Never
+    );
+
+    g["config"][PQ_POST_FREEZE_ONBOARDING_BLOCK_KEY] = Value::Null;
+    assert_eq!(
+        load(&g).unwrap().pq_post_freeze_onboarding_block,
+        ForkBlock::Never
+    );
+
+    g["config"][PQ_POST_FREEZE_ONBOARDING_BLOCK_KEY] = 0u64.into();
+    assert!(matches!(
+        load(&g),
+        Err(Error::InvalidValue { field, .. }) if field == PQ_POST_FREEZE_ONBOARDING_BLOCK_KEY
+    ));
+
+    g["config"][PQ_POST_FREEZE_ONBOARDING_BLOCK_KEY] = 16_000u64.into();
+    assert_eq!(
+        load(&g).unwrap().pq_post_freeze_onboarding_block,
+        ForkBlock::At(16_000)
+    );
+
+    let json = g.to_string();
+    let genesis = Genesis::from_json(&json).unwrap();
+    let mut spec = Network::Net2040.spec();
+    spec.read_pq_rows_from_genesis(&json, &genesis).unwrap();
+    assert_eq!(spec.pq_post_freeze_onboarding_block, ForkBlock::At(16_000));
+}
+
 /// What this build does with a fork row it does not know (as a build older than a row meets it). From a genesis
 /// alone, a `config` key ending in `Block` that is not a modelled row is refused (`UnmodelledFork`); any other
 /// unknown key is not read. Beside a fork table (`--chainspec`) only the PQ keys of the genesis are read, so an
@@ -1147,8 +1285,8 @@ fn pq_tx_block_alone_is_refused_on_chain_ids_50_and_51() {
 }
 
 /// `restrictedEcrecoverBlock` (XDC EIP-8151): null or absent is never, a block at or after
-/// `pragueBlock` is the row, and it is refused before Prague, on chain ids 50 and 51 (null too),
-/// on Ethereum rules and on a non-number. No built-in network has it.
+/// `pragueBlock` is the row, and it is refused before Prague, on Ethereum rules and on a
+/// non-number. It may be scheduled on chain ids 50 and 51; no built-in network has it.
 #[test]
 fn restricted_ecrecover_block_is_a_devnet_row_at_or_after_prague() {
     use xone_chainspec::{EthereumNetwork, RESTRICTED_ECRECOVER_KEY as KEY};
@@ -1188,11 +1326,12 @@ fn restricted_ecrecover_block_is_a_devnet_row_at_or_after_prague() {
     refused(net2040(), "18000".into(), "18000");
     refused(net2040(), (-1i64).into(), "-1");
     for id in [50u64, 51] {
-        for v in [Value::Null, prague.into()] {
-            let mut g = net2040();
-            g["config"]["chainId"] = id.into();
-            refused(g, v, &format!("chain id {id}"));
-        }
+        let mut g = net2040();
+        g["config"]["chainId"] = id.into();
+        let at = |v: Value| with(g.clone(), v).unwrap().restricted_ecrecover;
+        assert_eq!(at(Value::Null), ForkBlock::Never, "chain id {id}");
+        assert_eq!(at(prague.into()), ForkBlock::At(prague), "chain id {id}");
+        refused(g, (prague - 1).into(), "pragueBlock");
     }
     let mut eth = net2040();
     eth["config"]["xoneRules"] = "ethereum".into();
@@ -1202,7 +1341,12 @@ fn restricted_ecrecover_block_is_a_devnet_row_at_or_after_prague() {
     assert!(with(pure.clone(), Value::Null).is_ok());
     refused(pure, 0u64.into(), "Ethereum rules");
     for net in Network::ALL {
-        assert_eq!(net.spec().restricted_ecrecover, ForkBlock::Never, "{net:?}");
+        let want = if net == Network::Qnet && cfg!(feature = "pq-devnet") {
+            ForkBlock::At(7200)
+        } else {
+            ForkBlock::Never
+        };
+        assert_eq!(net.spec().restricted_ecrecover, want, "{net:?}");
     }
     for net in EthereumNetwork::ALL {
         assert_eq!(
@@ -1490,12 +1634,10 @@ fn lean_sphincs_set_is_a_genesis_choice_next_to_bogota_time() {
     }
 }
 
-/// `pqFixedVerifyBlock`: null or absent is never; scheduled, it needs the `pq-devnet` feature and a
-/// scheduled `pqTxBlock`, and is at or after it. Refused on chain ids 50 and 51 (null too), on Ethereum
-/// rules, on a non-number, below `pqTxBlock` and without `pqTxBlock`. A `pqTxBlock` with `pqBlock` never is
-/// refused whatever the row says. No built-in network has it.
+/// Fixed verification can run on its own. When both rows are set, type `0x50` must start first
+/// or at the same block.
 #[test]
-fn pq_fixed_verify_block_needs_pq_tx_block_and_is_at_or_after_it() {
+fn pq_fixed_verify_block_respects_pq_tx_block_when_scheduled() {
     use xone_chainspec::{PQ_FIXED_VERIFY_BLOCK_KEY as KEY, PQ_TX_BLOCK_KEY};
     let with = |mut g: Value, tx: Option<Value>, fixed: Option<Value>| {
         if let Some(tx) = tx {
@@ -1730,5 +1872,585 @@ fn hunt_h72_other_xone_rows_are_forwarded_from_a_genesis_paired_with_a_fork_tabl
             matches!(err, Error::InvalidValue { field, .. } if field == xone_chainspec::RECEIPT_GAS_FIX_KEY),
             "{net:?}: {err:?}"
         );
+    }
+}
+
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn pq_devnet_treasury_fund_parses_and_defaults_to_never() {
+    use std::str::FromStr;
+    use xone_chainspec::{
+        PqDevnetTreasuryFund, PQ_DEVNET_TREASURY_FUND_AMOUNT_KEY,
+        PQ_DEVNET_TREASURY_FUND_BLOCK_KEY, PQ_DEVNET_TREASURY_FUND_FROM_KEY,
+        PQ_DEVNET_TREASURY_FUND_TO_KEY,
+    };
+
+    let from = "0x6b5a210e5eba2934e341a52362629865b944f49c";
+    let to = "0x1111111111111111111111111111111111111111";
+    let amount = "20000000000000000000000000";
+
+    let mut g = net2040();
+    let spec = load(&g).unwrap();
+    assert_eq!(spec.pq_devnet_treasury_fund_block, ForkBlock::Never);
+    assert_eq!(spec.pq_devnet_treasury_fund, None);
+
+    g["config"][PQ_DEVNET_TREASURY_FUND_BLOCK_KEY] = Value::Null;
+    assert_eq!(
+        load(&g).unwrap().pq_devnet_treasury_fund_block,
+        ForkBlock::Never
+    );
+
+    g["config"][PQ_DEVNET_TREASURY_FUND_BLOCK_KEY] = 0u64.into();
+    assert!(load(&g).is_err());
+
+    // the block without its transfer parameters is refused
+    g["config"][PQ_DEVNET_TREASURY_FUND_BLOCK_KEY] = 28_000u64.into();
+    assert!(load(&g).is_err());
+
+    g["config"][PQ_DEVNET_TREASURY_FUND_FROM_KEY] = from.into();
+    g["config"][PQ_DEVNET_TREASURY_FUND_TO_KEY] = to.into();
+    g["config"][PQ_DEVNET_TREASURY_FUND_AMOUNT_KEY] = amount.into();
+    let want = Some(PqDevnetTreasuryFund {
+        from: alloy_primitives::Address::from_str(from).unwrap(),
+        to: alloy_primitives::Address::from_str(to).unwrap(),
+        amount: alloy_primitives::U256::from_str(amount).unwrap(),
+    });
+    let spec = load(&g).unwrap();
+    assert_eq!(spec.pq_devnet_treasury_fund_block, ForkBlock::At(28_000));
+    assert_eq!(spec.pq_devnet_treasury_fund, want);
+
+    // hex amount
+    g["config"][PQ_DEVNET_TREASURY_FUND_AMOUNT_KEY] = "0x108b2a2c28029094000000".into();
+    assert_eq!(load(&g).unwrap().pq_devnet_treasury_fund, want);
+    g["config"][PQ_DEVNET_TREASURY_FUND_AMOUNT_KEY] = amount.into();
+
+    // zero amount and from == to are refused
+    g["config"][PQ_DEVNET_TREASURY_FUND_AMOUNT_KEY] = "0".into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_DEVNET_TREASURY_FUND_AMOUNT_KEY] = amount.into();
+    g["config"][PQ_DEVNET_TREASURY_FUND_TO_KEY] = from.into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_DEVNET_TREASURY_FUND_TO_KEY] = to.into();
+
+    // parameters without the block are refused
+    let mut h = g.clone();
+    h["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove(PQ_DEVNET_TREASURY_FUND_BLOCK_KEY);
+    assert!(load(&h).is_err());
+
+    // beside a --chainspec table the rows of the genesis are read too
+    let json = g.to_string();
+    let genesis = Genesis::from_json(&json).unwrap();
+    let mut spec = Network::Net2040.spec();
+    spec.read_pq_rows_from_genesis(&json, &genesis).unwrap();
+    assert_eq!(spec.pq_devnet_treasury_fund_block, ForkBlock::At(28_000));
+    assert_eq!(spec.pq_devnet_treasury_fund, want);
+}
+
+#[cfg(not(feature = "pq-devnet"))]
+#[test]
+fn pq_devnet_treasury_fund_block_is_refused_without_pq_devnet() {
+    let mut g = net2040();
+    g["config"]["pqDevnetTreasuryFundBlock"] = 28_000u64.into();
+    assert!(load(&g).is_err());
+}
+
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn pq_leansig_v06_row_parses_needs_extended_verify_and_defaults_to_never() {
+    use xone_chainspec::{
+        PQ_LEANSIG_V06_BLOCK_KEY, PQ_VERIFY_BLOCK_KEY, PQ_VERIFY_EXTENDED_BLOCK_KEY,
+    };
+
+    let mut g = net2040();
+    assert_eq!(load(&g).unwrap().pq_leansig_v06_block, ForkBlock::Never);
+    for net in [Network::Mainnet, Network::Apothem, Network::Net2040] {
+        assert_eq!(net.spec().pq_leansig_v06_block, ForkBlock::Never, "{net:?}");
+    }
+    // the deployed QNet genesis schedules leanSig
+    assert_eq!(
+        Network::Qnet.spec().pq_leansig_v06_block,
+        ForkBlock::At(107_100)
+    );
+    g["config"][PQ_LEANSIG_V06_BLOCK_KEY] = Value::Null;
+    assert_eq!(load(&g).unwrap().pq_leansig_v06_block, ForkBlock::Never);
+
+    // without pqVerifyExtendedBlock, or with it after the leanSig row: refused
+    g["config"][PQ_LEANSIG_V06_BLOCK_KEY] = 28_000u64.into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_VERIFY_BLOCK_KEY] = 20_000u64.into();
+    g["config"][PQ_VERIFY_EXTENDED_BLOCK_KEY] = 28_001u64.into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_VERIFY_EXTENDED_BLOCK_KEY] = 20_000u64.into();
+    assert_eq!(
+        load(&g).unwrap().pq_leansig_v06_block,
+        ForkBlock::At(28_000)
+    );
+    g["config"][PQ_LEANSIG_V06_BLOCK_KEY] = 0u64.into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_LEANSIG_V06_BLOCK_KEY] = 28_000u64.into();
+
+    // chain ids 50 and 51 refuse the row
+    for id in [50u64, 51] {
+        let mut h = g.clone();
+        h["config"]["chainId"] = id.into();
+        let e = load(&h).unwrap_err().to_string();
+        assert!(e.contains("chain id"), "{id}: {e}");
+    }
+
+    // beside a --chainspec table the row of the genesis is read too
+    let json = g.to_string();
+    let genesis = Genesis::from_json(&json).unwrap();
+    let mut spec = Network::Net2040.spec();
+    spec.read_pq_rows_from_genesis(&json, &genesis).unwrap();
+    assert_eq!(spec.pq_leansig_v06_block, ForkBlock::At(28_000));
+}
+
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn pq_leansig_consensus_row_is_off_by_default_and_ordered_after_the_leansig_row() {
+    use xone_chainspec::{
+        PQ_LEANSIG_CONSENSUS_BLOCK_KEY, PQ_LEANSIG_V06_BLOCK_KEY, PQ_VERIFY_BLOCK_KEY,
+        PQ_VERIFY_EXTENDED_BLOCK_KEY,
+    };
+    let mut g = net2040();
+    assert_eq!(
+        load(&g).unwrap().pq_leansig_consensus_block,
+        ForkBlock::Never
+    );
+    for net in [
+        Network::Mainnet,
+        Network::Apothem,
+        Network::Qnet,
+        Network::Net2040,
+    ] {
+        assert_eq!(
+            net.spec().pq_leansig_consensus_block,
+            ForkBlock::Never,
+            "{net:?}"
+        );
+    }
+    g["config"][PQ_VERIFY_BLOCK_KEY] = 20_000u64.into();
+    g["config"][PQ_VERIFY_EXTENDED_BLOCK_KEY] = 20_000u64.into();
+    // the row needs the leanSig row before it
+    g["config"][PQ_LEANSIG_CONSENSUS_BLOCK_KEY] = 28_800u64.into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_LEANSIG_V06_BLOCK_KEY] = 28_900u64.into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_LEANSIG_V06_BLOCK_KEY] = 28_800u64.into();
+    let spec = load(&g).unwrap();
+    assert_eq!(spec.pq_leansig_consensus_block, ForkBlock::At(28_800));
+    // from the row's epoch only
+    assert!(!spec.is_pq_leansig_consensus_window(28_800 - 1));
+    assert!(spec.is_pq_leansig_consensus_window(28_800));
+    // not a multiple of the epoch length
+    g["config"][PQ_LEANSIG_V06_BLOCK_KEY] = 28_000u64.into();
+    g["config"][PQ_LEANSIG_CONSENSUS_BLOCK_KEY] = 28_001u64.into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_LEANSIG_CONSENSUS_BLOCK_KEY] = 28_800u64.into();
+    // chain ids 50 and 51 refuse it
+    for id in [50u64, 51] {
+        let mut h = g.clone();
+        h["config"]["chainId"] = id.into();
+        assert!(load(&h).is_err(), "{id}");
+    }
+}
+
+#[cfg(not(feature = "pq-devnet"))]
+#[test]
+fn pq_leansig_v06_row_is_refused_without_pq_devnet() {
+    let mut g = net2040();
+    g["config"]["pqLeanSigV06Block"] = 28_000u64.into();
+    assert!(load(&g).is_err());
+}
+
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn pq_leansig_p2_row_is_off_by_default_and_needs_the_leansig_row_at_or_before_it() {
+    use xone_chainspec::{
+        PQ_LEANSIG_P2_BLOCK_KEY, PQ_LEANSIG_V06_BLOCK_KEY, PQ_VERIFY_BLOCK_KEY,
+        PQ_VERIFY_EXTENDED_BLOCK_KEY,
+    };
+    let mut g = net2040();
+    assert_eq!(load(&g).unwrap().pq_leansig_p2_block, ForkBlock::Never);
+    for net in [
+        Network::Mainnet,
+        Network::Apothem,
+        Network::Qnet,
+        Network::Net2040,
+    ] {
+        assert_eq!(net.spec().pq_leansig_p2_block, ForkBlock::Never, "{net:?}");
+    }
+    g["config"][PQ_VERIFY_BLOCK_KEY] = 20_000u64.into();
+    g["config"][PQ_VERIFY_EXTENDED_BLOCK_KEY] = 20_000u64.into();
+    // without the 0x0017 row, or with it after this row: refused
+    g["config"][PQ_LEANSIG_P2_BLOCK_KEY] = 29_000u64.into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_LEANSIG_V06_BLOCK_KEY] = 29_001u64.into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_LEANSIG_V06_BLOCK_KEY] = 28_000u64.into();
+    let spec = load(&g).unwrap();
+    assert_eq!(spec.pq_leansig_p2_block, ForkBlock::At(29_000));
+    assert!(spec.is_pq_leansig_p2_block(29_000) && !spec.is_pq_leansig_p2_block(28_999));
+    g["config"][PQ_LEANSIG_P2_BLOCK_KEY] = 28_000u64.into();
+    assert_eq!(load(&g).unwrap().pq_leansig_p2_block, ForkBlock::At(28_000));
+    // chain ids 50 and 51 refuse it
+    for id in [50u64, 51] {
+        let mut h = g.clone();
+        h["config"]["chainId"] = id.into();
+        assert!(load(&h).is_err(), "{id}");
+    }
+}
+
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn pq_leansig_p2_consensus_row_is_off_by_default_and_ordered_after_both_leansig_rows() {
+    use xone_chainspec::{
+        PQ_LEANSIG_CONSENSUS_BLOCK_KEY, PQ_LEANSIG_P2_BLOCK_KEY, PQ_LEANSIG_P2_CONSENSUS_BLOCK_KEY,
+        PQ_LEANSIG_V06_BLOCK_KEY, PQ_VERIFY_BLOCK_KEY, PQ_VERIFY_EXTENDED_BLOCK_KEY,
+    };
+    let mut g = net2040();
+    assert_eq!(
+        load(&g).unwrap().pq_leansig_p2_consensus_block,
+        ForkBlock::Never
+    );
+    for net in [
+        Network::Mainnet,
+        Network::Apothem,
+        Network::Qnet,
+        Network::Net2040,
+    ] {
+        assert_eq!(
+            net.spec().pq_leansig_p2_consensus_block,
+            ForkBlock::Never,
+            "{net:?}"
+        );
+    }
+    g["config"][PQ_VERIFY_BLOCK_KEY] = 20_000u64.into();
+    g["config"][PQ_VERIFY_EXTENDED_BLOCK_KEY] = 20_000u64.into();
+    g["config"][PQ_LEANSIG_V06_BLOCK_KEY] = 27_000u64.into();
+    g["config"][PQ_LEANSIG_P2_CONSENSUS_BLOCK_KEY] = 29_700u64.into();
+    // needs the 0x0018 row and the 0x0017 consensus row at or before it
+    assert!(load(&g).is_err());
+    g["config"][PQ_LEANSIG_P2_BLOCK_KEY] = 28_000u64.into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_LEANSIG_CONSENSUS_BLOCK_KEY] = 30_600u64.into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_LEANSIG_CONSENSUS_BLOCK_KEY] = 28_800u64.into();
+    let spec = load(&g).unwrap();
+    assert_eq!(spec.pq_leansig_p2_consensus_block, ForkBlock::At(29_700));
+    // from the row's epoch only; those epochs are leanSig epochs too
+    assert!(!spec.is_pq_leansig_p2_consensus_window(29_700 - 1));
+    assert!(spec.is_pq_leansig_p2_consensus_window(29_700));
+    assert!(spec.is_pq_leansig_consensus_window(29_700));
+    assert!(spec.is_pq_leansig_p2_consensus_gap(29_700 - spec.xdpos.gap));
+    // not a multiple of the epoch length
+    g["config"][PQ_LEANSIG_P2_CONSENSUS_BLOCK_KEY] = 29_701u64.into();
+    assert!(load(&g).is_err());
+    g["config"][PQ_LEANSIG_P2_CONSENSUS_BLOCK_KEY] = 29_700u64.into();
+    for id in [50u64, 51] {
+        let mut h = g.clone();
+        h["config"]["chainId"] = id.into();
+        assert!(load(&h).is_err(), "{id}");
+    }
+}
+
+#[cfg(not(feature = "pq-devnet"))]
+#[test]
+fn pq_leansig_p2_row_is_refused_without_pq_devnet() {
+    let mut g = net2040();
+    g["config"]["pqLeanSigP2Block"] = 28_000u64.into();
+    assert!(load(&g).is_err());
+}
+
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn pq_devnet_treasury_funds_list_parses_beside_the_single_row() {
+    use std::str::FromStr;
+    use xone_chainspec::{PqDevnetTreasuryFund, PQ_DEVNET_TREASURY_FUNDS_KEY};
+
+    let from = "0x6b5a210e5eba2934e341a52362629865b944f49c";
+    let to = "0x65a9d26f5dbce1f7d40c974ca512db5372553475";
+    let addr = |a: &str| alloy_primitives::Address::from_str(a).unwrap();
+    let mut g = net2040();
+    g["config"]["pqDevnetTreasuryFundBlock"] = 35_330u64.into();
+    g["config"]["pqDevnetTreasuryFundFrom"] = from.into();
+    g["config"]["pqDevnetTreasuryFundTo"] = to.into();
+    g["config"]["pqDevnetTreasuryFundAmount"] = "20000000000000000000000000".into();
+    // a genesis with the single row only is read as before: no list entries
+    let old = load(&g).unwrap();
+    assert!(old.pq_devnet_treasury_funds.is_empty());
+    for empty in [Value::Null, serde_json::json!([])] {
+        g["config"][PQ_DEVNET_TREASURY_FUNDS_KEY] = empty;
+        assert_eq!(load(&g).unwrap(), old);
+    }
+
+    let entry = |block: u64, amount: Value| serde_json::json!({"block": block, "from": from, "to": to, "amount": amount});
+    g["config"][PQ_DEVNET_TREASURY_FUNDS_KEY] = serde_json::json!([
+        entry(40_000, "70100000000000000000000000".into()),
+        entry(40_001, "0x39FC409D53EA44FC800000".into()),
+        entry(40_002, 5u64.into()),
+    ]);
+    let spec = load(&g).unwrap();
+    let f = |amount: alloy_primitives::U256| PqDevnetTreasuryFund {
+        from: addr(from),
+        to: addr(to),
+        amount,
+    };
+    let big = alloy_primitives::U256::from_str("70100000000000000000000000").unwrap();
+    assert_eq!(
+        spec.pq_devnet_treasury_funds,
+        vec![
+            (40_000, f(big)),
+            (40_001, f(big)),
+            (40_002, f(alloy_primitives::U256::from(5u64))),
+        ]
+    );
+    // the single row is untouched
+    assert_eq!(spec.pq_devnet_treasury_fund_block, ForkBlock::At(35_330));
+    assert_eq!(spec.pq_devnet_treasury_fund, old.pq_devnet_treasury_fund);
+    assert_eq!(spec.pq_devnet_treasury_funds_at(40_001).count(), 1);
+    assert_eq!(spec.pq_devnet_treasury_funds_at(39_999).count(), 0);
+
+    // beside a --chainspec table the list of the genesis is read too
+    let json = g.to_string();
+    let genesis = Genesis::from_json(&json).unwrap();
+    let mut table = Network::Net2040.spec();
+    table.read_pq_rows_from_genesis(&json, &genesis).unwrap();
+    assert_eq!(
+        table.pq_devnet_treasury_funds,
+        spec.pq_devnet_treasury_funds
+    );
+
+    // refusals
+    let bad = [
+        serde_json::json!({"block": 40_000}),
+        serde_json::json!([entry(0, "1".into())]),
+        serde_json::json!([entry(40_000, "0".into())]),
+        serde_json::json!([entry(40_000, "-1".into())]),
+        serde_json::json!([entry(40_000, 1.5.into())]),
+        serde_json::json!([entry(40_001, "1".into()), entry(40_000, "1".into())]),
+        serde_json::json!([entry(40_000, "1".into()), entry(40_000, "1".into())]),
+        serde_json::json!([{"block": 40_000, "from": from, "to": from, "amount": "1"}]),
+        serde_json::json!([{"block": 40_000, "from": from, "amount": "1"}]),
+        serde_json::json!([{"block": 40_000, "from": from, "to": to, "amount": "1", "x": 1}]),
+        serde_json::json!([{"block": "40000", "from": from, "to": to, "amount": "1"}]),
+        serde_json::json!(["x"]),
+    ];
+    for b in bad {
+        g["config"][PQ_DEVNET_TREASURY_FUNDS_KEY] = b.clone();
+        assert!(load(&g).is_err(), "{b}");
+    }
+}
+
+#[cfg(not(feature = "pq-devnet"))]
+#[test]
+fn pq_devnet_treasury_funds_list_is_refused_without_pq_devnet() {
+    let mut g = net2040();
+    g["config"]["pqDevnetTreasuryFunds"] = serde_json::json!([]);
+    assert!(load(&g).unwrap().pq_devnet_treasury_funds.is_empty());
+    g["config"]["pqDevnetTreasuryFunds"] = serde_json::json!([{"block": 1, "from": "0x6b5a210e5eba2934e341a52362629865b944f49c", "to": "0x65a9d26f5dbce1f7d40c974ca512db5372553475", "amount": "1"}]);
+    assert!(load(&g).is_err());
+}
+
+/// The chain 5150 migration shape: the block-135 entry stays, a second entry moves funds
+/// on to a new account, the foundation wallet switches to that account and the frame freeze is
+/// scheduled after both. All rows load together, the entries keep their order and the existing
+/// entry, the wallet follows the header number, and the freeze needs `pqEcdsaFreezeBlock`.
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn a_second_treasury_entry_with_the_wallet_switch_and_frame_freeze_loads_together() {
+    use alloy_primitives::{address, U256};
+
+    let (old_src, treasury) = (
+        address!("6b5a210e5eba2934e341a52362629865b944f49c"),
+        address!("ca69057ab974c775899f52d66682b386f2bba7a3"),
+    );
+    let (frame, old_wallet) = (
+        address!("565b1b9a994e430abfc6e519793b41503f498658"),
+        address!("92a289fe95a85c53b8d0d113cbaef0c1ec98ac65"),
+    );
+    let mut g = net2040();
+    let c = &mut g["config"];
+    c["chainId"] = 5150u64.into();
+    c["pqEcdsaFreezeBlock"] = 5_400u64.into();
+    c["XDPoS"]["foudationWalletAddr"] = serde_json::json!(old_wallet);
+    c["pqDevnetTreasuryFunds"] = serde_json::json!([
+        {"block": 135, "from": old_src, "to": treasury, "amount": "37460000000000000000000000000"},
+        {"block": 61_200, "from": treasury, "to": frame, "amount": "37000000000000000000000000000"},
+    ]);
+    // without the future rows the spec is the live one: one entry, no switch, no frame freeze
+    let live = load(&g).unwrap();
+    let one = live.pq_devnet_treasury_funds[..1].to_vec();
+    assert_eq!(live.pq_devnet_treasury_funds.len(), 2);
+    assert_eq!(live.pq_frame_ecdsa_freeze_block, ForkBlock::Never);
+    assert_eq!(live.foundation_wallet_at(u64::MAX), old_wallet);
+
+    g["config"]["tipFoundationWalletBlock"] = 61_200u64.into();
+    g["config"]["XDPoS"]["newFoundationWalletAddr"] = serde_json::json!(frame);
+    g["config"]["pqFrameEcdsaFreezeBlock"] = 64_800u64.into();
+    let s = load(&g).unwrap();
+    assert_eq!(
+        &s.pq_devnet_treasury_funds[..1],
+        &one[..],
+        "block 135 entry unchanged"
+    );
+    let (b, f) = s.pq_devnet_treasury_funds[1];
+    assert_eq!((b, f.from, f.to), (61_200, treasury, frame));
+    assert_eq!(
+        f.amount,
+        U256::from(37_000_000_000u64) * U256::from(10u64).pow(U256::from(18))
+    );
+    assert_eq!(s.pq_devnet_treasury_funds_at(135).count(), 1);
+    assert_eq!(s.pq_devnet_treasury_funds_at(61_199).count(), 0);
+    assert_eq!(s.pq_devnet_treasury_funds_at(61_200).count(), 1);
+    assert_eq!(
+        [61_199, 61_200].map(|n| s.foundation_wallet_at(n)),
+        [old_wallet, frame]
+    );
+    assert_eq!(s.pq_frame_ecdsa_freeze_block, ForkBlock::At(64_800));
+    // the new rows change nothing before their blocks: the genesis hash stays that of the live one
+    assert_eq!(s.genesis_hash, live.genesis_hash);
+}
+
+/// `bn254DeprecationBlock`: null or absent is never; a block number is the row on any XDC chain
+/// id, 50 and 51 included; it is refused on Ethereum rules and on a non-number. No built-in
+/// network has it.
+#[test]
+fn bn254_deprecation_block_is_an_optional_row() {
+    use xone_chainspec::{EthereumNetwork, BN254_DEPRECATION_KEY as KEY};
+    let with = |mut g: Value, v: Value| {
+        g["config"][KEY] = v;
+        load(&g)
+    };
+    assert_eq!(
+        load(&net2040()).unwrap().bn254_deprecation,
+        ForkBlock::Never
+    );
+    assert_eq!(
+        with(net2040(), Value::Null).unwrap().bn254_deprecation,
+        ForkBlock::Never
+    );
+    for id in [2040u64, 50, 51] {
+        let mut g = net2040();
+        g["config"]["chainId"] = id.into();
+        for n in [0u64, 1, 30_000] {
+            let spec = with(g.clone(), n.into()).unwrap();
+            assert_eq!(spec.bn254_deprecation, ForkBlock::At(n), "chain id {id}");
+        }
+    }
+    let spec = with(net2040(), 30_000u64.into()).unwrap();
+    let mut rest = spec.clone();
+    rest.bn254_deprecation = ForkBlock::Never;
+    assert_eq!(
+        rest,
+        Network::Net2040.spec(),
+        "the row changes nothing else"
+    );
+    let refused = |g: Value, v: Value, why: &str| match with(g, v.clone()) {
+        Err(Error::InvalidValue { field, value }) => {
+            assert_eq!(field, KEY, "{v}");
+            assert!(value.contains(why), "{v}: {value}");
+        }
+        other => panic!("{v}: {other:?}"),
+    };
+    refused(net2040(), "30000".into(), "30000");
+    refused(net2040(), (-1i64).into(), "-1");
+    let mut eth = net2040();
+    eth["config"]["xoneRules"] = "ethereum".into();
+    assert!(with(eth.clone(), Value::Null).is_ok());
+    refused(eth, 30_000u64.into(), "Ethereum rules");
+    let pure: Value = serde_json::from_str(EthereumNetwork::Hoodi.genesis_json()).unwrap();
+    refused(pure, 0u64.into(), "Ethereum rules");
+    for net in Network::ALL {
+        assert_eq!(net.spec().bn254_deprecation, ForkBlock::Never, "{net:?}");
+    }
+}
+
+/// `slhDsaCat3Block`: null or absent is never; in a `pq-devnet` build a block number is the row
+/// on any XDC chain id, 50 and 51 included, and a build without the feature refuses it. Refused on
+/// Ethereum rules and on a non-number. No built-in network has it.
+#[test]
+fn slh_dsa_cat3_block_is_an_optional_row() {
+    use xone_chainspec::{EthereumNetwork, SLH_DSA_CAT3_KEY as KEY};
+    let with = |mut g: Value, v: Value| {
+        g["config"][KEY] = v;
+        load(&g)
+    };
+    assert_eq!(load(&net2040()).unwrap().slh_dsa_cat3, ForkBlock::Never);
+    assert_eq!(
+        with(net2040(), Value::Null).unwrap().slh_dsa_cat3,
+        ForkBlock::Never
+    );
+    let refused = |g: Value, v: Value, why: &str| match with(g, v.clone()) {
+        Err(Error::InvalidValue { field, value }) => {
+            assert_eq!(field, KEY, "{v}");
+            assert!(value.contains(why), "{v}: {value}");
+        }
+        other => panic!("{v}: {other:?}"),
+    };
+    for id in [2040u64, 50, 51] {
+        let mut g = net2040();
+        g["config"]["chainId"] = id.into();
+        if cfg!(feature = "pq-devnet") {
+            let spec = with(g, 30_000u64.into()).unwrap();
+            assert_eq!(spec.slh_dsa_cat3, ForkBlock::At(30_000), "chain id {id}");
+        } else {
+            refused(g, 30_000u64.into(), "pq-devnet");
+        }
+    }
+    if cfg!(feature = "pq-devnet") {
+        let spec = with(net2040(), 30_000u64.into()).unwrap();
+        let mut rest = spec.clone();
+        rest.slh_dsa_cat3 = ForkBlock::Never;
+        assert_eq!(
+            rest,
+            Network::Net2040.spec(),
+            "the row changes nothing else"
+        );
+        refused(net2040(), "30000".into(), "30000");
+    }
+    let mut eth = net2040();
+    eth["config"]["xoneRules"] = "ethereum".into();
+    assert!(with(eth.clone(), Value::Null).is_ok());
+    refused(eth, 30_000u64.into(), "Ethereum rules");
+    let pure: Value = serde_json::from_str(EthereumNetwork::Hoodi.genesis_json()).unwrap();
+    refused(pure, 0u64.into(), "Ethereum rules");
+    for net in Network::ALL {
+        assert_eq!(net.spec().slh_dsa_cat3, ForkBlock::Never, "{net:?}");
+    }
+}
+
+/// `pqStarkEpochBlock`: absent or null is never; in a `pq-devnet` build a block number is the row
+/// on a custom XDC chain id when the v0.6 sidecar row is active at it. Refused on chain ids 50 and
+/// 51, without the v0.6 sidecar row, on Ethereum rules and on a non-number. Never on every
+/// built-in network.
+#[test]
+fn pq_stark_epoch_block_is_an_optional_row() {
+    use xone_chainspec::PQ_STARK_EPOCH_BLOCK_KEY as KEY;
+    assert_eq!(
+        load(&net2040()).unwrap().pq_stark_epoch_block,
+        ForkBlock::Never
+    );
+    for net in Network::ALL {
+        assert_eq!(net.spec().pq_stark_epoch_block, ForkBlock::Never, "{net:?}");
+    }
+    let mut g = net2040();
+    g["config"][KEY] = Value::Null;
+    assert_eq!(load(&g).unwrap().pq_stark_epoch_block, ForkBlock::Never);
+    g["config"][KEY] = 900u64.into();
+    // Without the devnet feature, or without the sidecar row, the row is refused.
+    assert!(load(&g).is_err());
+    if cfg!(feature = "pq-devnet") {
+        g["config"]["eip1559Block"] = 50u64.into();
+        g["config"]["pqV06SidecarBlock"] = 100u64.into();
+        assert_eq!(load(&g).unwrap().pq_stark_epoch_block, ForkBlock::At(900));
+        g["config"]["pqV06SidecarBlock"] = 1000u64.into();
+        assert!(load(&g).is_err(), "sidecar row after the stark row");
+        g["config"]["pqV06SidecarBlock"] = 100u64.into();
+        g["config"][KEY] = "900".into();
+        assert!(load(&g).is_err(), "not a number");
     }
 }

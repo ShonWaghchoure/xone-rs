@@ -370,3 +370,77 @@ fn a_unit_restarts_only_on_an_empty_store() {
     let u = SafetyUnit::open(fresh, key(&log), 0).unwrap();
     assert_eq!(u.signed_up_to(Kind::SealV1), 5);
 }
+
+/// A repeated own timeout of the same round after a gap change is explained by this process:
+/// the fence stays open, the safety record keeps T2, and nothing is written to the store.
+/// An unknown timeout of the same round or a second vote digest still closes the fence.
+#[test]
+fn own_timeout_after_gap_change_does_not_close_fence_but_unknown_timeout_and_vote_do() {
+    const W: u32 = 120;
+    let log: Log = Rc::default();
+    let mut u = SafetyUnit::open_or_init(Shared(Rc::default(), log.clone()), key(&log), W).unwrap();
+    u.fence_mut().set_handover(0);
+    assert!(u.fence_mut().open());
+
+    // Sign T1 (gap 1) and T2 (gap 2) in the same round.
+    u.sign(Intent::new(Kind::Timeout, 7, d(1))).unwrap();
+    u.sign(Intent::new(Kind::Timeout, 7, d(2))).unwrap();
+    assert_eq!(u.record().signed[1].digest, d(2));
+    let writes_before = log.borrow().len();
+
+    // T1 delivered again: explained, fence stays open, record keeps T2, no extra write.
+    assert!(!u.sight(Kind::Timeout, 7, d(1)).unwrap());
+    assert!(u.fence_mut().open());
+    assert_eq!(u.record().signed[1].digest, d(2));
+    assert_eq!(log.borrow().len(), writes_before);
+
+    // An unknown timeout digest of the same round (never signed by this process): fence closes.
+    assert!(u.sight(Kind::Timeout, 7, d(99)).unwrap());
+    assert!(!u.fence_mut().open());
+    assert_eq!(u.fence_mut().left(), W);
+    assert_eq!(u.record().signed[1].digest, d(99));
+
+    // Reopen fence and verify a second vote digest in one round still closes the fence.
+    u.fence_mut().tick_by(W);
+    assert!(u.fence_mut().open());
+    u.sign(Intent::vote(8, d(10), 7, true)).unwrap();
+    assert!(u.sight(Kind::Vote, 8, d(11)).unwrap());
+    assert!(!u.fence_mut().open());
+    assert_eq!(u.fence_mut().left(), W);
+}
+
+/// Many gap changes in one round do not grow the remembered own-timeout set past its bound.
+#[test]
+fn own_timeouts_remembered_per_round_stay_bounded() {
+    use xone_consensus::unit::MAX_OWN_TIMEOUTS_PER_ROUND;
+
+    const W: u32 = 60;
+    let log: Log = Rc::default();
+    let mut u = SafetyUnit::open_or_init(Shared(Rc::default(), log.clone()), key(&log), W).unwrap();
+    u.fence_mut().set_handover(0);
+
+    let total = MAX_OWN_TIMEOUTS_PER_ROUND + 8;
+    for i in 0..total {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&(u64::try_from(i).unwrap() + 1).to_le_bytes());
+        u.sign(Intent::new(Kind::Timeout, 12, B256::from(bytes)))
+            .unwrap();
+    }
+
+    // The newest MAX_OWN_TIMEOUTS_PER_ROUND digests remain explained and keep the fence open.
+    for i in (total - MAX_OWN_TIMEOUTS_PER_ROUND)..total {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&(u64::try_from(i).unwrap() + 1).to_le_bytes());
+        assert!(
+            !u.sight(Kind::Timeout, 12, B256::from(bytes)).unwrap(),
+            "recent own timeout {i} should still be remembered"
+        );
+        assert!(u.fence_mut().open());
+    }
+
+    // The oldest digest was evicted once the bound was exceeded, so sighting it closes the fence.
+    let mut evicted = [0u8; 32];
+    evicted[..8].copy_from_slice(&1u64.to_le_bytes());
+    assert!(u.sight(Kind::Timeout, 12, B256::from(evicted)).unwrap());
+    assert!(!u.fence_mut().open());
+}

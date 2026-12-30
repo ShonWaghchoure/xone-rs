@@ -344,7 +344,7 @@ mod tests {
                 "{name}"
             );
         }
-        for id in [0u16, 7, 0x0017, 0x0100, 0xEFFF] {
+        for id in [0u16, 7, 0x0019, 0x0100, 0xEFFF] {
             assert_eq!(
                 AlgorithmId::from_id(id),
                 Err(CryptoError::UnknownAlgorithm(id))
@@ -388,6 +388,14 @@ mod tests {
                 (
                     0x0016,
                     "leanXMSS-Keccak256-160 (stateful; h=32, w=4, T=160, 40-byte key, 2,264-byte signature)",
+                ),
+                (
+                    0x0017,
+                    "leanSig-Poseidon1-KoalaBear-B8D46 (stateful; leanSig c08a3bae, h=32, 52-byte key, 2,540-byte signature)",
+                ),
+                (
+                    0x0018,
+                    "leanSig-Poseidon2-KoalaBear-B8D46 (stateful; WP v0.6 as written, leanSig f4773484, h=32, 52-byte key, 2,540-byte signature)",
                 ),
                 (
                     0x0005,

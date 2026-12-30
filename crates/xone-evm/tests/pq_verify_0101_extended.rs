@@ -1,7 +1,7 @@
-//! Extended `0x0101` `PQ_VERIFY` fork gate (`pqVerifyExtendedBlock`):
-//! - Before the fork, `0x0009..=0x0015` and inputs > 24 KiB reject at 5,000 gas (historical replay).
-//! - From the fork on, Falcon-512/1024 (`0x0009..=0x000a`) and all 11 remaining FIPS 205 SLH-DSA
-//!   parameter sets (`0x000b..=0x0015`) verify with real signatures up to the 64 KiB input cap.
+//! Staggered activation of the generic verifier and its 14 extended schemes.
+//! Before the extension, the core verifier rejects extended IDs and inputs over 24 KiB
+//! at 5,000 gas. From the fork it accepts inputs up to 64 KiB and dispatches Falcon,
+//! the remaining SLH-DSA sets and leanXMSS-160.
 
 #![cfg(feature = "pq-devnet")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -46,12 +46,11 @@ fn encode_pq_verify(scheme_id: u16, pk: &[u8], msg: &[u8], sig: &[u8]) -> Vec<u8
 }
 
 #[test]
-fn extended_0x0101_activates_at_fork_and_supports_all_13_extra_schemes_up_to_64kib() {
-    let spec = Network::Qnet.spec();
-    assert_eq!(
-        spec.pq_verify_extended_block,
-        ForkBlock::At(QNET_PQ_VERIFY_EXTENDED_BLOCK)
-    );
+fn extended_0x0101_activates_at_fork_and_supports_all_14_extra_schemes_up_to_64kib() {
+    // Current QNet activates both rows together. Keep the staggered devnet case here so
+    // the pre-fork probes reach the core verifier and pay its rejection charge.
+    let mut spec = Network::Qnet.spec();
+    spec.pq_verify_extended_block = ForkBlock::At(QNET_PQ_VERIFY_EXTENDED_BLOCK);
     let pre_n = QNET_PQ_VERIFY_EXTENDED_BLOCK - 1;
     let post_n = QNET_PQ_VERIFY_EXTENDED_BLOCK;
     let pre_row = row(&spec, &rules(&spec, pre_n).unwrap(), pre_n);
@@ -70,8 +69,14 @@ fn extended_0x0101_activates_at_fork_and_supports_all_13_extra_schemes_up_to_64k
         let dummy_pk = vec![0x11u8; info.public_key];
         let dummy_sig = vec![0x22u8; info.signature];
         let input = encode_pq_verify(id, &dummy_pk, msg, &dummy_sig);
+        // At 55,000 both pqMeasuredGasBlock and pqExtendedMeasuredGasBlock (37,800) are active.
         let expected_gas = info
-            .verify_gas_at(msg.len(), true)
+            .verify_gas_with_extended(
+                msg.len(),
+                true,
+                post_row.pq_measured_gas,
+                post_row.pq_extended_measured_gas,
+            )
             .expect("base gas defined");
 
         let pre = pre_row.call(&PQ_VERIFY, &input, 10_000_000);
@@ -147,5 +152,62 @@ fn extended_0x0101_activates_at_fork_and_supports_all_13_extra_schemes_up_to_64k
             matches!(post, Some(Outcome::Success(5_012, ref out)) if out[31] == 1),
             "0x0016 KAT must verify post-fork at 5,012 gas: {post:?}"
         );
+    }
+}
+
+/// `pqExtendedMeasuredGasBlock` prices the seven SLH-DSA sets that were still placeholders on
+/// `0x0101` from that block, leaves Falcon-512, Falcon-1024 and the already measured sets alone,
+/// and keeps earlier blocks at their old price. QNet schedules the row at 14,400.
+#[test]
+fn extended_measured_gas_reprices_seven_slh_dsa_sets_from_its_fork() {
+    const FORK: u64 = 14_400;
+    let spec = Network::Qnet.spec();
+    assert_eq!(spec.pq_extended_measured_gas_block, ForkBlock::At(FORK));
+    assert!(spec.pq_verify_extended_block.is_active(FORK));
+
+    let msg = b"xone-extended-measured-gas-test";
+    let words = u64::try_from(msg.len()).unwrap().div_ceil(32);
+    // (scheme id, base gas before the fork, base gas from the fork)
+    let cases = [
+        (0x000bu16, 170_000u64, 300_000u64),
+        (0x000c, 85_000, 154_000),
+        (0x000d, 250_000, 439_000),
+        (0x000e, 125_000, 213_000),
+        (0x000f, 255_000, 440_000),
+        (0x0011, 170_000, 448_000),
+        (0x0013, 250_000, 645_000),
+        // Falcon stays a placeholder until its own decision.
+        (0x0009, 16_000, 16_000),
+        (0x000a, 64_000, 64_000),
+        // Measured SHAKE sets keep their price.
+        (0x0010, 159_000, 159_000),
+        (0x0012, 227_000, 227_000),
+    ];
+    for (n, active) in [(FORK - 1, false), (FORK, true), (FORK + 1, true)] {
+        let r = row(&spec, &rules(&spec, n).unwrap(), n);
+        assert_eq!(r.pq_extended_measured_gas, active, "block {n}");
+        assert!(r.pq_measured_gas, "block {n}");
+        for (id, before, after) in cases {
+            let info = SCHEMES
+                .iter()
+                .find(|s| s.id == id)
+                .expect("scheme registered");
+            let input = encode_pq_verify(
+                id,
+                &vec![0x11u8; info.public_key],
+                msg,
+                &vec![0x22u8; info.signature],
+            );
+            let want = (if active { after } else { before }) + 6 * words;
+            let got = r.call(&PQ_VERIFY, &input, 10_000_000);
+            assert!(
+                matches!(got, Some(Outcome::Success(g, _)) if g == want),
+                "block {n} scheme 0x{id:04x}: want {want} gas, got {got:?}"
+            );
+        }
+        // Falcon placeholders keep 0x0101 flagged as placeholder-priced.
+        let listed = r.pq_verify_precompiles();
+        let v = listed.iter().find(|v| v.address == PQ_VERIFY).unwrap();
+        assert!(v.gas_is_placeholder, "block {n}");
     }
 }

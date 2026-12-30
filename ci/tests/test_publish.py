@@ -24,6 +24,7 @@ PUBLIC_SHA = "ab" * 20
 KEY = "xone-release-2026-v1.minisign.pub"   # the pinned release key file (id 0284F88EE0FDBA19); the default signer
 VECTOR_ID = "E7620F1842B4E81F"             # key id of VECTOR_PUB and of the vector signature
 REAL_ID = "0284F88EE0FDBA19"
+NEW_ID = "E5AFAF5A3CE3E869"               # the key that signs v0.2.22-2; accepted beside 0284 by default
 
 
 def signature(commit=PUBLIC_SHA, version="0.2.11") -> str:
@@ -153,7 +154,8 @@ class Publish(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, f"{k}={v} was accepted")
 
     def real_keys(self):
-        for f in ("xone-release-2026-v1.minisign.pub", "xone-release.minisign.pub", "xone-release.minisign.backup.pub"):
+        for f in ("xone-release-2026-v1.minisign.pub", "xone-release.minisign.pub", "xone-release.minisign.backup.pub",
+                  "xone-release-2026-v2.minisign.pub", "xone-release-2026-v3.minisign.pub"):
             shutil.copy(ROOT / "keys" / f, self.repo / "keys" / f)
 
     def test_the_key_is_chosen_by_id_not_by_file_name(self):
@@ -214,7 +216,7 @@ class Publish(unittest.TestCase):
         env = dict(self.env); env.pop("XONE_MINISIGN_PUBKEY"); env.pop("XONE_PUBLISH_KEY_ID")
         r = self.run_pub("v0.2.11", "--dry-run", env=env)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn(f"it is by key {VECTOR_ID}, not {REAL_ID}", r.stderr)
+        self.assertIn(f"it is by key {VECTOR_ID}, not {REAL_ID} or {NEW_ID}", r.stderr)
 
     @unittest.skipUnless(shutil.which("minisign"), "minisign is not installed")
     def test_real_minisign_refuses_a_signature_that_does_not_match(self):
@@ -222,6 +224,62 @@ class Publish(unittest.TestCase):
         r = self.run_pub("v0.2.11", "--dry-run")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("does not verify with the pinned release key", r.stderr)
+
+    def sig_by(self, key_id):
+        """The fixture signature with its key id replaced by `key_id` (a stub minisign verifies nothing)."""
+        import base64
+        lines = (self.dist / "SHA256SUMS.minisig").read_text().splitlines()
+        raw = base64.b64decode(lines[1])
+        lines[1] = base64.b64encode(raw[:2] + bytes.fromhex(key_id)[::-1] + raw[10:]).decode()
+        (self.dist / "SHA256SUMS.minisig").write_text("\n".join(lines) + "\n")
+        got = subprocess.check_output(["python3", "-I", str(ROOT / "ci/key-id.py"), "sig",
+                                       str(self.dist / "SHA256SUMS.minisig")], text=True).strip()
+        self.assertEqual(got, key_id)
+
+    def test_default_accepts_0284_and_e5af_beside_each_other(self):
+        # by default a signature by 0284F88EE0FDBA19 or by E5AFAF5A3CE3E869 is checked against that key
+        self.real_keys()
+        for key_id, key_file in ((REAL_ID, "xone-release-2026-v1.minisign.pub"),
+                                 (NEW_ID, "xone-release-2026-v3.minisign.pub")):
+            self.sig_by(key_id)
+            env = self.stub_minisign(); env.pop("XONE_MINISIGN_PUBKEY"); env.pop("XONE_PUBLISH_KEY_ID")
+            r = self.run_pub("v0.2.11", "--dry-run", env=env)
+            self.assertEqual(r.returncode, 0, key_id + ": " + r.stderr + r.stdout)
+            self.assertIn(f"verify with key {key_id}", r.stdout)
+            self.assertEqual((self.dir / "minisign.args").read_text().split("\n")[:4],
+                             ["-V", "-q", "-p", "keys/" + key_file])
+            # the repository variable may repeat either accepted key
+            for f in ("xone-release-2026-v1.minisign.pub", "xone-release-2026-v3.minisign.pub"):
+                env["XONE_MINISIGN_PUBKEY"] = (ROOT / "keys" / f).read_text().splitlines()[-1].strip()
+                r = self.run_pub("v0.2.11", "--dry-run", env=env)
+                self.assertEqual(r.returncode, 0, key_id + ": " + r.stderr + r.stdout)
+
+    def test_explicit_key_id_still_narrows_to_one_key(self):
+        self.real_keys()
+        self.sig_by(NEW_ID)
+        env = self.stub_minisign(); env.pop("XONE_MINISIGN_PUBKEY"); env["XONE_PUBLISH_KEY_ID"] = REAL_ID
+        r = self.run_pub("v0.2.11", "--dry-run", env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"it is by key {NEW_ID}, not {REAL_ID}", r.stderr)
+        env["XONE_PUBLISH_KEY_ID"] = NEW_ID
+        r = self.run_pub("v0.2.11", "--dry-run", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
+    def test_default_refuses_when_the_e5af_key_file_is_missing(self):
+        self.real_keys()
+        (self.repo / "keys/xone-release-2026-v3.minisign.pub").unlink()
+        self.sig_by(REAL_ID)
+        env = self.stub_minisign(); env.pop("XONE_MINISIGN_PUBKEY"); env.pop("XONE_PUBLISH_KEY_ID")
+        r = self.run_pub("v0.2.11", "--dry-run", env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"no pinned release key under keys/ has the key id {NEW_ID}", r.stderr)
+
+    def test_the_new_pinned_key_is_the_real_e5af_key(self):
+        out = subprocess.check_output(["python3", "-I", str(ROOT / "ci/key-id.py"), "pub",
+                                       str(ROOT / "keys/xone-release-2026-v3.minisign.pub")], text=True).strip()
+        self.assertEqual(out, NEW_ID)
+        self.assertEqual((ROOT / "keys/xone-release-2026-v3.minisign.pub").read_text().splitlines()[-1].strip(),
+                         "RWRp6OM8Wq+v5c44KCm1Nu3l0Xf4+nRcAlQukxFbESdvM7I2gejekzAc")
 
     def test_the_default_key_is_the_real_0284_key(self):
         out = subprocess.check_output(["python3", "-I", str(ROOT / "ci/key-id.py"), "pub", str(ROOT / "keys" / KEY)], text=True).strip()

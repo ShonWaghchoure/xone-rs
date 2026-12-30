@@ -154,10 +154,14 @@ pub fn register_eth(r: &mut Registry) {
     }
     #[cfg(feature = "pq-devnet")]
     crate::pq_v05::register(r);
+    #[cfg(feature = "pq-devnet")]
+    crate::pq_sidecar::register(r);
 }
 
 /// `XDPoS_getPqSchedule`, in the `XDPoS` namespace of every build.
 pub fn register_xdpos(r: &mut Registry) {
+    #[cfg(feature = "pq-devnet")]
+    crate::pq_sidecar::register_xdpos(r);
     r.add("XDPoS_getPqSchedule", Cost::C0, |c, _| {
         Ok(schedule(c.be.chain.spec(), c.be.chain.head().0))
     });
@@ -184,6 +188,25 @@ pub fn schedule(spec: &ChainSpec, head: u64) -> Value {
         "pqStrictBlock": row(spec.pq_strict_block),
         "pqTxBlock": row(spec.pq_tx_block),
         "pqFixedVerifyBlock": row(spec.pq_fixed_verify_block),
+        "pqMeasuredGasBlock": row(spec.pq_measured_gas_block),
+        "pqExtendedMeasuredGasBlock": row(spec.pq_extended_measured_gas_block),
+        "pqV06SidecarBlock": row(spec.pq_v06_sidecar_block),
+        "pqV06SealProofBlock": row(spec.pq_v06_seal_proof_block),
+        "pqEcdsaFreezeBlock": row(spec.pq_ecdsa_freeze_block),
+        "pqFrameEcdsaFreezeBlock": row(spec.pq_frame_ecdsa_freeze_block),
+        "pqPostFreezeOnboardingBlock": row(spec.pq_post_freeze_onboarding_block),
+        "pqDevnetTreasuryFundBlock": row(spec.pq_devnet_treasury_fund_block),
+        "pqLeanSigV06Block": row(spec.pq_leansig_v06_block),
+        "pqLeanSigConsensusBlock": row(spec.pq_leansig_consensus_block),
+        "pqLeanSigP2Block": row(spec.pq_leansig_p2_block),
+        "pqV06NativeBlock": row(spec.pq_v06_native_block),
+        "pqLeanSigP2ConsensusBlock": row(spec.pq_leansig_p2_consensus_block),
+        // activation rule 2: from the first epoch-switch block at or above the row, r0 = its QC round + 1
+        "pqLeanSigConsensusRule": 2,
+        "pqDevnetTreasuryFund": spec.pq_devnet_treasury_fund.map_or(Value::Null, |f| {
+            json!({"from": format!("{:#x}", f.from), "to": format!("{:#x}", f.to), "amount": crate::json::qu(f.amount)})
+        }),
+        "pqDevnetTreasuryFunds": treasury_funds(spec),
         "pqBackupSwitchBlock": row(spec.pq_backup_switch_block),
         "pqDevnetBuild": build,
         "head": q(head),
@@ -272,7 +295,27 @@ pub fn pq_schedule_view(spec: &ChainSpec) -> Value {
         "pqV05Stage2Block": rule_schedule(spec.pq_v05_stage2_block),
         "pqV05Stage3Block": rule_schedule(spec.pq_v05_stage3_block),
         "pqV05Stage4Block": rule_schedule(spec.pq_v05_stage4_block),
+        "pqEcdsaFreezeBlock": rule_schedule(spec.pq_ecdsa_freeze_block),
+        "pqFrameEcdsaFreezeBlock": rule_schedule(spec.pq_frame_ecdsa_freeze_block),
+        "pqPostFreezeOnboardingBlock": rule_schedule(spec.pq_post_freeze_onboarding_block),
+        "pqDevnetTreasuryFundBlock": rule_schedule(spec.pq_devnet_treasury_fund_block),
+        "pqDevnetTreasuryFunds": treasury_funds(spec),
+        "pqLeanSigV06Block": rule_schedule(spec.pq_leansig_v06_block),
+        "pqLeanSigConsensusBlock": rule_schedule(spec.pq_leansig_consensus_block),
+        "pqLeanSigP2Block": rule_schedule(spec.pq_leansig_p2_block),
+        "pqV06NativeBlock": rule_schedule(spec.pq_v06_native_block),
+        "pqLeanSigP2ConsensusBlock": rule_schedule(spec.pq_leansig_p2_consensus_block),
     })
+}
+
+/// [`ChainSpec::pq_devnet_treasury_funds`] as `[{block, from, to, amount}]` (quantities hex).
+pub fn treasury_funds(spec: &ChainSpec) -> Value {
+    spec.pq_devnet_treasury_funds
+        .iter()
+        .map(|(b, f)| {
+            json!({"block": q(*b), "from": format!("{:#x}", f.from), "to": format!("{:#x}", f.to), "amount": crate::json::qu(f.amount)})
+        })
+        .collect()
 }
 
 /// Pure evaluation of `xone_pqAccountStatus(address, block?)` against chain spec and account state
@@ -319,6 +362,11 @@ pub fn pq_account_status_eval(
         ("closed", "eip3607 (contract code)")
     } else if pq_key.is_some() && pq_tx_active {
         ("closed", "pqTxBlock (registered PQ account)")
+    } else if xone_evm::spec::ecdsa_freeze_block_at(spec, block) {
+        (
+            "closed",
+            "pqEcdsaFreezeBlock (classical ECDSA transactions refused)",
+        )
     } else {
         ("open", "ecdsa (classical EOA allowed)")
     };
@@ -540,6 +588,24 @@ mod tests {
         assert_eq!(named["pqFixedVerifyBlock"], Value::Null);
         assert_eq!(named["pqBackupSwitchBlock"], Value::Null);
         assert_eq!(named["pqTxActiveNext"], false);
+    }
+
+    #[test]
+    fn pq_account_status_reports_ecdsa_freeze_block_for_codeless_account() {
+        let mut spec = xone_chainspec::devnet();
+        spec.pq_v05_stage3_block = ForkBlock::At(10);
+        spec.pq_ecdsa_freeze_block = ForkBlock::At(10);
+        let who = Address::repeat_byte(0x11);
+        let at = |b| pq_account_status_eval(&spec, b, 0, who, 0, &[], None);
+        assert_eq!(at(9)["paths"]["classicalTransaction"]["status"], "open");
+        for b in [10, 11] {
+            let p = &at(b)["paths"]["classicalTransaction"];
+            assert_eq!(p["status"], "closed");
+            assert!(p["rule"]
+                .as_str()
+                .unwrap()
+                .starts_with("pqEcdsaFreezeBlock"));
+        }
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub struct TestChain {
     pub gaps: HashMap<B256, u64>,
     /// The gaps a timeout or timeout certificate may carry (`timeoutGapMatchesEpoch`). `None` allows any.
     pub timeout_gaps: Option<Vec<u64>>,
+    pub round_epoch_error: Option<fn() -> Error>,
 }
 
 impl TestChain {
@@ -90,6 +91,7 @@ impl TestChain {
             gap: 0,
             gaps: HashMap::new(),
             timeout_gaps: None,
+            round_epoch_error: None,
         }
     }
 
@@ -179,6 +181,9 @@ impl Chain for TestChain {
         }))
     }
     fn epoch_of_round(&self, _: u64) -> Result<Arc<EpochFacts>, Error> {
+        if let Some(e) = self.round_epoch_error {
+            return Err(e());
+        }
         Ok(Arc::new(EpochFacts {
             masternodes: self.masternodes.clone(),
             gap: self.gap,

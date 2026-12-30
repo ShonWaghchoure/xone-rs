@@ -1,6 +1,6 @@
 //! Devnet-only ML-DSA-65 verify at 0x0113 (feature `pq-devnet`): live only in a row that sets
 //! `pq_devnet`, which `row()` sets from the chain-spec `pqBlock` (never on a named network but
-//! QNet, chain 5051, where it is block 1). Vectors: the Bor subset in `labs/pq/testdata/bor-2516`
+//! QNet, chain 5051, where it is block 5,400). Vectors: the Bor subset in `labs/pq/testdata/bor-2516`
 //! (`pk ++ sig ++ msg`, empty context, expected 1 or 0) and the ML-DSA-65 rows of the committed
 //! Wycheproof file `labs/pq/testdata/mldsa_wycheproof.tsv` (empty-context cases only; Wycheproof
 //! cases with a context are the Bor `wycheproof-verify-*-ctx` rows, which must give 0).
@@ -80,7 +80,7 @@ fn big_stack(f: fn()) {
 }
 
 /// QNet's `pqBlock` (chain 5051 genesis), a literal so a change to its row fails the test.
-const QNET_PQ_BLOCK: u64 = 1;
+const QNET_PQ_BLOCK: u64 = 5_400;
 
 #[test]
 fn absent_in_every_network_row_and_without_the_flag() {
@@ -93,6 +93,7 @@ fn absent_in_every_network_row_and_without_the_flag() {
             1,
             QNET_PQ_BLOCK - 1,
             QNET_PQ_BLOCK,
+            QNET_PQ_BLOCK + 1,
             18_000,
             19_800,
             1 << 40,

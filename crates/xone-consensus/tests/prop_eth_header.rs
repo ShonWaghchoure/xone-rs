@@ -242,6 +242,7 @@ fn child(f: Forks, p: &Header, m: u8, pick: u64) -> Header {
         parent_beacon_root: f.cancun.then_some(B256::ZERO),
         requests_hash: f.prague.then_some(B256::with_last_byte(2)),
         slot_number: f.amsterdam.then_some(7),
+        epoch_proof_hash: None,
         blob_gas_used: f.cancun.then_some((pick % 7) * GAS_PER_BLOB),
         excess_blob_gas: f.cancun.then(|| model_excess_blob_gas(f, p)),
         ..Default::default()

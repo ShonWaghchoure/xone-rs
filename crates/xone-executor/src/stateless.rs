@@ -38,7 +38,14 @@ pub struct ExtWitness {
 impl ExtWitness {
     /// The `debug_executionWitness` answer (`state`, `codes`, `headers`, optional `xdpos`).
     /// `ethereum_layout` is the header layout of the chain the witness is of.
-    pub fn from_rpc(v: &serde_json::Value, ethereum_layout: bool) -> Result<Self, String> {
+    ///
+    /// `pq_v06_from` is the chain's WP v0.6 sidecar row block: from it a header carries the
+    /// epoch proof hash slot, which a witness header must decode and hash with.
+    pub fn from_rpc(
+        v: &serde_json::Value,
+        ethereum_layout: bool,
+        pq_v06_from: Option<u64>,
+    ) -> Result<Self, String> {
         let list = |k: &str| -> Result<Vec<Bytes>, String> {
             let mut out = Vec::new();
             for x in v
@@ -72,7 +79,12 @@ impl ExtWitness {
                 let s = x.as_str().ok_or("witness: bad headers")?;
                 let raw = alloy_primitives::hex::decode(s.strip_prefix("0x").unwrap_or(s))
                     .map_err(|e| format!("witness: {e}"))?;
-                Header::decode_as(&mut &raw[..], layout).map_err(|e| format!("witness: {e}"))?
+                if layout == xone_primitives::HeaderLayout::Xdc && pq_v06_from.is_some() {
+                    Header::decode_pq_v06(&mut &raw[..], pq_v06_from)
+                } else {
+                    Header::decode_as(&mut &raw[..], layout)
+                }
+                .map_err(|e| format!("witness: {e}"))?
             });
         }
         headers.reverse();
@@ -148,6 +160,7 @@ fn header_from_object(
         requests_hash: get(v, "requestsHash")?,
         block_access_list_hash: get(v, "blockAccessListHash")?,
         slot_number: optq("slotNumber")?,
+        epoch_proof_hash: get(v, "epochProofHash")?,
         layout,
         ..Header::default()
     };
@@ -359,12 +372,12 @@ impl StateRead for View {
 }
 
 impl Env for View {
-    fn hash_of(&self, number: u64) -> Option<B256> {
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, crate::ReadError> {
         let h = self.hashes.get(&number).copied();
         if h.is_none() {
             self.miss(format!("header of block {number}"));
         }
-        h
+        Ok(h)
     }
     fn masternodes_at(&self, n: u64) -> Option<Vec<Address>> {
         let x = self.xdpos.as_ref()?;
@@ -380,12 +393,12 @@ impl Env for View {
         };
         x.wide.iter().map(|(a, b)| (*a, b.clone())).collect()
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, crate::ReadError> {
         let c = self.codes.get(&hash).cloned();
         if c.is_none() {
             self.miss(format!("code {hash}"));
         }
-        c
+        Ok(c)
     }
     fn standby_pool(&self, n: u64) -> Option<Vec<Address>> {
         let x = self.xdpos.as_ref()?;
@@ -666,6 +679,7 @@ mod tests {
                 withdrawal(Address::with_last_byte(8), 3),
                 withdrawal(Address::repeat_byte(0xee), 9),
             ]),
+            epoch_proof: None,
         };
         let header = Header {
             parent_hash: parent.hash(),
@@ -937,8 +951,8 @@ mod tests {
         }
     }
     impl Env for XdcChain {
-        fn hash_of(&self, _: u64) -> Option<B256> {
-            None
+        fn hash_of(&self, _: u64) -> Result<Option<B256>, crate::ReadError> {
+            Ok(None)
         }
         fn masternodes_at(&self, n: u64) -> Option<Vec<Address>> {
             (n == self.checkpoint).then(|| self.masternodes.clone())
@@ -946,8 +960,8 @@ mod tests {
         fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
             Vec::new()
         }
-        fn code(&self, h: B256) -> Option<Bytes> {
-            self.codes.get(&h).cloned()
+        fn code(&self, h: B256) -> Result<Option<Bytes>, crate::ReadError> {
+            Ok(self.codes.get(&h).cloned())
         }
         fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
             None
@@ -1158,13 +1172,24 @@ mod tests {
             "0x{}",
             alloy_primitives::hex::encode(alloy_rlp::encode(&parent))
         );
-        let a = ExtWitness::from_rpc(&with(hex.into()), false).unwrap();
-        let b = ExtWitness::from_rpc(&with(obj.clone()), false).unwrap();
+        let a = ExtWitness::from_rpc(&with(hex.into()), false, None).unwrap();
+        let b = ExtWitness::from_rpc(&with(obj.clone()), false, None).unwrap();
         assert_eq!(a, b);
         assert_eq!(b.headers[0].hash(), parent.hash());
         obj["gasUsed"] = q(parent.gas_used + 1).into();
-        let e = ExtWitness::from_rpc(&with(obj), false).unwrap_err();
+        let e = ExtWitness::from_rpc(&with(obj), false, None).unwrap_err();
         assert!(e.contains("is not the hash"), "{e}");
+
+        // WP v0.6: a header with the epoch proof hash slot decodes and hashes under the sidecar row
+        let mut v6 = parent.clone();
+        v6.epoch_proof_hash = Some(alloy_primitives::B256::repeat_byte(7));
+        let hex6 = format!(
+            "0x{}",
+            alloy_primitives::hex::encode(alloy_rlp::encode(&v6))
+        );
+        let w = ExtWitness::from_rpc(&with(hex6.clone().into()), false, Some(0)).unwrap();
+        assert_eq!(w.headers[0].hash(), v6.hash());
+        assert!(ExtWitness::from_rpc(&with(hex6.into()), false, None).is_err());
     }
 
     /// a V2 epoch-switch block replays from the witness alone to the node's own state and
@@ -1199,7 +1224,7 @@ mod tests {
             "headers": [hex(&alloy_rlp::encode(&parent))],
             "xdpos": XdposInputs::from(&wit).to_value(),
         });
-        let w = ExtWitness::from_rpc(&rpc, false).unwrap();
+        let w = ExtWitness::from_rpc(&rpc, false, None).unwrap();
         let out = execute(&spec, &header, &body, &w).unwrap();
         assert_eq!(out.state_root, want.state_root);
         assert_eq!(out.receipt_root, want.receipt_root);
@@ -1243,7 +1268,7 @@ mod tests {
             "headers": [hex(&alloy_rlp::encode(&parent))],
             "xdpos": XdposInputs::from(&wit).to_value(),
         });
-        let w = ExtWitness::from_rpc(&rpc, false).unwrap();
+        let w = ExtWitness::from_rpc(&rpc, false, None).unwrap();
         let out = execute(&spec, &header, &body, &w).unwrap();
         assert_eq!(out.state_root, want.state_root);
         assert_eq!(out.receipt_root, want.receipt_root);
@@ -1353,6 +1378,7 @@ mod tests {
             transactions: vec![Bytes::from(wrap(signed))],
             uncles: vec![],
             withdrawals: Some(vec![]),
+            epoch_proof: None,
         };
         let mut header = Header {
             parent_hash: parent.hash(),

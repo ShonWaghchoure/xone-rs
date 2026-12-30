@@ -179,6 +179,7 @@ fn run(raw: Bytes, sender: Address, verifier_code: Option<Vec<u8>>) -> BlockOutc
         transactions: vec![raw],
         uncles: vec![],
         withdrawals: Some(vec![]),
+        epoch_proof: None,
     };
     execute_simulated(
         &spec,

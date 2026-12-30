@@ -1,13 +1,13 @@
 # Algorithm ids and domain tags
 
-`xone_primitives::crypto::AlgorithmId` is a stable `u16`. Nothing on the wire or in consensus carries it yet. Only `1` is active.
+`xone_primitives::crypto::AlgorithmId` has a stable `u16` representation. The [`AlgorithmId::from_id` parser](../../crates/xone-primitives/src/crypto.rs) accepts only `1`. In the table, "reserved, refused" describes that parser. Devnet verifiers use the scheme registry and the fork rules for the selected chain.
 
 Every signature row below is one row of `xone_primitives::pq_scheme::SCHEMES` (sizes, state, account use, devnet verify gas). `RESERVED_PQ`, `pq_sizes`, the transaction account rule and the devnet verifiers read that table; see [scheme-registry.md](scheme-registry.md).
 
 | Id | Scheme | Status | Source |
 |---|---|---|---|
 | `0` | none | invalid | |
-| `1` | secp256k1 ECDSA, recoverable, over a Keccak-256 digest | **active** (all XDC signatures today) | SEC 2; geth `crypto.Ecrecover` |
+| `1` | secp256k1 ECDSA, recoverable, over a Keccak-256 digest | **active** | SEC 2; geth `crypto.Ecrecover` |
 | `2` | ML-DSA-65 | reserved, refused (`CryptoError::Reserved`) | FIPS 204, security category 3; NIST IR 8547 Table 3. The hybrid path signs the whole preimage (pure ML-DSA, option A): [hybrid.md](hybrid.md#digest-category-decision-record) |
 | `3` | ML-DSA-87 | reserved, refused | FIPS 204, category 5; IR 8547 Table 3. The hybrid path signs the whole preimage, as id `2` |
 | `4` | SLH-DSA-SHA2-128s | reserved, refused | FIPS 205 section 11 (SHA2 set), category 1; IR 8547 Table 3. Same sizes as the SHAKE set (32 B public key, 7,856 B signature) |
@@ -28,7 +28,9 @@ Every signature row below is one row of `xone_primitives::pq_scheme::SCHEMES` (s
 | `19` | SLH-DSA-SHAKE-192f | reserved, refused | FIPS 205 section 11.1, category 3; 48 B key, 35,664 B signature |
 | `20` | SLH-DSA-SHAKE-256s | reserved, refused | FIPS 205 section 11.1, category 5; 64 B key, 29,792 B signature |
 | `21` | SLH-DSA-SHAKE-256f | reserved, refused | FIPS 205 section 11.1, category 5; 64 B key, 49,856 B signature |
-| `22..=0xEFFF` | unassigned | refused (`UnknownAlgorithm`) | |
+| `22` | `leanXMSS-Keccak256-160` | reserved, refused; stateful; `SCHEMES` row, `0x0101` and `PQRegistry` accept it on the PQ devnets | pins below |
+| `23` | `leanSig-Poseidon1-KoalaBear-B8D46` | reserved, refused by `AlgorithmId::from_id`. Stateful. Devnet verification starts at `pqLeanSigV06Block` | leanSig `c08a3bae`, [activation record](v06-activation-record.md) |
+| `24..=0xEFFF` | unassigned | refused (`UnknownAlgorithm`) | |
 
 Ids `10` to `21` were added on top of the table of `pq_scheme.rs`. Each set of FIPS 205 has one id; ids `11` to `15` are the SHA2 sets and `16` to `21` the SHAKE sets, the small ("s") before the fast ("f") set at each category. No wire or consensus byte uses any of them.
 
@@ -38,7 +40,7 @@ Ids `4`, `16`, `18`, `20` and `21` have NIST ACVP vectors, measured devnet gas (
 
 | Id | Set | Precompile address (`pq-devnet`) | Type `0x50` and `PqAggregate` | EIP-7932 |
 |---|---|---|---|---|
-| `4` | SLH-DSA-SHA2-128s | `0x0115`: `pk ++ sig ++ msg`, any message length, the verify gas of the row. QNet executes it from block 1801 | yes | no algorithm type |
+| `4` | SLH-DSA-SHA2-128s | `0x0115` takes `pk ++ sig ++ msg` for any message length. See `pqBlock` in the [QNet schedule](README.md#qnet-schedule) and the [gas table](precompile-devnet.md) | yes | no algorithm type |
 | `16` | SLH-DSA-SHAKE-128s | none | yes | no algorithm type |
 | `18` | SLH-DSA-SHAKE-192s | none | yes | no algorithm type |
 | `20` | SLH-DSA-SHAKE-256s | none | yes | no algorithm type |
@@ -63,7 +65,7 @@ The 160-bit leanXMSS profile is in the same lab crate as a second pinned library
 - 40-byte public key and 2,264-byte signature (to_bytes, with the 4-byte leaf index)
 - context `leanXMSS:h32w4T160`
 
-The profile signs the fixed 36-byte profile message with four zero bytes appended, which makes the 40-byte message. The chainspec pair is `ecdsa+leanxmss160`. The lab keystore row of `xone-signer` tags a key of this profile with `0x0016`. Like `0x0007`, that value is a lab-local keystore tag and **not** a reservation in this registry. The table above still lists 22 as unassigned. The pin moves when upstream merges or changes the parameter set, and a wire id needs a separate decision.
+The profile signs the fixed 36-byte profile message with four zero bytes appended, which makes the 40-byte message. The chainspec pair is `ecdsa+leanxmss160`. Its registry id is `0x0016` (22): `SCHEMES` has the row, and the `0x0101` precompile and `PQRegistry` accept it. The lab keystore row of `xone-signer` uses the same value.
 
 This is a public draft, not a finished parameter set, and no independent audit of the implementation was found. A classical bound is proved in the random-oracle model; a quantum bound is conjectured by the authors. Do not treat a reserved id as a stability claim. Open issues `ethereum/consensus-specs#5840` and `leanEthereum/leanVM#787` record that leanVM aggregate proofs do not bind the leaf index.
 
@@ -95,3 +97,37 @@ Each reserved id was checked against Ethereum PQAI #1 ([standards.md](standards.
 ## Constant time and side channels
 
 No constant-time or side-channel test was run on these reserved schemes by this work. The reserved ids are refused in every shipping build (`from_id`, `never_active`); the lab crates that implement them do not enter the shipping binary (`labs/pq/tests/no_ship.rs`). Claims in upstream READMEs are recorded in [implementations.md](implementations.md) and are not evidence that this tree was tested. leanXMSS has no independent audit found (see above). A reduced dudect-style harness exists for four libraries (`labs/pq/tests/timing_dudect.rs`); no full-n result is recorded yet. See [cost-lab-plan.md](cost-lab-plan.md).
+
+## White paper v0.6 consensus scheme `0x0017` (leanSig)
+
+Owner decision 24 Dec 2026: option A of `docs/plans/pq/leansig-v06-migration-plan.md`. leanSig is
+added as `0x0017` beside `0x0006` and `0x0016`; existing ids keep their exact meaning.
+
+| Item | Value |
+|---|---|
+| Instance | leanSig `SIGAbortingTargetSumLifetime32Dim46Base8`, module `lifetime_2_to_the_32`, at leanSig commit `c08a3bae74b0d85379cab72dcbefa4091546ecbb` ("Devnet 4"); same as leanSpec `657c740f` `PROD_CONFIG` |
+| Hash | **Poseidon1** over KoalaBear (`p = 2^31 - 2^24 + 1`), widths 16 and 24; SHAKE PRF for secret derivation. The white paper v0.6 text says Poseidon2: upstream replaced Poseidon2 with Poseidon1 at `82db5278` (17 Mar 2026), before this instance first appeared (`a7bf5a31`), so a Poseidon2 build would match no upstream implementation or vector |
+| Parameters | base 8 (chain length 8), dimension 46, target sum 200, `Z = 8`, `Q = 127`, tree height `2^32` (top tree and `2^16` bottom trees of height 16) |
+| Public key | 52 bytes: leanSig SSZ, `root` (8 KoalaBear elements) then `parameter` (5), each a 4-byte little-endian canonical `u32` |
+| Signature (xOne wire) | 2,540 bytes: `leaf_le4` (the leaf as a 4-byte little-endian `u32`) then the 2,536-byte leanSig SSZ signature (leanSpec `SIGNATURE_LENGTH_BYTES`): 32 co-path nodes, 7-element randomness, 46 chain ends; SSZ offsets 36, 1,064 and 4 are fixed. Every byte string must re-encode to itself |
+| Message | exactly 32 bytes. A v0.6 consensus message is `keccak256("XDPoS-PQ-consensus/v1" || chain_id_be8 || msgType || hash_32)`; a registry proof of possession signs the 32-byte registry digest |
+| Leaves | `0` is the proof of possession; consensus leaf `1 + 4 x (round - activationRound) + msgType`, `seal 0, vote 1, timeout 2, epoch attestation 3` (`spec/pq/vectors/leaf_rule_v06.tsv`) |
+| Activation | From `pqLeanSigV06Block`, `0x0101` verifies `0x0017` and the replacement `PQRegistry` runtime at `0x009b` checks leaf 0 for that scheme. This requires `pqVerifyExtendedBlock` at or before the switch. See the [QNet schedule](README.md#qnet-schedule) for chain 5051 and the [activation record](v06-activation-record.md) for the checks on 5051 and 5150. Disabled on chains 50 and 51 and in Ethereum mode. |
+| Code and vectors | `crates/xone-evm/src/pq_leansig.rs` (feature `pq-devnet`); upstream vectors `crates/xone-evm/tests/vectors/leansig_0017.json` from `labs/pq/leansig-vectors`, verified by leanSpec as a second implementation |
+| Audit | none. Upstream says leanSig "is not audited and is not meant to be used in production". Devnet only |
+
+## White paper v0.6 as written: scheme `0x0018` (leanSig over Poseidon2)
+
+`0x0017` above is the upstream Poseidon1 instance and stays unchanged (live devnets run
+it). `0x0018` is the paper's literal parameter set, added beside it.
+
+| Item | Value |
+|---|---|
+| Instance | the `lifetime_2_to_the_32` type alias of leanSig `a7bf5a31` (`PoseidonTweakHash<5,8,2,9,46>`, `AbortingHypercubeMessageHash<5,7,8,46,8,8,127,2,9>`, `TargetSumEncoding<_,200>`, `ShakePRFtoF<8,7>`, `LOG_LIFETIME` 32), built from leanSig `f47734844ed1a125d2eb22e693132701893ab400`, the last upstream commit over Poseidon2. That commit pins Plonky3 `d421e32d3821174ae1f7e528d4bb92b7b18ab295` |
+| Hash | **Poseidon2** over KoalaBear, widths 16 and 24, leanSig's Poseidon2 sponge (additive, capacity last) and chain-hash input order (`parameter, tweak, hash`). `82db5278` changed all three, so no `0x0017` signature verifies as `0x0018` |
+| Parameters, sizes, wire, message | as `0x0017`: base 8, dimension 46, target sum 200, `Z = 8`, `Q = 127`, tree height `2^32`; 52-byte key, 2,540-byte signature (`leaf_le4 || SSZ`), 32-byte message, same consensus message |
+| Leaves | the paper rule `leaf = (round - activationRound) * 3 + msgType`, `seal 0, vote 1, timeout 2`. Leaf `0` stays the proof of possession, so it is never a consensus leaf: the key does not seal at its activation round. No epoch-attestation slot |
+| Key from seed | `key_gen(ChaCha20Rng::from_seed(seed) [rand_chacha 0.9], first, last - first + 1)` |
+| Activation | chain spec row `pqLeanSigP2Block` (needs `pqLeanSigV06Block` at or before it): `0x0101` verifies `0x0018` (50,000 placeholder base gas plus 6 per word, like `0x0017`) and `PQRegistry` is replaced in place by `PQRegistry.leansig-p2.bin-runtime`, whose leaf-0 check covers `0x0018`. It opens the window to register `0x0018` keys. `Never` on every built-in network. Consensus switches from `0x0017` to `0x0018` at the first epoch-switch block at or above `pqLeanSigP2ConsensusBlock` (`spec/consensus/pq-v06-params.md` section 7.1) |
+| Code and vectors | `crates/xone-evm/src/pq_leansig_p2.rs`; C ABI `crates/leansig-signer` (`leansig_key_new_scheme`, `leansig_key_new_cached_scheme`, `leansig_verify_scheme`, `leansig_consensus_leaf`); cross-client vectors `spec/pq/vectors/leansig_p2_v06.json` from upstream code only (`labs/pq/leansig-p2-vectors`) |
+| Audit | none; devnet only |

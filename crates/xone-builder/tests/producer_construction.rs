@@ -22,6 +22,7 @@ use xone_builder::producer::{
     gaslimit, seal_v1, seal_v2, timing,
 };
 use xone_chainspec::Network;
+use xone_consensus::unit::SigningMode;
 use xone_consensus::v1::{checkpoint::masternodes_of, turn::difficulty};
 use xone_primitives::Header;
 
@@ -140,7 +141,7 @@ fn two_hundred_v2_blocks_are_rebuilt_to_the_canonical_hash() {
         .unwrap();
         let h = assemble(h, &roots(b, &w[1].txs));
         let mut m = Recorded::new(b.coinbase, &b.validator);
-        let h = seal_v2::seal(h, f.round, &mut m, false).unwrap();
+        let h = seal_v2::seal(h, f.round, &mut m, false, SigningMode::Classical).unwrap();
         assert_eq!(m.asked.len(), 1);
         assert_eq!(h, *b, "block {}", b.number);
         assert_eq!(h.hash(), b.hash(), "block {}", b.number);

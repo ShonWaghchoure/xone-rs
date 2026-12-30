@@ -71,6 +71,7 @@ fn a_hegota0_frame_transaction_has_one_hash_on_every_node_path() {
         receipts: vec![],
         diff: Default::default(),
         aux: Bytes::new(),
+        codes: Default::default(),
     };
     core.chain
         .with_store_mut(|s| s.commit_block(&rec, None))

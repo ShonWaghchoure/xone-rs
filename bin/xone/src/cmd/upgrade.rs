@@ -205,12 +205,16 @@ fn gpg_status_ok(status: &str, need_trust: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The release public keys, pinned at build time: the primary (`keys/xone-release.minisign.pub`) and
+/// The release public keys, pinned at build time: the primary (`keys/xone-release.minisign.pub`),
 /// the first key (`keys/xone-release-2026-v1.minisign.pub`, which signed v0.2.11 to v0.2.13 and can sign a
-/// release alone). Both stay trusted so those releases keep verifying. A signature by either is accepted.
-const RELEASE_PUBKEYS: [&str; 2] = [
+/// release alone), the 2026 v2 key (`keys/xone-release-2026-v2.minisign.pub`), and the 2026 v3 key
+/// (`keys/xone-release-2026-v3.minisign.pub`, `E5AFAF5A3CE3E869`, which signed v0.2.22-2). The earlier keys stay
+/// trusted so releases they signed keep verifying. A signature by any of them is accepted.
+const RELEASE_PUBKEYS: [&str; 4] = [
     include_str!("../../../../keys/xone-release.minisign.pub"),
     include_str!("../../../../keys/xone-release-2026-v1.minisign.pub"),
+    include_str!("../../../../keys/xone-release-2026-v2.minisign.pub"),
+    include_str!("../../../../keys/xone-release-2026-v3.minisign.pub"),
 ];
 
 /// The key line of a minisign public key file: its last line that is not blank or a comment.

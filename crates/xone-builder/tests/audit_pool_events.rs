@@ -102,3 +102,38 @@ fn audit_xdc31_a_promoted_transaction_cut_by_the_pending_cap_is_not_announced() 
         "the cut one is not announced"
     );
 }
+
+#[test]
+fn account_share_pct_caps_one_sender_and_default_is_off() {
+    let run = |pct: u8| {
+        let cfg = Config {
+            global_slots: 10,
+            account_slots: 10,
+            account_share_pct: pct,
+            ..Config::default()
+        };
+        let mut pool = Pool::new(
+            Network::Apothem.spec(),
+            &cfg,
+            Authority::Syncing,
+            HEAD,
+            GAS_LIMIT,
+        )
+        .unwrap();
+        let (a, b) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let mut s = MemState::default();
+        for x in [a, b] {
+            s.accounts
+                .insert(x, account(0, U256::from(10u64).pow(U256::from(24)), &[]));
+        }
+        pool.reset(&s, NOW, HEAD, GAS_LIMIT).unwrap();
+        for n in 0..6 {
+            pool.add_batch(&s, NOW, &[tx(a, n)]);
+        }
+        pool.add_batch(&s, NOW, &[tx(b, 0)]);
+        pool.stats().0
+    };
+    // off: all seven are executable; 20% of 10 slots is 2 per sender: 2 + 1
+    assert_eq!(run(0), 7);
+    assert_eq!(run(20), 3);
+}

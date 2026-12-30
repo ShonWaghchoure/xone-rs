@@ -109,6 +109,7 @@ fn a_replay_that_crashes_loses_no_block() {
                 transactions: b.transactions.iter().map(from_wire).collect(),
                 uncles: b.uncles.clone(),
                 withdrawals: None,
+                epoch_proof: None,
             };
             core.import(b.header.clone(), body, now()).unwrap();
         }
@@ -171,6 +172,7 @@ fn a_failed_checkpoint_never_fails_an_import_that_committed() {
                     transactions: b.transactions.iter().map(from_wire).collect(),
                     uncles: b.uncles.clone(),
                     withdrawals: None,
+                    epoch_proof: None,
                 };
                 core.import(b.header.clone(), body, now())
                     .unwrap_or_else(|e| {

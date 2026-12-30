@@ -41,6 +41,30 @@ Property tests already in the tree: `crates/xone-state/tests/incremental.rs`
   `.github/workflows/ci.yml` runs it.
 - The Engine API fixtures of this release run through Hive (`conformance/hive/README.md`).
 
+## Hegota devnet-1 gate
+
+- `PIN-hegota-devnet1` pins `ethereum/execution-specs` release `tests-hegota-devnet@v1.0.0`: the
+  archive name, its size (1,961,853,445 bytes) and sha256.
+  `EEST_PIN=hegota-devnet1 conformance/eest/fetch.sh` checks size and hash, then extracts under
+  `conformance/eest/hegota-devnet1/fixtures`.
+- `fetch.sh` needs GNU `stat` for the size check. macOS ships BSD `stat`, which stops with
+  `illegal option -- c` after the download. Install GNU coreutils and put its unprefixed `stat` first on
+  `PATH` before the command above, for example
+  `PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"`.
+- Both Hegota releases name the network `Bogota`, so the rules are chosen on the command line.
+  `--state.hegota-devnet1` (with `--state.eth`) makes `xone evm statetest`, `blocktest`, `t9n` and
+  `t8n` run Bogota with the hegota-devnet-1 rows from the time Bogota activates. Without it they run
+  the devnet-0 rules. `ci.py` passes the flags in the `args` list of a baseline to every run.
+- `baseline-hegota-devnet1.json` gates the same forks as `baseline-hegota.json`, with an empty `allow` list.
+  Run it with
+  `python3 conformance/eest/ci.py <xone> --baseline conformance/eest/baseline-hegota-devnet1.json --fixtures conformance/eest/hegota-devnet1/fixtures`.
+  The nightly `eest-hegota-devnet1` job in `.github/workflows/ci.yml` runs it. The `eest-hegota` job stays on
+  `PIN-hegota`.
+- Both Hegota releases name their archive `fixtures_hegota-devnet.tar.gz`, and `fetch.sh` saves it to the
+  same path, `conformance/eest/fixtures_hegota-devnet.tar.gz`. Fetching one pin after the other downloads
+  again and replaces the archive. The extracted fixtures stay apart. Do not fetch both pins at the same
+  time in one checkout.
+
 ## consume-engine on a booked host
 
 `consume_engine.py` runs Hive `eels/consume-engine` one fork at a time (Osaka, Amsterdam, then the 195 BPO2ToAmsterdamAtTime15k transition cases) and is resumable. The full

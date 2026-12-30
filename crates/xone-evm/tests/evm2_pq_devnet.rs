@@ -3,7 +3,7 @@
 //! `cargo test -p xone-evm --features evm2-backend,pq-devnet --test evm2_pq_devnet`.
 //!
 //! - the executing and warm sets of a `pq_devnet` row hold both addresses on both engines, and a row
-//!   without the flag (every named network but QNet from its `pqBlock` 1) holds neither;
+//!   without the flag (every named network but QNet from its `pqBlock` 5400) holds neither;
 //! - for each precompile, a matrix of inputs (valid, tampered key, signature and message, a longer
 //!   message, short, empty, zero and 0xff filled, the other algorithm's input) at plenty of gas,
 //!   the exact charge, one gas short, base minus one, 1 and 0 ends the same on both engines:
@@ -37,6 +37,10 @@ const MLDSA: Address = Address::new([
 ]);
 const SLH: Address = Address::new([
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x15,
+]);
+const MLDSA87: Address = Address::with_last_byte(0x26);
+const MLDSA44: Address = Address::new([
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x14,
 ]);
 const MLDSA_TSV: &str = include_str!("../../../labs/pq/testdata/bor-2516/mldsa65.tsv");
 const SLH_TSV: &str = include_str!("../../../labs/pq/testdata/bor-2516/slhdsa-sha2-128s.tsv");
@@ -164,9 +168,10 @@ fn absent_without_the_flag_on_both_engines_present_with_it() {
         assert_eq!(r.warm(), evm2_warm, "warm set, pq={pq}");
     }
     // a named network never sets the flag, so neither engine has the precompiles there, except
-    // QNet (chain 5051) from its pqBlock 1, where both engines run exactly 0x0113 and 0x0115;
+    // QNet (chain 5051) from its pqBlock 5400, where both engines run the verifiers
+    // 0x0026, 0x0113, 0x0114 and 0x0115 and the generic `PQ_VERIFY` at 0x0101;
     // the height and the set are literals so a change to QNet's row fails here
-    const QNET_PQ_BLOCK: u64 = 1;
+    const QNET_PQ_BLOCK: u64 = 5_400;
     let mut qnet_live = 0;
     for net in Network::ALL {
         let spec = net.spec();
@@ -176,7 +181,7 @@ fn absent_without_the_flag_on_both_engines_present_with_it() {
             let r = row(&spec, &ru, h);
             let p = XdcEvm2Precompiles::new(&r).unwrap();
             assert_eq!(r.pq_devnet, want, "{} at {h}", net.name());
-            for a in [MLDSA, SLH] {
+            for a in [MLDSA87, MLDSA44, MLDSA, SLH] {
                 assert_eq!(
                     r.executing().contains(&a),
                     want,
@@ -194,8 +199,7 @@ fn absent_without_the_flag_on_both_engines_present_with_it() {
                 .filter(|a| a[18] == 0x01 && a[..18].iter().all(|b| *b == 0) && a[19] != 0)
                 .collect();
             let want_set: std::collections::BTreeSet<_> = if want {
-                // QNet also runs the generic `PQ_VERIFY` at 0x0101 from its `pqVerifyBlock` 1
-                [PQ_VERIFY, MLDSA, SLH].into_iter().collect()
+                [PQ_VERIFY, MLDSA, MLDSA44, SLH].into_iter().collect()
             } else {
                 std::collections::BTreeSet::new()
             };
@@ -475,4 +479,112 @@ fn the_listed_precompiles_are_what_evm2_adds_for_the_flag() {
         listed
     );
     assert!(devnet_row(false).pq_verify_precompiles().is_empty());
+}
+
+fn abi_encode_0101(scheme_id: u16, pk: &[u8], msg: &[u8], sig: &[u8]) -> Vec<u8> {
+    let mut head = Vec::with_capacity(128);
+    head.extend_from_slice(&[0u8; 30]);
+    head.extend_from_slice(&scheme_id.to_be_bytes());
+    let mut tail = Vec::new();
+    for part in [pk, msg, sig] {
+        let off = 128 + tail.len();
+        head.extend_from_slice(&[0u8; 24]);
+        head.extend_from_slice(&u64::try_from(off).unwrap().to_be_bytes());
+        tail.extend_from_slice(&[0u8; 24]);
+        tail.extend_from_slice(&u64::try_from(part.len()).unwrap().to_be_bytes());
+        tail.extend_from_slice(part);
+        tail.resize(tail.len().next_multiple_of(32), 0);
+    }
+    [head, tail].concat()
+}
+
+/// B1 + S4: revm and evm2 charge identical gas across `pqMeasuredGasBlock - 1 / N / N + 1`
+/// on `0x0113` (16k -> 20k), `0x0115` (60k -> 105k), and `0x0101` (`0x0002`, `0x0004`, `0x0006`).
+#[test]
+fn measured_gas_fork_boundary_agrees_between_revm_and_evm2() {
+    big_stack(|| {
+        const FORK: u64 = 23_400;
+        let mut spec = Network::Net2040.spec();
+        spec.pq_block = ForkBlock::At(5_400);
+        spec.pq_tx_block = ForkBlock::At(5_400);
+        spec.pq_fixed_verify_block = ForkBlock::At(5_400);
+        spec.pq_verify_block = ForkBlock::At(5_400);
+        spec.pq_measured_gas_block = ForkBlock::At(FORK);
+
+        let mldsa_valid = bor(MLDSA_TSV, ALGS[0].valid_row);
+        let slh_valid = bor(SLH_TSV, ALGS[1].valid_row);
+        let mldsa_words = u64::try_from(mldsa_valid.len() - ALGS[0].fixed)
+            .unwrap()
+            .div_ceil(32);
+        let slh_words = u64::try_from(slh_valid.len() - ALGS[1].fixed)
+            .unwrap()
+            .div_ceil(32);
+
+        let (m_pk, m_rest) = mldsa_valid.split_at(1_952);
+        let (m_sig, m_msg) = m_rest.split_at(3_309);
+        let call_0101_mldsa = abi_encode_0101(0x0002, m_pk, m_msg, m_sig);
+
+        let (s_pk, s_rest) = slh_valid.split_at(32);
+        let (s_sig, s_msg) = s_rest.split_at(7_856);
+        let call_0101_slh = abi_encode_0101(0x0004, s_pk, s_msg, s_sig);
+
+        let call_0101_xmss = abi_encode_0101(0x0006, &[0u8; 32], &[0u8; 32], &[0u8; 2_404]);
+
+        for (n, measured) in [(FORK - 1, false), (FORK, true), (FORK + 1, true)] {
+            let r = row(&spec, &rules(&spec, n).unwrap(), n);
+            assert_eq!(r.pq_measured_gas, measured, "block {n}");
+
+            let want_mldsa = (if measured { 20_000 } else { 16_000 }) + 6 * mldsa_words;
+            let want_slh = (if measured { 105_000 } else { 60_000 }) + 6 * slh_words;
+            let want_xmss = (if measured { 5_000 } else { 25_000 }) + 6;
+
+            for (label, target, input, want_gas, want_ok) in [
+                ("0x0113", MLDSA, mldsa_valid.as_slice(), want_mldsa, 1u8),
+                ("0x0115", SLH, slh_valid.as_slice(), want_slh, 1u8),
+                (
+                    "0x0101-mldsa65",
+                    PQ_VERIFY,
+                    call_0101_mldsa.as_slice(),
+                    want_mldsa,
+                    1u8,
+                ),
+                (
+                    "0x0101-slhdsa",
+                    PQ_VERIFY,
+                    call_0101_slh.as_slice(),
+                    want_slh,
+                    1u8,
+                ),
+                (
+                    "0x0101-leanxmss",
+                    PQ_VERIFY,
+                    call_0101_xmss.as_slice(),
+                    want_xmss,
+                    0u8,
+                ),
+            ] {
+                let revm_out = r.call(&target, input, 1 << 30);
+                let evm2_out = call(&r, &target, input, 1 << 30);
+                assert_eq!(revm_out, evm2_out, "{label} at block {n}: revm vs evm2");
+                match revm_out {
+                    Some(Outcome::Success(g, out)) => {
+                        assert_eq!(g, want_gas, "{label} gas at block {n}");
+                        assert_eq!(out[31], want_ok, "{label} ok at block {n}");
+                    }
+                    other => panic!("{label} at block {n}: unexpected {other:?}"),
+                }
+                // One gas below exact charge must halt on both engines.
+                assert_eq!(
+                    r.call(&target, input, want_gas - 1),
+                    Some(Outcome::Halt),
+                    "{label} revm OOG at block {n}"
+                );
+                assert_eq!(
+                    call(&r, &target, input, want_gas - 1),
+                    Some(Outcome::Halt),
+                    "{label} evm2 OOG at block {n}"
+                );
+            }
+        }
+    });
 }

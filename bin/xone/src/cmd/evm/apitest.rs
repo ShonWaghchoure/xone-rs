@@ -305,7 +305,7 @@ pub(super) fn run(
                 .map(|(_, (_, l))| keccak256(format!("{:?}", l.finish()))),
             call_trace: tracer
                 .as_mut()
-                .map(|(t, _)| format!("{:?}", t.finish(tx.gas_limit, r.gas_used))),
+                .map(|(t, _)| format!("{:?}", t.finish(tx.gas_limit, r.gas_used, None))),
         })),
         Err(api::ExecError::Rejected(_)) => Ok(Outcome::Ran(Run {
             wide_fallback,

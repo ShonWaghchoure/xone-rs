@@ -36,6 +36,8 @@ SuccessExitStatus=6
 # 8: the snap pins file needs an operator refresh
 RestartPreventExitStatus=7 8 78
 RestartSec=5
+# With --db.autocompact, allow 15 minutes in a drop-in (StopTimeout and TimeoutStopSec).
+# See docs/ops/db-geometry.md.
 TimeoutStopSec=30
 
 [Install]

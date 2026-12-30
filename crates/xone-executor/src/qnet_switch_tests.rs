@@ -116,8 +116,8 @@ impl BlockReader for Chain {
 }
 
 impl Env for Chain {
-    fn hash_of(&self, n: u64) -> Option<B256> {
-        Some(blk_hash(n))
+    fn hash_of(&self, n: u64) -> Result<Option<B256>, crate::ReadError> {
+        Ok(Some(blk_hash(n)))
     }
     fn masternodes_at(&self, at: u64) -> Option<Vec<Address>> {
         (at == FIRST).then(|| (1..=4).map(mn).collect())
@@ -125,8 +125,8 @@ impl Env for Chain {
     fn wide_balances(&self) -> Vec<(Address, xone_primitives::WideBalance)> {
         vec![]
     }
-    fn code(&self, _: B256) -> Option<Bytes> {
-        None
+    fn code(&self, _: B256) -> Result<Option<Bytes>, crate::ReadError> {
+        Ok(None)
     }
     fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
         Some(Vec::new())

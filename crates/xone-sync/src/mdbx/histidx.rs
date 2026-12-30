@@ -211,6 +211,34 @@ pub fn idx_of(hist: T) -> Option<(T, T)> {
     }
 }
 
+/// Drops the heights of `prefix` below `floor`: its oldest shards, and the low end of the next one.
+pub fn trim_below(tx: &Wr<'_>, t: T, prefix: &[u8], floor: u64) -> R<()> {
+    let from = shard_key(prefix, 0);
+    let to = prefix_end(prefix);
+    loop {
+        let Some((k, v)) = tx
+            .range_limit(t, &from, to.as_deref(), 1)?
+            .into_iter()
+            .next()
+        else {
+            return Ok(());
+        };
+        let Some(mut hs) = dec_shard(&v) else {
+            return Err(MdbxError::corrupted());
+        };
+        let drop = hs.partition_point(|h| *h < floor);
+        if drop == 0 {
+            return Ok(());
+        }
+        hs.drain(..drop);
+        if !hs.is_empty() {
+            // the key names the last height, which stays
+            return tx.put(t, &k, &enc_shard(&hs));
+        }
+        tx.del(t, &k)?;
+    }
+}
+
 /// Drops index heights below `floor` so a retained index never names a pruned changeset.
 pub fn prune_below(tx: &Wr<'_>, floor: u64) -> R<()> {
     for (t, plen) in [(T::AccountHistIdx, 32usize), (T::StorageHistIdx, 64usize)] {

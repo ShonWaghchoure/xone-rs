@@ -322,7 +322,7 @@ fn the_eip8483_tool_is_outside_the_root_workspace() {
 }
 
 /// `xone pq profile-keygen` makes secret lab keys; a default build must not have it. Every mention of
-/// the command in the binary's sources sits right after a `pq-profiles-lab` cfg line. (Source check:
+/// the command in the binary's sources, and its module in `xone-node`, sits right after a `pq-profiles-lab` cfg line. (Source check:
 /// a build of the default binary is not run here.)
 #[test]
 fn profile_keygen_is_compiled_only_with_the_lab_feature() {
@@ -330,6 +330,10 @@ fn profile_keygen_is_compiled_only_with_the_lab_feature() {
     let cfg = "#[cfg(feature = \"pq-profiles-lab\")]";
     for (file, needle) in [
         ("cmd/mod.rs", "mod pq_profile_keygen;"),
+        (
+            "../../../crates/xone-node/src/lib.rs",
+            "pub mod pq_profile_keygen;",
+        ),
         ("cmd/pq.rs", "Some((\"profile-keygen\", s))"),
         ("flags.rs", "fn pq_lab(c: Command) -> Command {"),
     ] {

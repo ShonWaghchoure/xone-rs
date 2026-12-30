@@ -20,8 +20,14 @@
 # 5 Dec, not drift: pre-Merge difficulty arithmetic that saturates instead of overflowing, V2 epoch-switch and timer rules,
 # Ethereum header verification and the consensus review fixes of 6 Dec. xone-consensus 7300 -> 7800 (measured 7396 plus
 # about 5 percent, rounded up to 50). The other three ceilings are unchanged.
+# 2026-12-28: four ceilings were over again on main (python3 ci/loc.py --budget exited 1), feature growth since 7 Dec, not drift:
+# the WP v0.5/v0.6 consensus and signing-safety work, the post-quantum verify paths, and the signer and primitive additions.
+# Each ceiling is the measured count plus about 5 percent, rounded up to 50: xone-consensus 7800 -> 16400 (measured 15590),
+# xone-evm 8550 -> 11400 (measured 10838), xone-signer 4200 -> 4900 (measured 4663), xone-primitives 1600 -> 3200 (measured 3028).
+# 2026-12-29: xone-evm 11400 -> 12700 (measured 12056 plus about 5 percent, rounded up to 50):
+# Monad execution rules, per-revision precompile tables and the staking precompile state machine.
 [ceiling]
-xone-consensus = 7800
-xone-evm = 8550
-xone-signer = 4200
-xone-primitives = 1600
+xone-consensus = 16400
+xone-evm = 12700
+xone-signer = 4900
+xone-primitives = 3200

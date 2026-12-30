@@ -13,6 +13,15 @@ cargo-fuzz = true
 
 [features]
 pq-profiles-lab = ["dep:xone-pq-profile", "dep:k256"]
+# Monad decoders (monad_decode). Optional so that no workspace build turns the Monad features on.
+monad = [
+    "dep:xone-monad-adapter",
+    "dep:xone-monad-triedb",
+    "xone-net/monad",
+    "xone-evm/monad",
+    "xone-consensus/monad",
+    "xone-chainspec/monad",
+]
 
 [package.metadata.cargo-machete]
 ignored = ["sha3"]
@@ -35,12 +44,14 @@ xone-builder = { path = "../crates/xone-builder" }
 xone-evm = { path = "../crates/xone-evm" }
 xone-executor = { path = "../crates/xone-executor" }
 xone-state = { path = "../crates/xone-state" }
+xone-monad-adapter = { path = "../crates/xone-monad-adapter", features = ["monad"], optional = true }
+xone-monad-triedb = { path = "../crates/xone-monad-triedb", features = ["monad"], optional = true }
 serde_json = "1"
 alloy-primitives = "1.7"
 alloy-rlp = "0.3"
 # Lab-only PQ verifiers, same pins as labs/pq (pq_mldsa_diff).
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
-fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
+fips204 = { version = "=0.5.2", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
 # SLH-DSA second implementation (RustCrypto), lab-only, for pq_slhdsa_diff.
 fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-shake-128s", "slh-dsa-sha2-128s"] } # sha2-128s: BEP-736 row in labs/pq/src/precompile.rs
 slh-dsa = "=0.2.0"
@@ -255,3 +266,4 @@ name = "pq_bep736_verify"
 path = "fuzz_targets/pq_bep736_verify.rs"
 test = false
 doc = false
+

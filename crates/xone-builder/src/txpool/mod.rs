@@ -17,6 +17,10 @@ pub mod evict;
 pub mod frame;
 pub mod lifecycle;
 mod list;
+/// `--blobpool.pricebump`: percent a blob replacement must raise every fee cap by (never below 100
+/// on the wire rule; set once at start).
+pub static BLOB_PRICE_BUMP_PCT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(list::BLOB_PRICE_BUMP);
 pub mod locals;
 pub mod pending;
 pub mod pq;
@@ -75,6 +79,10 @@ pub struct Config {
     /// Operator cap on one transaction's size in bytes (`--txpool.max-tx-size`); 0 or above
     /// [`TX_MAX_SIZE`] means [`TX_MAX_SIZE`]. Special transactions are exempt.
     pub max_tx_size: u64,
+    /// `--txpool.account-share-pct`: one sender may hold at most this percent of `global_slots`
+    /// executable slots (at least 1 slot); its highest nonces go first. 0 is off. Local and
+    /// special-transaction senders are exempt.
+    pub account_share_pct: u8,
 }
 
 impl Default for Config {
@@ -89,6 +97,7 @@ impl Default for Config {
             lifetime_secs: 3 * 60 * 60,
             max_tx_gas: 0,
             max_tx_size: TX_MAX_SIZE,
+            account_share_pct: 0,
         }
     }
 }
@@ -108,6 +117,7 @@ impl Config {
             lifetime_secs: or(self.lifetime_secs, d.lifetime_secs),
             max_tx_gas: self.max_tx_gas,
             max_tx_size: or(self.max_tx_size, TX_MAX_SIZE).min(TX_MAX_SIZE),
+            account_share_pct: self.account_share_pct.min(100),
         }
     }
 }
@@ -398,6 +408,10 @@ pub enum Error {
     /// delegate`, its ECDSA key is retired, and the next block refuses it on every route.
     #[error("sender key retired by an 0xef0101 delegation: {0}")]
     RetiredKeySender(Address),
+    /// v0.5 Stage 3/4 ECDSA freeze: classical ECDSA-signed transaction types (`0x00`-`0x04`) are
+    /// refused once `pqV05Stage3Block` or `pqV05Stage4Block` is active.
+    #[error("classical ECDSA transaction type 0x{0:02x} frozen in post-quantum Stage 3/4")]
+    EcdsaFrozen(u8),
     /// A type `0x50` to 0x89, 0x90 or an XDCx receiver: the block runs a `0x50` only in the EVM,
     /// except a mode 1 from a 0x88 candidate on the 0x89 sign route.
     #[error("type 0x50 transaction to a special address")]
@@ -693,6 +707,10 @@ impl Pool {
         self.full_next = true;
     }
 
+    pub fn authority(&self) -> &Authority {
+        &self.authority
+    }
+
     pub fn head_number(&self) -> u64 {
         self.head.number
     }
@@ -710,6 +728,14 @@ impl Pool {
     /// has passed, else bogota/2.
     pub fn frame_profile(&self) -> Profile {
         xone_evm::spec::frame_profile(&self.spec, self.head.number, self.head.time)
+    }
+
+    pub(crate) fn is_special(&self, tx: &PoolTx) -> bool {
+        !self.spec.ethereum_rules && tx.is_special()
+    }
+
+    pub(crate) fn is_unpriced(&self, tx: &PoolTx) -> bool {
+        !self.spec.ethereum_rules && tx.is_unpriced()
     }
 
     /// Whether the pool head is at Bogota, where an EIP-8141 frame transaction (type 6) exists.
@@ -1119,6 +1145,103 @@ mod trc21_short_calldata_tests {
                 "Ok(())"
             ]
         );
+    }
+
+    /// The token's capacity pays only the fee (XDPoSChain `d29559aec`, `validation.go`): the value
+    /// leaves the sender's own balance, so a call the sender cannot pay it for is refused, and one
+    /// that was admitted leaves the pool when the balance falls below it.
+    #[test]
+    fn the_sender_pays_the_value_of_a_trc21_call() {
+        use alloy_primitives::B256;
+        use xone_state::system_contracts::{dyn_array_slot, trc21_issuer};
+        const HEAD: u64 = 85_000_000;
+        const NOW: u64 = 1_700_000_000;
+        let spec = xone_chainspec::Network::Apothem.spec();
+        let token = Address::repeat_byte(0x77);
+        let issuer = trc21_issuer::issuer(&spec);
+        let slot = |w: U256| B256::from(w);
+        let state = |wei: [u64; 3]| {
+            let mut s = MemState::default()
+                .with_slot(issuer, slot(U256::from(1)), U256::from(1))
+                .with_slot(
+                    issuer,
+                    slot(dyn_array_slot(U256::from(1), 0, 1)),
+                    U256::from_be_bytes(token.into_word().0),
+                )
+                .with_slot(
+                    issuer,
+                    trc21_issuer::capacity_slot(token),
+                    U256::from(10u64).pow(U256::from(24)),
+                );
+            for (i, w) in (1..).zip(wei) {
+                s = s.with_account(
+                    Address::repeat_byte(i),
+                    Account {
+                        balance: U256::from(w).into(),
+                        ..Account::default()
+                    },
+                );
+            }
+            s
+        };
+        let call = |from: u8, nonce: u64, value: u64| {
+            let mut h = [from; 32];
+            h[1] = u8::try_from(nonce).unwrap();
+            h[2] = u8::try_from(value).unwrap();
+            Ok(Arc::new(PoolTx {
+                hash: B256::from(h),
+                size: 120,
+                tx: Tx {
+                    ty: 0,
+                    chain_id: Some(51),
+                    nonce,
+                    gas_price: U256::from(625_000_000_000u64),
+                    priority_fee: None,
+                    gas: 200_000,
+                    to: Some(token),
+                    value: U256::from(value),
+                    data: Bytes::from(vec![0xa9u8; 4]),
+                    access_list: vec![],
+                    from: Address::repeat_byte(from),
+                    blob_fee_cap: None,
+                    blob_hashes: vec![],
+                    authorizations: vec![],
+                    authorities: vec![],
+                    frame: None,
+                },
+                pq: None,
+            }))
+        };
+        let mut p = Pool::new(
+            spec.clone(),
+            &Config::default(),
+            Authority::Syncing,
+            HEAD,
+            50_000_000,
+        )
+        .unwrap();
+        let rich = state([5, 5, 5]);
+        p.reset(&rich, NOW, HEAD, 50_000_000).unwrap();
+        let r = p.add_decoded(
+            &rich,
+            NOW,
+            vec![call(1, 0, 6), call(1, 0, 5), call(2, 1, 5), call(3, 0, 0)],
+        );
+        assert_eq!(
+            r.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>(),
+            ["Err(InsufficientFunds)", "Ok(())", "Ok(())", "Ok(())"]
+        );
+        let held = |p: &Pool| {
+            let (pending, queued) = p.content();
+            let who = |m: std::collections::BTreeMap<Address, Vec<Arc<PoolTx>>>| {
+                m.keys().map(|a| a.0[0]).collect::<Vec<_>>()
+            };
+            (who(pending), who(queued))
+        };
+        p.reset(&rich, NOW, HEAD, 50_000_000).unwrap();
+        assert_eq!(held(&p), (vec![1, 3], vec![2]), "the balance covers it");
+        p.reset(&state([4, 4, 0]), NOW, HEAD, 50_000_000).unwrap();
+        assert_eq!(held(&p), (vec![3], vec![]), "the balance fell below it");
     }
 }
 

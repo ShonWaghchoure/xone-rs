@@ -43,14 +43,17 @@ geth-XDC port in `docs/security/upstream-ledger-2026-11-20.md`; they are not rep
 | `ethereum/execution-apis` | `ea956d3f4e433b6896d5d7b23fd0e6f96aef424c` | `conformance/UPSTREAM.md` | 2026-12-12 | No gate reads it at this pin. It is the text that the Engine API and JSON-RPC code cites by file name (`crates/xone-rpc/src/engine.rs`, `docs/ops/ethereum.md`). The Engine API tests are Hive's own simulator code, not spec files. Hive `ethereum/rpc-compat` does read execution-apis tests, but it builds them from the `main` branch when its image is built (the simulator's default `branch=main`; `conformance/hive/run.sh` passes no `branch`), so that suite is not held at this pin | conformance owner |
 | `ethereum/builder-specs` | `v0.6.1` | `conformance/UPSTREAM.md` | 2026-12-12 | No gate reads it. Reference pin for the ePBS builder work; v0.6.1 is the latest release and has no Gloas types, so the Gloas names come from the consensus-specs row below (`conformance/epbs-pin.toml`); tag commit `dcd3959805f3863a6c3ca24f3c392800d2deaf2b` | conformance owner |
 | `ethereum/consensus-specs` (Gloas ePBS names, EIP-8282 request keys) | `4285d8aeeb2da9b19fa0eb2c80240671601be2ba` | `conformance/epbs-pin.toml:consensus_specs_commit` | 2026-12-15 | `cargo test -p xone-rpc epbs_names_match_the_conformance_pin` (reads the file; fails when the key names or the commit cited in `crates/xone-rpc/src/flashbots.rs` differ). `specs/gloas/beacon-chain.md` at this commit holds `ExecutionRequests` with `builder_deposits` and `builder_exits`. It is not fetched. | rpc owner |
+| `eth-clients/mainnet` (Glamsterdam) | `3a84741ff96881da10c59bc120a3636a3a6a5ecc` | `conformance/UPSTREAM.md` | 2026-12-21 | [Mainnet schedule](https://github.com/eth-clients/mainnet/pull/20) in `metadata/genesis.json` and `metadata/config.yaml`. Checked locally by `cargo test -p xone-chainspec --test fork_vectors` and `cargo test -p xone-rpc --test rpc eth_config`. | chainspec owner |
 | `ethereum/consensus-specs` (mainnet constants, table below) | `v1.6.1` | `conformance/UPSTREAM.md` | 2026-12-12 | No gate fetches it. The values below were read at this tag, commit `5fa6edcca8ab4cf548653e6680b17b9d3e04d225` | conformance owner |
 
 ## Consensus-spec constants xOneRS depends on
 
 Read at `ethereum/consensus-specs` `v1.6.1` (commit `5fa6edcca8ab4cf548653e6680b17b9d3e04d225`), files
 `configs/mainnet.yaml` and `presets/mainnet/phase0.yaml`. The execution side of the same schedule
-is `crates/xone-chainspec/genesis/ethereum/geth-mainnet-config.json`, a copy of go-ethereum
-`params/chainspecs/mainnet.json` (see `crates/xone-chainspec/genesis/ethereum/SOURCE.md`).
+is based on go-ethereum `params/chainspecs/mainnet.json`. The later `eth-clients/mainnet` pin
+above supplies Gloas epoch 505600 and Amsterdam time `1606824023 + 505600 × 32 × 12 = 1800974423`.
+Both `crates/xone-chainspec/genesis/ethereum/geth-mainnet-config.json` and the bundled
+`mainnet.json` use that time and retain the BPO2 blob schedule.
 
 | Constant | Value at the pin | xOneRS | Agrees |
 |---|---|---|---|

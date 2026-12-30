@@ -14,6 +14,7 @@
 pub mod dropper;
 pub mod meter;
 pub mod score;
+
 mod stale;
 pub mod trusted;
 
@@ -38,6 +39,8 @@ use xone_primitives::Header;
 use crate::bft_gossip::{Gossip, Receive};
 use crate::eth::status62::{Local, StatusError};
 use crate::eth::{self, codes, BftMessage, Framing, Message, Status62};
+#[cfg(feature = "pq-devnet")]
+use crate::pq_sidecar_avail::SidecarRequest;
 use crate::rlpx::{peer_id, Cap, Conn, DisconnectReason, LocalHello, PeerId, Sub};
 use crate::NetError;
 use score::{Scoreboard, Verdict};
@@ -46,6 +49,15 @@ pub use trusted::MAX_INBOUND_PER_PREFIX;
 use trusted::{admit, max_inbound, outbound_group_full, prefix_full, Admission, Connected, Trust};
 
 pub use xone_primitives::limits::PeerLimits;
+
+/// One tracked peer for `admin_peerScores`. `ban_until_ms` is on the scoreboard clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerScoreRow {
+    pub id: PeerId,
+    pub points: u64,
+    pub trusted: bool,
+    pub ban_until_ms: Option<u64>,
+}
 
 /// Default inbound handshakes in progress at once (`--maxpendpeers 0`).
 pub const MAX_HANDSHAKES: usize = 64;
@@ -134,6 +146,9 @@ pub struct Config {
     pub ethereum_rules: bool,
     /// Official XDC-Subnet header layout on the wire. Off on chain 50/51.
     pub subnet: bool,
+    /// WP v0.6 sidecar row (`pqV06SidecarBlock`) as `Some(fork)`, or `None` when it is never.
+    /// Wire header decoding accepts the v0.6 header layout only at or after the fork.
+    pub pq_v06_sidecar_from: Option<u64>,
     /// Time a peer must trail our head by more than 128 blocks before a full node evicts it for a
     /// new peer (Ethereum rules only).
     pub stale_after: Duration,
@@ -183,6 +198,7 @@ impl Config {
             genesis_time: 0,
             ethereum_rules: false,
             subnet: false,
+            pq_v06_sidecar_from: None,
             stale_after: stale::AFTER,
             offer_snap2: false,
             profile_tag: None,
@@ -238,7 +254,7 @@ impl Budget {
 /// One [`Peers::subscribe`] stream and its own byte budget.
 type Watcher = (mpsc::Sender<Event>, Arc<Budget>);
 
-/// The bytes one [`Event::Message`] holds of [`Config::event_bytes`], given back when it is
+/// The bytes one event holds of [`Config::event_bytes`], given back when it is
 /// dropped. A clone holds none.
 #[derive(Debug, Default)]
 pub struct Held(Option<(Arc<Budget>, usize)>);
@@ -256,6 +272,15 @@ impl Drop for Held {
             b.freed.notify_waiters();
         }
     }
+}
+
+/// A sidecar cache miss admitted for one peer session and serving tick.
+#[cfg(feature = "pq-devnet")]
+#[derive(Clone, Debug)]
+pub struct RetainedSidecarRequest {
+    peer: PeerId,
+    seq: u64,
+    request: SidecarRequest,
 }
 
 /// What the application sees.
@@ -280,8 +305,16 @@ pub enum Event {
         /// This message's share of [`Config::event_bytes`].
         held: Held,
     },
+    /// An admitted v0.6 sidecar request to look up in the node's store.
+    #[cfg(feature = "pq-devnet")]
+    RetainedSidecarRequest {
+        request: RetainedSidecarRequest,
+        held: Held,
+    },
     Disconnected {
         peer: PeerId,
+        /// Why the session ended: the remote reason when the peer sent one, else the local reason.
+        reason: DisconnectReason,
     },
 }
 
@@ -324,6 +357,9 @@ struct Entry {
     /// Our own BFT messages: the session drains this before `tx`, so queued relays and
     /// transactions cannot make it drop our own vote, timeout or sync info.
     own: mpsc::Sender<Cmd>,
+    /// Lower-priority outbound queue for bulk epoch proof gossip (`0xe6..=0xe8`) so 300-512 KiB
+    /// proof transfers never delay 2-second consensus rounds (WP v0.6 section 5.8).
+    low: mpsc::Sender<Cmd>,
     task: JoinHandle<()>,
 }
 
@@ -368,6 +404,44 @@ struct State {
     range_sent: u64,
     peers: BTreeMap<PeerId, Entry>,
     gossip: Gossip,
+    /// Announce-and-fetch vote gossip bodies and per-peer serving budgets (PQ devnet only).
+    #[cfg(feature = "pq-devnet")]
+    vote_bodies: crate::pq_vote_wire::BodyCache,
+    /// Logical tick of the vote request serving budget.
+    #[cfg(feature = "pq-devnet")]
+    vote_tick: u64,
+    /// WP v0.6 sidecar availability state (`0xec` requests, timeouts, fallbacks, DoS caps).
+    #[cfg(feature = "pq-devnet")]
+    sidecar_avail: crate::pq_sidecar_avail::SidecarAvailability,
+    /// Bounded cache of complete verified block sidecars for answering `0xec` requests.
+    #[cfg(feature = "pq-devnet")]
+    sidecar_cache: BTreeMap<(u64, B256), (u16, alloy_primitives::Bytes)>,
+    /// Logical tick of `sidecar_avail`.
+    #[cfg(feature = "pq-devnet")]
+    sidecar_tick: u64,
+    /// Bounded cache of known QC/TC certificates for answering `GetCertByHash` requests.
+    #[cfg(feature = "pq-devnet")]
+    cert_cache: BTreeMap<(crate::pq_sidecar::CertKind, B256), alloy_primitives::Bytes>,
+    /// Bounded, deduplicating fetcher for missing QC/TC certificates referenced by `SyncInfoRef`.
+    #[cfg(feature = "pq-devnet")]
+    cert_fetcher: crate::pq_cert_fetch::CertRefFetcher,
+    /// Logical tick of `cert_fetcher`.
+    #[cfg(feature = "pq-devnet")]
+    cert_tick: u64,
+    /// `cert_cache` keys, least recently advertised or stored first (the eviction order).
+    #[cfg(feature = "pq-devnet")]
+    cert_order: std::collections::VecDeque<(crate::pq_sidecar::CertKind, B256)>,
+    /// Round, hash and payload of the highest QC and TC this node advertised in a SyncInfo. Kept
+    /// apart from `cert_cache`, so other certificates never evict them.
+    #[cfg(feature = "pq-devnet")]
+    live_certs: BTreeMap<crate::pq_sidecar::CertKind, (u64, B256, alloy_primitives::Bytes)>,
+    /// Per-peer `GetCertByHash` serving budget: `(tick, requests, bytes)`.
+    #[cfg(feature = "pq-devnet")]
+    cert_served: BTreeMap<u64, (u64, u32, usize)>,
+    /// Whether hash-referenced `SyncInfoRef` replaces inline `SyncInfo` on v111 sessions
+    /// (WP v0.6 sidecar fork active).
+    #[cfg(feature = "pq-devnet")]
+    pq_v06_sync: Arc<std::sync::atomic::AtomicBool>,
     score: Scoreboard,
     trust: Trust,
     /// Node permissioning: when set, only these node ids connect, in or out.
@@ -383,6 +457,89 @@ struct State {
     deny_unreserved: bool,
     /// Client entries of the node records discovery has seen, by node id (bounded).
     enr_clients: BTreeMap<PeerId, crate::enr_client::ClientEntry>,
+}
+
+#[cfg(feature = "pq-devnet")]
+const MAX_CACHED_SIDECARS: usize = 256;
+#[cfg(feature = "pq-devnet")]
+const MAX_CACHED_CERTS: usize = 64;
+
+#[cfg(feature = "pq-devnet")]
+impl State {
+    fn peer_by_seq(&self, seq: u64) -> Option<PeerId> {
+        self.peers
+            .iter()
+            .find_map(|(id, e)| (e.seq == seq).then_some(*id))
+    }
+
+    fn cert(
+        &self,
+        kind: crate::pq_sidecar::CertKind,
+        cert_hash: B256,
+    ) -> Option<&alloy_primitives::Bytes> {
+        self.cert_cache.get(&(kind, cert_hash)).or_else(|| {
+            self.live_certs
+                .get(&kind)
+                .and_then(|(_, hash, payload)| (*hash == cert_hash).then_some(payload))
+        })
+    }
+
+    fn note_sync_ref(&mut self, s: &Session, info: &xone_primitives::SyncInfoRef) -> Option<bool> {
+        use crate::pq_sidecar::CertKind;
+        let certs = [
+            (CertKind::Qc, info.highest_qc_hash),
+            (CertKind::Tc, info.highest_tc_hash),
+        ];
+        let trusted = self.trust.is_trusted(&s.id);
+        self.peers.get(&s.id).filter(|e| e.seq == s.seq)?;
+        self.cert_fetcher
+            .note_ref(s.seq, trusted, certs, self.cert_tick)
+    }
+
+    fn send_cert_fetches(&mut self, meter: &meter::Meter) {
+        for (seq, req) in self.cert_fetcher.drain(self.cert_tick) {
+            let msg = Message::Opaque {
+                code: codes::GET_SIDECAR,
+                item: eth::Raw(req.encode().into()),
+            };
+            let sent = self
+                .peers
+                .values()
+                .find(|e| e.seq == seq)
+                .is_some_and(|e| e.tx.try_send(Cmd::Send(msg)).is_ok());
+            if !sent {
+                meter.out_full();
+                self.cert_fetcher.mark_unsent(&req);
+            }
+        }
+    }
+
+    fn remove_pq_peer(&mut self, seq: u64, meter: &meter::Meter) {
+        #[cfg(not(feature = "pq-devnet"))]
+        let _ = meter;
+        self.vote_bodies.remove_peer(seq);
+        self.cert_served.remove(&seq);
+        self.cert_fetcher.remove_peer(seq);
+        let mut avail_out = crate::pq_sidecar_avail::AvailActions::default();
+        self.sidecar_avail
+            .remove_peer(seq, self.sidecar_tick, &mut avail_out);
+        for (target_seq, code, body) in avail_out.send {
+            if let Some(pid) = self.peer_by_seq(target_seq) {
+                if let Some(entry) = self.peers.get(&pid) {
+                    if entry
+                        .tx
+                        .try_send(Cmd::Send(Message::Opaque {
+                            code,
+                            item: eth::Raw(body.into()),
+                        }))
+                        .is_err()
+                    {
+                        meter.out_full();
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The most node ids an operator can ban at once.
@@ -408,9 +565,13 @@ pub struct Peers {
     start: Instant,
     /// Peers dropped by the required-block check; `xone_peers_required_block_refused_total`.
     refused: Arc<AtomicU64>,
+    /// Announce-and-fetch vote gossip is on: set by the node once the PQ consensus fork is active.
+    #[cfg(feature = "pq-devnet")]
+    pq_af: Arc<std::sync::atomic::AtomicBool>,
     /// Traffic, handshake, disconnect and queue counters.
     meter: Arc<meter::Meter>,
     disc: Arc<crate::disc_meter::DiscMeter>,
+    dial: Arc<crate::dial_meter::DialMeter>,
 }
 
 fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -456,6 +617,31 @@ impl Peers {
             range_sent: 0,
             peers: BTreeMap::new(),
             gossip: Gossip::default(),
+            #[cfg(feature = "pq-devnet")]
+            vote_bodies: crate::pq_vote_wire::BodyCache::new(),
+            #[cfg(feature = "pq-devnet")]
+            vote_tick: 0,
+            #[cfg(feature = "pq-devnet")]
+            sidecar_avail: crate::pq_sidecar_avail::SidecarAvailability::new(),
+            #[cfg(feature = "pq-devnet")]
+            sidecar_cache: BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            sidecar_tick: 0,
+            #[cfg(feature = "pq-devnet")]
+            cert_cache: BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            cert_fetcher: crate::pq_cert_fetch::CertRefFetcher::new(),
+            #[cfg(feature = "pq-devnet")]
+            cert_tick: 0,
+            #[cfg(feature = "pq-devnet")]
+            cert_order: std::collections::VecDeque::new(),
+            #[cfg(feature = "pq-devnet")]
+            live_certs: BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            cert_served: BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_v06_sync: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+
             score: Scoreboard::new(cfg.limits),
             trust: Trust::default(),
             allow: None,
@@ -500,8 +686,11 @@ impl Peers {
             watchers: Arc::new(Mutex::new(Vec::new())),
             start: Instant::now(),
             refused: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "pq-devnet")]
+            pq_af: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             meter: Arc::new(meter::Meter::new(inbound)),
             disc: Arc::default(),
+            dial: Arc::default(),
         };
         (peers, rx)
     }
@@ -541,6 +730,11 @@ impl Peers {
     /// Discovery packet and table-operation counters (shared with discv4 and discv5).
     pub fn disc_meter(&self) -> Arc<crate::disc_meter::DiscMeter> {
         self.disc.clone()
+    }
+
+    /// Outbound dial attempts, outcomes by reason, and skipped candidates.
+    pub fn dial_meter(&self) -> Arc<crate::dial_meter::DialMeter> {
+        self.dial.clone()
     }
 
     pub fn peer_count(&self) -> usize {
@@ -701,6 +895,8 @@ impl Peers {
             if let Some(e) = st.peers.remove(&p) {
                 // a full queue drops `tx` right after, which ends the session too
                 let _ = e.tx.try_send(Cmd::Close(DisconnectReason::UselessPeer));
+                #[cfg(feature = "pq-devnet")]
+                st.remove_pq_peer(e.seq, &self.meter);
             }
             st.gossip.remove_peer(&p);
         }
@@ -732,7 +928,7 @@ impl Peers {
         }
         Self::ban_room(&st)?;
         st.banned.insert(id);
-        Self::close_banned(&mut st, id);
+        Self::close_banned(&mut st, id, &self.meter);
         Ok(true)
     }
 
@@ -746,7 +942,7 @@ impl Peers {
         Self::ban_room(&st)?;
         st.banned_hashes.insert(h);
         if let Some(id) = st.peers.keys().find(|id| keccak256(id) == h).copied() {
-            Self::close_banned(&mut st, id);
+            Self::close_banned(&mut st, id, &self.meter);
         }
         Ok(true)
     }
@@ -758,10 +954,14 @@ impl Peers {
         Ok(())
     }
 
-    fn close_banned(st: &mut State, id: PeerId) {
+    fn close_banned(st: &mut State, id: PeerId, meter: &meter::Meter) {
+        #[cfg(not(feature = "pq-devnet"))]
+        let _ = meter;
         if let Some(e) = st.peers.remove(&id) {
             // a full queue drops `tx` right after, which ends the session too
             let _ = e.tx.try_send(Cmd::Close(DisconnectReason::UselessPeer));
+            #[cfg(feature = "pq-devnet")]
+            st.remove_pq_peer(e.seq, meter);
         }
         st.gossip.remove_peer(&id);
     }
@@ -774,6 +974,35 @@ impl Peers {
     /// The banned node ids, sorted.
     pub fn banned(&self) -> Vec<PeerId> {
         lock(&self.state).banned.iter().copied().collect()
+    }
+
+    /// `admin_peerScores`: every peer the scoreboard tracks, with its trusted mark. The rows are
+    /// copied under the lock, which is released before they are sorted (active bans first, then the
+    /// higher score, then the lower peer id). Returns the scoreboard clock with them, so callers can turn ban ends into time.
+    pub fn peer_scores(&self) -> (u64, Vec<PeerScoreRow>) {
+        let now = self.now_ms();
+        let mut rows: Vec<PeerScoreRow> = {
+            let st = lock(&self.state);
+            st.score
+                .snapshot(now)
+                .into_iter()
+                .map(|s| PeerScoreRow {
+                    trusted: st.trust.is_trusted(&s.id),
+                    id: s.id,
+                    points: s.points,
+                    ban_until_ms: s.ban_until_ms,
+                })
+                .collect()
+        };
+        // a banned peer has no points left, so the ban decides first
+        rows.sort_by(|a, b| {
+            a.ban_until_ms
+                .is_none()
+                .cmp(&b.ban_until_ms.is_none())
+                .then(b.points.cmp(&a.points))
+                .then(a.id.cmp(&b.id))
+        });
+        (now, rows)
     }
 
     /// Lifts the ban made by [`Self::ban_hash`]; true when `h` was banned.
@@ -801,6 +1030,8 @@ impl Peers {
         };
         // a full queue drops `tx` right after, which ends the session too
         let _ = e.tx.try_send(Cmd::Close(DisconnectReason::Requested));
+        #[cfg(feature = "pq-devnet")]
+        st.remove_pq_peer(e.seq, &self.meter);
         st.gossip.remove_peer(id);
         true
     }
@@ -828,6 +1059,8 @@ impl Peers {
         for (_, id) in cands.into_iter().take(excess) {
             if let Some(e) = st.peers.remove(&id) {
                 let _ = e.tx.try_send(Cmd::Close(DisconnectReason::TooManyPeers));
+                #[cfg(feature = "pq-devnet")]
+                st.remove_pq_peer(e.seq, &self.meter);
                 st.gossip.remove_peer(&id);
                 closed += 1;
             }
@@ -854,6 +1087,8 @@ impl Peers {
         for id in drop {
             if let Some(e) = st.peers.remove(&id) {
                 let _ = e.tx.try_send(Cmd::Close(DisconnectReason::TooManyPeers));
+                #[cfg(feature = "pq-devnet")]
+                st.remove_pq_peer(e.seq, &self.meter);
                 st.gossip.remove_peer(&id);
             }
         }
@@ -1005,6 +1240,8 @@ impl Peers {
             return false;
         };
         let _ = e.tx.try_send(Cmd::Close(reason));
+        #[cfg(feature = "pq-devnet")]
+        st.remove_pq_peer(e.seq, &self.meter);
         st.gossip.remove_peer(id);
         true
     }
@@ -1107,6 +1344,7 @@ impl Peers {
         let inbound = remote.is_none();
         let (tx, rx) = mpsc::channel(self.cfg.outbound_queue.max(1));
         let (own, own_rx) = mpsc::channel(OWN_QUEUE);
+        let (low, low_rx) = mpsc::channel(LOW_QUEUE);
         let mut conn = Some(conn);
         let outcome = {
             let mut st = lock(&self.state);
@@ -1195,6 +1433,8 @@ impl Peers {
                             if let Some(v) = st.peers.remove(&victim) {
                                 // a full queue drops `tx` right after, which ends the session too
                                 let _ = v.tx.try_send(Cmd::Close(DisconnectReason::TooManyPeers));
+                                #[cfg(feature = "pq-devnet")]
+                                st.remove_pq_peer(v.seq, &self.meter);
                             }
                             st.gossip.remove_peer(&victim);
                         }
@@ -1220,6 +1460,7 @@ impl Peers {
                                 subs,
                                 rx,
                                 own_rx,
+                                low_rx,
                             ));
                             st.peers.insert(
                                 id,
@@ -1242,6 +1483,7 @@ impl Peers {
                                     pq,
                                     tx,
                                     own,
+                                    low,
                                     task,
                                 },
                             );
@@ -1456,7 +1698,12 @@ impl Peers {
     pub fn send(&self, to: &PeerId, msg: Message) -> Result<(), NetError> {
         let st = lock(&self.state);
         let e = st.peers.get(to).ok_or(NetError::UnknownPeer)?;
-        e.tx.try_send(Cmd::Send(msg)).map_err(|_| {
+        let q = match &msg {
+            Message::Sub { .. } => &e.tx,
+            _ if codes::outbound_priority(msg.code()) == codes::OutboundPriority::Low => &e.low,
+            _ => &e.tx,
+        };
+        q.try_send(Cmd::Send(msg)).map_err(|_| {
             self.meter.out_full();
             NetError::Busy
         })
@@ -1493,12 +1740,533 @@ impl Peers {
         hash: &B256,
         msg: &BftMessage,
         own: bool,
+        announce: bool,
     ) -> usize {
+        #[cfg(feature = "pq-devnet")]
+        if matches!(msg, BftMessage::Vote(_) | BftMessage::Timeout(_)) {
+            st.vote_bodies.insert(msg.code(), &msg.encode_body());
+        }
+        #[cfg(not(feature = "pq-devnet"))]
+        let _ = announce;
+        #[cfg(feature = "pq-devnet")]
+        if announce
+            && self.pq_af.load(Ordering::Relaxed)
+            && matches!(msg, BftMessage::Vote(_) | BftMessage::Timeout(_))
+        {
+            return self.send_bft_announce_fetch(st, to, hash, msg, own);
+        }
+        // WP v0.6: after the sidecar fork, v111 sessions get the compact hash-referenced
+        // `SyncInfoRef`, and the full QC/TC are cached so they can fetch them by hash.
+        #[cfg(feature = "pq-devnet")]
+        let v06_ref = match msg {
+            BftMessage::SyncInfo(si) if st.pq_v06_sync.load(Ordering::Relaxed) => {
+                let qc_bytes = alloy_rlp::encode(&si.highest_quorum_cert);
+                let tc_bytes = alloy_rlp::encode(&si.highest_timeout_cert);
+                let r = xone_primitives::SyncInfoRef {
+                    highest_qc_round: si.highest_quorum_cert.proposed_block_info.round,
+                    highest_qc_hash: xone_primitives::quorum_cert_hash(&si.highest_quorum_cert),
+                    highest_tc_round: si.highest_timeout_cert.round,
+                    highest_tc_hash: xone_primitives::timeout_cert_hash(&si.highest_timeout_cert),
+                };
+                use crate::pq_sidecar::CertKind;
+                for (kind, round, cert_hash, payload) in [
+                    (
+                        CertKind::Qc,
+                        r.highest_qc_round,
+                        r.highest_qc_hash,
+                        qc_bytes,
+                    ),
+                    (
+                        CertKind::Tc,
+                        r.highest_tc_round,
+                        r.highest_tc_hash,
+                        tc_bytes,
+                    ),
+                ] {
+                    if cert_hash.is_zero() {
+                        continue;
+                    }
+                    let payload = alloy_primitives::Bytes::from(payload);
+                    if own || st.live_certs.get(&kind).is_none_or(|l| round > l.0) {
+                        st.live_certs
+                            .insert(kind, (round, cert_hash, payload.clone()));
+                    }
+                    Self::insert_cert(st, kind, cert_hash, payload);
+                }
+                Some(alloy_rlp::encode(r))
+            }
+            _ => None,
+        };
         let mut sent = 0;
         for p in to {
             let Some(e) = st.peers.get(p) else { continue };
             let q = if own { &e.own } else { &e.tx };
-            if q.try_send(Cmd::Send(Message::Bft(msg.clone()))).is_ok() {
+            #[cfg(feature = "pq-devnet")]
+            let out = match &v06_ref {
+                Some(encoded) if eth::carries_pq_af_wire(e.eth_version) => {
+                    Cmd::Send(Message::Opaque {
+                        code: codes::SYNC_INFO,
+                        item: eth::Raw(encoded.clone().into()),
+                    })
+                }
+                _ => Cmd::Send(Message::Bft(msg.clone())),
+            };
+            #[cfg(not(feature = "pq-devnet"))]
+            let out = Cmd::Send(Message::Bft(msg.clone()));
+            if q.try_send(out).is_ok() {
+                sent += 1;
+            } else {
+                self.meter.out_full();
+                st.gossip.unmark(p, hash);
+            }
+        }
+        sent
+    }
+
+    /// Turn announce-and-fetch vote gossip on or off (PQ devnet, once the PQ consensus fork is
+    /// active). While off, votes and timeouts are flooded as before.
+    #[cfg(feature = "pq-devnet")]
+    pub fn set_pq_announce_fetch(&self, on: bool) {
+        self.pq_af.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether announce-and-fetch vote gossip is on.
+    #[cfg(feature = "pq-devnet")]
+    pub fn pq_announce_fetch(&self) -> bool {
+        self.pq_af.load(Ordering::Relaxed)
+    }
+
+    /// Turn hash-referenced `SyncInfoRef` on or off for v111 sessions (WP v0.6 sidecar fork).
+    #[cfg(feature = "pq-devnet")]
+    pub fn set_pq_v06_sync_info(&self, on: bool) {
+        lock(&self.state).pq_v06_sync.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether v111 sessions get hash-referenced `SyncInfoRef` instead of inline `SyncInfo`.
+    #[cfg(feature = "pq-devnet")]
+    pub fn pq_v06_sync_info(&self) -> bool {
+        lock(&self.state).pq_v06_sync.load(Ordering::Relaxed)
+    }
+
+    /// Connected peers whose session negotiated the v111 PQ announce-and-fetch wire.
+    #[cfg(feature = "pq-devnet")]
+    pub fn pq_v111_peers(&self) -> Vec<PeerId> {
+        lock(&self.state)
+            .peers
+            .iter()
+            .filter(|(_, e)| eth::carries_pq_af_wire(e.eth_version))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Look up a cached certificate payload (tests).
+    #[cfg(feature = "pq-devnet")]
+    #[doc(hidden)]
+    pub fn pq_cached_cert(
+        &self,
+        kind: crate::pq_sidecar::CertKind,
+        cert_hash: B256,
+    ) -> Option<alloy_primitives::Bytes> {
+        lock(&self.state).cert(kind, cert_hash).cloned()
+    }
+
+    /// Peers that hold a vote request serving budget entry (tests).
+    #[cfg(feature = "pq-devnet")]
+    #[doc(hidden)]
+    pub fn pq_vote_served_peers(&self) -> usize {
+        lock(&self.state).vote_bodies.served_peers()
+    }
+
+    /// Whether the vote body with `digest` is in the body cache (tests).
+    #[cfg(feature = "pq-devnet")]
+    #[doc(hidden)]
+    pub fn pq_vote_body_cached(&self, digest: &B256) -> bool {
+        lock(&self.state).vote_bodies.get(digest).is_some()
+    }
+
+    /// Advance the logical tick of the vote request serving budget.
+    #[cfg(feature = "pq-devnet")]
+    pub fn pq_vote_tick(&self) {
+        let mut st = lock(&self.state);
+        st.vote_tick = st.vote_tick.wrapping_add(1);
+    }
+
+    /// Remember a BFT body delivered by announce-and-fetch, so a later full copy from any peer is
+    /// a duplicate. Returns false when the body was already known.
+    #[cfg(feature = "pq-devnet")]
+    pub fn remember_bft_body(&self, code: u64, body: &[u8]) -> bool {
+        let mut st = lock(&self.state);
+        st.vote_bodies.insert(code, body);
+        st.gossip.remember_hash(keccak256(body))
+    }
+
+    /// Store a complete verified block sidecar so inbound `0xec` requests can be served.
+    #[cfg(feature = "pq-devnet")]
+    pub fn cache_pq_sidecar(
+        &self,
+        epoch: u64,
+        block_hash: B256,
+        scheme_id: u16,
+        payload: alloy_primitives::Bytes,
+    ) {
+        let mut st = lock(&self.state);
+        while st.sidecar_cache.len() >= MAX_CACHED_SIDECARS {
+            let Some(oldest) = st.sidecar_cache.keys().next().copied() else {
+                break;
+            };
+            st.sidecar_cache.remove(&oldest);
+        }
+        st.sidecar_cache
+            .insert((epoch, block_hash), (scheme_id, payload));
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn apply_sidecar_avail_actions(
+        &self,
+        st: &State,
+        actions: &crate::pq_sidecar_avail::AvailActions,
+    ) -> Vec<PeerId> {
+        for (target_seq, code, body) in &actions.send {
+            if let Some(pid) = st.peer_by_seq(*target_seq) {
+                if let Some(entry) = st.peers.get(&pid) {
+                    if entry
+                        .tx
+                        .try_send(Cmd::Send(Message::Opaque {
+                            code: *code,
+                            item: eth::Raw(body.clone().into()),
+                        }))
+                        .is_err()
+                    {
+                        self.meter.out_full();
+                    }
+                }
+            }
+        }
+        actions
+            .disconnect
+            .iter()
+            .filter_map(|seq| st.peer_by_seq(*seq))
+            .collect()
+    }
+
+    /// Notify sidecar availability that a v0.6 block arrived from `from`: `announced` when `from`
+    /// sent or announced it (it should hold the sidecar), not when it served the body in sync.
+    /// Sends any `0xec` request immediately and disconnects peers that hit the offence limit.
+    #[cfg(feature = "pq-devnet")]
+    pub fn on_pq_v06_block(
+        &self,
+        epoch: u64,
+        block_hash: B256,
+        from: &PeerId,
+        announced: bool,
+        sidecar: Option<crate::pq_sidecar_avail::SidecarCheck>,
+    ) -> crate::pq_sidecar_avail::AvailActions {
+        let mut actions = crate::pq_sidecar_avail::AvailActions::default();
+        let to_disconnect = {
+            let mut st = lock(&self.state);
+            let Some((from_seq, serves)) = st
+                .peers
+                .get(from)
+                .map(|e| (e.seq, eth::carries_pq_af_wire(e.eth_version)))
+            else {
+                return actions;
+            };
+            // every eth/111 peer, trusted ones (the validators) first
+            let mut candidates: Vec<(bool, u64)> = st
+                .peers
+                .iter()
+                .filter(|(_, e)| e.seq != from_seq && eth::carries_pq_af_wire(e.eth_version))
+                .map(|(id, e)| (!st.trust.is_trusted(id), e.seq))
+                .collect();
+            candidates.sort_by_key(|c| c.0);
+            let candidates: Vec<u64> = candidates.into_iter().map(|c| c.1).collect();
+            let tick = st.sidecar_tick;
+            st.sidecar_avail.on_block_from(
+                (epoch, block_hash),
+                (from_seq, announced),
+                serves,
+                &candidates,
+                sidecar,
+                tick,
+                &mut actions,
+            );
+            self.apply_sidecar_avail_actions(&st, &actions)
+        };
+        for pid in to_disconnect {
+            self.disconnect(&pid, DisconnectReason::SubprotocolError);
+        }
+        actions
+    }
+
+    /// Notify sidecar availability that a complete sidecar for `block_hash` was checked.
+    #[cfg(feature = "pq-devnet")]
+    pub fn on_pq_sidecar_complete(
+        &self,
+        block_hash: B256,
+        check: crate::pq_sidecar_avail::SidecarCheck,
+        from: Option<&PeerId>,
+    ) -> crate::pq_sidecar_avail::AvailActions {
+        let mut actions = crate::pq_sidecar_avail::AvailActions::default();
+        let to_disconnect = {
+            let mut st = lock(&self.state);
+            let from_seq = from.and_then(|p| st.peers.get(p).map(|e| e.seq));
+            let tick = st.sidecar_tick;
+            st.sidecar_avail
+                .on_sidecar(block_hash, check, from_seq, tick, &mut actions);
+            self.apply_sidecar_avail_actions(&st, &actions)
+        };
+        for pid in to_disconnect {
+            self.disconnect(&pid, DisconnectReason::SubprotocolError);
+        }
+        actions
+    }
+
+    /// Advance the logical tick of `SidecarAvailability`, retrying timed-out fetches, reporting
+    /// withheld blocks, and expiring stale pending entries.
+    #[cfg(feature = "pq-devnet")]
+    pub fn pq_sidecar_tick(&self) -> crate::pq_sidecar_avail::AvailActions {
+        let mut actions = crate::pq_sidecar_avail::AvailActions::default();
+        let to_disconnect = {
+            let mut st = lock(&self.state);
+            st.sidecar_tick = st.sidecar_tick.wrapping_add(1);
+            let tick = st.sidecar_tick;
+            st.sidecar_avail.on_tick(tick, &mut actions);
+            self.apply_sidecar_avail_actions(&st, &actions)
+        };
+        for pid in to_disconnect {
+            self.disconnect(&pid, DisconnectReason::SubprotocolError);
+        }
+        actions
+    }
+
+    /// Send an ephemeral WP v0.6 TC sidecar payload to `to` over `0xe5` (high priority).
+    /// TC sidecars are never cached in `sidecar_cache`.
+    #[cfg(feature = "pq-devnet")]
+    pub fn send_tc_sidecar(
+        &self,
+        to: &PeerId,
+        payload: &crate::pq_sidecar::TcSidecarPayload,
+    ) -> Result<(), NetError> {
+        // An encoding or validation failure is not queue backpressure.
+        let raw = payload
+            .encode()
+            .map_err(|_| NetError::Protocol("invalid WP v0.6 TC sidecar payload"))?;
+        self.send(
+            to,
+            Message::Opaque {
+                code: codes::SIDECAR_RESERVED,
+                item: eth::Raw(raw),
+            },
+        )
+    }
+
+    /// Broadcast a compact WP v0.6 hash-referenced `SyncInfoRef` over `0xe2` to every v111 peer
+    /// on the high-priority `own` lane.
+    #[cfg(feature = "pq-devnet")]
+    pub fn broadcast_sync_info_ref(&self, info: &xone_primitives::SyncInfoRef) -> usize {
+        let encoded = alloy_rlp::encode(info);
+        let hash = keccak256(&encoded);
+        let mut st = lock(&self.state);
+        st.gossip.remember_hash(hash);
+        let mut sent = 0;
+        for e in st.peers.values() {
+            if !eth::carries_pq_af_wire(e.eth_version) {
+                continue;
+            }
+            let msg = Message::Opaque {
+                code: codes::SYNC_INFO,
+                item: eth::Raw(encoded.clone().into()),
+            };
+            if e.own.try_send(Cmd::Send(msg)).is_ok() {
+                sent += 1;
+            } else {
+                self.meter.out_full();
+            }
+        }
+        sent
+    }
+
+    /// The consensus machine's own highest QC: held as the live QC (servable by hash, and found by
+    /// [`Self::pq_cached_cert`]) when its round is above the live one, so a `SyncInfoRef` that
+    /// names it resolves locally instead of waiting on a fetch from a peer. Called after every
+    /// consensus step; the hash is computed only when the round moved.
+    #[cfg(feature = "pq-devnet")]
+    pub fn note_local_qc(&self, qc: &xone_primitives::QuorumCert) {
+        let round = qc.proposed_block_info.round;
+        let kind = crate::pq_sidecar::CertKind::Qc;
+        let mut st = lock(&self.state);
+        if st.live_certs.get(&kind).is_some_and(|l| l.0 >= round) {
+            return;
+        }
+        let hash = xone_primitives::quorum_cert_hash(qc);
+        st.live_certs
+            .insert(kind, (round, hash, alloy_rlp::encode(qc).into()));
+    }
+
+    /// Cache a verified QC or TC payload so inbound `GetCertByHash` requests can be served.
+    #[cfg(feature = "pq-devnet")]
+    pub fn cache_cert_for_sync_info(
+        &self,
+        kind: crate::pq_sidecar::CertKind,
+        cert_hash: B256,
+        payload: alloy_primitives::Bytes,
+    ) {
+        let mut st = lock(&self.state);
+        Self::insert_cert(&mut st, kind, cert_hash, payload);
+    }
+
+    /// Insert into `cert_cache`, evicting the oldest entry first. A certificate already held
+    /// becomes the newest entry.
+    #[cfg(feature = "pq-devnet")]
+    fn insert_cert(
+        st: &mut State,
+        kind: crate::pq_sidecar::CertKind,
+        cert_hash: B256,
+        payload: alloy_primitives::Bytes,
+    ) {
+        let key = (kind, cert_hash);
+        if st.cert_cache.remove(&key).is_some() {
+            st.cert_order.retain(|k| *k != key);
+        }
+        while st.cert_cache.len() >= MAX_CACHED_CERTS
+            || st.cert_cache.values().map(|b| b.len()).sum::<usize>() + payload.len()
+                > crate::pq_sidecar::MAX_CERT_CACHE_BYTES
+        {
+            let Some(oldest) = st.cert_order.pop_front() else {
+                break;
+            };
+            st.cert_cache.remove(&oldest);
+        }
+        st.cert_order.push_back(key);
+        st.cert_cache.insert(key, payload);
+    }
+
+    /// Request a missing QC or TC referenced by `SyncInfoRef` from `to` over `0xec`.
+    /// Returns `Ok(true)` if a new fetch was sent or queued, or `Ok(false)` if there is one already
+    /// (`to` is then its alternate) or `to` is not connected.
+    #[cfg(feature = "pq-devnet")]
+    pub fn request_missing_cert(
+        &self,
+        to: &PeerId,
+        kind: crate::pq_sidecar::CertKind,
+        cert_hash: B256,
+    ) -> Result<bool, crate::pq_sidecar::CertFetchError> {
+        let mut st = lock(&self.state);
+        let from = st.peers.get(to).map(|e| (e.seq, st.trust.is_trusted(to)));
+        let new = st.cert_fetcher.request(from, kind, cert_hash)?;
+        st.send_cert_fetches(&self.meter);
+        Ok(new)
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    pub fn pq_cert_wanted(&self, info: &xone_primitives::SyncInfoRef) -> bool {
+        use crate::pq_sidecar::CertKind;
+        let st = lock(&self.state);
+        st.cert_fetcher
+            .is_wanted(CertKind::Qc, info.highest_qc_hash)
+            || st
+                .cert_fetcher
+                .is_wanted(CertKind::Tc, info.highest_tc_hash)
+    }
+
+    /// Advance the logical tick of `CertRefFetcher` and expire timed-out fetches. Returns the
+    /// certificates that no connected peer is left to ask for.
+    #[cfg(feature = "pq-devnet")]
+    pub fn pq_cert_fetch_tick(&self) -> Vec<(crate::pq_sidecar::CertKind, B256)> {
+        let (expired, silent) = {
+            let mut st = lock(&self.state);
+            st.cert_tick = st.cert_tick.wrapping_add(1);
+            let tick = st.cert_tick;
+            let expired = st.cert_fetcher.expire_timeouts(tick);
+            st.send_cert_fetches(&self.meter);
+            let silent: Vec<PeerId> = expired
+                .silent
+                .iter()
+                .filter_map(|seq| st.peer_by_seq(*seq))
+                .collect();
+            (expired, silent)
+        };
+        for id in &silent {
+            self.report(id, Offence::Useless);
+        }
+        expired.given_up
+    }
+
+    /// Per-peer table counts in `SidecarAvailability` (offences, served, disconnected) (tests).
+    #[cfg(feature = "pq-devnet")]
+    #[doc(hidden)]
+    pub fn pq_sidecar_avail_peers(&self) -> (usize, usize, usize) {
+        let st = lock(&self.state);
+        (
+            st.sidecar_avail.offences_peers(),
+            st.sidecar_avail.served_peers(),
+            st.sidecar_avail.disconnected_peers(),
+        )
+    }
+
+    /// Number of pending blocks in `SidecarAvailability` (tests).
+    #[cfg(feature = "pq-devnet")]
+    #[doc(hidden)]
+    pub fn pq_sidecar_pending_len(&self) -> usize {
+        lock(&self.state).sidecar_avail.pending_len()
+    }
+
+    /// Running counts of sidecar availability (timeouts, retries, withheld, penalties).
+    #[cfg(feature = "pq-devnet")]
+    pub fn pq_sidecar_avail_stats(&self) -> crate::pq_sidecar_avail::AvailStats {
+        lock(&self.state).sidecar_avail.stats()
+    }
+
+    /// Whether a complete sidecar for `(epoch, block_hash)` is cached for `0xec` serving (tests).
+    #[cfg(feature = "pq-devnet")]
+    #[doc(hidden)]
+    pub fn pq_sidecar_cached(&self, epoch: u64, block_hash: B256) -> bool {
+        lock(&self.state)
+            .sidecar_cache
+            .contains_key(&(epoch, block_hash))
+    }
+
+    /// Number of in-flight certificate fetches in `CertRefFetcher` (tests).
+    #[cfg(feature = "pq-devnet")]
+    #[doc(hidden)]
+    pub fn pq_cert_inflight_len(&self) -> usize {
+        lock(&self.state).cert_fetcher.inflight_len()
+    }
+
+    /// Announce-and-fetch send: sessions that did not negotiate the announce-and-fetch version get
+    /// the full body (flooding, as before). Of the sessions that did, ceil(sqrt(N)) get the full
+    /// body and the rest get the 0xe9 announcement. Every target is marked as knowing the body.
+    #[cfg(feature = "pq-devnet")]
+    fn send_bft_announce_fetch(
+        &self,
+        st: &mut State,
+        to: &[PeerId],
+        hash: &B256,
+        msg: &BftMessage,
+        own: bool,
+    ) -> usize {
+        let body = msg.encode_body();
+        let code = msg.code();
+        let (af, flood): (Vec<PeerId>, Vec<PeerId>) = to.iter().copied().partition(|p| {
+            st.peers
+                .get(p)
+                .is_some_and(|e| eth::carries_pq_af_wire(e.eth_version))
+        });
+        let (full, announce) = crate::pq_vote_wire::split_push(&af, *hash);
+        let ann = crate::pq_vote_wire::announcement_of(code, &body).map(|m| Message::Opaque {
+            code: codes::VOTE_ANNOUNCE,
+            item: eth::Raw(m.encode().into()),
+        });
+        let mut sent = 0;
+        for (p, m) in flood
+            .iter()
+            .chain(full.iter())
+            .map(|p| (p, Message::Bft(msg.clone())))
+            .chain(announce.iter().filter_map(|p| ann.clone().map(|a| (p, a))))
+        {
+            let Some(e) = st.peers.get(p) else { continue };
+            let q = if own { &e.own } else { &e.tx };
+            if q.try_send(Cmd::Send(m)).is_ok() {
                 sent += 1;
             } else {
                 self.meter.out_full();
@@ -1512,15 +2280,21 @@ impl Peers {
     pub fn broadcast_bft(&self, msg: &BftMessage) -> usize {
         let mut st = lock(&self.state);
         let (hash, to) = st.gossip.originate(msg);
-        self.send_bft(&mut st, &to, &hash, msg, true)
+        self.send_bft(&mut st, &to, &hash, msg, true, true)
     }
 
     /// Send our own BFT message again to every peer, also those that have it: the retry of a round that did not
     /// advance (ADR-010 section 16). Returns the peers reached.
+    ///
+    /// A retry is the full body to every peer, never announce-and-fetch: a signer re-signs the same
+    /// intent to the same bytes, so a retry has the digest of the first send. A peer in the
+    /// announcement set fetches a digest once, and one that dropped the body then (a round ahead of
+    /// its own while it caught up, a client that does not fetch) never gets it again; a stalled
+    /// round then never reaches its timeout certificate (chain 5150, round 75870).
     pub fn resend_bft(&self, msg: &BftMessage) -> usize {
         let mut st = lock(&self.state);
         let (hash, to) = st.gossip.resend(msg);
-        self.send_bft(&mut st, &to, &hash, msg, true)
+        self.send_bft(&mut st, &to, &hash, msg, true, false)
     }
 
     /// After verifying a BFT message received from `from`: send it to the others, once each.
@@ -1528,7 +2302,7 @@ impl Peers {
         let mut st = lock(&self.state);
         let hash = keccak256(msg.encode_body());
         let to = st.gossip.targets(&hash, Some(from));
-        self.send_bft(&mut st, &to, &hash, msg, false)
+        self.send_bft(&mut st, &to, &hash, msg, false, true)
     }
 
     /// A BFT message the application could not judge yet (no masternode set for its epoch, consensus not
@@ -1553,7 +2327,19 @@ impl Peers {
         let trusted = st.trust.is_trusted(id);
         match st.score.record(now, id, offence, trusted) {
             Verdict::Keep => Ok(()),
-            Verdict::Disconnect { .. } => Err(DisconnectReason::SubprotocolError),
+            Verdict::Disconnect {
+                reason,
+                ban_until_ms,
+            } => {
+                // a ban refuses the node's every reconnect with UselessPeer: say once why
+                let ban = ban_until_ms.map_or(0, |u| u.saturating_sub(now) / 1000);
+                tracing::info!(
+                    // info-ok: once per ban
+                    "peer {} disconnected for {reason:?} offences, banned for {ban} s",
+                    short(id)
+                );
+                Err(DisconnectReason::SubprotocolError)
+            }
         }
     }
 
@@ -1574,6 +2360,13 @@ impl Peers {
             let mut st = lock(&self.state);
             if mark_closed {
                 st.closed = true;
+            }
+            #[cfg(feature = "pq-devnet")]
+            {
+                let seqs: Vec<u64> = st.peers.values().map(|e| e.seq).collect();
+                for seq in seqs {
+                    st.remove_pq_peer(seq, &self.meter);
+                }
             }
             std::mem::take(&mut st.peers)
         };
@@ -1628,6 +2421,11 @@ struct Session {
 
 /// Capacity of the per-peer queue for our own BFT messages (a few rounds of vote, timeout, sync info).
 const OWN_QUEUE: usize = 16;
+/// Outbound queue capacity for low-priority epoch proof gossip (`0xe6..=0xe8`).
+pub const LOW_QUEUE: usize = 16;
+/// High-priority frames sent while a low-priority frame waits before it gets a turn,
+/// preventing starvation under steady BFT traffic while keeping BFT preemption strict.
+pub const HIGH_PRIORITY_BURST_LIMIT: usize = 16;
 
 /// Message classes and their per-peer queue (ADR-007 section 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1953,6 +2751,337 @@ impl Peers {
         }
     }
 
+    /// Answer a 0xea vote request from the body cache, within the peer's per-tick budget. A
+    /// malformed request scores as malformed. Past the budget for bodies new to the peer the answer
+    /// is empty, so an honest peer asks another announcer at once; past the budget for repeated or
+    /// unknown digests the request is dropped unanswered and scores as over its rate.
+    #[cfg(feature = "pq-devnet")]
+    fn serve_vote_request(&self, id: &PeerId, body: &[u8]) -> Result<(), DisconnectReason> {
+        use crate::pq_vote_wire::{ServeVerdict, VoteGossipMessage};
+        if !self.pq_af.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let digest = match VoteGossipMessage::decode(codes::GET_VOTE, body) {
+            Ok(VoteGossipMessage::Get { digest }) => digest,
+            _ => {
+                return self.offend(id, Offence::Malformed);
+            }
+        };
+        let reply = {
+            let mut st = lock(&self.state);
+            let key = st.peers.get(id).map_or(0, |e| e.seq);
+            let tick = st.vote_tick;
+            let verdict = st.vote_bodies.on_request(key, tick, digest);
+            if verdict == ServeVerdict::Flood {
+                drop(st);
+                return self.offend(id, Offence::RateExceeded);
+            }
+            let held = st.vote_bodies.get(&digest);
+            match held.filter(|_| verdict == ServeVerdict::Serve) {
+                Some((code, b)) => VoteGossipMessage::Body {
+                    code,
+                    digest,
+                    body: Some(b.to_vec().into()),
+                },
+                None => VoteGossipMessage::Body {
+                    code: codes::VOTE,
+                    digest,
+                    body: None,
+                },
+            }
+        };
+        let _ = self.send(
+            id,
+            Message::Opaque {
+                code: codes::VOTE_BODY,
+                item: eth::Raw(reply.encode().into()),
+            },
+        );
+        Ok(())
+    }
+
+    /// Answer an admitted `0xec` request from the cache or ask the follower for a retained sidecar.
+    #[cfg(feature = "pq-devnet")]
+    fn serve_sidecar_request(&self, id: &PeerId, body: &[u8]) -> Result<(), DisconnectReason> {
+        let (frames, missing) = {
+            let mut st = lock(&self.state);
+            let Some(seq) = st.peers.get(id).map(|e| e.seq) else {
+                return Ok(());
+            };
+            let tick = st.sidecar_tick;
+            let mut actions = crate::pq_sidecar_avail::AvailActions::default();
+            let Some(req) = st
+                .sidecar_avail
+                .admit_request(seq, body, tick, &mut actions)
+            else {
+                return if actions.disconnect.contains(&seq) {
+                    Err(DisconnectReason::SubprotocolError)
+                } else {
+                    Ok(())
+                };
+            };
+            if let Some((scheme, payload)) =
+                st.sidecar_cache.get(&(req.epoch, req.block_hash)).cloned()
+            {
+                let frames = st
+                    .sidecar_avail
+                    .answer_request(seq, tick, req, scheme, &payload);
+                (frames, None)
+            } else {
+                (
+                    Vec::new(),
+                    Some(RetainedSidecarRequest {
+                        peer: *id,
+                        seq,
+                        request: req,
+                    }),
+                )
+            }
+        };
+        if let Some(request) = missing.filter(|_| self.cfg.pq_v06_sidecar_from.is_some()) {
+            let sent = self.budget.charge_strict(body.len()).is_some_and(|held| {
+                self.events
+                    .try_send(Event::RetainedSidecarRequest { request, held })
+                    .is_ok()
+            });
+            if !sent {
+                self.meter.in_full();
+            }
+        }
+        for frame in frames {
+            let _ = self.send(
+                id,
+                Message::Opaque {
+                    code: codes::SIDECAR_RESERVED,
+                    item: eth::Raw(frame.into()),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Look up a retained sidecar outside the peer lock and send it on the requesting session.
+    #[cfg(feature = "pq-devnet")]
+    pub fn answer_retained_sidecar(
+        &self,
+        miss: RetainedSidecarRequest,
+        lookup: impl FnOnce(u64, B256) -> Option<(u16, alloy_primitives::Bytes)>,
+    ) {
+        let RetainedSidecarRequest { peer, seq, request } = miss;
+        let tx = {
+            let st = lock(&self.state);
+            let Some(entry) = st.peers.get(&peer).filter(|entry| entry.seq == seq) else {
+                return;
+            };
+            entry.tx.clone()
+        };
+        let Some((scheme, payload)) = lookup(request.epoch, request.block_hash) else {
+            return;
+        };
+        // charged to the tick it is answered in: the chain loop may take longer than a tick
+        let frames = {
+            let mut st = lock(&self.state);
+            let tick = st.sidecar_tick;
+            st.sidecar_avail
+                .answer_request(seq, tick, request, scheme, &payload)
+        };
+        for frame in frames {
+            let msg = Message::Opaque {
+                code: codes::SIDECAR_RESERVED,
+                item: eth::Raw(frame.into()),
+            };
+            if tx.try_send(Cmd::Send(msg)).is_err() {
+                self.meter.out_full();
+            }
+        }
+    }
+
+    /// Answer an inbound `GetCertByHash` request carried on `0xec` from `cert_cache` or the live
+    /// certificates.
+    #[cfg(feature = "pq-devnet")]
+    fn serve_cert_request(&self, id: &PeerId, body: &[u8]) -> Result<(), DisconnectReason> {
+        let Ok(req) = crate::pq_sidecar::GetCertByHash::decode(body) else {
+            return self.offend(id, Offence::Malformed);
+        };
+        // Per-peer, per-tick request budget, mirroring `SidecarAvailability::on_request`.
+        let payload = {
+            let mut st = lock(&self.state);
+            let Some(seq) = st.peers.get(id).map(|e| e.seq) else {
+                return Ok(());
+            };
+            let tick = st.sidecar_tick;
+            let entry = st.cert_served.entry(seq).or_insert((tick, 0, 0));
+            if entry.0 != tick {
+                *entry = (tick, 0, 0);
+            }
+            if entry.1 >= crate::pq_sidecar_avail::MAX_SIDECAR_REQUESTS_SERVED_PER_PEER_PER_TICK {
+                return Ok(());
+            }
+            entry.1 += 1;
+            let payload = st.cert(req.kind, req.cert_hash).cloned();
+            if let Some(bytes) = &payload {
+                let used = st.cert_served.get(&seq).map_or(0, |e| e.2);
+                if used.saturating_add(bytes.len())
+                    > crate::pq_sidecar_avail::MAX_SIDECAR_SERVE_BYTES_PER_PEER_PER_TICK
+                {
+                    return Ok(());
+                }
+                if let Some(e) = st.cert_served.get_mut(&seq) {
+                    e.2 = e.2.saturating_add(bytes.len());
+                }
+            }
+            payload
+        };
+        let resp = crate::pq_sidecar::CertByHashMsg {
+            request_id: req.request_id,
+            kind: req.kind,
+            cert_hash: req.cert_hash,
+            payload,
+        };
+        match resp.encode_frames() {
+            Ok(frames) => {
+                for frame in frames {
+                    let msg = Message::Opaque {
+                        code: codes::SIDECAR_RESERVED,
+                        item: eth::Raw(frame.into()),
+                    };
+                    if self.send(id, msg).is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                let bytes = resp.payload.as_ref().map_or(0, |p| p.len());
+                tracing::error!(
+                    target: "xone_net::peer",
+                    "peer {}: certificate {:?} {} of {bytes} bytes not sent: {e}",
+                    short(id),
+                    resp.kind,
+                    resp.cert_hash
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate an inbound ephemeral TC sidecar (`XONETC06`) on `0xe5`. Fail-closed on decode or
+    /// `tc_hash` mismatch; never cached in `sidecar_cache`; forwarded to consensus for
+    /// `verify_and_drop`.
+    #[cfg(feature = "pq-devnet")]
+    fn on_tc_sidecar(
+        &self,
+        id: &PeerId,
+        body: &[u8],
+        q: &mut Queues,
+    ) -> Result<(), DisconnectReason> {
+        let Ok(tc) = crate::pq_sidecar::TcSidecarPayload::decode(body) else {
+            return self.offend(id, Offence::Malformed);
+        };
+        let computed = xone_primitives::compute_tc_sigs_root(tc.round, tc.gap_number, &tc.tc_sigs);
+        if computed != tc.tc_hash {
+            return self.offend(id, Offence::Malformed);
+        }
+        drop(tc);
+        self.enqueue(
+            id,
+            q,
+            Message::Opaque {
+                code: codes::SIDECAR_RESERVED,
+                item: eth::Raw(body.to_vec().into()),
+            },
+            body.len(),
+        )
+    }
+
+    /// Take one chunk (`XONECC06`) of a certificate answer; the last one completes it as a whole
+    /// `CertByHashMsg`.
+    #[cfg(feature = "pq-devnet")]
+    fn on_cert_chunk(
+        &self,
+        s: &Session,
+        body: &[u8],
+        q: &mut Queues,
+    ) -> Result<(), DisconnectReason> {
+        let Ok(chunk) = crate::pq_sidecar::CertChunkMsg::decode(body) else {
+            return self.offend(&s.id, Offence::Malformed);
+        };
+        let taken = {
+            let mut st = lock(&self.state);
+            let tick = st.cert_tick;
+            let taken = st.cert_fetcher.on_chunk(s.seq, chunk, tick);
+            st.send_cert_fetches(&self.meter);
+            taken
+        };
+        match taken {
+            Ok(Some(whole)) => match whole.encode() {
+                Ok(body) => self.take_cert(s, whole, &body, q),
+                Err(_) => self.offend(&s.id, Offence::Malformed),
+            },
+            Ok(None) | Err(crate::pq_sidecar::CertFetchError::UnknownResponse) => Ok(()),
+            Err(_) => self.offend(&s.id, Offence::Malformed),
+        }
+    }
+
+    /// Validate an inbound `CertByHashMsg` (`XONECR06`) on `0xe5` against `CertRefFetcher`.
+    #[cfg(feature = "pq-devnet")]
+    fn on_cert_response(
+        &self,
+        s: &Session,
+        body: &[u8],
+        q: &mut Queues,
+    ) -> Result<(), DisconnectReason> {
+        let Ok(msg) = crate::pq_sidecar::CertByHashMsg::decode(body) else {
+            return self.offend(&s.id, Offence::Malformed);
+        };
+        self.take_cert(s, msg, body, q)
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn take_cert(
+        &self,
+        s: &Session,
+        msg: crate::pq_sidecar::CertByHashMsg,
+        body: &[u8],
+        q: &mut Queues,
+    ) -> Result<(), DisconnectReason> {
+        let id = &s.id;
+        let kind = msg.kind;
+        let mut st = lock(&self.state);
+        let result = st.cert_fetcher.on_response(s.seq, msg, |raw| match kind {
+            crate::pq_sidecar::CertKind::Qc => {
+                let mut s = raw;
+                match <xone_primitives::QuorumCert as alloy_rlp::Decodable>::decode(&mut s) {
+                    Ok(qc) if s.is_empty() => xone_primitives::quorum_cert_hash(&qc),
+                    _ => B256::ZERO,
+                }
+            }
+            crate::pq_sidecar::CertKind::Tc => {
+                let mut s = raw;
+                match <xone_primitives::TimeoutCert as alloy_rlp::Decodable>::decode(&mut s) {
+                    Ok(tc) if s.is_empty() => xone_primitives::timeout_cert_hash(&tc),
+                    _ => B256::ZERO,
+                }
+            }
+        });
+        st.send_cert_fetches(&self.meter);
+        drop(st);
+        match result {
+            Ok(Some(_)) => self.enqueue(
+                id,
+                q,
+                Message::Opaque {
+                    code: codes::SIDECAR_RESERVED,
+                    item: eth::Raw(body.to_vec().into()),
+                },
+                body.len(),
+            ),
+            Ok(None) => Ok(()),
+            // the answer to a fetch that already timed out (or was answered): late, not malformed
+            Err(crate::pq_sidecar::CertFetchError::UnknownResponse) => Ok(()),
+            Err(_) => self.offend(id, Offence::Malformed),
+        }
+    }
+
     /// One inbound eth message. `Err` ends the session.
     fn on_message(
         &self,
@@ -1985,10 +3114,103 @@ impl Peers {
             };
             return self.enqueue(&s.id, q, msg, body.len());
         }
+        #[cfg(feature = "pq-devnet")]
+        if eth::carries_pq_af_wire(s.version) && code == codes::GET_VOTE {
+            return self.serve_vote_request(&s.id, body);
+        }
+        // the announcer and the server of a body have it: a relay of it never goes back to them
+        #[cfg(feature = "pq-devnet")]
+        if eth::carries_pq_af_wire(s.version)
+            && matches!(code, codes::VOTE_ANNOUNCE | codes::VOTE_BODY)
+        {
+            use crate::pq_vote_wire::VoteGossipMessage;
+            if let Ok(
+                VoteGossipMessage::Announce { digest, .. }
+                | VoteGossipMessage::Body {
+                    digest,
+                    body: Some(_),
+                    ..
+                },
+            ) = VoteGossipMessage::decode(code, body)
+            {
+                lock(&self.state).gossip.mark(&s.id, digest);
+            }
+        }
+        #[cfg(feature = "pq-devnet")]
+        if eth::carries_pq_af_wire(s.version) && code == codes::GET_SIDECAR {
+            if body.starts_with(crate::pq_sidecar::CERT_REQ_MAGIC) {
+                return self.serve_cert_request(&s.id, body);
+            }
+            return self.serve_sidecar_request(&s.id, body);
+        }
+        #[cfg(feature = "pq-devnet")]
+        if eth::carries_pq_af_wire(s.version) && code == codes::SIDECAR_RESERVED {
+            if body.starts_with(crate::pq_sidecar::TC_SIDECAR_MAGIC) {
+                return self.on_tc_sidecar(&s.id, body, q);
+            }
+            if body.starts_with(crate::pq_sidecar::CERT_RESP_MAGIC) {
+                return self.on_cert_response(s, body, q);
+            }
+            if body.starts_with(crate::pq_sidecar::CERT_CHUNK_MAGIC) {
+                return self.on_cert_chunk(s, body, q);
+            }
+            let disconnect = {
+                let mut st = lock(&self.state);
+                if st.sidecar_avail.pending_len() > 0 {
+                    let mut actions = crate::pq_sidecar_avail::AvailActions::default();
+                    let _ = st.sidecar_avail.on_answer(s.seq, body, &mut actions);
+                    actions.disconnect.contains(&s.seq)
+                } else {
+                    false
+                }
+            };
+            if disconnect {
+                return Err(DisconnectReason::SubprotocolError);
+            }
+        }
+        #[cfg(feature = "pq-devnet")]
+        if eth::carries_pq_af_wire(s.version) && code == codes::SYNC_INFO && body.len() <= 160 {
+            let mut slice = body;
+            if let Ok(info) =
+                <xone_primitives::SyncInfoRef as alloy_rlp::Decodable>::decode(&mut slice)
+            {
+                if slice.is_empty() {
+                    let accepted = {
+                        let mut st = lock(&self.state);
+                        let accepted = st.note_sync_ref(s, &info).is_some_and(|failed| {
+                            st.gossip.receive_hash(keccak256(body)) || failed
+                        });
+                        st.send_cert_fetches(&self.meter);
+                        accepted
+                    };
+                    if accepted {
+                        return self.enqueue(
+                            &s.id,
+                            q,
+                            Message::Opaque {
+                                code: codes::SYNC_INFO,
+                                item: eth::Raw(body.to_vec().into()),
+                            },
+                            body.len(),
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+        }
         if codes::is_bft(code) {
             // Strict decode, size cap and dedup: malformed and oversized BFT messages are scored
             // and dropped (geth drops them silently), the session goes on until the threshold.
             let r = lock(&self.state).gossip.receive(&s.id, code, body);
+            #[cfg(feature = "pq-devnet")]
+            if matches!(code, codes::VOTE | codes::TIMEOUT)
+                && matches!(r, Receive::Accepted { .. } | Receive::Repeat { .. })
+            {
+                // only a body that passed the size cap and the strict decode is kept, so a
+                // malformed or rejected body cannot evict a valid one; it can be served later
+                // to a peer that asks for it by digest
+                lock(&self.state).vote_bodies.insert(code, body);
+            }
             return match r {
                 Receive::Accepted { msg, .. } | Receive::Repeat { msg, .. } => {
                     self.enqueue(&s.id, q, Message::Bft(msg), body.len())
@@ -1997,7 +3219,14 @@ impl Peers {
                 Receive::Duplicate | Receive::UnknownPeer => Ok(()),
             };
         }
-        match eth::decode_for_layout(framing(s.version), s.version, code, body, self.cfg.subnet) {
+        match eth::decode_for_layout_pq_v06(
+            framing(s.version),
+            s.version,
+            code,
+            body,
+            self.cfg.subnet,
+            self.cfg.pq_v06_sidecar_from,
+        ) {
             Ok(Message::Status(_)) => Err(DisconnectReason::ProtocolError),
             // eth/100 has no request id: the first answer after the challenge is its answer
             Ok(Message::BlockHeaders { id, headers })
@@ -2039,14 +3268,54 @@ impl Peers {
     }
 }
 
-/// The next command for the writer: our own BFT messages first, then the shared queue. A closed
-/// `own` is skipped: the entry is dropped together with a queued Close, which must still be read.
-async fn next_cmd(own: &mut mpsc::Receiver<Cmd>, rx: &mut mpsc::Receiver<Cmd>) -> Option<Cmd> {
-    tokio::select! {
-        biased;
-        Some(c) = own.recv() => Some(c),
-        c = rx.recv() => c,
+/// The next command for the writer: our own BFT messages first, then the high/normal queue, then
+/// the low-priority epoch-proof queue (`0xe6..=0xe8`). After `HIGH_PRIORITY_BURST_LIMIT`
+/// high-priority frames with a proof waiting, one queued low-priority frame is popped so bulk
+/// proofs still make progress under steady BFT traffic. Closed `own` and `low` lanes are skipped
+/// so a queued `Close` on `rx` is still read.
+async fn next_cmd(
+    own: &mut mpsc::Receiver<Cmd>,
+    rx: &mut mpsc::Receiver<Cmd>,
+    low: &mut mpsc::Receiver<Cmd>,
+    high_streak: &mut usize,
+    held: &mut Option<Cmd>,
+) -> Option<Cmd> {
+    if *high_streak >= HIGH_PRIORITY_BURST_LIMIT {
+        // A queued `Close` on `rx` goes before the fairness low-priority frame.
+        if held.is_none() {
+            if let Ok(c) = rx.try_recv() {
+                *held = Some(c);
+            }
+        }
+        if matches!(held, Some(Cmd::Close(_))) {
+            return held.take();
+        }
+        if let Ok(c) = low.try_recv() {
+            *high_streak = 0;
+            return Some(c);
+        }
     }
+    let high = if held.is_some() {
+        // Give our own messages priority over the held command, as in the select below.
+        own.try_recv().ok().or_else(|| held.take())
+    } else {
+        tokio::select! {
+            biased;
+            Some(c) = own.recv() => Some(c),
+            c = rx.recv() => c,
+            Some(c) = low.recv() => {
+                *high_streak = 0;
+                return Some(c);
+            }
+        }
+    };
+    // A new proof should not inherit a burst that happened while its lane was empty.
+    *high_streak = if low.is_empty() {
+        0
+    } else {
+        high_streak.saturating_add(1)
+    };
+    high
 }
 
 async fn session<Io>(
@@ -2056,6 +3325,7 @@ async fn session<Io>(
     subs: Vec<(Sub, u64)>,
     mut rx: mpsc::Receiver<Cmd>,
     mut own_rx: mpsc::Receiver<Cmd>,
+    mut low_rx: mpsc::Receiver<Cmd>,
 ) where
     Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -2073,7 +3343,17 @@ async fn session<Io>(
                         unsent: false,
                     });
                 }
-                _ => return session_end(&p, &s, conn, DisconnectReason::NetworkError, true).await,
+                _ => {
+                    return session_end(
+                        &p,
+                        &s,
+                        conn,
+                        DisconnectReason::NetworkError,
+                        DisconnectReason::NetworkError,
+                        true,
+                    )
+                    .await
+                }
             }
         }
     }
@@ -2097,6 +3377,9 @@ async fn session<Io>(
     let mut remote_reason = None;
     // the last wire codes each way, for the session-end debug line
     let mut wire = WireTail::default();
+    let mut high_streak: usize = 0;
+    // an `rx` command taken out of turn by `next_cmd`, delivered in its place
+    let mut held_rx: Option<Cmd> = None;
     // (reason, true if the connection is already gone and no Disconnect can be sent)
     let (reason, gone) = loop {
         let last_rx = conn.last_rx();
@@ -2109,9 +3392,15 @@ async fn session<Io>(
         let fits = next.is_some_and(|n| p.budget.fits(p.event_bytes(), n));
         tokio::select! {
             biased;
-            cmd = next_cmd(&mut own_rx, &mut rx) => match cmd {
+            cmd = next_cmd(&mut own_rx, &mut rx, &mut low_rx, &mut high_streak, &mut held_rx) => match cmd {
                 Some(Cmd::Send(Message::Sub { sub, code, body })) => {
                     // a capability the peer does not share is never sent
+                    // xpre/1 messages (preimages) also go to a peer that negotiated xpre/3
+                    let sub = if sub == Sub::Xpre && subs.iter().any(|(x, _)| *x == Sub::Xpre3) {
+                        Sub::Xpre3
+                    } else {
+                        sub
+                    };
                     if let Some((_, base)) = subs.iter().find(|(x, _)| *x == sub) {
                         if !sub.is_request(code) {
                             if let Some(waited) = wire.sub_answer_out(Instant::now()) {
@@ -2253,7 +3542,7 @@ async fn session<Io>(
         Some(r) => p.meter.disconnect(r, meter::Side::Remote, &client),
         None => p.meter.disconnect(reason, meter::Side::Local, &client),
     }
-    session_end(&p, &s, conn, reason, gone).await
+    session_end(&p, &s, conn, reason, remote_reason.unwrap_or(reason), gone).await
 }
 
 /// The last wire message codes (offset included) sent and received in a session, oldest first
@@ -2319,6 +3608,7 @@ async fn session_end<Io>(
     s: &Session,
     mut conn: Conn<Io>,
     reason: DisconnectReason,
+    reported: DisconnectReason,
     gone: bool,
 ) where
     Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -2327,6 +3617,8 @@ async fn session_end<Io>(
         let mut st = lock(&p.state);
         if st.peers.get(&s.id).is_some_and(|e| e.seq == s.seq) {
             st.peers.remove(&s.id);
+            #[cfg(feature = "pq-devnet")]
+            st.remove_pq_peer(s.seq, &p.meter);
             st.gossip.remove_peer(&s.id);
         }
     }
@@ -2334,9 +3626,13 @@ async fn session_end<Io>(
         bye(&mut conn, reason, p.cfg.disconnect_timeout).await;
     }
     // best effort: the application may have stopped listening
+    let ev = Event::Disconnected {
+        peer: s.id,
+        reason: reported,
+    };
     let sent = timeout(p.cfg.disconnect_timeout, {
-        p.fanout(&Event::Disconnected { peer: s.id }, 0);
-        p.events.send(Event::Disconnected { peer: s.id })
+        p.fanout(&ev, 0);
+        p.events.send(ev)
     })
     .await;
     drop(sent);
@@ -2589,6 +3885,227 @@ mod unreserved_tests {
         drop((x, y));
         assert_eq!(held(&b), 0, "bytes leaked");
     }
+
+    #[tokio::test]
+    async fn next_cmd_preempts_512kib_epoch_proofs_for_bft_and_prevents_starvation() {
+        let (own_tx, mut own_rx) = mpsc::channel(OWN_QUEUE);
+        let (hi_tx, mut hi_rx) = mpsc::channel(64);
+        let (lo_tx, mut lo_rx) = mpsc::channel(LOW_QUEUE);
+        let mut high_streak = 0usize;
+        let mut held_rx = None;
+
+        // Queue four 512 KiB 0xe8 epoch proof frames on the low-priority lane first.
+        let big_proof = || {
+            Cmd::Send(Message::Opaque {
+                code: 0xe8,
+                item: eth::Raw(vec![0xaa; 512 * 1024].into()),
+            })
+        };
+        for _ in 0..4 {
+            lo_tx.try_send(big_proof()).unwrap();
+        }
+        // Then enqueue high-priority BFT frames (own Vote + relayed Timeout + 0xec sidecar fetch).
+        own_tx
+            .try_send(Cmd::Send(Message::Opaque {
+                code: codes::VOTE,
+                item: eth::Raw(vec![1; 64].into()),
+            }))
+            .unwrap();
+        hi_tx
+            .try_send(Cmd::Send(Message::Opaque {
+                code: codes::TIMEOUT,
+                item: eth::Raw(vec![2; 64].into()),
+            }))
+            .unwrap();
+        hi_tx
+            .try_send(Cmd::Send(Message::Opaque {
+                code: codes::GET_SIDECAR,
+                item: eth::Raw(vec![3; 40].into()),
+            }))
+            .unwrap();
+
+        // All high-priority frames must preempt the already-queued 512 KiB 0xe8 frames.
+        let mut order = Vec::new();
+        for _ in 0..7 {
+            let cmd = next_cmd(
+                &mut own_rx,
+                &mut hi_rx,
+                &mut lo_rx,
+                &mut high_streak,
+                &mut held_rx,
+            )
+            .await
+            .unwrap();
+            let Cmd::Send(m) = cmd else {
+                panic!("expected Send");
+            };
+            order.push(m.code());
+        }
+        assert_eq!(
+            order,
+            vec![
+                codes::VOTE,
+                codes::TIMEOUT,
+                codes::GET_SIDECAR,
+                0xe8,
+                0xe8,
+                0xe8,
+                0xe8,
+            ]
+        );
+
+        // Fairness bound: under steady high-priority BFT traffic, a queued 0xe8 frame still makes
+        // progress after HIGH_PRIORITY_BURST_LIMIT consecutive high-priority frames.
+        high_streak = 0;
+        for _ in 0..(HIGH_PRIORITY_BURST_LIMIT + 4) {
+            hi_tx
+                .try_send(Cmd::Send(Message::Opaque {
+                    code: codes::VOTE,
+                    item: eth::Raw(vec![1; 32].into()),
+                }))
+                .unwrap();
+        }
+        lo_tx.try_send(big_proof()).unwrap();
+        let mut drained = Vec::new();
+        for _ in 0..(HIGH_PRIORITY_BURST_LIMIT + 5) {
+            let cmd = next_cmd(
+                &mut own_rx,
+                &mut hi_rx,
+                &mut lo_rx,
+                &mut high_streak,
+                &mut held_rx,
+            )
+            .await
+            .unwrap();
+            let Cmd::Send(m) = cmd else {
+                panic!("expected Send");
+            };
+            drained.push(m.code());
+        }
+        assert_eq!(drained[HIGH_PRIORITY_BURST_LIMIT], 0xe8);
+        assert_eq!(drained.iter().filter(|&&c| c == 0xe8).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn next_cmd_takes_a_queued_close_before_the_fairness_low_priority_frame() {
+        let (_own_tx, mut own_rx) = mpsc::channel(OWN_QUEUE);
+        let (hi_tx, mut hi_rx) = mpsc::channel(64);
+        let (lo_tx, mut lo_rx) = mpsc::channel(LOW_QUEUE);
+        let mut high_streak = 0usize;
+        let mut held_rx = None;
+        // Keep a proof waiting throughout the burst so the fairness rule applies.
+        lo_tx
+            .try_send(Cmd::Send(Message::Opaque {
+                code: 0xe8,
+                item: eth::Raw(vec![0xaa; 64].into()),
+            }))
+            .unwrap();
+        for _ in 0..HIGH_PRIORITY_BURST_LIMIT {
+            hi_tx
+                .try_send(Cmd::Send(Message::Opaque {
+                    code: codes::VOTE,
+                    item: eth::Raw(vec![1; 32].into()),
+                }))
+                .unwrap();
+        }
+        for _ in 0..HIGH_PRIORITY_BURST_LIMIT {
+            let cmd = next_cmd(
+                &mut own_rx,
+                &mut hi_rx,
+                &mut lo_rx,
+                &mut high_streak,
+                &mut held_rx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(cmd, Cmd::Send(_)));
+        }
+        assert_eq!(high_streak, HIGH_PRIORITY_BURST_LIMIT);
+        hi_tx
+            .try_send(Cmd::Close(DisconnectReason::UselessPeer))
+            .unwrap();
+        let cmd = next_cmd(
+            &mut own_rx,
+            &mut hi_rx,
+            &mut lo_rx,
+            &mut high_streak,
+            &mut held_rx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(cmd, Cmd::Close(_)),
+            "a queued low-priority frame was sent before the queued Close"
+        );
+        // the low-priority frame follows, and nothing taken out of turn is lost
+        let cmd = next_cmd(
+            &mut own_rx,
+            &mut hi_rx,
+            &mut lo_rx,
+            &mut high_streak,
+            &mut held_rx,
+        )
+        .await
+        .unwrap();
+        let Cmd::Send(m) = cmd else {
+            panic!("expected Send");
+        };
+        assert_eq!(m.code(), 0xe8);
+        assert!(held_rx.is_none());
+
+        // a high-priority frame taken out of turn is delivered after own, before rx and low
+        high_streak = HIGH_PRIORITY_BURST_LIMIT;
+        hi_tx
+            .try_send(Cmd::Send(Message::Opaque {
+                code: codes::TIMEOUT,
+                item: eth::Raw(vec![1; 32].into()),
+            }))
+            .unwrap();
+        lo_tx
+            .try_send(Cmd::Send(Message::Opaque {
+                code: 0xe8,
+                item: eth::Raw(vec![0xaa; 64].into()),
+            }))
+            .unwrap();
+        let cmd = next_cmd(
+            &mut own_rx,
+            &mut hi_rx,
+            &mut lo_rx,
+            &mut high_streak,
+            &mut held_rx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(cmd, Cmd::Send(ref m) if m.code() == 0xe8));
+        assert!(held_rx.is_some());
+        hi_tx
+            .try_send(Cmd::Send(Message::Opaque {
+                code: codes::VOTE,
+                item: eth::Raw(vec![1; 32].into()),
+            }))
+            .unwrap();
+        let cmd = next_cmd(
+            &mut own_rx,
+            &mut hi_rx,
+            &mut lo_rx,
+            &mut high_streak,
+            &mut held_rx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(cmd, Cmd::Send(ref m) if m.code() == codes::TIMEOUT));
+        let cmd = next_cmd(
+            &mut own_rx,
+            &mut hi_rx,
+            &mut lo_rx,
+            &mut high_streak,
+            &mut held_rx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(cmd, Cmd::Send(ref m) if m.code() == codes::VOTE));
+        assert!(held_rx.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -2628,5 +4145,91 @@ mod wire_tail_tests {
             w.sub_request_in(t0 + Duration::from_millis(i));
         }
         assert_eq!(w.sub_pending.len(), 64);
+    }
+}
+
+#[cfg(test)]
+mod peer_score_rows_tests {
+    use super::*;
+    use crate::rlpx::PeerId;
+    use secp256k1::SecretKey;
+    use xone_primitives::limits::PeerLimits;
+
+    fn peers() -> Peers {
+        let k = SecretKey::from_secret_bytes([9u8; 32]).expect("key");
+        Peers::new(Config::new("xone/test", 552, B256::ZERO), k).0
+    }
+
+    fn pid(b: u8) -> PeerId {
+        PeerId::from([b; 64])
+    }
+
+    /// Counts `n` offences of `id` through the same path as the wire layer.
+    fn offend_n(p: &Peers, id: PeerId, n: usize) {
+        for _ in 0..n {
+            let _ = p.offend(&id, Offence::Malformed);
+        }
+    }
+
+    /// Banned first, then the higher score, then the lower id. A banned peer has no points
+    /// left (its budget is released at the ban), so it must still come first.
+    #[test]
+    fn peer_scores_sorts_banned_first_then_score_then_id() {
+        let p = peers();
+        let banned = pid(0x0b);
+        let scored_hi = pid(0x30);
+        let scored_lo = pid(0x20);
+        let trusted = pid(0x10);
+        let lim = PeerLimits::default();
+        let per = u64::from(lim.malformed);
+        // enough malformed offences to pass the threshold: the ban comes with the last one
+        offend_n(
+            &p,
+            banned,
+            usize::try_from(u64::from(lim.threshold) / per).expect("small"),
+        );
+        // five offences, not trusted
+        offend_n(&p, scored_hi, 5);
+        offend_n(&p, scored_lo, 5);
+        // three offences, trusted: scored, but no ban follows
+        p.add_trusted(trusted);
+        offend_n(&p, trusted, 3);
+
+        let (now, rows) = p.peer_scores();
+        let ids: Vec<PeerId> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![banned, scored_lo, scored_hi, trusted], "{rows:?}");
+
+        let b = &rows[0];
+        assert_eq!(b.points, 0);
+        assert!(!b.trusted);
+        let until = b.ban_until_ms.expect("the banned peer shows its ban end");
+        assert!(
+            until > now,
+            "the ban ends after the snapshot: {until} vs {now}"
+        );
+        assert!(rows[1..].iter().all(|r| r.ban_until_ms.is_none()));
+
+        let t = &rows[3];
+        assert!(t.trusted, "the trusted mark is read from the trust set");
+        assert_eq!(t.points, 3 * per);
+        assert_eq!(rows[1].points, 5 * per);
+        assert!(!rows[1].trusted && !rows[2].trusted);
+    }
+
+    /// The same call twice gives the same rows: reading changes no score and no ban.
+    #[test]
+    fn peer_scores_is_read_only() {
+        let p = peers();
+        offend_n(&p, pid(0x01), 10);
+        offend_n(&p, pid(0x02), 4);
+        let (_, first) = p.peer_scores();
+        let (_, second) = p.peer_scores();
+        assert_eq!(first, second);
+        assert_eq!(p.banned_hashes(), Vec::<B256>::new());
+        assert_eq!(
+            p.banned(),
+            Vec::<PeerId>::new(),
+            "a score ban is not an operator ban"
+        );
     }
 }

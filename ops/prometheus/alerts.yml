@@ -159,3 +159,18 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $labels.instance }}: PQ verifier {{ $labels.precompile }} returned {{ $labels.outcome }}"
+      - alert: XonePqEpochProverCircuitOpen
+        expr: xone_pq_epoch_prover_circuit_open == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: epoch prover circuit breaker is open; the node has stopped taking proof work, check the prover logs"
+      # 10 is K, the sidecar retention window in epochs (DEFAULT_SIDECAR_RETENTION_EPOCHS).
+      - alert: XonePqSidecarBacklog
+        expr: xone_pq_sidecar_unproven_epochs > 10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: {{ $value }} stored sidecar epochs have no epoch proof (retention window is 10)"

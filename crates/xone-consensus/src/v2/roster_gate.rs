@@ -637,8 +637,7 @@ mod tests {
     }
 
     /// Rows `d9-` use the decided floor of 90. Margin 17 and limit 24 stay assumed.
-    /// Roster 90 is the margin boundary (not one of the six qualification sizes): at the
-    /// floor and under floor plus margin.
+    /// The floor is 90 seats. With the assumed margin, eligibility starts at 107.
     #[test]
     fn decided_floor_vectors_cover_floor_margin_and_concentration() {
         let doc: Value = serde_json::from_str(VECTORS).unwrap();
@@ -648,10 +647,9 @@ mod tests {
             .iter()
             .filter(|r| r["id"].as_str().unwrap().starts_with("d9-"))
             .collect();
-        assert!(rows.len() >= 8, "decided-floor rows: {}", rows.len());
         let mut sizes = BTreeSet::new();
         let mut states = BTreeSet::new();
-        let mut concentration = BTreeSet::new();
+        let mut before = BTreeSet::new();
         for r in &rows {
             let floor = num(&r["policy"]["floor"]);
             assert_eq!(floor, DECIDED_ROSTER_FLOOR, "{}", r["id"]);
@@ -683,7 +681,9 @@ mod tests {
             let largest = num(&r["expect"]["largest_seats"]);
             let ok = r["expect"]["concentration_ok"].as_bool().unwrap();
             assert_eq!(ok, largest <= 24, "{}", r["id"]);
-            concentration.insert(ok);
+            if r["phase"] == "before" {
+                before.insert((n, largest));
+            }
         }
         for required in [108, 89, 73, 72, 60, 41] {
             assert!(
@@ -696,7 +696,9 @@ mod tests {
             states,
             BTreeSet::from(["Eligible", "BelowMargin", "BelowFloor"])
         );
-        assert_eq!(concentration, BTreeSet::from([true, false]));
+        for edge in [(106, 24), (107, 24), (107, 25)] {
+            assert!(before.contains(&edge), "missing (roster, largest) {edge:?}");
+        }
         // At 90 seats the quorum follows the actual roster (61), not the 73 of a 108-seat roster.
         let at_floor = rows
             .iter()

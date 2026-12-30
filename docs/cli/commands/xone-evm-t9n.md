@@ -18,6 +18,9 @@ Options:
       --state.eth
           Accepted for the EEST gate; t9n always applies Ethereum rules.
 
+      --state.hegota-devnet1
+          Run Bogota networks with the hegota-devnet-1 rules (EEST tests-hegota-devnet@v1.0.0) instead of the hegota-devnet-0 rules. Needs --state.eth.
+
   -h, --help
           Print help
 ```

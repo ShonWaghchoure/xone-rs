@@ -34,13 +34,16 @@ use xone_state::{
     rowbuild::{self, Row},
 };
 
-use super::trierows::{join_parts, part_nibbles};
+use super::trierows::{join_parts, min_leaves_for, part_nibbles, put_rows};
 
 type R<V> = Result<V, MdbxError>;
 
+/// Completed storage trie root from a prebuild: `(account_hash, generation, storage_root)`.
+pub type BuiltRoot = (B256, u64, B256);
+
 /// Built rows the slot writer has not taken yet, at most (each holds the rows of an account or a
 /// part, a few MB): builders wait for room.
-const BUILT_QUEUE: usize = 64;
+const BUILT_QUEUE: usize = 16;
 
 /// One build job: an account whole, or one part of a large one.
 #[derive(Clone, Copy)]
@@ -163,6 +166,19 @@ impl Prebuild {
         lock(&self.shared.st).gens.get(ha) == Some(&gen)
     }
 
+    /// Runs `f` while holding the prebuild state lock if and only if `gen` is still the current
+    /// generation of `ha`. Because [`Self::touch`] acquires the same lock before advancing the
+    /// generation, a concurrent `touch(ha)` cannot interleave between the check and `f`.
+    pub fn if_current(&self, ha: &B256, gen: u64, f: impl FnOnce()) -> bool {
+        let st = lock(&self.shared.st);
+        if st.gens.get(ha) == Some(&gen) {
+            f();
+            true
+        } else {
+            false
+        }
+    }
+
     /// The slots of `ha` at generation `gen` are written up to the start of part `upto` of
     /// 16^`depth` (`usize::MAX`: all of them): build what was not queued yet, whole when `depth`
     /// is 0. A large account downloads in key order, so a part below its cursor is final and is
@@ -193,6 +209,12 @@ impl Prebuild {
         self.shared.changed.notify_all();
     }
 
+    /// Whether any prebuild job is queued or currently being hashed by a worker.
+    pub fn has_work(&self) -> bool {
+        let st = lock(&self.shared.st);
+        !st.stop && (!st.queue.is_empty() || st.busy > 0)
+    }
+
     /// Waits until every queued job is built and handed over (the slot writer takes what is
     /// handed over when it settles).
     pub fn drain(&self) {
@@ -204,6 +226,17 @@ impl Prebuild {
                 .wait(st)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// Whether `ha`'s prebuilt storage trie rows are valid at its current generation.
+    pub fn is_built_current(&self, ha: &B256) -> bool {
+        if self.shared.failed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let st = lock(&self.shared.st);
+        st.built
+            .get(ha)
+            .is_some_and(|(g, _)| st.gens.get(ha) == Some(g))
     }
 
     /// Stops the builders and gives the accounts whose rows are in the store at their current
@@ -223,6 +256,9 @@ impl Prebuild {
 
     fn stop(&self) {
         lock(&self.shared.st).stop = true;
+        // Drop any untaken receiver so workers blocked on `out.send` wake up and exit instead of
+        // deadlocking `join()`.
+        let _ = lock(&self.rx).take();
         self.shared.changed.notify_all();
         for t in lock(&self.threads).drain(..) {
             let _ = t.join();
@@ -258,28 +294,32 @@ impl Sink {
     /// is left), and gives how many builds it took. A build of a generation that is not current is
     /// dropped. The budget keeps a transaction that carries slots or codes short: those are what
     /// the download waits for.
-    pub fn write(&mut self, tx: &Wr, rows: Option<usize>) -> R<usize> {
+    pub fn write(&mut self, tx: &Wr, rows: Option<usize>) -> R<(usize, Vec<BuiltRoot>)> {
         let (mut n, mut written) = (0, 0usize);
+        let mut roots = Vec::new();
         while rows.is_none_or(|r| written < r) {
             let Ok(b) = self.rx.try_recv() else {
                 break;
             };
             n += 1;
             written += b.rows.len();
-            self.take(tx, b)?;
+            if let Some(done) = self.take(tx, b)? {
+                roots.push(done);
+            }
         }
-        Ok(n)
+        Ok((n, roots))
     }
 
-    fn take(&mut self, tx: &Wr, b: Built) -> R<()> {
+    fn take(&mut self, tx: &Wr, b: Built) -> R<Option<BuiltRoot>> {
         if !self.pre.current(&b.ha, b.gen) {
             self.parts.remove(&b.ha);
-            return Ok(());
+            return Ok(None);
         }
         let Some((part, depth)) = b.part else {
-            tx.put_ordered(T::TrieNodes, b.rows.iter().map(|(k, v)| (k, v)))?;
-            self.record(b.ha, b.gen, rowbuild::root_of(b.node.as_ref()));
-            return Ok(());
+            put_rows(tx, &b.rows)?;
+            let root = rowbuild::root_of(b.node.as_ref());
+            self.record(b.ha, b.gen, root);
+            return Ok(Some((b.ha, b.gen, root)));
         };
         let n = 1usize << (4 * depth);
         let fresh = || Parts {
@@ -298,26 +338,27 @@ impl Sink {
         }
         ps.waiting.insert(part, (b.node, b.rows));
         while let Some((node, rows)) = ps.waiting.remove(&ps.next) {
-            tx.put_ordered(T::TrieNodes, rows.iter().map(|(k, v)| (k, v)))?;
+            put_rows(tx, &rows)?;
             ps.refs[ps.next] = node;
             ps.next += 1;
         }
         if ps.next < n {
-            return Ok(());
+            return Ok(None);
         }
         let Some(ps) = self.parts.remove(&b.ha) else {
-            return Ok(());
+            return Ok(None);
         };
         let mut top = Vec::new();
         if let Some(root) = join_parts(&b.ha, ps.refs, ps.depth, &mut top) {
-            tx.put_ordered(T::TrieNodes, top.iter().map(|(k, v)| (k, v)))?;
+            put_rows(tx, &top)?;
             self.record(b.ha, b.gen, root);
+            Ok(Some((b.ha, b.gen, root)))
         } else {
             // not a branch above the parts: the account is built whole at the verify step
             let p = prefix(&b.ha);
             tx.del_range(T::TrieNodes, &p, prefix_end(&p).as_deref())?;
+            Ok(None)
         }
-        Ok(())
     }
 
     fn record(&self, ha: B256, gen: u64, root: B256) {
@@ -401,12 +442,18 @@ fn leaves(chain: &Env, from: Vec<u8>, to: Option<Vec<u8>>) -> R<Vec<(Nibbles, Ve
 }
 
 fn build(chain: &Env, job: Job) -> R<Built> {
+    let min_leaves = min_leaves_for(&chain.read()?)?;
     Ok(match job {
         Job::Whole { ha, gen } => {
             let leaves = leaves(chain, ha.to_vec(), prefix_end(ha.as_slice()))?;
             let mut rows = Vec::new();
-            let node =
-                rowbuild::subtrie_rows(&prefix(&ha), &Nibbles::default(), &leaves, &mut rows);
+            let node = rowbuild::subtrie_rows_min_leaves(
+                &prefix(&ha),
+                &Nibbles::default(),
+                &leaves,
+                min_leaves,
+                &mut rows,
+            );
             Built {
                 ha,
                 gen,
@@ -430,10 +477,11 @@ fn build(chain: &Env, job: Job) -> R<Built> {
             };
             let leaves = leaves(chain, bound(part), to)?;
             let mut rows = Vec::new();
-            let node = rowbuild::subtrie_rows(
+            let node = rowbuild::subtrie_rows_min_leaves(
                 &prefix(&ha),
                 &part_nibbles(part, depth),
                 &leaves,
+                min_leaves,
                 &mut rows,
             );
             Built {

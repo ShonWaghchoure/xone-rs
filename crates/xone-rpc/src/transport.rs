@@ -438,15 +438,7 @@ async fn graphql_dispatch(
     );
     let body = if method == Method::GET {
         // `GET /graphql?query=...`
-        uri.query()
-            .and_then(|q| {
-                q.split('&').find_map(|p| {
-                    let (k, v) = p.split_once('=')?;
-                    (k == "query").then_some(v)
-                })
-            })
-            .map(|q| urlencoding_decode(q).into_bytes())
-            .or_default_value()
+        graphql_get_body(uri.query().or_default_value())
     } else if method == Method::POST {
         let ct = req
             .headers()
@@ -562,6 +554,27 @@ async fn graphql_dispatch(
         );
     }
     Ok(r)
+}
+
+fn graphql_get_body(params: &str) -> Vec<u8> {
+    let param = |name: &str| {
+        params
+            .split('&')
+            .filter_map(|p| p.split_once('='))
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| urlencoding_decode(v))
+            .filter(|v| !v.is_empty())
+    };
+    let query = param("query").or_default_value();
+    let (operation, variables) = (param("operationName"), param("variables"));
+    if query.is_empty() || (operation.is_none() && variables.is_none()) {
+        return query.into_bytes();
+    }
+    let variables =
+        variables.map(|v| serde_json::from_str(&v).unwrap_or(serde_json::Value::String(v)));
+    serde_json::json!({ "query": query, "operationName": operation, "variables": variables })
+        .to_string()
+        .into_bytes()
 }
 
 fn urlencoding_decode(s: &str) -> String {
@@ -1081,6 +1094,12 @@ impl Session {
                 }
                 _ => params,
             };
+            #[cfg(feature = "monad")]
+            if let Err(e) =
+                crate::subscriptions::chain_kind_gate(params, self.rpc.be.chain.spec().chain_id)
+            {
+                return (reply(Err(e)), None);
+            }
             match crate::subscriptions::parse_kind_with(params, self.rpc.limits.log_query_limit) {
                 Ok(crate::subscriptions::Kind::Receipts { hashes, .. }) => {
                     crate::subscriptions::Kind::Receipts {
@@ -2198,6 +2217,19 @@ async fn drive_ws_deflate<S>(
 pub fn bind_ipc(path: &Path) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
     use std::{fs, io};
+    // Leave room for the terminating NUL. Reject before probing a stale socket:
+    // connect fails for an overlong path even when the listener is alive.
+    const SUN_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+    if path.as_os_str().len() > SUN_PATH_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{}: IPC path is {} bytes, the limit is {SUN_PATH_MAX}; set a shorter --ipcpath",
+                path.display(),
+                path.as_os_str().len()
+            ),
+        ));
+    }
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_socket() => {
             if std::os::unix::net::UnixStream::connect(path).is_ok() {
@@ -2216,18 +2248,6 @@ pub fn bind_ipc(path: &Path) -> std::io::Result<UnixListener> {
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
-    }
-    // sun_path holds 107 bytes and a NUL; geth's listen fails above that too.
-    const SUN_PATH_MAX: usize = 107;
-    if path.as_os_str().len() > SUN_PATH_MAX {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "{}: IPC path is {} bytes, the limit is {SUN_PATH_MAX}; set a shorter --ipcpath",
-                path.display(),
-                path.as_os_str().len()
-            ),
-        ));
     }
     let parent = path
         .parent()
@@ -2258,7 +2278,27 @@ pub fn bind_ipc(path: &Path) -> std::io::Result<UnixListener> {
         };
         #[cfg(not(target_os = "linux"))]
         let at = inner.clone();
-        let l = UnixListener::bind(&at).map_err(|e| {
+        #[cfg(target_os = "macos")]
+        let listener = if inner.as_os_str().len() > SUN_PATH_MAX {
+            // Keep the socket on the destination volume for rename. Only the
+            // short symlink to the private directory lives under /tmp.
+            // Darwin lacks /proc/self/fd. Keep the alias itself private too.
+            let target = fs::canonicalize(&tmp)?;
+            let id = getrandom::u64().map_err(|e| io::Error::other(e.to_string()))?;
+            let short = Path::new("/tmp").join(format!(".xone-{id:016x}"));
+            fs::DirBuilder::new().mode(0o700).create(&short)?;
+            let alias = short.join("d");
+            let result = std::os::unix::fs::symlink(target, &alias)
+                .and_then(|()| UnixListener::bind(alias.join("s")));
+            let _ = fs::remove_file(&alias);
+            let _ = fs::remove_dir(&short);
+            result
+        } else {
+            UnixListener::bind(&at)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let listener = UnixListener::bind(&at);
+        let l = listener.map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!("IPC bind {} (via {}): {e}", path.display(), at.display()),

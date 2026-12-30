@@ -14,6 +14,7 @@ Commands:
   vote        vaultVotePQ: vote for --target on 0x88 with the value sent along.
   unvote      vaultUnvotePQ: unvote up to --cap wei of the vault's vote for --target on 0x88.
   upload-kyc  vaultUploadKYCPQ: upload the KYC string of the vault's candidate on 0x88.
+  propose     vaultProposePQ: propose the vault's candidate on 0x88 with --value wei stake (default 10,000,000 XDC).
   help        Print this message or the help of the given subcommand(s)
 
 Options:

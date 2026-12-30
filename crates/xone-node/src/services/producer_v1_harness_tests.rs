@@ -18,9 +18,13 @@ const MASTERNODES: usize = 4;
 const MAX_TICKS: usize = 400;
 /// The last block of the run: past Amsterdam (1750) and the first V2 epoch switch (1800).
 const LAST: u64 = 1810;
-/// The last block of the PQ run: past the first hybrid epoch switch (2700, at the latest about 3600).
 #[cfg(feature = "pq-devnet")]
-const PQ_LAST: u64 = 2720;
+const FIXTURE_PQ_BLOCK: u64 = 1_801;
+#[cfg(feature = "pq-devnet")]
+const FIXTURE_PQ_CONSENSUS_BLOCK: u64 = 2_700;
+/// Run past the fixture's hybrid activation to observe the first hybrid QC and those that follow.
+#[cfg(feature = "pq-devnet")]
+const PQ_LAST: u64 = FIXTURE_PQ_CONSENSUS_BLOCK + 20;
 /// Blocks that carry a transfer of the dev account, across Amsterdam.
 const TX_BLOCKS: std::ops::RangeInclusive<u64> = 1745..=1755;
 
@@ -54,6 +58,10 @@ fn pick_root(cands: &[PathBuf], need: u64, free: impl Fn(&Path) -> u64) -> Optio
 
 /// An EIP-155 transfer of 1 wei from the funded dev account at `price` wei a gas.
 fn transfer(nonce: u64, price: u128) -> Vec<u8> {
+    transfer_to(Address::repeat_byte(0x77), nonce, price)
+}
+
+pub(super) fn transfer_to(to: Address, nonce: u64, price: u128) -> Vec<u8> {
     use alloy_rlp::Encodable;
     let key = secp256k1::SecretKey::from_secret_bytes(
         alloy_primitives::hex::decode(crate::dev::DEV_ACCOUNT_KEY)
@@ -68,7 +76,7 @@ fn transfer(nonce: u64, price: u128) -> Vec<u8> {
         nonce.encode(&mut p);
         price.encode(&mut p);
         21_000u64.encode(&mut p);
-        Address::repeat_byte(0x77).encode(&mut p);
+        to.encode(&mut p);
         alloy_primitives::U256::from(1).encode(&mut p);
         alloy_primitives::Bytes::new().encode(&mut p);
         v.encode(&mut p);
@@ -131,8 +139,8 @@ impl Drop for Net {
 }
 
 impl Net {
-    /// `pq`: the genesis has the PQ rows of `--pq` (`pqBlock` 1801, `pqConsensusBlock` 2700) and the
-    /// registry holds every masternode's keys, which each worker's safety unit signs with.
+    /// `pq`: the genesis has the fixture's PQ activation schedule and registers the keys each
+    /// worker's safety unit signs with.
     fn new(tag: &str, pq: bool) -> Self {
         let need = if pq { 450 << 20 } else { 300 << 20 };
         let dir = data_root(need).join(format!("xone-v1net-{tag}-{}", std::process::id()));
@@ -338,7 +346,7 @@ impl Net {
     fn leader(&self, round: u64) -> Address {
         let w = &self.nodes[0].w;
         let h = w.core.hist.read();
-        let e = HistChain(&h, &HashMap::new())
+        let e = HistChain::new(&h, &HashMap::new(), None)
             .epoch_of_round(round)
             .unwrap();
         let n = e.masternodes.len() as u64;
@@ -351,7 +359,10 @@ impl Net {
         let gap = {
             let w = &self.nodes[0].w;
             let hist = w.core.hist.read();
-            HistChain(&hist, &w.side).epoch(&info.hash).unwrap().gap
+            HistChain::new(&hist, &w.side, Some(&w.core.hist))
+                .epoch(&info.hash)
+                .unwrap()
+                .gap
         };
         let d = vote_digest(&info, gap);
         // a masternode whose key the registry holds for the epoch signs hybrid (`hybrid.rs`)
@@ -408,11 +419,11 @@ impl Net {
     }
 }
 
-/// The genesis of the PQ run: `private-latest` with the `--pq` rows and the registry of every masternode's
-/// keys, as `network init --pq` writes them.
+/// The genesis of the PQ run: `private-latest` with fixture-local PQ heights and each masternode's
+/// registered keys.
 #[cfg(feature = "pq-devnet")]
 fn pq_chain(addrs: &[Address]) -> (String, String) {
-    use xone_consensus::v2::hybrid::PqKey;
+    use xone_consensus::v2::hybrid::{PqKey, ML_DSA_65};
     use xone_primitives::pq_registry::{Role, PQ_ROLE_REGISTRY_ADDRESS};
     let mut keys = vec![];
     for (i, a) in addrs.iter().enumerate() {
@@ -426,14 +437,27 @@ fn pq_chain(addrs: &[Address]) -> (String, String) {
     let mut extra = crate::dev::Fixture::default();
     extra.accounts.insert(
         PQ_ROLE_REGISTRY_ADDRESS,
-        crate::netgen::pq_registry_account(&keys),
+        crate::netgen::pq_registry_account_at(ML_DSA_65, &keys, FIXTURE_PQ_CONSENSUS_BLOCK),
     );
     let (g, t) =
         crate::dev::chain_private_latest(addrs, PERIOD, crate::dev::CHAIN_ID, &extra).unwrap();
     let mut g: serde_json::Value = serde_json::from_str(&g).unwrap();
-    g["config"][xone_chainspec::PQ_BLOCK_KEY] = serde_json::json!(crate::dev::PQ_BLOCK);
-    g["config"][xone_chainspec::PQ_CONSENSUS_BLOCK_KEY] =
-        serde_json::json!(crate::dev::PQ_CONSENSUS_BLOCK);
+    let config = g["config"].as_object_mut().unwrap();
+    // This fixture seeds the per-role registry. Scheduling v0.5 Stage 1 selects its
+    // candidate registry for every epoch, including epochs before the scheduled block.
+    config.retain(|key, _| {
+        !key.starts_with("pq")
+            && key != xone_chainspec::PQ_POLICY_KEY
+            && key != xone_chainspec::RESTRICTED_ECRECOVER_KEY
+    });
+    config.insert(
+        xone_chainspec::PQ_BLOCK_KEY.into(),
+        serde_json::json!(FIXTURE_PQ_BLOCK),
+    );
+    config.insert(
+        xone_chainspec::PQ_CONSENSUS_BLOCK_KEY.into(),
+        serde_json::json!(FIXTURE_PQ_CONSENSUS_BLOCK),
+    );
     (serde_json::to_string_pretty(&g).unwrap(), t)
 }
 
@@ -461,10 +485,32 @@ fn four_masternodes_seal_v1_through_the_checkpoint_and_switch_to_v2() {
     run(false, LAST);
 }
 
-/// The run of [`four_masternodes_seal_v1_through_the_checkpoint_and_switch_to_v2`] with the `--pq` rows, on
-/// to the first epoch switch at or after `pqConsensusBlock` 2700 and past it: from that epoch every vote is
-/// hybrid, so every QC is. A switch round moved by a timeout could put that switch near 3600; the test
-/// finds the first hybrid QC instead of assuming its block.
+/// Check the fixture's seeded keys at the first hybrid epoch before running the long harness.
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn hybrid_fixture_loads_keys_for_its_activation_gap() {
+    use xone_consensus::v2::hybrid::PqKey;
+
+    let net = Net::new("pq-genesis", true);
+    let core = &net.nodes[0].w.core;
+    let spec = &core.spec;
+    let gap =
+        gap_snapshot::gap_number(FIXTURE_PQ_CONSENSUS_BLOCK, spec.xdpos.epoch, spec.xdpos.gap)
+            .unwrap();
+    let state = core.owned_state(core.genesis).unwrap();
+    let keys = HistInner::pq_read(spec, &state, gap, core.genesis, &net.list).unwrap();
+    assert!(!state.read_failed());
+    for (role, registered) in [keys.seal, keys.vote, keys.timeout].into_iter().enumerate() {
+        assert_eq!(registered.len(), MASTERNODES, "role {role}, gap {gap}");
+        for (i, node) in net.nodes.iter().enumerate() {
+            let expected = PqKey::from_seed(&pq_seed(i, role)).public_key();
+            assert_eq!(registered.get(&node.w.me), Some(&expected));
+        }
+    }
+}
+
+/// The V1-to-V2 run through the fixture's hybrid activation. Find the first hybrid QC and check
+/// that it certifies an epoch switch and that the QCs on either side use the expected signature form.
 /// `cargo test -p xone-node --features pq-devnet --lib v1_harness -- --nocapture`
 #[cfg(feature = "pq-devnet")]
 #[test]
@@ -488,11 +534,8 @@ fn four_masternodes_reach_hybrid_qcs_after_the_pq_consensus_block() {
     let at = v2[first].number;
     let spec = &net.nodes[0].w.spec;
     let parent = &v2[first - 1];
-    // the QC of the first hybrid block certifies the first epoch switch at or after 2700
-    assert!(
-        at > crate::dev::PQ_CONSENSUS_BLOCK,
-        "first hybrid QC at {at}"
-    );
+    // The first hybrid QC certifies an epoch switch at or after the fixture activation.
+    assert!(at > FIXTURE_PQ_CONSENSUS_BLOCK, "first hybrid QC at {at}");
     assert!(
         epoch_switch::of_header_spec(spec, parent).is_ok_and(|(s, _)| s),
         "block {} is the first hybrid epoch switch",

@@ -43,6 +43,14 @@ fn xdcx_price(_: &[u8], gas: &mut GasTracker) -> PrecompileResult {
 }
 
 /// geth `core/vm/contracts_xdc.go:53-58`: always fails, so all gas is burnt.
+/// 0x06, 0x07 and 0x08 from the BN254 deprecation row, as on revm: always halts.
+fn bn254_deprecated(_: &[u8], _: &mut GasTracker) -> PrecompileResult {
+    Err(
+        PrecompileHalt::Other("bn254 precompiles are disabled from bn254DeprecationBlock".into())
+            .into(),
+    )
+}
+
 fn kzg_unsupported(_: &[u8], _: &mut GasTracker) -> PrecompileResult {
     Err(PrecompileHalt::Other("kzg point evaluation is not supported on XDC".into()).into())
 }
@@ -128,6 +136,12 @@ fn bn254_pair_istanbul(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
 ::evm2::define_precompiles! {
     const BN254_PAIR_BYZANTIUM = (Address::with_last_byte(0x08), PrecompileId::Bn254Pairing) => bn254_pair_byzantium;
     const BN254_PAIR_ISTANBUL = (Address::with_last_byte(0x08), PrecompileId::Bn254Pairing) => bn254_pair_istanbul;
+    const BN254_ADD_DEPRECATED =
+        (Address::with_last_byte(0x06), PrecompileId::custom("BN254_ADD_DEPRECATED")) => bn254_deprecated;
+    const BN254_MUL_DEPRECATED =
+        (Address::with_last_byte(0x07), PrecompileId::custom("BN254_MUL_DEPRECATED")) => bn254_deprecated;
+    const BN254_PAIRING_DEPRECATED =
+        (Address::with_last_byte(0x08), PrecompileId::custom("BN254_PAIRING_DEPRECATED")) => bn254_deprecated;
     const KZG_POINT_EVALUATION_UNSUPPORTED =
         (Address::with_last_byte(0x0a), PrecompileId::custom("KZG_POINT_EVALUATION_UNSUPPORTED")) => kzg_unsupported;
     const RING_SIG_VERIFY = (XDCX_RING_VERIFIER, PrecompileId::custom("RING_SIG_VERIFY")) => xdcx::ring_signature;
@@ -160,8 +174,24 @@ mod pq {
         verify(input, gas, pq_devnet::mldsa65)
     }
 
+    fn mldsa65_measured(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
+        verify(input, gas, pq_devnet::mldsa65_measured)
+    }
+
     fn slhdsa(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
         verify(input, gas, pq_devnet::slhdsa_sha2_128s)
+    }
+
+    fn slhdsa_measured(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
+        verify(input, gas, pq_devnet::slhdsa_sha2_128s_measured)
+    }
+
+    fn slhdsa_192s(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
+        verify(input, gas, pq_devnet::slhdsa_sha2_192s)
+    }
+
+    fn slhdsa_256s(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
+        verify(input, gas, pq_devnet::slhdsa_sha2_256s)
     }
 
     fn mldsa87(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
@@ -176,23 +206,170 @@ mod pq {
         verify(input, gas, pq_devnet::pq_verify_0101)
     }
 
+    fn pq_verify_0101_measured(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
+        verify(input, gas, pq_devnet::pq_verify_0101_measured)
+    }
+
     fn pq_verify_0101_extended(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
         verify(input, gas, pq_devnet::pq_verify_0101_extended)
+    }
+
+    fn pq_verify_0101_extended_measured(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
+        verify(input, gas, pq_devnet::pq_verify_0101_extended_measured)
+    }
+
+    fn pq_verify_0101_slh_measured(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
+        verify(input, gas, pq_devnet::pq_verify_0101_slh_measured)
+    }
+
+    fn pq_verify_0101_measured_slh_measured(
+        input: &[u8],
+        gas: &mut GasTracker,
+    ) -> PrecompileResult {
+        verify(input, gas, pq_devnet::pq_verify_0101_measured_slh_measured)
+    }
+
+    fn pq_verify_0101_extended_slh_measured(
+        input: &[u8],
+        gas: &mut GasTracker,
+    ) -> PrecompileResult {
+        verify(input, gas, pq_devnet::pq_verify_0101_extended_slh_measured)
+    }
+
+    fn pq_verify_0101_extended_measured_slh_measured(
+        input: &[u8],
+        gas: &mut GasTracker,
+    ) -> PrecompileResult {
+        verify(
+            input,
+            gas,
+            pq_devnet::pq_verify_0101_extended_measured_slh_measured,
+        )
+    }
+
+    fn pq_verify_0101_extended_leansig(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
+        verify(input, gas, pq_devnet::pq_verify_0101_extended_leansig)
+    }
+
+    fn pq_verify_0101_extended_measured_leansig(
+        input: &[u8],
+        gas: &mut GasTracker,
+    ) -> PrecompileResult {
+        verify(
+            input,
+            gas,
+            pq_devnet::pq_verify_0101_extended_measured_leansig,
+        )
+    }
+
+    fn pq_verify_0101_extended_slh_measured_leansig(
+        input: &[u8],
+        gas: &mut GasTracker,
+    ) -> PrecompileResult {
+        verify(
+            input,
+            gas,
+            pq_devnet::pq_verify_0101_extended_slh_measured_leansig,
+        )
+    }
+
+    fn pq_verify_0101_extended_measured_slh_measured_leansig(
+        input: &[u8],
+        gas: &mut GasTracker,
+    ) -> PrecompileResult {
+        verify(
+            input,
+            gas,
+            pq_devnet::pq_verify_0101_extended_measured_slh_measured_leansig,
+        )
+    }
+
+    fn pq_verify_0101_extended_leansig_p2(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
+        verify(input, gas, pq_devnet::pq_verify_0101_extended_leansig_p2)
+    }
+
+    fn pq_verify_0101_extended_measured_leansig_p2(
+        input: &[u8],
+        gas: &mut GasTracker,
+    ) -> PrecompileResult {
+        verify(
+            input,
+            gas,
+            pq_devnet::pq_verify_0101_extended_measured_leansig_p2,
+        )
+    }
+
+    fn pq_verify_0101_extended_slh_measured_leansig_p2(
+        input: &[u8],
+        gas: &mut GasTracker,
+    ) -> PrecompileResult {
+        verify(
+            input,
+            gas,
+            pq_devnet::pq_verify_0101_extended_slh_measured_leansig_p2,
+        )
+    }
+
+    fn pq_verify_0101_extended_measured_slh_measured_leansig_p2(
+        input: &[u8],
+        gas: &mut GasTracker,
+    ) -> PrecompileResult {
+        verify(
+            input,
+            gas,
+            pq_devnet::pq_verify_0101_extended_measured_slh_measured_leansig_p2,
+        )
     }
 
     ::evm2::define_precompiles! {
         pub(super) const VERIFY_MLDSA65 =
             (pq_devnet::MLDSA65_ADDRESS, PrecompileId::custom("VERIFY_MLDSA65")) => mldsa65;
+        pub(super) const VERIFY_MLDSA65_MEASURED =
+            (pq_devnet::MLDSA65_ADDRESS, PrecompileId::custom("VERIFY_MLDSA65")) => mldsa65_measured;
         pub(super) const VERIFY_SLHDSA_SHA2_128S =
             (pq_devnet::SLHDSA_ADDRESS, PrecompileId::custom("VERIFY_SLHDSA_SHA2_128S")) => slhdsa;
+        pub(super) const VERIFY_SLHDSA_SHA2_128S_MEASURED =
+            (pq_devnet::SLHDSA_ADDRESS, PrecompileId::custom("VERIFY_SLHDSA_SHA2_128S")) => slhdsa_measured;
+        pub(super) const VERIFY_SLHDSA_SHA2_192S =
+            (pq_devnet::SLHDSA_192S_ADDRESS, PrecompileId::custom("VERIFY_SLHDSA_SHA2_192S")) => slhdsa_192s;
+        pub(super) const VERIFY_SLHDSA_SHA2_256S =
+            (pq_devnet::SLHDSA_256S_ADDRESS, PrecompileId::custom("VERIFY_SLHDSA_SHA2_256S")) => slhdsa_256s;
         pub(super) const VERIFY_MLDSA87 =
             (pq_devnet::MLDSA87_ADDRESS, PrecompileId::custom("VERIFY_MLDSA87")) => mldsa87;
         pub(super) const MLDSA44VERIFY =
             (pq_devnet::MLDSA44_ADDRESS, PrecompileId::custom("MLDSA44VERIFY")) => mldsa44;
         pub(super) const PQ_VERIFY =
             (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101;
+        pub(super) const PQ_VERIFY_MEASURED =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_measured;
         pub(super) const PQ_VERIFY_EXTENDED =
             (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_extended;
+        pub(super) const PQ_VERIFY_EXTENDED_MEASURED =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_extended_measured;
+        pub(super) const PQ_VERIFY_SLH_MEASURED =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_slh_measured;
+        pub(super) const PQ_VERIFY_MEASURED_SLH_MEASURED =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_measured_slh_measured;
+        pub(super) const PQ_VERIFY_EXTENDED_SLH_MEASURED =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_extended_slh_measured;
+        pub(super) const PQ_VERIFY_EXTENDED_MEASURED_SLH_MEASURED =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_extended_measured_slh_measured;
+        pub(super) const PQ_VERIFY_EXTENDED_LEANSIG =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_extended_leansig;
+        pub(super) const PQ_VERIFY_EXTENDED_MEASURED_LEANSIG =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_extended_measured_leansig;
+        pub(super) const PQ_VERIFY_EXTENDED_SLH_MEASURED_LEANSIG =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_extended_slh_measured_leansig;
+        pub(super) const PQ_VERIFY_EXTENDED_MEASURED_SLH_MEASURED_LEANSIG =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_extended_measured_slh_measured_leansig;
+        pub(super) const PQ_VERIFY_EXTENDED_LEANSIG_P2 =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_extended_leansig_p2;
+        pub(super) const PQ_VERIFY_EXTENDED_MEASURED_LEANSIG_P2 =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_extended_measured_leansig_p2;
+        pub(super) const PQ_VERIFY_EXTENDED_SLH_MEASURED_LEANSIG_P2 =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_extended_slh_measured_leansig_p2;
+        pub(super) const PQ_VERIFY_EXTENDED_MEASURED_SLH_MEASURED_LEANSIG_P2 =
+            (pq_devnet::PQ_VERIFY_ADDRESS, PrecompileId::custom("PQ_VERIFY")) => pq_verify_0101_extended_measured_slh_measured_leansig_p2;
     }
 }
 
@@ -232,6 +409,13 @@ fn build(row: &PrecompileRow) -> Built {
             p::BLAKE2F(),
         ]);
     }
+    if row.bn254_deprecated && row.byzantium {
+        m.extend([
+            BN254_ADD_DEPRECATED(),
+            BN254_MUL_DEPRECATED(),
+            BN254_PAIRING_DEPRECATED(),
+        ]);
+    }
     if row.ethereum_kzg {
         m.extend([p::KZG_POINT_EVALUATION()]);
     } else if row.prague {
@@ -253,19 +437,53 @@ fn build(row: &PrecompileRow) -> Built {
     }
     #[cfg(feature = "pq-devnet")]
     if row.pq_devnet {
-        m.extend([pq::VERIFY_MLDSA65(), pq::VERIFY_SLHDSA_SHA2_128S()]);
+        if row.pq_measured_gas {
+            m.extend([
+                pq::VERIFY_MLDSA65_MEASURED(),
+                pq::VERIFY_SLHDSA_SHA2_128S_MEASURED(),
+            ]);
+        } else {
+            m.extend([pq::VERIFY_MLDSA65(), pq::VERIFY_SLHDSA_SHA2_128S()]);
+        }
     }
     #[cfg(feature = "pq-devnet")]
     if row.pq_fixed_verify {
         m.extend([pq::VERIFY_MLDSA87(), pq::MLDSA44VERIFY()]);
     }
     #[cfg(feature = "pq-devnet")]
-    if row.pq_verify {
-        if row.pq_verify_extended {
-            m.extend([pq::PQ_VERIFY_EXTENDED()]);
-        } else {
-            m.extend([pq::PQ_VERIFY()]);
+    if row.pq_verify && row.pq_verify_extended && row.pq_leansig_v06 && row.pq_leansig_p2 {
+        match (row.pq_measured_gas, row.pq_extended_measured_gas) {
+            (false, false) => m.extend([pq::PQ_VERIFY_EXTENDED_LEANSIG_P2()]),
+            (true, false) => m.extend([pq::PQ_VERIFY_EXTENDED_MEASURED_LEANSIG_P2()]),
+            (false, true) => m.extend([pq::PQ_VERIFY_EXTENDED_SLH_MEASURED_LEANSIG_P2()]),
+            (true, true) => m.extend([pq::PQ_VERIFY_EXTENDED_MEASURED_SLH_MEASURED_LEANSIG_P2()]),
         }
+    } else if row.pq_verify && row.pq_verify_extended && row.pq_leansig_v06 {
+        match (row.pq_measured_gas, row.pq_extended_measured_gas) {
+            (false, false) => m.extend([pq::PQ_VERIFY_EXTENDED_LEANSIG()]),
+            (true, false) => m.extend([pq::PQ_VERIFY_EXTENDED_MEASURED_LEANSIG()]),
+            (false, true) => m.extend([pq::PQ_VERIFY_EXTENDED_SLH_MEASURED_LEANSIG()]),
+            (true, true) => m.extend([pq::PQ_VERIFY_EXTENDED_MEASURED_SLH_MEASURED_LEANSIG()]),
+        }
+    } else if row.pq_verify {
+        match (
+            row.pq_verify_extended,
+            row.pq_measured_gas,
+            row.pq_extended_measured_gas,
+        ) {
+            (false, false, false) => m.extend([pq::PQ_VERIFY()]),
+            (false, true, false) => m.extend([pq::PQ_VERIFY_MEASURED()]),
+            (true, false, false) => m.extend([pq::PQ_VERIFY_EXTENDED()]),
+            (true, true, false) => m.extend([pq::PQ_VERIFY_EXTENDED_MEASURED()]),
+            (false, false, true) => m.extend([pq::PQ_VERIFY_SLH_MEASURED()]),
+            (false, true, true) => m.extend([pq::PQ_VERIFY_MEASURED_SLH_MEASURED()]),
+            (true, false, true) => m.extend([pq::PQ_VERIFY_EXTENDED_SLH_MEASURED()]),
+            (true, true, true) => m.extend([pq::PQ_VERIFY_EXTENDED_MEASURED_SLH_MEASURED()]),
+        }
+    }
+    #[cfg(feature = "pq-devnet")]
+    if row.slh_dsa_cat3 {
+        m.extend([pq::VERIFY_SLHDSA_SHA2_192S(), pq::VERIFY_SLHDSA_SHA2_256S()]);
     }
     let mut warm = m.clone();
     if row.xdcx {
@@ -486,8 +704,13 @@ fn eip8151(
     // EIP-8151 (Bogota): code running as the account may have vouched for this signature in its
     // own transient storage; reading it is free
     let vouched = vouch && {
-        let key = crate::precompiles::eip8151_vouch_key(evm.message_input(message));
-        !evm.tload(&recovered, &Word::from_be_bytes(key.0)).is_zero()
+        let input = evm.message_input(message);
+        if let Some(vouches) = evm.ext().vouches.as_ref() {
+            vouches.get(recovered, crate::vouch::key(input))
+        } else {
+            let key = crate::precompiles::eip8151_vouch_key(input);
+            !evm.tload(&recovered, &Word::from_be_bytes(key.0)).is_zero()
+        }
     };
     Ok(if vouched {
         out
@@ -553,8 +776,14 @@ mod tests {
             eip8151_base_2800: false,
             pq_devnet: false,
             pq_fixed_verify: false,
+            pq_measured_gas: false,
+            pq_extended_measured_gas: false,
             pq_verify: false,
             pq_verify_extended: false,
+            pq_leansig_v06: false,
+            pq_leansig_p2: false,
+            bn254_deprecated: false,
+            slh_dsa_cat3: false,
         }
     }
 

@@ -180,6 +180,12 @@ pub enum Kind {
     /// `executionWitnesses` (Erigon's name): per new canonical block, its EIP-8025 `StatelessInput`
     /// as hex SSZ, from the witness `--witness.precompute` made ([`Hub::publish_witness`]).
     ExecutionWitnesses,
+    /// Monad `monadNewHeads`: the `newHeads` header at Proposed, then again at each later commit state.
+    #[cfg(feature = "monad")]
+    MonadNewHeads,
+    /// Monad `monadLogs`: the `logs` filter, re-sent at each later commit state.
+    #[cfg(feature = "monad")]
+    MonadLogs(LogFilter),
 }
 
 /// Inputs one `executionWitnesses` subscriber may have queued; a full queue drops the oldest.
@@ -236,6 +242,7 @@ pub fn syncing_status(s: Option<(u64, u64, u64)>) -> Value {
 }
 
 /// A log to publish: the filter fields and the full JSON.
+#[derive(Debug, Clone)]
 pub struct LogEvent {
     pub address: Address,
     pub topics: Vec<B256>,
@@ -521,6 +528,11 @@ impl Hub {
     fn fan(&self, pick: impl Fn(&Kind) -> Option<Value>) -> Vec<String> {
         let mut dropped = vec![];
         let mut g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
+        // Inactive subscriptions share their connection's one byte budget (the active ones share one outbox).
+        let mut held = std::collections::HashMap::<u64, usize>::new();
+        for s in g.1.iter().filter(|s| !s.active) {
+            *held.entry(s.conn).or_default() += s.pending_bytes;
+        }
         g.1.retain_mut(|s| {
             let Some(mut result) = pick(&s.kind) else { return true };
             if self.xdc_prefix {
@@ -530,11 +542,14 @@ impl Hub {
             if !s.active {
                 let (cap_msgs, cap_bytes) = s.tx.caps();
                 let m = unmarked(&msg);
-                if s.pending.len() >= cap_msgs || s.pending_bytes + m.len() > cap_bytes {
+                let conn_held = held.entry(s.conn).or_default();
+                if s.pending.len() >= cap_msgs || *conn_held + m.len() > cap_bytes {
                     dropped.push(s.id.clone());
+                    *conn_held -= s.pending_bytes;
                     return false;
                 }
                 s.pending_bytes += m.len();
+                *conn_held += m.len();
                 s.pending.push(m);
                 return true;
             }
@@ -594,15 +609,28 @@ impl Hub {
         if spec.ethereum_rules || header.number <= v2.switch_block {
             return vec![];
         }
-        let Ok(f) = header.extra_fields_v2() else {
+        let (round, info, sig_count, gap_number) = if let Ok(f) = header.extra_fields_v2() {
+            (
+                f.round,
+                f.quorum_cert.proposed_block_info,
+                f.quorum_cert.signatures.len(),
+                f.quorum_cert.gap_number,
+            )
+        } else if let Ok(f) = header.extra_fields_v3() {
+            let count = f.quorum_cert.signer_count();
+            (
+                f.round,
+                f.quorum_cert.proposed_block_info,
+                count,
+                f.quorum_cert.gap_number,
+            )
+        } else {
             return vec![];
         };
         let now = unix_time_ms();
-        let qc = &f.quorum_cert;
-        let info = &qc.proposed_block_info;
         let mut evs = vec![];
-        if f.round > info.round.saturating_add(1) {
-            evs.push((XDPOS_TIMEOUT, json!({"kind": "timeout", "round": format!("{:#x}", f.round - 1),
+        if round > info.round.saturating_add(1) {
+            evs.push((XDPOS_TIMEOUT, json!({"kind": "timeout", "round": format!("{:#x}", round - 1),
                 "highQcRound": format!("{:#x}", info.round), "blockNumber": format!("{:#x}", header.number),
                 "blockHash": h256(hash), "observedAtMs": now})));
         }
@@ -610,7 +638,7 @@ impl Hub {
             XDPOS_QC,
             json!({"kind": "qc", "round": format!("{:#x}", info.round),
             "blockHash": h256(info.hash), "blockNumber": format!("{:#x}", info.number),
-            "signatures": qc.signatures.len(), "gapNumber": format!("{:#x}", qc.gap_number),
+            "signatures": sig_count, "gapNumber": format!("{:#x}", gap_number),
             "carriedBy": h256(hash), "observedAtMs": now}),
         ));
         if !header.validators.is_empty() {
@@ -621,11 +649,11 @@ impl Hub {
                 .iter()
                 .map(|c| format!("{:#x}", Address::from(*c)))
                 .collect();
-            let epoch = f.round / spec.xdpos.epoch.max(1);
+            let epoch = round / spec.xdpos.epoch.max(1);
             evs.push((
                 XDPOS_EPOCH,
                 json!({"kind": "epoch", "epoch": format!("{epoch:#x}"),
-                "round": format!("{:#x}", f.round), "switchBlock": format!("{:#x}", header.number),
+                "round": format!("{:#x}", round), "switchBlock": format!("{:#x}", header.number),
                 "blockHash": h256(hash), "masternodes": masternodes, "observedAtMs": now}),
             ));
         }
@@ -643,6 +671,40 @@ impl Hub {
         let ev = json!({"kind": "commit", "blockNumber": format!("{number:#x}"), "blockHash": h256(hash),
             "round": format!("{round:#x}"), "observedAtMs": unix_time_ms()});
         self.fan(|k| matches!(k, Kind::Xdpos(m) if m & XDPOS_COMMIT != 0).then(|| ev.clone()))
+    }
+
+    /// Monad: a proposed, voted, finalized or verified block to every `monadNewHeads` subscriber.
+    /// The result is the `newHeads` header with `blockId` and `commitState` in front (recorded from
+    /// the public testnet). A block may skip Voted; an abandoned block gets no event (docs).
+    #[cfg(feature = "monad")]
+    pub fn publish_monad_head(
+        &self,
+        header: &Value,
+        block_id: B256,
+        state: crate::monad::CommitState,
+    ) -> Vec<String> {
+        self.tick();
+        self.fan(|k| matches!(k, Kind::MonadNewHeads).then(|| monad_stamp(header, block_id, state)))
+    }
+
+    /// Monad: the logs of one block at `state` to every matching `monadLogs` subscriber.
+    #[cfg(feature = "monad")]
+    pub fn publish_monad_logs(
+        &self,
+        logs: &[LogEvent],
+        block_id: B256,
+        state: crate::monad::CommitState,
+    ) -> Vec<String> {
+        let mut dropped = vec![];
+        for l in logs {
+            dropped.extend(self.fan(|k| match k {
+                Kind::MonadLogs(f) if f.matches(l.address, &l.topics) => {
+                    Some(monad_stamp(&l.json, block_id, state))
+                }
+                _ => None,
+            }));
+        }
+        dropped
     }
 
     /// `removed` is true for the logs of blocks a reorg took off the canonical chain; they are sent
@@ -854,6 +916,39 @@ fn parse_receipts_query(v: Option<&Value>) -> Result<Kind, RpcError> {
     })
 }
 
+/// `{blockId, commitState, ..body}`: the Monad update shape .
+#[cfg(feature = "monad")]
+fn monad_stamp(body: &Value, block_id: B256, state: crate::monad::CommitState) -> Value {
+    let mut o = serde_json::Map::new();
+    o.insert("blockId".into(), json!(block_id));
+    o.insert("commitState".into(), json!(state.as_str()));
+    if let Value::Object(b) = body {
+        o.extend(b.clone());
+    }
+    Value::Object(o)
+}
+
+/// Monad chains serve only their four subscription kinds and XDC chains none of the Monad ones.
+/// Decided by the running chain id, never by the feature flag, so XDC behaviour is unchanged.
+#[cfg(feature = "monad")]
+pub fn chain_kind_gate(params: &[Value], chain_id: u64) -> Result<(), RpcError> {
+    let Some(k) = params.first().and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let monad_chain = crate::monad::is_monad_chain(chain_id);
+    let monad_kind = matches!(k, "monadNewHeads" | "monadLogs");
+    if monad_chain && !crate::monad::subscription_supported(k) {
+        Err(crate::monad::subscription_error(k))
+    } else if !monad_chain && monad_kind {
+        Err(RpcError::new(
+            -32601,
+            format!("no \"{k}\" subscription in eth namespace"),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// `eth_subscribe` params to a [`Kind`].
 pub fn parse_kind(params: &[Value]) -> Result<Kind, RpcError> {
     parse_kind_with(params, LOG_QUERY_LIMIT)
@@ -861,6 +956,18 @@ pub fn parse_kind(params: &[Value]) -> Result<Kind, RpcError> {
 
 /// [`parse_kind`] with `limit` as the log filter cap (`--rpc.logquerylimit`).
 pub fn parse_kind_with(params: &[Value], limit: usize) -> Result<Kind, RpcError> {
+    #[cfg(feature = "monad")]
+    if matches!(
+        params.first().and_then(Value::as_str),
+        Some("monadNewHeads" | "monadLogs")
+    ) {
+        return match (params.first().and_then(Value::as_str), params.get(1)) {
+            (Some("monadNewHeads"), _) => Ok(Kind::MonadNewHeads),
+            (_, None | Some(Value::Null)) => Ok(Kind::MonadLogs(LogFilter::default())),
+            (_, Some(Value::Object(o))) => Ok(Kind::MonadLogs(LogFilter::parse_with(o, limit)?)),
+            _ => Err(RpcError::invalid_params("invalid filter")),
+        };
+    }
     match params.first().and_then(Value::as_str) {
         Some("newHeads") => Ok(Kind::NewHeads),
         Some("newPersistedHeads") | Some("persisted") => Ok(Kind::Persisted),
@@ -1096,6 +1203,73 @@ mod tests {
         assert_eq!(got(&re), "b11");
         hub.publish_witness(14, "b14");
         assert_eq!(got(&re), "b12");
+    }
+
+    #[cfg(feature = "monad")]
+    #[test]
+    fn monad_updates_carry_block_id_and_commit_state() {
+        use crate::monad::CommitState::*;
+        let hub = Hub::default();
+        let (htx, hrx) = queue(16);
+        let (ltx, lrx) = queue(16);
+        let (ntx, nrx) = queue(16);
+        hub.subscribe(1, parse_kind(&[json!("monadNewHeads")]).unwrap(), htx);
+        let addr = Address::repeat_byte(7);
+        let f = json!({"address": format!("{addr:#x}")});
+        hub.subscribe(2, parse_kind(&[json!("monadLogs"), f]).unwrap(), ltx);
+        hub.subscribe(3, parse_kind(&[json!("newHeads")]).unwrap(), ntx);
+        let (id, hdr) = (B256::repeat_byte(9), json!({"number": "0x5"}));
+        let log = LogEvent {
+            address: addr,
+            topics: vec![],
+            json: json!({"logIndex": "0x0"}),
+        };
+        let other = LogEvent {
+            address: Address::ZERO,
+            topics: vec![],
+            json: json!({}),
+        };
+        let log_ev = |l: &LogEvent| LogEvent {
+            address: l.address,
+            topics: vec![],
+            json: l.json.clone(),
+        };
+        // Proposed then Finalized: Voted skipped, which Monad allows
+        for st in [Proposed, Finalized, Verified] {
+            hub.publish_monad_head(&hdr, id, st);
+            hub.publish_monad_logs(&[log_ev(&log), log_ev(&other)], id, st);
+        }
+        let seen = |rx: &Inbox| -> Vec<Value> {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|m| serde_json::from_str::<Value>(&m).unwrap()["params"]["result"].clone())
+                .collect()
+        };
+        let heads = seen(&hrx);
+        let states: Vec<_> = heads.iter().map(|h| h["commitState"].clone()).collect();
+        assert_eq!(states, ["Proposed", "Finalized", "Verified"]);
+        assert!(heads
+            .iter()
+            .all(|h| h["blockId"] == json!(id) && h["number"] == "0x5"));
+        let logs = seen(&lrx);
+        assert_eq!(logs.len(), 3, "the other address is filtered out");
+        assert_eq!(logs[0]["logIndex"], "0x0");
+        assert!(
+            seen(&nrx).is_empty(),
+            "plain newHeads never gets monad updates"
+        );
+        for k in ["syncing", "newPendingTransactions"] {
+            assert_eq!(chain_kind_gate(&[json!(k)], 143).unwrap_err().code, -32601);
+            assert!(
+                chain_kind_gate(&[json!(k)], 50).is_ok(),
+                "XDC keeps every kind"
+            );
+            assert!(parse_kind(&[json!(k)]).is_ok());
+        }
+        assert!(chain_kind_gate(&[json!("monadLogs")], 10_143).is_ok());
+        assert_eq!(
+            chain_kind_gate(&[json!("monadLogs")], 50).unwrap_err().code,
+            -32601
+        );
     }
 
     #[test]
@@ -1438,6 +1612,28 @@ mod grammar_tests {
             n += 1;
         }
         assert_eq!(n, 300);
+    }
+
+    #[test]
+    fn inactive_subscriptions_of_one_connection_share_one_byte_budget() {
+        let hub = Hub::default();
+        let (tx, _rx) = queue(1024);
+        for _ in 0..20 {
+            hub.subscribe_bounded(1, Kind::Logs(LogFilter::default()), tx.clone(), 64, 64)
+                .unwrap();
+        }
+        let big = json!({ "data": "x".repeat(32 << 10) });
+        let log = LogEvent {
+            address: Address::ZERO,
+            topics: vec![],
+            json: big,
+        };
+        for _ in 0..200 {
+            hub.publish_logs(std::slice::from_ref(&log), false);
+        }
+        let g = hub.subs.lock().unwrap();
+        let held: usize = g.1.iter().map(|s| s.pending_bytes).sum();
+        assert!(held <= MAX_QUEUE_BYTES, "held {held}");
     }
 }
 

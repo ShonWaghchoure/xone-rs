@@ -38,7 +38,5 @@ PY
 cargo audit --deny warnings
 cargo deny --locked check
 [ -z "${1:-}" ] || cargo audit bin "$1"
-fresh=$(mktemp); trap 'rm -f "$out" "$fresh"' EXIT
-bash ci/unsafe-audit.sh >"$fresh"
-python3 -I ci/unsafe-audit-drift.py "$fresh" docs/assurance/unsafe-ffi-audit-2026-11-11.md
+ci/unsafe-audit.sh --check
 [ "$codeql" = 0 ] || ci/codeql.sh

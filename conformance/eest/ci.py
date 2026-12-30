@@ -9,6 +9,8 @@ Usage: ci.py <xone-binary> [--update] [--jobs N] [--baseline FILE] [--fixtures D
   ci.py <xone> --baseline conformance/eest/baseline-hegota.json --fixtures conformance/eest/hegota/fixtures
 after EEST_PIN=hegota fetch.sh. A baseline with a "forks" list runs only those fork directories,
 and every listed fork must have a row (an extracted directory outside the list is not run).
+A baseline with an "args" list passes those flags to every run: the hegota-devnet-1 release needs
+["--state.hegota-devnet1"], because its fixtures name the network Bogota as devnet-0 does.
 Fails when a suite runs no case, passes fewer cases than baseline.json records, fails a
 case that no allowlist entry covers, keeps an allowlist entry no failure uses, or grows the
 allowlist past allow_max (a ratchet). --update rewrites the counts; the allowlist is edited by hand.
@@ -24,9 +26,9 @@ TIMEOUT = 300  # seconds per xone process
 SUITES = {"state_tests": "statetest", "blockchain_tests": "blocktest", "transaction_tests": "t9n"}
 
 
-def run(xone, suite, d):
+def run(xone, suite, d, args=()):
     try:
-        p = subprocess.run([xone, "evm", SUITES[suite], "--state.eth", d], capture_output=True, text=True, timeout=TIMEOUT)
+        p = subprocess.run([xone, "evm", SUITES[suite], "--state.eth", *args, d], capture_output=True, text=True, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:  # a hung file is a failure of its own, not a hung job
         return (0, 0), [f"TIMEOUT {os.path.relpath(d, FIXTURES)}"], ""
     m = re.search(r"(\d+) case\(s\) run, (\d+) passed, (\d+) failed", p.stderr)
@@ -75,7 +77,7 @@ def main():
         bad.append(f"{key}: in baseline.json but no fixtures were extracted")
     work = [(s, f, d) for s, f in pairs for d in shards(s, f)]
     with ThreadPoolExecutor(jobs) as ex:  # at most --jobs xone processes at once
-        done = list(ex.map(lambda w: run(xone, w[0], w[2]), work))
+        done = list(ex.map(lambda w: run(xone, w[0], w[2], base.get("args", [])), work))
     results = []
     for suite, fork in pairs:
         part = [r for w, r in zip(work, done) if w[:2] == (suite, fork)]

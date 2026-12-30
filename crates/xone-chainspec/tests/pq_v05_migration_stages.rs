@@ -145,6 +145,39 @@ fn stage_rows_are_refused_on_chain_ids_50_and_51() {
 }
 
 #[test]
+fn the_frame_ecdsa_freeze_row_is_devnet_only_and_never_by_default() {
+    const ROW: &str = "pqFrameEcdsaFreezeBlock";
+    for net in Network::ALL {
+        assert_eq!(
+            net.spec().pq_frame_ecdsa_freeze_block,
+            ForkBlock::Never,
+            "{net:?}"
+        );
+    }
+    let g = with(&[(ROW, json!(40))]);
+    if DEVNET {
+        let spec = load(&g).unwrap();
+        assert_eq!(spec.pq_frame_ecdsa_freeze_block, ForkBlock::At(40));
+    } else {
+        let e = err_of(&g);
+        assert!(e.contains(ROW) && e.contains("no pq-devnet feature"), "{e}");
+    }
+    for id in [50u64, 51] {
+        let mut g = g.clone();
+        g["config"]["chainId"] = json!(id);
+        let e = err_of(&g);
+        assert!(
+            e.contains(ROW) && e.contains(&format!("chain id {id}")),
+            "{e}"
+        );
+    }
+    let mut eth: Value =
+        serde_json::from_str(include_str!("../genesis/ethereum/hoodi.json")).unwrap();
+    eth["config"][ROW] = json!(40);
+    assert!(err_of(&eth).contains(ROW), "{}", err_of(&eth));
+}
+
+#[test]
 fn stage_rows_are_refused_on_an_ethereum_genesis() {
     for json_text in [
         include_str!("../genesis/ethereum/mainnet.json"),

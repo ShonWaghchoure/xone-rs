@@ -67,7 +67,7 @@ pub(super) fn flat(
     parent_root: B256,
     receipts: bool,
 ) -> Result<(RewardMap, Record), Error> {
-    let foundation = spec.xdpos.foundation_wallet;
+    let foundation = spec.foundation_wallet_at(number);
     if foundation.is_zero() {
         return Err(Error::NoFoundation);
     }

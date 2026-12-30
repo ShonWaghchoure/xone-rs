@@ -4,8 +4,8 @@
 //! `pk ++ msg(32) ++ sig`. Decision record: `docs/pq/precompile-devnet.md` ("Fixed-layout verifiers").
 //!
 //! - present only from the genesis row `pqFixedVerifyBlock` (which needs `pqTxBlock`), on both engines;
-//!   absent before it, on a chain with `pqTxBlock` and no such row, and on every named network (QNet
-//!   included, which has `pqBlock` but no `pqTxBlock`);
+//!   absent before it, on a chain with `pqTxBlock` and no such row, and on every named network except QNet,
+//!   which activates the fixed verifiers at block 5,400;
 //! - the type `0x50` verify gas of ML-DSA-87 and ML-DSA-44 is the placeholder before the row and the
 //!   measured figure from it;
 //! - every Wycheproof ML-DSA-44 and ML-DSA-87 row (`labs/pq/testdata/mldsa_wycheproof.tsv`, empty
@@ -174,7 +174,7 @@ fn big_stack(f: fn()) {
 }
 
 #[test]
-fn present_from_the_pq_fixed_verify_block_only_and_on_no_named_network() {
+fn present_only_from_the_pq_fixed_verify_block() {
     let both = |r: &PrecompileRow| FIXED.map(|f| r.executing().contains(&addr(f.address)));
     let warm = |r: &PrecompileRow| FIXED.map(|f| r.warm().contains(&addr(f.address)));
     let absent = |s: &ChainSpec, n: u64| {
@@ -187,7 +187,7 @@ fn present_from_the_pq_fixed_verify_block_only_and_on_no_named_network() {
             assert!(r.call(&addr(f.address), &[], 1 << 30).is_none(), "{n}");
         }
     };
-    // pqBlock alone (the QNet shape), and pqBlock with pqTxBlock and no pqFixedVerifyBlock (the shape of
+    // pqBlock alone, and pqBlock with pqTxBlock and no pqFixedVerifyBlock (the shape of
     // a devnet that already passed its pqTxBlock): the 0x0113 / 0x0115 verifiers and none of these
     for s in [spec(None, None), spec(Some(1802), None)] {
         for n in [1801, 1802, 2801, 19_800, 1 << 40] {
@@ -223,24 +223,35 @@ fn present_from_the_pq_fixed_verify_block_only_and_on_no_named_network() {
     let mut s = Network::Net2040.spec();
     s.set_pq_devnet(true);
     assert_eq!(both(&row_at(&s, 19_800)), [false, false]);
-    // no named network has these, QNet (chain 5051) included at and after its pqBlock 1
-    let mut checked = 0;
     for net in Network::ALL {
         let s = net.spec();
-        assert_eq!(s.pq_fixed_verify_block, ForkBlock::Never, "{}", net.name());
-        for n in [0u64, 1, 1_800, 1_801, 19_800, 100_000_000, 1 << 40] {
-            let Ok(ru) = rules(&s, n) else { continue };
+        let fork = if net == Network::Qnet {
+            ForkBlock::At(5_400)
+        } else {
+            ForkBlock::Never
+        };
+        assert_eq!(s.pq_fixed_verify_block, fork, "{net:?}");
+        for n in [
+            0,
+            1,
+            1_800,
+            1_801,
+            5_399,
+            5_400,
+            5_401,
+            19_800,
+            100_000_000,
+            1 << 40,
+        ] {
+            let ru = rules(&s, n).unwrap();
             let r = row(&s, &ru, n);
-            assert!(
-                !r.pq_fixed_verify && !ru.pq_fixed_verify,
-                "{} at {n}",
-                net.name()
-            );
-            assert_eq!(both(&r), [false, false], "{} at {n}", net.name());
-            checked += 1;
+            let active = fork.is_active(n);
+            assert_eq!(ru.pq_fixed_verify, active, "{net:?} at {n}");
+            assert_eq!(r.pq_fixed_verify, active, "{net:?} at {n}");
+            assert_eq!(both(&r), [active; 2], "{net:?} at {n}");
+            assert_eq!(warm(&r), [active; 2], "{net:?} at {n}");
         }
     }
-    assert!(checked >= Network::ALL.len());
 }
 
 /// A spec built by hand, which the genesis parser refuses: the row needs `pqBlock`, `pqTxBlock` and
@@ -298,20 +309,24 @@ fn a_hand_built_spec_needs_pq_block_pq_tx_block_and_the_fixed_row_together() {
 /// measured one with it on; every other scheme has the same price either way.
 #[test]
 fn the_type_0x50_verify_gas_follows_the_rules_flag() {
-    use xone_evm::precompiles::pq_devnet_verify_gas as gas;
-    for (id, off, on) in [(0x0003, 24_006, 30_006), (0x0008, 12_006, 13_006)] {
+    use xone_evm::precompiles::{pq_devnet_verify_gas as gas, pq_devnet_verify_gas_for as gas_for};
+    for (id, off, fixed_on, measured_on) in [
+        (0x0002, 16_006, 16_006, 20_006),
+        (0x0003, 24_006, 30_006, 30_006),
+        (0x0004, 60_006, 60_006, 105_006),
+        (0x0008, 12_006, 13_006, 13_006),
+    ] {
         assert_eq!(
-            (gas(id, 32, false), gas(id, 32, true)),
-            (off, on),
+            (
+                gas(id, 32, false),
+                gas(id, 32, true),
+                gas_for(id, 32, true, true)
+            ),
+            (off, fixed_on, measured_on),
             "{id:#06x}"
         );
     }
-    for (id, base) in [
-        (0x0002, 16_000),
-        (0x0004, 60_000),
-        (0x0009, 16_000),
-        (0x000a, 64_000),
-    ] {
+    for (id, base) in [(0x0009, 16_000), (0x000a, 64_000)] {
         assert_eq!(
             (gas(id, 32, false), gas(id, 32, true)),
             (base + 6, base + 6),

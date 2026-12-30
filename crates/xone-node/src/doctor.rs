@@ -907,10 +907,10 @@ mod cache_default_tests {
     #[test]
     fn the_cache_default_follows_the_cgroup_limit() {
         use crate::config::default_cache_mb as c;
-        assert_eq!(c(None), 4096);
+        assert_eq!(c(None), 1024);
         assert_eq!(c(Some(1 << 30)), 256);
         assert_eq!(c(Some(2 << 30)), 512);
-        assert_eq!(c(Some(64 << 30)), 4096);
+        assert_eq!(c(Some(64 << 30)), 1024);
         let d = std::env::temp_dir().join(format!("xone-cg-{}", std::process::id()));
         let (p, cg) = (d.join("proc"), d.join("cg"));
         std::fs::create_dir_all(&p).unwrap_or_else(|e| panic!("{e}"));
@@ -928,7 +928,7 @@ mod cache_default_tests {
         std::fs::write(cg.join("box/memory.max"), "2147483648\n").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(c(lim(&host)), 512);
         std::fs::write(cg.join("box/memory.max"), "max\n").unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(c(lim(&host)), 4096);
+        assert_eq!(c(lim(&host)), 1024);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

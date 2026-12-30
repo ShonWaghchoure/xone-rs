@@ -20,11 +20,8 @@ pub enum Network {
     Devnet,
     Devnet551,
     Net2040,
-    /// Chain 5051, XDC QNet: the XDPoS PQ v0.5 devnet (`pqBlock` 1, `pqConsensusBlock` 120, stages
-    /// at 120 / 300 / 480)
-    /// whose nodes all run `--rlpx.pq strict`. Its fork table is the one the live nodes run
-    /// (`genesis/qnet-forks.json`), not a row of `generated/forks.json`. Running it needs a
-    /// binary with the `pq-devnet` and `rlpx-pq` features.
+    /// Chain 5051, XDC QNet. The fork table is in `genesis/qnet-forks.json` and the PQ rows
+    /// come from `genesis/qnet.json`. Running it needs the `pq-devnet` and `rlpx-pq` features.
     Qnet,
 }
 
@@ -186,7 +183,12 @@ struct RawXdpos {
     reward: u64,
     reward_checkpoint: u64,
     gap: u64,
-    foudation_wallet_addr: Address,
+    #[serde(default)]
+    foudation_wallet_addr: Option<Address>,
+    #[serde(default)]
+    foundation_wallet_addr: Option<Address>,
+    #[serde(default)]
+    new_foundation_wallet_addr: Option<Address>,
     max_masternodes_v2: u64,
     v2: RawV2,
 }
@@ -242,11 +244,23 @@ pub fn load(net: Network, json: &str) -> Result<ChainSpec, Error> {
 /// [`load`] for a table row whose network is not built in (a devnet exported
 /// with `conformance/exporter blocks -forks-out`).
 pub fn load_named(name: &'static str, json: &str) -> Result<ChainSpec, Error> {
+    let spec = load_row(name, json)?;
+    spec.check_optional_rows()?;
+    Ok(spec)
+}
+
+fn load_row(name: &'static str, json: &str) -> Result<ChainSpec, Error> {
     let mut file: RawFile = serde_json::from_str(json)?;
-    let raw = file
-        .networks
-        .remove(name)
-        .ok_or(Error::MissingNetwork(name))?;
+    // Older 5051 exports called their only row `dev`. Keep other dev chains distinct.
+    let raw = match file.networks.remove(name) {
+        Some(row) => row,
+        None if name == Network::Qnet.name() && file.networks.len() == 1 => file
+            .networks
+            .remove("dev")
+            .filter(|row| row.chain_id.parse() == Ok(QNET_CHAIN_ID))
+            .ok_or(Error::MissingNetwork(name))?,
+        None => return Err(Error::MissingNetwork(name)),
+    };
     spec_of(raw)
 }
 
@@ -262,6 +276,7 @@ pub fn load_custom(json: &str) -> Result<ChainSpec, Error> {
         (Some(raw), None) => {
             let spec = spec_of(raw)?;
             spec.xdpos.validate()?;
+            spec.check_optional_rows()?;
             Ok(spec)
         }
         _ => Err(Error::MissingNetwork("exactly one network")),
@@ -270,6 +285,12 @@ pub fn load_custom(json: &str) -> Result<ChainSpec, Error> {
 
 fn spec_of(raw: RawNetwork) -> Result<ChainSpec, Error> {
     let x = raw.xdpos;
+    let foundation_wallet = x
+        .foundation_wallet_addr
+        .filter(|a| !a.is_zero())
+        .or(x.foudation_wallet_addr)
+        .or(x.foundation_wallet_addr)
+        .ok_or(Error::MissingConfig("XDPoS.foudationWalletAddr"))?;
     let switch_block =
         x.v2.switch_block
             .parse()
@@ -306,7 +327,7 @@ fn spec_of(raw: RawNetwork) -> Result<ChainSpec, Error> {
         reward: x.reward,
         reward_checkpoint: x.reward_checkpoint,
         gap: x.gap,
-        foundation_wallet: x.foudation_wallet_addr,
+        foundation_wallet,
         max_masternodes_v2: x.max_masternodes_v2,
         v2: Some(V2 {
             switch_block,
@@ -321,14 +342,23 @@ fn spec_of(raw: RawNetwork) -> Result<ChainSpec, Error> {
         .chain_id
         .parse()
         .map_err(|_| Error::invalid("chainId", &raw.chain_id))?;
-    let spec = ChainSpec::from_table(
+    let mut spec = ChainSpec::from_table(
         chain_id,
         &raw.blocks,
         Effective::from_table(&raw.effective)?,
         xdpos,
         (raw.genesis.hash, raw.genesis.state_root),
     )?;
-    Ok(apply_network_constants(spec))
+    spec.new_foundation_wallet = x.new_foundation_wallet_addr;
+    let mut spec = apply_network_constants(spec);
+    if spec
+        .optional_fork_rows()
+        .iter()
+        .any(|(_, _, f)| matches!(f, ForkBlock::At(_)))
+    {
+        spec.fork_schedule.block_forks = spec.fork_blocks();
+    }
+    Ok(spec)
 }
 
 /// Gap G2: geth `SetNetworkConstants` (`consensus/XDPoS/network_constants.go`) values that the
@@ -359,6 +389,24 @@ fn apply_network_constants(mut spec: ChainSpec) -> ChainSpec {
     if spec.chain_id == 51 && spec.coinbase_owner_per_tx == ForkBlock::Never {
         spec.coinbase_owner_per_tx = APOTHEM_COINBASE_OWNER_PER_TX;
     }
+    // The pinned geth-XDC table has no `tipBaseFeeBurnBlock`. Built-in Apothem schedules it at
+    // 87,065,000 (XinFin-Node testnet upgrade, XDPoSChain `TIPBaseFeeBurnBlock`). Match the
+    // genesis hash as well as the chain id: a custom table may reuse chain id 51 with another
+    // schedule. A table that already names the row keeps that value.
+    if spec.chain_id == 51
+        && spec.genesis_hash == APOTHEM_GENESIS_HASH
+        && spec.tip_base_fee_burn == ForkBlock::Never
+    {
+        spec.tip_base_fee_burn = APOTHEM_TIP_BASE_FEE_BURN;
+    }
+    if spec.new_foundation_wallet.is_none()
+        && matches!(
+            (spec.chain_id, spec.genesis_hash),
+            (50, MAINNET_GENESIS_HASH) | (51, APOTHEM_GENESIS_HASH)
+        )
+    {
+        spec.new_foundation_wallet = Some(NEW_FOUNDATION_WALLET);
+    }
     if spec.xdpos.max_masternodes_v2 == 0 {
         spec.xdpos.max_masternodes_v2 = max_v2;
     }
@@ -368,6 +416,24 @@ fn apply_network_constants(mut spec: ChainSpec) -> ChainSpec {
 /// Apothem `coinbaseOwnerPerTxBlock`: its TIPUpgradePenalty block, where the reference geth-XDC starts
 /// to read the fee owner per transaction.
 pub const APOTHEM_COINBASE_OWNER_PER_TX: ForkBlock = ForkBlock::At(83_600_000);
+
+/// Apothem genesis hash. The burn row is filled only for this chain, not for every table that
+/// reuses chain id 51.
+pub const APOTHEM_GENESIS_HASH: B256 =
+    b256!("bdea512b4f12ff1135ec92c00dc047ffb93890c2ea1aa0eefe9b013d80640075");
+
+/// XDC mainnet genesis hash.
+pub const MAINNET_GENESIS_HASH: B256 =
+    b256!("4a9d748bd78a8d0385b67788c2435dcdb914f98a96250b68863a1f8b7642d6b1");
+
+/// Mainnet and Apothem `XDPoS.newFoundationWalletAddr` (XDPoSChain #3328). It is paid from
+/// `tipFoundationWalletBlock`, which neither network schedules. The pinned fork table does not
+/// carry it.
+pub const NEW_FOUNDATION_WALLET: Address = address!("e6b314e76Bd22Bd6917690504Fe5B15Ab8356662");
+
+/// Apothem `TIPBaseFeeBurnBlock`: the first block at which the coinbase owner receives only the
+/// price above the base fee. The pinned fork table does not carry this row.
+pub const APOTHEM_TIP_BASE_FEE_BURN: ForkBlock = ForkBlock::At(87_065_000);
 
 /// The built-in devnets and net2040, whose tables are used as they are by [`apply_network_constants`].
 const BUILT_IN_DEVNETS: [u64; 3] = [551, 2040, 5551];
@@ -411,6 +477,8 @@ const XDPOS_KEYS: &[&str] = &[
     "rewardCheckpoint",
     "gap",
     "foudationWalletAddr",
+    "foundationWalletAddr",
+    crate::NEW_FOUNDATION_WALLET_KEY,
     "maxMasternodesV2",
     "SkipV1Validation",
     "v2",
@@ -470,17 +538,31 @@ const TRC21_ISSUER_KEY: &str = "trc21IssuerSMC";
 /// The PQ devnet rows of a genesis `config`, one list for every place that reads them: the case
 /// fold, the profile exclusion and the two paths of a genesis paired with a `--chainspec` table.
 /// A new row added here reaches all four.
-const PQ_DEVNET_ROWS: [&str; 17] = [
+const PQ_DEVNET_ROWS: [&str; 36] = [
     crate::PQ_DEVNET_KEY,
+    crate::PQ_V06_SEAL_PROOF_BLOCK_KEY,
+    crate::PQ_STARK_EPOCH_BLOCK_KEY,
     crate::PQ_BLOCK_KEY,
     crate::PQ_CONSENSUS_BLOCK_KEY,
     crate::PQ_TX_BLOCK_KEY,
     crate::PQ_FIXED_VERIFY_BLOCK_KEY,
+    crate::PQ_MEASURED_GAS_BLOCK_KEY,
+    crate::PQ_EXTENDED_MEASURED_GAS_BLOCK_KEY,
+    crate::PQ_V06_SIDECAR_BLOCK_KEY,
     crate::PQ_VERIFY_BLOCK_KEY,
     crate::PQ_V05_STAGE1_BLOCK_KEY,
     crate::PQ_V05_STAGE2_BLOCK_KEY,
     crate::PQ_V05_STAGE3_BLOCK_KEY,
     crate::PQ_V05_STAGE4_BLOCK_KEY,
+    crate::PQ_ECDSA_FREEZE_BLOCK_KEY,
+    crate::PQ_FRAME_ECDSA_FREEZE_BLOCK_KEY,
+    crate::PQ_GAP_COMMIT_SPEC_EPOCH_BLOCK_KEY,
+    crate::PQ_POST_FREEZE_ONBOARDING_BLOCK_KEY,
+    crate::PQ_DEVNET_TREASURY_FUND_BLOCK_KEY,
+    crate::PQ_DEVNET_TREASURY_FUND_FROM_KEY,
+    crate::PQ_DEVNET_TREASURY_FUND_TO_KEY,
+    crate::PQ_DEVNET_TREASURY_FUND_AMOUNT_KEY,
+    crate::PQ_DEVNET_TREASURY_FUNDS_KEY,
     crate::PQ_REGISTRY_UPGRADE_BLOCK_KEY,
     crate::PQ_REGISTRY_V2_UPGRADE_BLOCK_KEY,
     crate::PQ_V05_EQUIVOCATION_POLICY_KEY,
@@ -488,6 +570,11 @@ const PQ_DEVNET_ROWS: [&str; 17] = [
     crate::PQ_STRICT_BLOCK_KEY,
     crate::PQ_READINESS_BLOCK_KEY,
     crate::PQ_READINESS_RULE_KEY,
+    crate::PQ_LEANSIG_V06_BLOCK_KEY,
+    crate::PQ_LEANSIG_CONSENSUS_BLOCK_KEY,
+    crate::PQ_LEANSIG_P2_BLOCK_KEY,
+    crate::PQ_V06_NATIVE_BLOCK_KEY,
+    crate::PQ_LEANSIG_P2_CONSENSUS_BLOCK_KEY,
 ];
 
 /// The Bogota frame-account rows of a genesis `config` (`bogotaTime`, `xdcFrameFeeRule`,
@@ -521,6 +608,8 @@ fn fold_config_keys(cfg: &mut serde_json::Map<String, Value>) -> Result<(), Erro
             "clique",
             RULES_KEY,
             TRC21_ISSUER_KEY,
+            crate::TIP_FOUNDATION_WALLET_KEY,
+            crate::TIP_BASE_FEE_BURN_KEY,
             crate::WIDE_BALANCE_FIX_KEY,
             crate::COINBASE_OWNER_PER_TX_KEY,
             crate::EIP7997_FACTORY_KEY,
@@ -532,6 +621,8 @@ fn fold_config_keys(cfg: &mut serde_json::Map<String, Value>) -> Result<(), Erro
             crate::RESTRICTED_ECRECOVER_KEY,
             crate::SET_SELF_DELEGATE_KEY,
             crate::RECEIPT_GAS_FIX_KEY,
+            crate::BN254_DEPRECATION_KEY,
+            crate::SLH_DSA_CAT3_KEY,
             crate::XDC_FRAME_FEE_RULE_KEY,
             crate::LEAN_SPHINCS_SET_KEY,
             "xdcxListingSMC",
@@ -1018,10 +1109,8 @@ fn parse_pq_tx_row(
     Ok(row)
 }
 
-/// The `pqFixedVerifyBlock` row of a genesis `config`: null or absent is never. A scheduled row needs
-/// `pqTxBlock` (`pq_tx`) and is at or after it, so the type `0x50` rules and the registry exist from
-/// before the row; one before it, or one with `pqTxBlock` never, is refused. Refused on chain ids 50 and 51,
-/// on an Ethereum genesis and in a build without the `pq-devnet` feature, as `pqTxBlock`.
+/// QNet schedules fixed verification without enabling type `0x50`. If `pqTxBlock` is also
+/// scheduled, `pqFixedVerifyBlock` must be at or after it.
 fn parse_pq_fixed_verify_row(
     config: &serde_json::Map<String, Value>,
     chain_id: u64,
@@ -1062,6 +1151,119 @@ fn parse_pq_fixed_verify_row(
         }
     }
     Ok(ForkBlock::At(row))
+}
+
+/// The transfer parameters of [`crate::PQ_DEVNET_TREASURY_FUND_BLOCK_KEY`]: all three are
+/// required, `from` and `to` differ, and `amount` is non-zero.
+fn parse_pq_devnet_treasury_fund(
+    config: &serde_json::Map<String, Value>,
+) -> Result<crate::PqDevnetTreasuryFund, Error> {
+    treasury_transfer(
+        config,
+        [
+            crate::PQ_DEVNET_TREASURY_FUND_FROM_KEY,
+            crate::PQ_DEVNET_TREASURY_FUND_TO_KEY,
+            crate::PQ_DEVNET_TREASURY_FUND_AMOUNT_KEY,
+        ],
+        &|key, why| Error::invalid(key, why),
+    )
+}
+
+/// `from`, `to` and `amount` of a treasury transfer, read from `obj` under `keys`: all three are
+/// required, `from` and `to` differ, and `amount` (wei: a JSON integer, a decimal string or a
+/// `0x` hex string) is non-zero. `err` names the field.
+fn treasury_transfer(
+    obj: &serde_json::Map<String, Value>,
+    [from_key, to_key, amount_key]: [&'static str; 3],
+    err: &dyn Fn(&'static str, &str) -> Error,
+) -> Result<crate::PqDevnetTreasuryFund, Error> {
+    let get = |key: &'static str| {
+        obj.get(key)
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| err(key, "missing"))
+    };
+    let addr = |key: &'static str| -> Result<alloy_primitives::Address, Error> {
+        let v = get(key)?;
+        v.as_str()
+            .and_then(|t| t.parse::<alloy_primitives::Address>().ok())
+            .ok_or_else(|| err(key, &v.to_string()))
+    };
+    let from = addr(from_key)?;
+    let to = addr(to_key)?;
+    if from == to {
+        return Err(err(to_key, &format!("same address as {from_key}")));
+    }
+    let v = get(amount_key)?;
+    let amount = match v {
+        Value::Number(n) => n.as_u64().map(alloy_primitives::U256::from),
+        Value::String(t) => match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            Some(h) => alloy_primitives::U256::from_str_radix(h, 16).ok(),
+            None => alloy_primitives::U256::from_str_radix(t, 10).ok(),
+        },
+        _ => None,
+    }
+    .ok_or_else(|| err(amount_key, &v.to_string()))?;
+    if amount.is_zero() {
+        return Err(err(amount_key, "0 (must be > 0)"));
+    }
+    Ok(crate::PqDevnetTreasuryFund { from, to, amount })
+}
+
+/// [`crate::PQ_DEVNET_TREASURY_FUNDS_KEY`]: a list of `{"block", "from", "to", "amount"}`, blocks
+/// at least 1 and strictly increasing, each transfer as in [`treasury_transfer`]. Absent, `null`
+/// or `[]` is no transfer. Refused on chain ids 50 and 51, on Ethereum rules, in a build without
+/// pq-devnet, and on any other field of an entry.
+fn parse_pq_devnet_treasury_funds(
+    config: &serde_json::Map<String, Value>,
+    chain_id: u64,
+    ethereum: bool,
+) -> Result<Vec<(u64, crate::PqDevnetTreasuryFund)>, Error> {
+    const KEY: &str = crate::PQ_DEVNET_TREASURY_FUNDS_KEY;
+    let list = match config.get(KEY) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) if list.is_empty() => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(v) => return Err(Error::invalid(KEY, &v.to_string())),
+    };
+    if matches!(chain_id, 50 | 51) {
+        return Err(Error::invalid(
+            KEY,
+            &format!("not allowed on chain id {chain_id}"),
+        ));
+    }
+    if ethereum {
+        return Err(Error::invalid(
+            KEY,
+            "not allowed on a genesis with Ethereum rules",
+        ));
+    }
+    if !cfg!(feature = "pq-devnet") {
+        return Err(Error::invalid(KEY, "this build has no pq-devnet feature"));
+    }
+    let mut out: Vec<(u64, crate::PqDevnetTreasuryFund)> = Vec::with_capacity(list.len());
+    for (i, entry) in list.iter().enumerate() {
+        let bad = |why: &str| Error::invalid(KEY, &format!("entry {i}: {why}"));
+        let obj = entry.as_object().ok_or_else(|| bad("not an object"))?;
+        if let Some(k) = obj
+            .keys()
+            .find(|k| !["block", "from", "to", "amount"].contains(&k.as_str()))
+        {
+            return Err(bad(&format!("unknown field {k}")));
+        }
+        let block = obj
+            .get("block")
+            .and_then(Value::as_u64)
+            .filter(|b| *b >= 1)
+            .ok_or_else(|| bad("block must be an integer >= 1"))?;
+        if out.last().is_some_and(|(prev, _)| *prev >= block) {
+            return Err(bad("blocks must be strictly increasing"));
+        }
+        let fund = treasury_transfer(obj, ["from", "to", "amount"], &|k, why| {
+            bad(&format!("{k} {why}"))
+        })?;
+        out.push((block, fund));
+    }
+    Ok(out)
 }
 
 /// [`crate::XDC_FRAME_FEE_RULE_KEY`] of an XDC genesis: `"burn"` is Ethereum's rule (true),
@@ -1416,9 +1618,10 @@ fn lean_sphincs_set(config: &serde_json::Map<String, Value>, chain_id: u64) -> R
     }
 }
 
-/// An XDC devnet row that needs Prague (`restrictedEcrecoverBlock`, `setSelfDelegateBlock`) under
-/// `key` of a genesis `config`: null or absent is never. Refused on chain ids 50 and 51, and when
-/// scheduled on an Ethereum genesis (Bogota carries its own EIPs) or before `pragueBlock`.
+/// An XDC row that needs Prague (`restrictedEcrecoverBlock`, `setSelfDelegateBlock`) under `key`
+/// of a genesis `config`: null or absent is never. Refused when scheduled on an Ethereum genesis
+/// (Bogota carries its own EIPs) or before `pragueBlock`. `setSelfDelegateBlock` is also refused
+/// on chain ids 50 and 51; `restrictedEcrecoverBlock` may be scheduled there.
 fn parse_prague_devnet_row(
     config: &serde_json::Map<String, Value>,
     key: &'static str,
@@ -1430,7 +1633,7 @@ fn parse_prague_devnet_row(
         return Ok(ForkBlock::Never);
     };
     let refuse = |why: String| -> Result<ForkBlock, Error> { Err(Error::invalid(key, &why)) };
-    if matches!(chain_id, 50 | 51) {
+    if matches!(chain_id, 50 | 51) && key != crate::RESTRICTED_ECRECOVER_KEY {
         return refuse(format!("{v} (not allowed on chain id {chain_id})"));
     }
     if v.is_null() {
@@ -1448,6 +1651,51 @@ fn parse_prague_devnet_row(
         return refuse(format!("{n} (must be a block at or after pragueBlock)"));
     }
     Ok(ForkBlock::At(n))
+}
+
+/// The optional `bn254DeprecationBlock` row of a genesis `config`: null or absent is never, a
+/// block number is the row on any XDC chain id. Refused on an Ethereum genesis and on a non-number.
+fn parse_bn254_row(
+    config: &serde_json::Map<String, Value>,
+    ethereum: bool,
+) -> Result<ForkBlock, Error> {
+    let key = crate::BN254_DEPRECATION_KEY;
+    match config.get(key) {
+        None | Some(Value::Null) => Ok(ForkBlock::Never),
+        Some(v) if ethereum => Err(Error::invalid(
+            key,
+            &format!("{v} (not allowed on a genesis with Ethereum rules)"),
+        )),
+        Some(v) => v
+            .as_u64()
+            .map(ForkBlock::At)
+            .ok_or_else(|| Error::invalid(key, &v.to_string())),
+    }
+}
+
+/// The optional `slhDsaCat3Block` row of a genesis `config`: null or absent is never, a block
+/// number is the row on any XDC chain id. Refused on an Ethereum genesis, on a non-number and in a
+/// build without the `pq-devnet` feature (it has no SLH-DSA verifier to run the precompiles).
+fn parse_slh_dsa_cat3_row(
+    config: &serde_json::Map<String, Value>,
+    ethereum: bool,
+) -> Result<ForkBlock, Error> {
+    let key = crate::SLH_DSA_CAT3_KEY;
+    match config.get(key) {
+        None | Some(Value::Null) => Ok(ForkBlock::Never),
+        Some(v) if ethereum => Err(Error::invalid(
+            key,
+            &format!("{v} (not allowed on a genesis with Ethereum rules)"),
+        )),
+        Some(v) if !cfg!(feature = "pq-devnet") => Err(Error::invalid(
+            key,
+            &format!("{v} (needs a build with the pq-devnet feature)"),
+        )),
+        Some(v) => v
+            .as_u64()
+            .map(ForkBlock::At)
+            .ok_or_else(|| Error::invalid(key, &v.to_string())),
+    }
 }
 
 /// The `pqBackupSwitchBlock` row of a genesis `config`: null or absent is never. Refused on
@@ -1617,6 +1865,74 @@ impl ChainSpec {
         Ok(ForkBlock::At(n))
     }
 
+    /// `config` with the rows that `pqV06NativeBlock: n` stands for: registry hooks from block 1
+    /// (Stage 1), post-quantum and leanSig consensus from the epoch of `n` (Stage 2 and the two
+    /// consensus rows), ECDSA frozen from block `n + 1`, the first V2 block (Stage 3). `n` is the
+    /// V2 switch block, a multiple of the epoch length, above the gap. Any stage row, the legacy
+    /// `pqDevnet` switch or a consensus row other than `n` is refused.
+    fn derive_v06_native_rows(
+        &self,
+        config: &serde_json::Map<String, Value>,
+        n: u64,
+    ) -> Result<serde_json::Map<String, Value>, Error> {
+        let key = crate::PQ_V06_NATIVE_BLOCK_KEY;
+        let switch = self.xdpos.v2.as_ref().map(|v| v.switch_block);
+        let epoch = self.xdpos.epoch;
+        if switch != Some(n)
+            || epoch == 0
+            || !n.is_multiple_of(epoch)
+            || self.xdpos.gap == 0
+            || n <= self.xdpos.gap
+        {
+            return Err(Error::invalid(
+                key,
+                &format!(
+                    "{n} (must be the V2 switch block {switch:?}, a multiple of the epoch {epoch} above the gap {})",
+                    self.xdpos.gap
+                ),
+            ));
+        }
+        for other in [
+            crate::PQ_V05_STAGE1_BLOCK_KEY,
+            crate::PQ_V05_STAGE2_BLOCK_KEY,
+            crate::PQ_V05_STAGE3_BLOCK_KEY,
+            crate::PQ_V05_STAGE4_BLOCK_KEY,
+            crate::PQ_DEVNET_KEY,
+        ] {
+            if config.contains_key(other) {
+                return Err(Error::invalid(
+                    key,
+                    &format!("set together with {other} (the native row replaces the stage rows)"),
+                ));
+            }
+        }
+        let mut c = config.clone();
+        for k in [
+            crate::PQ_CONSENSUS_BLOCK_KEY,
+            crate::PQ_LEANSIG_CONSENSUS_BLOCK_KEY,
+        ] {
+            match c.get(k).and_then(Value::as_u64) {
+                Some(v) if v != n => {
+                    return Err(Error::invalid(
+                        k,
+                        &format!("{v} (the native row {n} sets it)"),
+                    ))
+                }
+                _ => {
+                    c.insert(k.into(), Value::from(n));
+                }
+            }
+        }
+        for (k, v) in [
+            (crate::PQ_V05_STAGE1_BLOCK_KEY, 1),
+            (crate::PQ_V05_STAGE2_BLOCK_KEY, n),
+            (crate::PQ_V05_STAGE3_BLOCK_KEY, n + 1),
+        ] {
+            c.insert(k.into(), Value::from(v));
+        }
+        Ok(c)
+    }
+
     /// Sets the PQ rows of `config` ([`parse_pq_rows`]) and checks explicit ones.
     fn apply_pq_rows(
         &mut self,
@@ -1624,6 +1940,18 @@ impl ChainSpec {
         chain_id: u64,
         ethereum: bool,
     ) -> Result<(), Error> {
+        // a chain born at v0.6: the rows its row stands for are derived into a copy of `config`
+        let native =
+            parse_pq_v05_stage_row(config, crate::PQ_V06_NATIVE_BLOCK_KEY, chain_id, ethereum)?;
+        self.pq_v06_native_block = native;
+        let derived;
+        let config = match native {
+            ForkBlock::At(n) => {
+                derived = self.derive_v06_native_rows(config, n)?;
+                &derived
+            }
+            _ => config,
+        };
         match parse_pq_rows(config, chain_id, ethereum)? {
             (Some(rows), _) => {
                 (self.pq_block, self.pq_consensus_block) = rows;
@@ -1634,6 +1962,53 @@ impl ChainSpec {
         self.pq_tx_block = parse_pq_tx_row(config, chain_id, ethereum)?;
         self.pq_fixed_verify_block =
             parse_pq_fixed_verify_row(config, chain_id, ethereum, self.pq_tx_block)?;
+        self.pq_measured_gas_block = if config.contains_key(crate::PQ_MEASURED_GAS_BLOCK_KEY) {
+            parse_pq_v05_stage_row(config, crate::PQ_MEASURED_GAS_BLOCK_KEY, chain_id, ethereum)?
+        } else {
+            ForkBlock::Never
+        };
+        self.pq_extended_measured_gas_block =
+            if config.contains_key(crate::PQ_EXTENDED_MEASURED_GAS_BLOCK_KEY) {
+                parse_pq_v05_stage_row(
+                    config,
+                    crate::PQ_EXTENDED_MEASURED_GAS_BLOCK_KEY,
+                    chain_id,
+                    ethereum,
+                )?
+            } else {
+                ForkBlock::Never
+            };
+        let sidecar_key = crate::PQ_V06_SIDECAR_BLOCK_KEY;
+        self.pq_v06_sidecar_block =
+            match parse_pq_v05_stage_row(config, sidecar_key, chain_id, ethereum)? {
+                // The v0.6 header needs a base fee before its trailing epoch proof hash.
+                ForkBlock::At(block) if !self.is_eip1559(block) => {
+                    return Err(Error::invalid(
+                        sidecar_key,
+                        &format!(
+                            "{block} (eip1559Block must be active at this block, got {:?})",
+                            self.eip1559
+                        ),
+                    ));
+                }
+                row => row,
+            };
+        self.pq_v06_seal_proof_block = parse_pq_v05_stage_row(
+            config,
+            crate::PQ_V06_SEAL_PROOF_BLOCK_KEY,
+            chain_id,
+            ethereum,
+        )?;
+        self.pq_stark_epoch_block =
+            parse_pq_v05_stage_row(config, crate::PQ_STARK_EPOCH_BLOCK_KEY, chain_id, ethereum)?;
+        if let ForkBlock::At(stark) = self.pq_stark_epoch_block {
+            if !self.pq_v06_sidecar_block.is_active(stark) {
+                return Err(Error::invalid(
+                    crate::PQ_STARK_EPOCH_BLOCK_KEY,
+                    &format!("{stark} (pqV06SidecarBlock must be active at this block)"),
+                ));
+            }
+        }
         self.pq_verify_block = parse_pq_verify_row(config, chain_id, ethereum)?;
         self.pq_v05_stage1_block =
             parse_pq_v05_stage_row(config, crate::PQ_V05_STAGE1_BLOCK_KEY, chain_id, ethereum)?;
@@ -1643,6 +2018,59 @@ impl ChainSpec {
             parse_pq_v05_stage_row(config, crate::PQ_V05_STAGE3_BLOCK_KEY, chain_id, ethereum)?;
         self.pq_v05_stage4_block =
             parse_pq_v05_stage_row(config, crate::PQ_V05_STAGE4_BLOCK_KEY, chain_id, ethereum)?;
+        self.pq_ecdsa_freeze_block =
+            parse_pq_v05_stage_row(config, crate::PQ_ECDSA_FREEZE_BLOCK_KEY, chain_id, ethereum)?;
+        self.pq_frame_ecdsa_freeze_block = parse_pq_v05_stage_row(
+            config,
+            crate::PQ_FRAME_ECDSA_FREEZE_BLOCK_KEY,
+            chain_id,
+            ethereum,
+        )?;
+        self.pq_gap_commit_spec_epoch_block = parse_pq_v05_stage_row(
+            config,
+            crate::PQ_GAP_COMMIT_SPEC_EPOCH_BLOCK_KEY,
+            chain_id,
+            ethereum,
+        )?;
+        self.pq_post_freeze_onboarding_block = parse_pq_v05_stage_row(
+            config,
+            crate::PQ_POST_FREEZE_ONBOARDING_BLOCK_KEY,
+            chain_id,
+            ethereum,
+        )?;
+        let treasury_keys = [
+            crate::PQ_DEVNET_TREASURY_FUND_BLOCK_KEY,
+            crate::PQ_DEVNET_TREASURY_FUND_FROM_KEY,
+            crate::PQ_DEVNET_TREASURY_FUND_TO_KEY,
+            crate::PQ_DEVNET_TREASURY_FUND_AMOUNT_KEY,
+        ];
+        self.pq_devnet_treasury_fund_block = parse_pq_v05_stage_row(
+            config,
+            crate::PQ_DEVNET_TREASURY_FUND_BLOCK_KEY,
+            chain_id,
+            ethereum,
+        )?;
+        let treasury_params_given = treasury_keys[1..]
+            .iter()
+            .any(|k| config.get(*k).is_some_and(|v| !v.is_null()));
+        self.pq_devnet_treasury_fund = if self.pq_devnet_treasury_fund_block == ForkBlock::Never {
+            if treasury_params_given {
+                return Err(Error::invalid(
+                    crate::PQ_DEVNET_TREASURY_FUND_BLOCK_KEY,
+                    "missing or null, but a pqDevnetTreasuryFund transfer parameter is set",
+                ));
+            }
+            None
+        } else {
+            if matches!(chain_id, 50 | 51) {
+                return Err(Error::invalid(
+                    crate::PQ_DEVNET_TREASURY_FUND_BLOCK_KEY,
+                    &format!("not allowed on chain id {chain_id}"),
+                ));
+            }
+            Some(parse_pq_devnet_treasury_fund(config)?)
+        };
+        self.pq_devnet_treasury_funds = parse_pq_devnet_treasury_funds(config, chain_id, ethereum)?;
         self.pq_registry_upgrade_block =
             if config.contains_key(crate::PQ_REGISTRY_UPGRADE_BLOCK_KEY) {
                 parse_pq_v05_stage_row(
@@ -1676,6 +2104,77 @@ impl ChainSpec {
         } else {
             ForkBlock::Never
         };
+        self.pq_leansig_v06_block =
+            parse_pq_v05_stage_row(config, crate::PQ_LEANSIG_V06_BLOCK_KEY, chain_id, ethereum)?;
+        if let ForkBlock::At(l) = self.pq_leansig_v06_block {
+            if !matches!(self.pq_verify_extended_block, ForkBlock::At(e) if e <= l) {
+                return Err(Error::invalid(
+                    crate::PQ_LEANSIG_V06_BLOCK_KEY,
+                    &format!(
+                        "{l} (needs {} at or before it)",
+                        crate::PQ_VERIFY_EXTENDED_BLOCK_KEY
+                    ),
+                ));
+            }
+        }
+        self.pq_leansig_consensus_block = parse_pq_v05_stage_row(
+            config,
+            crate::PQ_LEANSIG_CONSENSUS_BLOCK_KEY,
+            chain_id,
+            ethereum,
+        )?;
+        if let ForkBlock::At(c) = self.pq_leansig_consensus_block {
+            let epoch = self.xdpos.epoch.max(1);
+            // a native chain has the leanSig runtime in its genesis: the row may follow by a block
+            let late = u64::from(self.pq_v06_native_block != ForkBlock::Never);
+            if c % epoch != 0
+                || !matches!(self.pq_leansig_v06_block, ForkBlock::At(l) if l <= c + late)
+            {
+                return Err(Error::invalid(
+                    crate::PQ_LEANSIG_CONSENSUS_BLOCK_KEY,
+                    &format!(
+                        "{c} (needs a multiple of the epoch length and {} at or before it)",
+                        crate::PQ_LEANSIG_V06_BLOCK_KEY
+                    ),
+                ));
+            }
+        }
+        self.pq_leansig_p2_block =
+            parse_pq_v05_stage_row(config, crate::PQ_LEANSIG_P2_BLOCK_KEY, chain_id, ethereum)?;
+        if let ForkBlock::At(p) = self.pq_leansig_p2_block {
+            if !matches!(self.pq_leansig_v06_block, ForkBlock::At(l) if l <= p) {
+                return Err(Error::invalid(
+                    crate::PQ_LEANSIG_P2_BLOCK_KEY,
+                    &format!(
+                        "{p} (needs {} at or before it)",
+                        crate::PQ_LEANSIG_V06_BLOCK_KEY
+                    ),
+                ));
+            }
+        }
+        self.pq_leansig_p2_consensus_block = parse_pq_v05_stage_row(
+            config,
+            crate::PQ_LEANSIG_P2_CONSENSUS_BLOCK_KEY,
+            chain_id,
+            ethereum,
+        )?;
+        if let ForkBlock::At(c) = self.pq_leansig_p2_consensus_block {
+            let epoch = self.xdpos.epoch.max(1);
+            let before = |row: ForkBlock| matches!(row, ForkBlock::At(b) if b <= c);
+            if c % epoch != 0
+                || !before(self.pq_leansig_p2_block)
+                || !before(self.pq_leansig_consensus_block)
+            {
+                return Err(Error::invalid(
+                    crate::PQ_LEANSIG_P2_CONSENSUS_BLOCK_KEY,
+                    &format!(
+                        "{c} (needs a multiple of the epoch length, and {} and {} at or before it)",
+                        crate::PQ_LEANSIG_P2_BLOCK_KEY,
+                        crate::PQ_LEANSIG_CONSENSUS_BLOCK_KEY
+                    ),
+                ));
+            }
+        }
         check_pq_v05_stages(
             self.pq_v05_stage1_block,
             self.pq_v05_stage2_block,
@@ -1785,10 +2284,12 @@ impl ChainSpec {
             }
         }
         refuse_unknown_pq_keys(config)?;
-        const XONE_EXTRA_GENESIS_ROWS: [&str; 6] = [
+        const XONE_EXTRA_GENESIS_ROWS: [&str; 8] = [
             crate::WIDE_BALANCE_FIX_KEY,
             crate::COINBASE_OWNER_PER_TX_KEY,
             crate::RECEIPT_GAS_FIX_KEY,
+            crate::BN254_DEPRECATION_KEY,
+            crate::SLH_DSA_CAT3_KEY,
             crate::EIP7997_FACTORY_KEY,
             crate::RESTRICTED_ECRECOVER_KEY,
             crate::SET_SELF_DELEGATE_KEY,
@@ -1876,6 +2377,12 @@ impl ChainSpec {
         self.coinbase_owner_per_tx =
             xone_row(crate::COINBASE_OWNER_PER_TX_KEY, self.coinbase_owner_per_tx)?;
         self.receipt_gas_fix = xone_row(crate::RECEIPT_GAS_FIX_KEY, self.receipt_gas_fix)?;
+        if config.contains_key(crate::BN254_DEPRECATION_KEY) {
+            self.bn254_deprecation = parse_bn254_row(config, ethereum)?;
+        }
+        if config.contains_key(crate::SLH_DSA_CAT3_KEY) {
+            self.slh_dsa_cat3 = parse_slh_dsa_cat3_row(config, ethereum)?;
+        }
         if config.contains_key(crate::EIP7997_FACTORY_KEY) {
             let row = xone_row(crate::EIP7997_FACTORY_KEY, ForkBlock::Never)?;
             // the install is an Amsterdam rule: a block before Amsterdam, or any block while
@@ -1962,13 +2469,29 @@ impl ChainSpec {
                 parse_pq_fixed_verify_row(config, chain_id, true, ForkBlock::Never)?;
                 parse_pq_verify_row(config, chain_id, true)?;
                 for key in [
+                    crate::PQ_MEASURED_GAS_BLOCK_KEY,
+                    crate::PQ_EXTENDED_MEASURED_GAS_BLOCK_KEY,
+                    crate::PQ_V06_SIDECAR_BLOCK_KEY,
+                    crate::PQ_V06_SEAL_PROOF_BLOCK_KEY,
+                    crate::PQ_STARK_EPOCH_BLOCK_KEY,
                     crate::PQ_V05_STAGE1_BLOCK_KEY,
                     crate::PQ_V05_STAGE2_BLOCK_KEY,
                     crate::PQ_V05_STAGE3_BLOCK_KEY,
                     crate::PQ_V05_STAGE4_BLOCK_KEY,
+                    crate::PQ_ECDSA_FREEZE_BLOCK_KEY,
+                    crate::PQ_FRAME_ECDSA_FREEZE_BLOCK_KEY,
+                    crate::PQ_GAP_COMMIT_SPEC_EPOCH_BLOCK_KEY,
+                    crate::PQ_POST_FREEZE_ONBOARDING_BLOCK_KEY,
+                    crate::PQ_DEVNET_TREASURY_FUND_BLOCK_KEY,
+                    crate::PQ_LEANSIG_V06_BLOCK_KEY,
+                    crate::PQ_LEANSIG_CONSENSUS_BLOCK_KEY,
+                    crate::PQ_LEANSIG_P2_BLOCK_KEY,
+                    crate::PQ_V06_NATIVE_BLOCK_KEY,
+                    crate::PQ_LEANSIG_P2_CONSENSUS_BLOCK_KEY,
                 ] {
                     parse_pq_v05_stage_row(config, key, chain_id, true)?;
                 }
+                parse_pq_devnet_treasury_funds(config, chain_id, true)?;
                 parse_pq_backup_row(config, chain_id, true, ForkBlock::Never, 0)?;
                 parse_pq_readiness(config, chain_id, true, ForkBlock::Never, 0)?;
                 parse_pq_v05_equivocation_policy(config, chain_id, true)?;
@@ -1980,6 +2503,8 @@ impl ChainSpec {
             ] {
                 parse_prague_devnet_row(config, key, chain_id, true, ForkBlock::Never)?;
             }
+            parse_bn254_row(config, true)?;
+            parse_slh_dsa_cat3_row(config, true)?;
             xdc_frame_fee_rule(config, chain_id, true)?;
             let lean_sphincs_160 = lean_sphincs_set(config, chain_id)?;
             let mut spec = Self::from_ethereum_genesis_json(json)?;
@@ -1994,7 +2519,11 @@ impl ChainSpec {
             .iter()
             .copied()
             .chain(REQUIRED.iter().copied())
-            .chain([LEGACY_FIXED_REWARD])
+            .chain([
+                LEGACY_FIXED_REWARD,
+                crate::TIP_FOUNDATION_WALLET_KEY,
+                crate::TIP_BASE_FEE_BURN_KEY,
+            ])
             .collect();
         let mut blocks: BTreeMap<String, Value> = BTreeMap::new();
         let xone_rows = [
@@ -2005,17 +2534,37 @@ impl ChainSpec {
             crate::PQ_CONSENSUS_BLOCK_KEY,
             crate::PQ_TX_BLOCK_KEY,
             crate::PQ_FIXED_VERIFY_BLOCK_KEY,
+            crate::PQ_MEASURED_GAS_BLOCK_KEY,
+            crate::PQ_EXTENDED_MEASURED_GAS_BLOCK_KEY,
+            crate::PQ_V06_SIDECAR_BLOCK_KEY,
+            crate::PQ_V06_SEAL_PROOF_BLOCK_KEY,
+            crate::PQ_STARK_EPOCH_BLOCK_KEY,
             crate::PQ_VERIFY_BLOCK_KEY,
+            crate::PQ_VERIFY_EXTENDED_BLOCK_KEY,
             crate::PQ_V05_STAGE1_BLOCK_KEY,
             crate::PQ_V05_STAGE2_BLOCK_KEY,
             crate::PQ_V05_STAGE3_BLOCK_KEY,
             crate::PQ_V05_STAGE4_BLOCK_KEY,
+            crate::PQ_ECDSA_FREEZE_BLOCK_KEY,
+            crate::PQ_FRAME_ECDSA_FREEZE_BLOCK_KEY,
+            crate::PQ_GAP_COMMIT_SPEC_EPOCH_BLOCK_KEY,
+            crate::PQ_POST_FREEZE_ONBOARDING_BLOCK_KEY,
+            crate::PQ_DEVNET_TREASURY_FUND_BLOCK_KEY,
+            crate::PQ_REGISTRY_UPGRADE_BLOCK_KEY,
+            crate::PQ_REGISTRY_V2_UPGRADE_BLOCK_KEY,
+            crate::PQ_LEANSIG_V06_BLOCK_KEY,
+            crate::PQ_LEANSIG_CONSENSUS_BLOCK_KEY,
+            crate::PQ_LEANSIG_P2_BLOCK_KEY,
+            crate::PQ_V06_NATIVE_BLOCK_KEY,
+            crate::PQ_LEANSIG_P2_CONSENSUS_BLOCK_KEY,
             crate::PQ_BACKUP_SWITCH_BLOCK_KEY,
             crate::PQ_STRICT_BLOCK_KEY,
             crate::PQ_READINESS_BLOCK_KEY,
             crate::RESTRICTED_ECRECOVER_KEY,
             crate::SET_SELF_DELEGATE_KEY,
             crate::RECEIPT_GAS_FIX_KEY,
+            crate::BN254_DEPRECATION_KEY,
+            crate::SLH_DSA_CAT3_KEY,
         ];
         for (key, v) in config
             .iter()
@@ -2156,7 +2705,7 @@ impl ChainSpec {
             "xdpos": xdpos,
             "genesis": {"hash": zero, "stateRoot": zero},
         }}});
-        let mut spec = load_named("custom", &table.to_string())?;
+        let mut spec = load_row("custom", &table.to_string())?;
         if subnet && matches!(spec.chain_id, 50 | 51) {
             return Err(Error::invalid(
                 "XDPoS.networkName",
@@ -2234,6 +2783,8 @@ impl ChainSpec {
         spec.coinbase_owner_per_tx =
             xone_row(crate::COINBASE_OWNER_PER_TX_KEY, spec.coinbase_owner_per_tx)?;
         spec.receipt_gas_fix = xone_row(crate::RECEIPT_GAS_FIX_KEY, spec.receipt_gas_fix)?;
+        spec.bn254_deprecation = parse_bn254_row(config, ethereum)?;
+        spec.slh_dsa_cat3 = parse_slh_dsa_cat3_row(config, ethereum)?;
         if config.contains_key(crate::EIP7997_FACTORY_KEY) {
             let row = xone_row(crate::EIP7997_FACTORY_KEY, ForkBlock::Never)?;
             // the install is an Amsterdam rule: a block before Amsterdam, or any block while
@@ -2316,6 +2867,10 @@ impl ChainSpec {
                 "0x0000000000000000000000000000000000000000 (the reward checkpoint needs a non-zero wallet)",
             ));
         }
+        if !ethereum {
+            spec.check_optional_rows()?;
+            check_burn_declaration(config, spec.chain_id, spec.tip_base_fee_burn)?;
+        }
         spec.genesis_state_root = genesis.state_root();
         if ethereum {
             spec.ethereum_rules = true;
@@ -2335,6 +2890,8 @@ impl ChainSpec {
             spec.lean_sphincs_160 = lean_sphincs_set(config, spec.chain_id)?;
             spec.eip8151_base_2800_time =
                 crate::ethereum::eip8151_base_2800_time(config, spec.chain_id, true)?;
+            spec.hegota_devnet1_time =
+                crate::ethereum::hegota_devnet1_time(config, spec.chain_id, true)?;
             spec.eip8131_time = crate::ethereum::eip8131_time(config, spec.chain_id, true)?;
             spec.eip3298_time = crate::ethereum::eip3298_time(config, spec.chain_id, true)?;
             spec.eip7709_time = crate::ethereum::eip7709_time(config, spec.chain_id, true)?;
@@ -2348,6 +2905,8 @@ impl ChainSpec {
             }
             // refused here: XDC keeps its restrictedEcrecoverBlock price
             crate::ethereum::eip8151_base_2800_time(config, spec.chain_id, false)?;
+            // refused here: hegota-devnet-1 is an Ethereum-rules devnet row
+            crate::ethereum::hegota_devnet1_time(config, spec.chain_id, false)?;
             spec.frame_fee_burn = xdc_frame_fee_rule(config, spec.chain_id, false)?;
             spec.lean_sphincs_160 = lean_sphincs_set(config, spec.chain_id)?;
             // refused here: EIP-8131 is a delta on Ethereum's Amsterdam floor
@@ -2363,6 +2922,36 @@ impl ChainSpec {
         Ok(spec)
     }
 }
+
+fn check_burn_declaration(
+    config: &serde_json::Map<String, Value>,
+    chain_id: u64,
+    burn: ForkBlock,
+) -> Result<(), Error> {
+    if burn == ForkBlock::Never || chain_id == LOCALNET_CHAIN_ID {
+        return Ok(());
+    }
+    for key in [
+        TRC21_ISSUER_KEY,
+        "xdcxListingSMC",
+        "relayerRegistrationSMC",
+        "lendingRegistrationSMC",
+    ] {
+        let declared = config
+            .get(key)
+            .and_then(|v| serde_json::from_value::<Address>(v.clone()).ok())
+            .is_some_and(|a| !a.is_zero());
+        if !declared {
+            return Err(Error::invalid(
+                crate::TIP_BASE_FEE_BURN_KEY,
+                &format!("{key} must be declared as a non-zero address when it is scheduled"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+const LOCALNET_CHAIN_ID: u64 = 5151;
 
 /// Built-in `TRC21IssuerSMC` / `XDCXListingSMC` / `RelayerRegistrationSMC` /
 /// `LendingRegistrationSMC` of geth `params/config_networks.go` (`cb1ef79`).

@@ -31,12 +31,20 @@ One 0xe5 message body is the canonical RLP list
 - Key: (epoch, blockHash). Each entry holds its chunks by chunkIndex.
 - A chunk that repeats a stored index, or disagrees on schemeId or chunkCount, is rejected; the
   stored entry is unchanged.
-- At most 16,384 entries.
+- At most 16,384 entries and 32 MiB in memory.
+- A non-archive node also keeps each sidecar on disk, at most 4 GiB and 65,536 files
+  next to the files of sidecars that are still in memory and not yet retained. That holds 11
+  epochs of 900 blocks at 359 KiB, the ML-DSA-65 sidecar of a 108-signer committee (3.4 GiB). Once
+  the block is imported and its sidecar matches the header, the disk copy is retained: it is served
+  after the sidecar leaves memory and after a restart. A full memory never refuses the live tip.
+- Over the disk limit, files whose retention ended go first, then files of blocks not known to be
+  imported, then the oldest retained ones. The last two cases are counted and the last one is logged.
 - Retention: DEFAULT_SIDECAR_RETENTION_EPOCHS = 10 (about 5 hours at 900 blocks of 2 s).
   At an epoch switch to current_epoch, entries with epoch < current_epoch - 10 are pruned;
   epoch current_epoch - 10 is kept. Pruning is idempotent.
-- The design paper ties pruning to an accepted epoch proof as well; that condition is added when
-  epoch proofs land. Until then retention alone bounds the store.
+- From the WP v0.6 row, a non-archive node also drops the sidecars of an epoch as soon as its
+  epoch proof is final (committed in a block at or below the XDPoS committed block); see the v0.6
+  block format page, section 4. Archive nodes keep every sidecar.
 
 ## 3. Constant-Time & Side-Channel Notes
 Sidecar frames and the store hold public signatures and public block identifiers only; no secret

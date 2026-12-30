@@ -90,6 +90,20 @@ pub struct ChainStatus {
     pub gaps: Vec<(u64, u64)>,
 }
 
+/// One observation of the beacon follower. Header fields stay empty until verified.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BeaconLightStatus {
+    pub checkpoint_root: Option<B256>,
+    pub finalized_slot: Option<u64>,
+    pub finalized_root: Option<B256>,
+    pub finalized_execution_block: Option<u64>,
+    pub optimistic_slot: Option<u64>,
+    pub optimistic_root: Option<B256>,
+    pub sync_committee_period: Option<u64>,
+    pub last_update_unix: Option<u64>,
+    pub last_error: Option<String>,
+}
+
 pub trait ChainApi: Send + Sync {
     /// The accounts whose record block `hash` wrote (its state diff), for
     /// `xdc_getBalanceChanges`. Empty outside the retained window: the caller checks the
@@ -110,6 +124,10 @@ pub trait ChainApi: Send + Sync {
     }
     fn spec(&self) -> &ChainSpec;
     fn head(&self) -> (u64, B256);
+    /// `admin_beaconLightStatus`. Absent when the node has no light client.
+    fn beacon_light_status(&self) -> Option<BeaconLightStatus> {
+        None
+    }
     /// `admin_chainStatus`.
     fn chain_status(&self) -> ChainStatus {
         let (latest, _) = self.head();
@@ -128,6 +146,11 @@ pub trait ChainApi: Send + Sync {
         Ok(None)
     }
     fn header(&self, hash: B256) -> Option<Header>;
+    /// Whether block `hash` has a stored body, without reading or decoding it.
+    fn has_body(&self, hash: B256) -> bool {
+        self.block(hash).is_some()
+    }
+
     /// Header of `hash` on the canonical chain or on a stored side branch (Engine API checks).
     fn engine_header(&self, hash: B256) -> Option<Header> {
         self.header(hash)
@@ -177,6 +200,11 @@ pub trait ChainApi: Send + Sync {
     }
     /// `Ok` when `class` of `block` is held (`Retention::is_within`).
     fn history(&self, class: Class, block: u64) -> Result<(), Missing>;
+    /// Call-frame traces of `hash` as the archive stored them (JSON of `debug_traceBlockByNumber`).
+    /// `None` when this backend keeps none.
+    fn monad_traces(&self, _hash: B256) -> Option<Bytes> {
+        None
+    }
     /// First block in `[from, to]` (or `[from, to]` descending when `from > to`) whose
     /// header is present and whose state is retained (`debug_getAccessibleState`).
     fn accessible_state(&self, from: u64, to: u64) -> Result<u64, RpcError> {
@@ -215,6 +243,11 @@ pub trait ChainApi: Send + Sync {
             return Err(RpcError::server("no headers in given range"));
         }
         Err(RpcError::server("no accessible state in given range"))
+    }
+    /// Rewrite an error before it is answered: a node whose network names a failure differently
+    /// (Monad's pruned block is -32001) does it here.
+    fn map_error(&self, e: RpcError) -> RpcError {
+        e
     }
     /// The `earliest` tag: the first block whose body and receipts are kept, 0 with full
     /// history. geth `HistoryPruningCutoff`.
@@ -312,6 +345,10 @@ pub trait ChainApi: Send + Sync {
         _addrs: &[Address],
         _topics: &[Vec<B256>],
     ) -> Option<(Vec<u64>, (u64, u64))> {
+        None
+    }
+    /// Layout and coverage of the log index; `None` for a store without one.
+    fn log_index_status(&self) -> Option<xone_sync::store::LogIndexStatus> {
         None
     }
     /// Head, finalized tag, store generation, and optionally the canonical hashes of
@@ -523,7 +560,7 @@ pub struct AccessListOut {
 }
 
 /// A tracer and its config (geth `tracers/native`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Tracer {
     Call {
         only_top_call: bool,
@@ -558,6 +595,8 @@ pub struct CallFrame {
     pub value: Option<U256>,
     pub gas: u64,
     pub gas_used: u64,
+    pub regular_gas_used: Option<u64>,
+    pub state_gas_used: Option<i64>,
     pub input: Bytes,
     pub output: Option<Bytes>,
     pub error: Option<String>,
@@ -757,6 +796,11 @@ pub trait StateApi: Send + Sync {
         ))
     }
     fn code(&self, code_hash: B256) -> Option<Bytes>;
+    /// `code` that tells code the node does not hold (`Ok(None)`) from a failed store read
+    /// (`Err`). A backend that cannot tell answers `Ok` of `code`.
+    fn code_checked(&self, code_hash: B256) -> Result<Option<Bytes>, String> {
+        Ok(self.code(code_hash))
+    }
     /// The retained keccak preimage of `hash`, if this node still holds it (`debug_preimage`).
     fn preimage(&self, hash: B256) -> Option<Bytes> {
         let _ = hash;
@@ -1423,6 +1467,17 @@ pub struct ValidatorKeyInfo {
     pub has_safety: bool,
 }
 
+/// One `admin_peerScores` row. `ban_until` is Unix seconds, `None` when the peer is not banned.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PeerScore {
+    /// Hex node key (128 digits).
+    pub id: String,
+    /// Penalty points after decay, rounded down.
+    pub score: u64,
+    pub trusted: bool,
+    pub ban_until: Option<u64>,
+}
+
 /// One `admin_bannedPeers` row.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct BannedPeer {
@@ -1537,6 +1592,10 @@ pub trait NetApi: Send + Sync {
             "admin_importEraHistory is not served by this backend",
         ))
     }
+    /// Nethermind `admin_prune`: `starting`, `alreadyRunning` or `disabled`.
+    fn prune_state(&self) -> Result<String, RpcError> {
+        Ok("disabled".to_string())
+    }
     fn verify_trie(&self, hash: B256, number: u64, root: B256) -> Result<String, RpcError> {
         let _ = (hash, number, root);
         Err(RpcError::server(
@@ -1559,6 +1618,11 @@ pub trait NetApi: Send + Sync {
     /// `admin_bannedPeers`: each ban's hex id, where it came from (`flag`, `file` or `rpc`) and
     /// the Unix time, in seconds, when this process applied it.
     fn banned_peers(&self) -> Vec<BannedPeer> {
+        Vec::new()
+    }
+    /// `admin_peerScores`: every tracked peer, banned peers first, then by score (highest first),
+    /// then by id. Read-only.
+    fn peer_scores(&self) -> Vec<PeerScore> {
         Vec::new()
     }
     /// `perm_getNodesAllowlist`. Off until the node was started with `--permissions.nodes`.
@@ -1865,6 +1929,13 @@ pub trait ConsensusApi: Send + Sync {
     /// Verified Option B PQ epoch proof cached locally or relayed over `0xe6..=0xe8`.
     #[cfg(feature = "pq-devnet")]
     fn pq_epoch_proof(&self, _epoch: Option<u64>) -> Option<PqEpochProofView> {
+        None
+    }
+    /// The settled WP v0.6 consensus sidecar payload (the "XONESC06" envelope) this node keeps
+    /// for the block of height block_number with hash block_hash, for eth_getPqSidecar.
+    /// None when the node holds none.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_sidecar(&self, _block_number: u64, _block_hash: B256) -> Option<Bytes> {
         None
     }
 }

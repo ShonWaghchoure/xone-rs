@@ -5,8 +5,10 @@
 //! slot key, the keys of the disk-state caches), code hashes and the hashed addresses of storage
 //! tries kept in the trie cache. It never holds a value, so a stale or wrong file can only warm
 //! the wrong keys; it can never change a consensus result, because every refill read goes through
-//! the database. The head hash is stored with the keys and a file whose head differs from the head
-//! after start is ignored. `--state.warm-start` wires it: a clean shutdown writes the file, the
+//! the database. The head hash and number are stored with the keys. A file whose head is the head
+//! after start is used; a file whose head is an earlier block of the canonical chain, at most
+//! [HEAD_SLACK] blocks below the head after start, is used too, so a file written periodically
+//! before a crash or `SIGKILL` still warms the caches. Any other head is ignored. `--state.warm-start` wires it: a clean shutdown writes the file, the
 //! next start fills the disk-state caches from it before the import runs (`services::core`).
 //!
 //! Layout, all integers big-endian. A file with no kept tries uses the second version:
@@ -184,6 +186,35 @@ pub fn write(dir: &Path, keys: &HotKeys) -> io::Result<()> {
     write_durable(&dir.join(FILE_NAME), &keys.encode())
 }
 
+/// Reads `<dir>/hot-keys.bin` for the head `(head_number, head_hash)` after start. The file is
+/// used when its head is that head, or when its head is an earlier canonical block at most
+/// [HEAD_SLACK] blocks below it (`canonical(n)` is the canonical hash of block `n`). Otherwise it
+/// is ignored as [Ignored::StaleHead]. Damage is reported as [read_for_head] reports it.
+pub fn read_for_restart(
+    dir: &Path,
+    head_number: u64,
+    head_hash: B256,
+    canonical: impl Fn(u64) -> Option<B256>,
+) -> io::Result<(Option<HotKeys>, Option<Ignored>)> {
+    let bytes = match fs::read(dir.join(FILE_NAME)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(e) => return Err(e),
+    };
+    match HotKeys::decode(&bytes) {
+        Ok(k) if k.head_hash == head_hash => Ok((Some(k), None)),
+        Ok(k)
+            if k.head_number < head_number
+                && head_number - k.head_number <= HEAD_SLACK
+                && canonical(k.head_number) == Some(k.head_hash) =>
+        {
+            Ok((Some(k), None))
+        }
+        Ok(_) => Ok((None, Some(Ignored::StaleHead))),
+        Err(why) => Ok((None, Some(why))),
+    }
+}
+
 /// Reads `<dir>/hot-keys.bin` for the head after start. A missing file is Ok(None). A file that is
 /// torn, corrupt, over the key cap or taken at another head is Ok(None) with its reason in the
 /// second field, so the caller can log it; an I/O error other than a missing file is an Err.
@@ -209,6 +240,13 @@ pub const WRITE_MAX: usize = 500_000;
 pub const WRITE_CODE_MAX: usize = 100_000;
 /// Most kept storage tries a shutdown writes, on top of [`WRITE_MAX`].
 pub const WRITE_TRIE_MAX: usize = 100_000;
+/// Most blocks a file's head may be below the head after start and still be used, when that head
+/// is on the canonical chain. A periodic checkpoint trails the head by the blocks imported within
+/// one interval; a file further behind names keys of a much older state and is ignored.
+pub const HEAD_SLACK: u64 = 4_096;
+/// Seconds between two periodic checkpoints of the hot keys while the node runs
+/// (`--state.warm-start`). One write is a few megabytes at most, off the import path.
+pub const CHECKPOINT_SECS: u64 = 60;
 /// Longest a start spends filling the caches from the file before it goes on.
 pub const START_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -464,5 +502,110 @@ mod tests {
                 stopped: true
             }
         );
+    }
+
+    #[test]
+    fn a_restart_accepts_a_recent_canonical_head_and_refuses_any_other() {
+        let d = tempfile::tempdir().unwrap();
+        let canon = |n: u64| Some(B256::left_padding_from(&n.to_be_bytes()));
+        let mut k = sample();
+        k.head_number = 1_000;
+        k.head_hash = canon(1_000).unwrap();
+        write(d.path(), &k).unwrap();
+        // the same head
+        assert_eq!(
+            read_for_restart(d.path(), 1_000, k.head_hash, canon).unwrap(),
+            (Some(k.clone()), None)
+        );
+        // an earlier canonical head, within the slack: the periodic file after a crash
+        let later = canon(1_030).unwrap();
+        assert_eq!(
+            read_for_restart(d.path(), 1_030, later, canon).unwrap(),
+            (Some(k.clone()), None)
+        );
+        // exactly at the slack, then one past it
+        let edge = 1_000 + HEAD_SLACK;
+        assert!(
+            read_for_restart(d.path(), edge, canon(edge).unwrap(), canon)
+                .unwrap()
+                .0
+                .is_some()
+        );
+        let past = edge + 1;
+        assert_eq!(
+            read_for_restart(d.path(), past, canon(past).unwrap(), canon).unwrap(),
+            (None, Some(Ignored::StaleHead))
+        );
+        // a head above the head after start (the chain was unwound below it)
+        assert_eq!(
+            read_for_restart(d.path(), 999, canon(999).unwrap(), canon).unwrap(),
+            (None, Some(Ignored::StaleHead))
+        );
+        // a head that is not on the canonical chain (a reorg replaced it)
+        let other = |n: u64| {
+            if n == 1_000 {
+                Some(B256::repeat_byte(0x77))
+            } else {
+                canon(n)
+            }
+        };
+        assert_eq!(
+            read_for_restart(d.path(), 1_030, later, other).unwrap(),
+            (None, Some(Ignored::StaleHead))
+        );
+        // a pruned or unknown canonical hash
+        assert_eq!(
+            read_for_restart(d.path(), 1_030, later, |_| None).unwrap(),
+            (None, Some(Ignored::StaleHead))
+        );
+    }
+
+    #[test]
+    fn damaged_files_are_ignored_by_the_restart_read() {
+        let d = tempfile::tempdir().unwrap();
+        let k = sample();
+        let b = k.encode();
+        let path = d.path().join(FILE_NAME);
+        let read = || read_for_restart(d.path(), k.head_number, k.head_hash, |_| None).unwrap();
+        fs::write(&path, &b[..b.len() - 7]).unwrap();
+        assert_eq!(read(), (None, Some(Ignored::Truncated)));
+        let mut bad = b.clone();
+        bad[0] = b'Y';
+        fs::write(&path, &bad).unwrap();
+        assert_eq!(read(), (None, Some(Ignored::BadMagic)));
+        let mut bad = b.clone();
+        bad[10] ^= 1;
+        fs::write(&path, &bad).unwrap();
+        assert_eq!(read(), (None, Some(Ignored::BadDigest)));
+        fs::write(&path, b"").unwrap();
+        assert_eq!(read(), (None, Some(Ignored::Truncated)));
+    }
+
+    #[test]
+    fn a_kill_during_a_write_leaves_the_previous_or_the_new_file() {
+        let d = tempfile::tempdir().unwrap();
+        let old = sample();
+        write(d.path(), &old).unwrap();
+        let mut new = old.clone();
+        new.head_number += 1;
+        new.accounts.push(B256::repeat_byte(42));
+        // a crash after the temporary file was written and before the rename leaves the
+        // temporary file behind and the previous file in place
+        let tmp = d.path().join(format!(".{FILE_NAME}.xone-tmp"));
+        let nb = new.encode();
+        fs::write(&tmp, &nb[..nb.len() / 2]).unwrap();
+        assert_eq!(
+            read_for_head(d.path(), old.head_hash).unwrap(),
+            (Some(old.clone()), None)
+        );
+        // the next write replaces the leftover temporary file and installs the new file
+        write(d.path(), &new).unwrap();
+        assert_eq!(
+            read_for_head(d.path(), new.head_hash).unwrap(),
+            (Some(new.clone()), None)
+        );
+        assert!(!tmp.exists());
+        let names: Vec<_> = fs::read_dir(d.path()).unwrap().flatten().collect();
+        assert_eq!(names.len(), 1, "{names:?}");
     }
 }

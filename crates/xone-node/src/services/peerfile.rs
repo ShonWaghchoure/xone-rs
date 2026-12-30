@@ -17,6 +17,7 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::Ordering::Relaxed,
 };
 
 use serde::{Deserialize, Serialize};
@@ -68,7 +69,20 @@ impl PeerFile {
         };
         let text = match fs::read(path) {
             Ok(t) => t,
-            Err(_) => return (pf, None),
+            // a missing file is a first start: an empty table, no note
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (pf, None),
+            // any other read error (permission denied, an I/O error, a directory in its place)
+            // also starts with an empty table, but says so and is counted
+            Err(e) => {
+                crate::observe::metrics::P2P_PEERFILE_ERRORS.fetch_add(1, Relaxed);
+                return (
+                    pf,
+                    Some(format!(
+                        "{}: cannot read the peers file: {e}; starting with an empty table",
+                        path.display()
+                    )),
+                );
+            }
         };
         let parsed: Result<FileJson, _> = serde_json::from_slice(&text);
         let note = match parsed {
@@ -142,6 +156,21 @@ impl PeerFile {
         );
     }
 
+    /// The saved enode of `id` (hex node id), when the table still holds it.
+    pub fn enode(&self, id: &str) -> Option<Enode> {
+        self.entries.get(id)?.enode.parse().ok()
+    }
+
+    /// Saved peers that offered snap at their last handshake, most recent first, at most `n`.
+    pub fn snap_best(&self, n: usize) -> Vec<Enode> {
+        let mut v: Vec<&Entry> = self.entries.values().filter(|e| e.snap).collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.last_handshake));
+        v.into_iter()
+            .take(n)
+            .filter_map(|e| e.enode.parse().ok())
+            .collect()
+    }
+
     /// The entries to dial, snap peers first, then the most recent handshake first, at most `n`.
     pub fn best(&self, n: usize) -> Vec<Enode> {
         let mut v: Vec<&Entry> = self.entries.values().collect();
@@ -162,6 +191,11 @@ impl PeerFile {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Node ids of handshake-proven peers, as 128 hex digits.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
     }
 
     /// Writes the table if it changed since the last write, after dropping the entries expired at
@@ -275,6 +309,24 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_file_is_silent_and_another_read_error_is_reported_and_counted() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let errors = &crate::observe::metrics::P2P_PEERFILE_ERRORS;
+        let missing = tmp("missing");
+        let (pf, note) = PeerFile::load(&missing, 0);
+        assert!(pf.is_empty() && note.is_none());
+        // a directory in place of the file is readable by no one, root included
+        let dir = tmp("isdir");
+        fs::create_dir_all(&dir).ok();
+        let before = errors.load(Relaxed);
+        let (pf, note) = PeerFile::load(&dir, 0);
+        assert!(pf.is_empty());
+        assert!(note.is_some_and(|n| n.contains("cannot read the peers file")));
+        assert!(errors.load(Relaxed) > before);
+        assert!(dir.is_dir(), "the unreadable path is left in place");
+    }
+
+    #[test]
     fn snap_peers_are_dialled_first_and_an_old_file_still_loads() {
         let p = tmp("snap");
         // a file written before the snap flag existed: no `snap` key
@@ -301,5 +353,21 @@ mod tests {
         let (mut again, _) = PeerFile::load(&p, 1000);
         again.record_snap(&enode(3, 30303), 200, false);
         assert_eq!(again.best(10).last().map(|e| e.port), Some(30303));
+    }
+
+    #[test]
+    fn snap_best_returns_only_peers_that_offered_snap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pf, _) = PeerFile::load(&dir.path().join("peers.json"), 0);
+        pf.record(&enode(1, 30301), 300);
+        pf.record_snap(&enode(2, 30302), 100, true);
+        pf.record_snap(&enode(3, 30303), 200, true);
+        pf.record_snap(&enode(4, 30304), 400, false);
+        let ports: Vec<u16> = pf.snap_best(10).iter().map(|e| e.port).collect();
+        assert_eq!(ports, [30303, 30302]);
+        assert_eq!(pf.snap_best(1)[0].port, 30303);
+        let id = format!("{:02x}", 2).repeat(64);
+        assert_eq!(pf.enode(&id).map(|e| e.port), Some(30302));
+        assert!(pf.enode(&"ff".repeat(64)).is_none());
     }
 }

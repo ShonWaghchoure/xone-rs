@@ -1366,7 +1366,7 @@ fn h3x_hex_u256(s: &str) -> U256 {
 }
 
 /// Mem with the REAL qnet 0x88 (XDCValidator 0.4.x) and 0x9b (PQRegistry) code, balance and
-/// storage from qnet.json alloc (freeze 480, epoch 60, gap 30).
+/// storage from qnet.json alloc (epoch, gap and freeze come from its config word).
 fn h3x_qnet_mem() -> (Mem, u64) {
     let g: serde_json::Value = serde_json::from_str(H3X_QNET_JSON).expect("qnet.json");
     let alloc = &g["alloc"];
@@ -1405,6 +1405,22 @@ fn h3x_qnet_mem() -> (Mem, u64) {
         }
     }
     (mem, Network::Devnet.spec().chain_id)
+}
+
+/// ECDSA freeze block of the qnet PQRegistry config word (slot 0, bits 128..191). The hunts
+/// derive their post-freeze blocks from it, so they follow qnet.json when the 5051 schedule changes.
+fn h3x_freeze() -> u64 {
+    let g: serde_json::Value = serde_json::from_str(H3X_QNET_JSON).expect("qnet.json");
+    let w = g["alloc"]["000000000000000000000000000000000000009b"]["storage"]
+        ["0x0000000000000000000000000000000000000000000000000000000000000000"]
+        .as_str()
+        .expect("configWord");
+    let f = h3x_hex_u256(w).as_limbs()[2];
+    assert!(
+        f > 102,
+        "qnet freeze {f} must follow the pre-freeze setup blocks"
+    );
+    f
 }
 
 fn h3x_fund_big(mem: &mut Mem, a: Address) {
@@ -1599,7 +1615,7 @@ fn hunt_h39_stranger_repropose_blocks_exit_path2_withdraw() {
     h3x_fund_big(&mut mem, relayer);
     let cap = h3x_min_cap();
 
-    // Pre-freeze (qnet freeze = 480): O proposes L on the real 0x88 and registers owner_pq.
+    // Pre-freeze (blocks 100-102 < qnet freeze): O proposes L on the real 0x88 and registers owner_pq.
     assert!(
         h3x_call(
             &mut mem,
@@ -1627,7 +1643,7 @@ fn hunt_h39_stranger_repropose_blocks_exit_path2_withdraw() {
     println!("H39 pre: vstate(L) = {:?}", h3x_vstate(&mem, l));
 
     // Stage 3: Exit Path 2 resign, executed as the deterministic system call (caller = O).
-    let resign_block = 500u64;
+    let resign_block = h3x_freeze() + 20;
     let r = h3x_request_exit(
         &mut mem,
         chain_id,
@@ -1676,7 +1692,7 @@ fn hunt_h39_stranger_repropose_blocks_exit_path2_withdraw() {
     assert!(
         h3x_call(
             &mut mem,
-            501,
+            resign_block + 1,
             m,
             VALIDATOR_0X88_ADDRESS,
             U256::ZERO,
@@ -1686,7 +1702,7 @@ fn hunt_h39_stranger_repropose_blocks_exit_path2_withdraw() {
     );
     let r = h3x_call(
         &mut mem,
-        502,
+        resign_block + 2,
         m,
         VALIDATOR_0X88_ADDRESS,
         cap,
@@ -1802,10 +1818,11 @@ fn hunt_h40_newcomer_cold_owner_cannot_revoke_candidate() {
     let (opk, osk) = mldsa65_keypair(0x43);
     let (cpk, _) = mldsa65_keypair(0x44);
     let ckh = key_hash(SCHEME_MLDSA_65, &cpk);
+    let f = h3x_freeze() + 20; // first post-freeze block used by this test
 
     assert!(
-        relayed_onboard(&mut mem, chain_id, 500, relayer, w, c, 0x43, 0x44),
-        "onboard newcomer at 500 (post-freeze 480)"
+        relayed_onboard(&mut mem, chain_id, f, relayer, w, c, 0x43, 0x44),
+        "onboard newcomer at {f} (post-freeze)"
     );
     let vault = read_vault(c, mem.sload_registry()).expect("vault");
 
@@ -1821,7 +1838,7 @@ fn hunt_h40_newcomer_cold_owner_cannot_revoke_candidate() {
         &mldsa65_sign(&osk, d),
     );
     assert!(
-        h3x_call(&mut mem, 501, relayer, vault, U256::ZERO, data).success,
+        h3x_call(&mut mem, f + 1, relayer, vault, U256::ZERO, data).success,
         "vaultUploadKYCPQ"
     );
 
@@ -1838,7 +1855,7 @@ fn hunt_h40_newcomer_cold_owner_cannot_revoke_candidate() {
         &mldsa65_sign(&osk, d),
     );
     assert!(
-        h3x_call(&mut mem, 502, relayer, vault, cap, data).success,
+        h3x_call(&mut mem, f + 2, relayer, vault, cap, data).success,
         "vaultProposePQ"
     );
     let vs = h3x_vstate(&mem, c);
@@ -1867,7 +1884,7 @@ fn hunt_h40_newcomer_cold_owner_cannot_revoke_candidate() {
     );
     let rpc = h3x_call(
         &mut pc,
-        503,
+        f + 3,
         relayer,
         PQ_REGISTRY_A1_ADDRESS,
         U256::ZERO,
@@ -1880,7 +1897,7 @@ fn hunt_h40_newcomer_cold_owner_cannot_revoke_candidate() {
     assert!(rpc.success);
     let r = h3x_call(
         &mut mem,
-        503,
+        f + 3,
         relayer,
         PQ_REGISTRY_A1_ADDRESS,
         U256::ZERO,

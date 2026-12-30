@@ -7,6 +7,8 @@ mod fixture;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 
+#[cfg(feature = "pq-devnet")]
+use alloy_rlp::Encodable;
 use fixture::DevNode;
 use serde_json::{json, Value};
 
@@ -1378,4 +1380,205 @@ fn the_code_cache_can_be_off_and_is_bounded() {
         &["--data-dir", d.to_str().unwrap(), "--code-cache-mb", "lots"],
     );
     assert_eq!(bad.code, 2, "{}", bad.err);
+}
+
+#[cfg(feature = "pq-devnet")]
+/// A WP v0.6 Extra v3 header (99-byte extra data, 32-byte validator commitment, slot 9
+/// epochProofHash) at block N, linked to its parent.
+fn extra_v3_header(n: u64, parent: xone_primitives::Header) -> xone_primitives::Header {
+    use xone_primitives::{BlockInfo, ExtraFieldsV3, QuorumCertV3};
+    let extra = ExtraFieldsV3 {
+        round: n,
+        quorum_cert: QuorumCertV3 {
+            proposed_block_info: BlockInfo {
+                hash: parent.hash(),
+                round: n - 1,
+                number: n - 1,
+            },
+            gap_number: 0,
+            signer_bitmap: [0x0f; 14],
+            sigs_root: alloy_primitives::B256::repeat_byte(0x5c),
+        },
+    };
+    xone_primitives::Header {
+        parent_hash: parent.hash(),
+        number: n,
+        gas_limit: 4_712_388,
+        timestamp: parent.timestamp + 2,
+        extra_data: extra.encode_extra(),
+        validator: alloy_primitives::Bytes::from(vec![0x77; 32]),
+        base_fee: Some(alloy_primitives::U256::from(1_000_000_000u64)),
+        epoch_proof_hash: Some(alloy_primitives::B256::ZERO),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "pq-devnet")]
+fn rlp_of(h: &xone_primitives::Header) -> Vec<u8> {
+    let mut out = Vec::new();
+    h.encode(&mut out);
+    out
+}
+
+#[cfg(feature = "pq-devnet")]
+/// [header, [], []].
+fn raw_block_of(h: &xone_primitives::Header) -> Vec<u8> {
+    let mut payload = rlp_of(h);
+    payload.extend_from_slice(&[0xc0, 0xc0]);
+    let mut out = Vec::new();
+    alloy_rlp::Header {
+        list: true,
+        payload_length: payload.len(),
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&payload);
+    out
+}
+
+#[cfg(feature = "pq-devnet")]
+/// A JSON-RPC endpoint that serves the given raw headers and blocks by number.
+fn raw_endpoint(chain_id: u64, headers: Vec<Vec<u8>>, blocks: Vec<Vec<u8>>) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut body_at = None;
+            while body_at.is_none_or(|(at, len): (usize, usize)| buf.len() < at + len) {
+                let k = s.read(&mut tmp).unwrap_or(0);
+                if k == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..k]);
+                if body_at.is_none() {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..p]).to_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        body_at = Some((p + 4, len));
+                    }
+                }
+            }
+            let (at, len) = body_at.unwrap_or((0, 0));
+            let req: Value =
+                serde_json::from_slice(buf.get(at..at + len).unwrap_or(&[])).unwrap_or(Value::Null);
+            let n = req["params"][0]
+                .as_str()
+                .and_then(|t| u64::from_str_radix(t.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0) as usize;
+            let hex = |b: &Vec<u8>| json!(format!("0x{}", alloy_primitives::hex::encode(b)));
+            let result = match req["method"].as_str().unwrap_or("") {
+                "eth_chainId" => json!(format!("0x{chain_id:x}")),
+                "eth_blockNumber" => json!(format!("0x{:x}", headers.len() - 1)),
+                "debug_getRawHeader" => headers.get(n).map_or(Value::Null, hex),
+                "debug_getRawBlock" => blocks.get(n).map_or(Value::Null, hex),
+                _ => Value::Null,
+            };
+            let body = json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// xone verify stateless on WP v0.6 Extra v3 headers: the anchor header must decode for the
+/// seal check, and the blocks of the range must decode without it. Before the fix the anchor
+/// failed with unexpected string and every block was exec_error (non-canonical header encoding).
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn extra_v3_headers_decode_for_stateless_verification() {
+    let dir = std::env::temp_dir().join(format!("xone-vs-extra-v3-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // a private chain: the devnet fork table with Cancun (so EIP-1559) from block 0, and a
+    // genesis that schedules the WP v0.6 sidecar row from block 1
+    let table: Value = serde_json::from_str(include_str!(
+        "../../../crates/xone-chainspec/generated/forks.json"
+    ))
+    .unwrap();
+    let mut net = table["networks"]["devnet"].clone();
+    net["chainId"] = json!("5150");
+    for k in ["eip1559Block", "cancunBlock"] {
+        net["blocks"][k] = json!("0");
+    }
+    net["genesis"]["hash"] =
+        json!("0x8720f24a98d7b48474343329178e14b8e1ed6feb55279fb3c964592823b8f9fb");
+    let chainspec = dir.join("forks.json");
+    std::fs::write(
+        &chainspec,
+        json!({"pin": table["pin"], "networks": {"custom": net}}).to_string(),
+    )
+    .unwrap();
+    let mut g: Value = serde_json::from_str(include_str!(
+        "../../../crates/xone-chainspec/genesis/devnet.json"
+    ))
+    .unwrap();
+    g["config"]["chainId"] = json!(5150);
+    g["config"]["pqV06SidecarBlock"] = json!(1);
+    let genesis = dir.join("genesis.json");
+    std::fs::write(&genesis, g.to_string()).unwrap();
+
+    let mut chain = vec![xone_primitives::Header::default()];
+    for n in 1..=3u64 {
+        let h = extra_v3_header(n, chain[(n - 1) as usize].clone());
+        chain.push(h);
+    }
+    assert_eq!(chain[1].extra_data[0], 3);
+    let headers: Vec<Vec<u8>> = chain.iter().map(rlp_of).collect();
+    let blocks: Vec<Vec<u8>> = chain.iter().map(raw_block_of).collect();
+    let anchor = format!("{:#x}", chain[1].hash());
+    let rpc = raw_endpoint(5150, headers, blocks);
+    let run = |extra: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_xone"))
+            .args(["verify", "stateless", "--rpc", &rpc, "--genesis"])
+            .arg(&genesis)
+            .arg("--chainspec")
+            .arg(&chainspec)
+            .args([
+                "--anchor",
+                &anchor,
+                "--from",
+                "2",
+                "--to",
+                "3",
+                "--workers",
+                "1",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let (out, err) = run(&[]);
+    assert!(
+        !err.contains("unexpected string") && !err.contains("non-canonical"),
+        "stdout: {out}\nstderr: {err}"
+    );
+    let (out, err) = run(&["--no-seal-check"]);
+    let rows: Vec<Value> = out
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v: &Value| v.get("verdict").is_some())
+        .collect();
+    assert_eq!(rows.len(), 2, "stdout: {out}\nstderr: {err}");
+    for r in &rows {
+        assert!(
+            !r["detail"].as_str().unwrap_or("").contains("rlp"),
+            "block did not decode: {r}"
+        );
+        assert!(r["hash"].is_string(), "block did not decode: {r}");
+        assert_ne!(r["verdict"], "exec_error", "{r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -6,7 +6,7 @@ the default layout stays `Layout::Devnet0`, and `conformance/hegota-devnet-0/man
 
 The contract sizes in this note (2,064-byte calldata, 190-byte record, six slots, 36-byte key,
 1,894-byte proof) follow EIP-8483 `b65a0196`. They are superseded for the devnet-1 contracts by
-sys-asm#62 `bc5fa024` and EIPs#12927 `93d91e25` (`Layout::Devnet1`: 2,394 / 128 / 2,352-byte
+sys-asm `38c6ece0` and EIP-8483 `113fd339` (`Layout::Devnet1`: 2,394 / 128 / 2,352-byte
 calldata, 150-byte and 108-byte records, five and four slots, 40-byte key, 2,264-byte signature).
 `Layout::Next` remains available. It is not the devnet-1 profile.
 
@@ -23,12 +23,11 @@ calldata, 150-byte and 108-byte records, five and four slots, 40-byte key, 2,264
 | `43e55e93` | 14 Dec | `0x01` validators may register (text; the contract cannot read credentials) | no code |
 | `b65a0196` | 14 Dec | `target_pubkey` and `sweep_threshold`; 190-byte record; 2,064-byte calldata; six slots | `validator_calldata_next`, `check_and_dequeue_with`, `next_validator_queue_slots` |
 
-ethereum/EIPs#12927 at `93d91e25` (16 Dec 2026) is the devnet-1 text, implemented as
+EIP-8483 at `113fd339` (merged from ethereum/EIPs#12927) is the devnet-1 text, implemented as
 `Layout::Devnet1`, not as a change to this layout. [the draft leaf interchange format](https://github.com/ethereum/EIPs/pull/12926) still bears on the
 ledger. The 160-bit proof is the devnet-1 signer, not this layout's 1,894-byte proof. The lab tool
-signs it with the fork pin `0f4c99b4`. `leanvm-crosscheck` checks those bytes with leanVM
-`bindings-v0.24.0` (rev `8b49ee6b`). The executor runs the same validator fixture through the
-pinned verifier runtime.
+signs it with leanVM `bindings-v0.25.0` (rev `9e2be15f`). The executor runs the same validator and
+builder fixtures through the pinned verifier runtime.
 
 ## Layouts
 

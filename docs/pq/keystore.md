@@ -1,6 +1,8 @@
 # PQ keystore format, backup path and TLS plan
 
-Active on QNet (chain 5051, devnet) from block 2700, for ML-DSA-65 masternode keystores of this format: a masternode reads them (`--mine.pq-key`) to sign hybrid votes, timeouts and seals from `pqConsensusBlock` 2700. Not active on any other network. Not active on any network, including QNet: the other PQ ids, the TLS plan and the custody and remote-signer proposal below. `crates/xone-signer/src/pq_keystore.rs` can encrypt and decrypt a labelled PQ secret, and its tests do. Existing v3 secp256k1 keystores are unchanged and still open (`pq_and_v3_files_are_not_interchangeable`, plus the existing v3 vectors).
+Under the [QNet schedule](README.md#qnet-schedule), a masternode uses an ML-DSA-65 keystore for hybrid votes, timeouts and seals from `pqConsensusBlock`. The [`--mine.pq-key` flag](../cli/flags.md) selects the file. The TLS, custody and remote-signer plans below remain proposals.
+
+The [keystore implementation](../../crates/xone-signer/src/pq_keystore.rs) encrypts and decrypts a labelled PQ secret. Existing v3 secp256k1 keystores still open with the v3 reader. The v3 vectors and `pq_and_v3_files_are_not_interchangeable` test cover the format boundary.
 
 ## 1. File format `xone-pq-2`
 

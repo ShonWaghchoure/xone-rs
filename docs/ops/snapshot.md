@@ -65,8 +65,18 @@ and no peer gave a usable pivot, whichever fault came last (this includes "no sn
 the only peer is cooling down, and peers that lack the pivot state). The log has one line
 `xone: no usable snap peer yet: <reason>`. A wait in which no snap/1 peer was there to try keeps the
 node waiting. Exit status 8 means the pivot's epoch-switch
-block is above every pin in the pins file. Refresh the pins file with the epoch-switch block and hash
-shown in the error, then start the node again. A pivot peer whose pivot's epoch-switch block is below
+block is above every pin in the pins file, and no snap/1 peer that was asked showed a pivot that the
+pins cover. Refresh the pins file: read the most recent epoch-switch block and hash from a node or
+explorer you trust, not from the error (its block number comes from a peer), then start the node
+again. One peer cannot cause this stop while another can be asked: a peer above the pins is excluded
+as pivot source for 5 minutes, and the others are asked, peers of another network group (ASN, else
+/24 or /48) first. The node stops with 8 at once when every connected snap/1 peer is above the pins
+and they are in two or more network groups (an inbound peer that is not trusted or static does not
+count for this). Else, for example with only one snap/1 peer, it waits for others until the pivot
+wait ends (15 minutes), then stops with 8. The wait ends with 9 instead when a peer showed a pivot
+that the pins cover but the sync could not use it, or when a connected snap/1 peer was not asked
+yet. The pins file is read again during the wait, so a refresh in that time needs no restart. With
+`--snap.pin-chain`, pins that are not epoch-switch headers stop the node with 8 at once. A pivot peer whose pivot's epoch-switch block is below
 the newest pin, with no pin of that number, is behind the pins file: it is excluded as pivot source
 for 5 minutes and another peer is asked; when no peer is left, the pivot wait ends with status 9. A
 pin of the same number as the pivot's epoch-switch block with another hash exits with status 1,
@@ -93,6 +103,8 @@ continues after them. `Truncated`/`Incomplete` errors name the byte where the fi
 whose window is shorter than this binary needs is refused (`ShortWindow`).
 
 `--staging DIR` keeps that buffer in `DIR` (file `snapshot-<id>.part`, named for the datadir) instead of `D2/xone/snapshot.part`, so a large download buffer can sit on another filesystem. A run with the same `--staging` resumes from it; the buffer is removed after a successful install.
+
+A URL `--in` still downloads one stream unless `--pieces` is set. `--pieces FILE|URL --pieces-checksum sha256:<hex>` names a version-1 JSON piece list (file length, whole-file SHA-256, and each piece offset, length and SHA-256). The list pin is checked first. `--mirrors URL` (repeatable or comma-separated) adds further copies of the same object. Missing pieces are fetched in parallel (`--concurrency`, default 4), each checked against its piece SHA-256 before it is assembled, and a bad piece is retried on another mirror. `--rate-limit` caps bytes per second. A rerun skips pieces whose on-disk SHA-256 already matches. `--in URL --checksum` without `--pieces` is unchanged. The pins file and the anchor check still run after the file is complete.
 
 ## Verify without installing
 

@@ -72,10 +72,11 @@ impl List {
     /// Replace rule, `list.go:303-364`: a special transaction takes the nonce of a regular one at any price,
     /// a regular one never takes a special one's; otherwise both the fee cap and the tip must rise by
     /// `bump` percent, and each must be higher than before.
-    pub(super) fn add(&mut self, tx: &Tx, bump: u64) -> Add {
+    pub(super) fn add(&mut self, tx: &Tx, bump: u64, xdc: bool) -> Add {
+        let special = |t: &Tx| xdc && t.is_special();
         let old = self.txs.get(&tx.tx.nonce).cloned();
         if let Some(o) = &old {
-            if o.is_special() && !tx.is_special() {
+            if special(o) && !special(tx) {
                 return Add::Rejected;
             }
             // geth blobpool: a blob transaction and a non-blob one never replace each
@@ -86,11 +87,11 @@ impl List {
                 return Add::Rejected;
             }
             let bump = if blob.1 {
-                bump.max(BLOB_PRICE_BUMP)
+                bump.max(super::BLOB_PRICE_BUMP_PCT.load(std::sync::atomic::Ordering::Relaxed))
             } else {
                 bump
             };
-            if !tx.is_special() || o.is_special() {
+            if !special(tx) || special(o) {
                 if o.fee_cap() >= tx.fee_cap() || o.tip_cap() >= tx.tip_cap() {
                     return Add::Rejected;
                 }
@@ -153,7 +154,8 @@ impl List {
     /// nonce as `invalids`, which the caller re-queues (`list.go:385-431`).
     ///
     /// A transaction to a registered TRC21 token is paid from the token's fee capacity too: it
-    /// stays while `cost_limit + capacity` covers its cost at the TRC21 gas price (`list.go:397-408`).
+    /// stays while `cost_limit + capacity` covers its cost at the TRC21 gas price (`list.go:397-408`)
+    /// and `cost_limit` alone covers its value.
     pub(super) fn filter(
         &mut self,
         cost_limit: U256,
@@ -170,7 +172,8 @@ impl List {
                 return false;
             }
             if let Some((cap, cost)) = trc21.cost(t) {
-                return cost.is_none_or(|c| cost_limit.saturating_add(cap) < c);
+                return cost_limit < t.tx.value
+                    || cost.is_none_or(|c| cost_limit.saturating_add(cap) < c);
             }
             t.cost().is_none_or(|c| c > cost_limit)
         };
@@ -280,8 +283,8 @@ mod tests {
 
     fn replaces(old: &Tx, new: &Tx, bump: u64) -> bool {
         let mut l = List::new(true);
-        assert!(matches!(l.add(old, bump), Add::Inserted(None)));
-        matches!(l.add(new, bump), Add::Inserted(Some(_)))
+        assert!(matches!(l.add(old, bump, true), Add::Inserted(None)));
+        matches!(l.add(new, bump, true), Add::Inserted(Some(_)))
     }
 
     /// geth blobpool replacement rules on top of the legacy 10 % bump.
@@ -377,7 +380,7 @@ mod tests {
                     Op::Add { nonce, fee, tip, value, special } => {
                         let new = at(nonce, fee, tip, value, special, gas);
                         let old = l.get(nonce).cloned();
-                        if let (Add::Inserted(Some(o)), Some(prev)) = (l.add(&new, bump), old) {
+                        if let (Add::Inserted(Some(o)), Some(prev)) = (l.add(&new, bump, true), old) {
                             proptest::prop_assert!(Arc::ptr_eq(&o, &prev));
                             proptest::prop_assert!(!prev.is_special() || new.is_special(), "special displaced");
                             if !new.is_special() || prev.is_special() {

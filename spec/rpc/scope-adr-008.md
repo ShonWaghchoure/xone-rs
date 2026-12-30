@@ -11,7 +11,7 @@ ADR-008 is in `docs/adr/ADR-008-rpc-scope.md`; this page lists the served method
 | `web3` | `clientVersion` (the build's one stamp function) and `sha3` (Keccak-256 of one hex byte string) |
 | `txpool` | `status, content, contentFrom, inspect` |
 | `rpc` | `modules`: the namespaces of the transport and `rpc`, each at `1.0` (geth `RPCService.Modules`) |
-| `admin` | `nodeInfo, peers, datadir, addPeer, addTrustedPeer, removePeer, removeTrustedPeer` |
+| `admin` | `nodeInfo, beaconLightStatus, peers, datadir, addPeer, addTrustedPeer, removePeer, removeTrustedPeer` |
 | `debug` | `verbosity, vmodule` (runtime log level; `vmodule` takes this node's `target=level,..` form, not geth's file pattern), `getRawHeader, getRawBlock, getRawReceipts, getRawTransaction, traceTransaction, traceBlockByNumber, traceBlockByHash, traceBlock (raw RLP), traceCall` with `callTracer`, `prestateTracer`, `4byteTracer`, `noopTracer`, `flatCallTracer` and `muxTracer` (config `onlyTopCall`, `withLog`, `diffMode`; mux: tracer name to config); output as geth (`eth/tracers/api.go:175` `txTraceResult{txHash, result}`; `tracers/native/call.go`, `prestate.go`, `4byte.go`, `noop.go`, `mux.go`) |
 | `xdc` | off unless the API list names it. The methods of the oracle `BlockChainAPI` that this node serves under `eth_` (`xone-rpc/src/xdc.rs` alias table: the same handlers) and `xdc_getStateHealStatus`; `eth_getStateHealStatus` joins `eth`. The idle answer only |
 | `XDPoS` | the 14 methods of `xdpos-namespace.md` |
@@ -25,11 +25,11 @@ The in-or-out decisions are in [ADR-008](../../docs/adr/ADR-008-rpc-scope.md).
 
 `server::Limits` holds the table's defaults; the node overrides them from `[limits]`.
 
-* Classes: C0 `eth_chainId`, `blockNumber`, `net_*`, `web3_clientVersion`, `txpool_status`, `admin_{nodeInfo,add*,remove*}`, `XDPoS_networkInformation`, `getLatestPoolStatus`, `syncing`, `mining`, `coinbase`, `gasPrice`; C2 `getLogs`, `estimateGas`, `getBlockReceipts`, `feeHistory`, `txpool_content`, `txpool_inspect`; C3 `debug_trace*`; everything else C1 (the default for an unknown method). Cost units 1, 5, 20, 100.
+* Classes: C0 `eth_chainId`, `blockNumber`, `net_*`, `web3_clientVersion`, `txpool_status`, `admin_{nodeInfo,beaconLightStatus,add*,remove*}`, `XDPoS_networkInformation`, `getLatestPoolStatus`, `syncing`, `mining`, `coinbase`, `gasPrice`; C2 `getLogs`, `estimateGas`, `getBlockReceipts`, `feeHistory`, `txpool_content`, `txpool_inspect`; C3 `debug_trace*`; everything else C1 (the default for an unknown method). Cost units 1, 5, 20, 100.
 * A bucket per connection and one per transport, 400 burst, 200 per second; a batch costs the sum of its parts; at most 100 items; a run of read-only members (reads, calls, traces; not sends, filters, subscriptions or admin calls) of at most `batch_parallel` (4) members runs at once, every other member alone and in order, answers in request order; body 5 MiB; response 20 MiB (`-32003`).
 * Class concurrency 32 / 8 / 2 for C1 / C2 / C3 (C0 is bounded by the transport's in-flight limit); deadline 2 s / 10 s / 10 s / 30 s; the cancel flag is set on timeout and when the connection drops.
 * HTTP: 256 connections (a 257th is closed), 64 in flight, 128 waiting (a 129th is `429` `Retry-After` and `-32005`). WebSocket: 128 connections, 8 in flight per connection (the connection is not read while full), out-buffer 1,024 messages. IPC: 16 connections, 8 in flight.
-* A reject is `-32005 limit exceeded`; `data` is the seconds until the bucket holds the cost. Under load shedding (`Rpc::shed`, set by the node's watchdog) C2 and C3 answer `-32005` with `data: "node busy"`.
+* A reject is `-32005 limit exceeded`; `data` is the seconds until the bucket holds the cost. Under load shedding (`Rpc::shed`, set while the node's producer is late, ADR-007 section 3, items 6 and 7) C2 and C3 answer `-32005` with `data: "node busy"`, except `admin_`, `xone_` and `engine_` methods. A solo `--dev` node never sets it.
 * Subscriptions: a subscriber whose queue is full is dropped, never waited for; closing a connection removes all of its subscriptions. There is no replay: events published while a client is away are not delivered (the documented gap). Logs of reorged-out blocks are published first with `removed: true`.
 * `xone-node::TokenBucket` cannot be imported (`xone-node` ranks above `xone-rpc` in `ci/layering.py`), so `server::Bucket` repeats its arithmetic; `ponytail:` the primitive now lives in `xone-primitives::limits` (rank 0), so `server::Bucket` can be replaced by it.
 

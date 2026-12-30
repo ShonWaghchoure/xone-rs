@@ -83,23 +83,23 @@ fn addrs<'a>(v: impl IntoIterator<Item = &'a String>) -> BTreeSet<Address> {
         .collect()
 }
 
-/// The devnet verify precompiles ML-DSA-65 (0x0113) and SLH-DSA-SHA2-128s (0x0115) that QNet runs
-/// from its `pqBlock` in a `pq-devnet` build. geth-XDC has neither, so the oracle rows do not hold
+/// The PQ verify precompiles ([`pq_verifiers`]) that QNet runs from its `pqBlock` 5400
+/// in a `pq-devnet` build. geth-XDC has none of them, so the oracle rows do not hold
 /// them; they are added to the oracle's sets here, from literals (not from the chain spec), so
 /// every other address still has to equal geth's and a change to QNet's row fails the test.
 fn qnet_pq_verifiers(name: &str, n: u64) -> BTreeSet<Address> {
-    const QNET_PQ_BLOCK: u64 = 1;
+    const QNET_PQ_BLOCK: u64 = 5_400;
     if cfg!(feature = "pq-devnet") && name == "qnet" && n >= QNET_PQ_BLOCK {
-        pq_pair()
+        pq_verifiers()
     } else {
         BTreeSet::new()
     }
 }
 
-/// 0x0101 (generic `PQ_VERIFY`, from `pqVerifyBlock` 1) and 0x0113 and 0x0115, the devnet verify
-/// precompiles.
-fn pq_pair() -> BTreeSet<Address> {
-    [0x0101u16, 0x0113, 0x0115]
+/// 0x0026 (ML-DSA-87), 0x0101 (`PQ_VERIFY`), 0x0113 (ML-DSA-65), 0x0114 (ML-DSA-44) and 0x0115
+/// (SLH-DSA-SHA2-128s), as in `vectors.rs`.
+fn pq_verifiers() -> BTreeSet<Address> {
+    [0x0026u16, 0x0101, 0x0113, 0x0114, 0x0115]
         .into_iter()
         .map(|a| {
             let mut b = [0u8; 20];
@@ -110,11 +110,11 @@ fn pq_pair() -> BTreeSet<Address> {
 }
 
 /// The oracle's set plus the PQ verifiers. The oracle comes from the pinned XDC reference client, which has no PQ
-/// precompile, so a row that lists 0x0101, 0x0113 or 0x0115 is wrong and fails here rather than
+/// precompile, so a row that lists one of [`pq_verifiers`] is wrong and fails here rather than
 /// vanish in the union.
 fn oracle_plus(oracle: BTreeSet<Address>, pq: &BTreeSet<Address>, what: &str) -> BTreeSet<Address> {
-    let pair = pq_pair();
-    let stray: Vec<_> = oracle.intersection(&pair).collect();
+    let verifiers = pq_verifiers();
+    let stray: Vec<_> = oracle.intersection(&verifiers).collect();
     assert!(
         stray.is_empty(),
         "oracle {what} lists a PQ precompile: {stray:?}"
@@ -170,8 +170,14 @@ fn rows() -> Vec<(String, PrecompileRow)> {
             eip8151_base_2800: false,
             pq_devnet: false,
             pq_fixed_verify: false,
+            pq_measured_gas: false,
+            pq_extended_measured_gas: false,
             pq_verify: false,
             pq_verify_extended: false,
+            pq_leansig_v06: false,
+            pq_leansig_p2: false,
+            bn254_deprecated: false,
+            slh_dsa_cat3: false,
         };
         seen.entry(format!("{row:?}"))
             .or_insert_with(|| (format!("ethereum {row:?}"), row));

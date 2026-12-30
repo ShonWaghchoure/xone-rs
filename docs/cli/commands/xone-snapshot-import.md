@@ -17,6 +17,21 @@ Options:
       --download.max-size <size>
           Largest snapshot archive to download, in bytes or with a K, M, G or T suffix (default 2TiB); it applies when the server declares no length (a declared length is the limit otherwise).
 
+      --mirrors <url>
+          Extra HTTPS URLs of the same snapshot (repeatable, or comma-separated). Used with --pieces for a parallel piece download. Plaintext HTTP is only allowed on loopback.
+
+      --pieces <file|url>
+          Hash-pinned piece list of the snapshot (JSON version 1: file length, SHA-256, and each piece offset, length and SHA-256). Required with --mirrors. The list is checked against --pieces-checksum before any piece is fetched.
+
+      --pieces-checksum <sha256:hex>
+          SHA-256 of the --pieces document (sha256:<64 hex>). Required when --pieces is set.
+
+      --concurrency <n>
+          Parallel piece fetches when --pieces is set (default 4).
+
+      --rate-limit <bytes>
+          Optional download cap in bytes per second, shared by every piece worker.
+
       --fallback-providers <url>
           Allowlisted HTTPS checkpoint providers. Used when --in is omitted or that source is unavailable. Plaintext HTTP is only allowed on loopback.
 
@@ -46,6 +61,9 @@ Options:
 
       --datadir.staging <dir>
           Same as --staging.
+
+      --json
+          Emit machine-readable JSON with download/verify/install phase timings and explicit snapshot-import trust-mode disclosure.
 
       --max-age-cap <seconds>
 

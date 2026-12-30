@@ -415,7 +415,7 @@ primitive = "signature"
 algorithm = "ML-DSA"
 parameter_set = "ML-DSA-44, ML-DSA-65, ML-DSA-87"
 crate = "fips204"
-version = "0.5.0"
+version = "0.5.2"
 protocol = "xone-pq-2 keystore tool"
 status = "lab"
 row = "P16"
@@ -669,6 +669,11 @@ reason = "a dependency of enr and ed25519-dalek"
 crate = "ark-bls12-381"
 version = "0.6.0"
 reason = "BLS12-381 curve crate used inside evm2 for the EIP-2537 precompiles; row P03 covers the precompiles"
+
+[[exempt]]
+crate = "chacha20poly1305"
+version = "0.11.0"
+reason = "ChaCha20-Poly1305 for the encrypted cache of a built leanSig key, pq-devnet builds only"
 
 [[exempt]]
 crate = "chacha20"

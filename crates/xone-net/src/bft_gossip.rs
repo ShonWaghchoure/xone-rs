@@ -216,6 +216,41 @@ impl Gossip {
         }
     }
 
+    /// `from` has `hash` (it announced it): the hash is never sent back to it.
+    pub fn mark(&mut self, from: &PeerId, hash: B256) {
+        if let Some(known) = self.peers.get_mut(from) {
+            known.insert(hash);
+        }
+    }
+
+    /// Remember `hash` as known without a sender (a body delivered by announce-and-fetch), so a
+    /// later full copy from any peer is a duplicate. `true` if it was new.
+    pub fn remember_hash(&mut self, hash: B256) -> bool {
+        self.remember(hash, Instant::now())
+    }
+
+    /// Remember `hash` as known and return `true` if it is new or was first seen (or last
+    /// repeated) at least [`REPEAT_AFTER`] ago. Used for compact WP v0.6 `SyncInfoRef`
+    /// messages so periodic retries are accepted after [`REPEAT_AFTER`] instead of being
+    /// permanently suppressed when a peer's first certificate fetch timed out.
+    pub fn receive_hash(&mut self, hash: B256) -> bool {
+        self.receive_hash_at(hash, Instant::now())
+    }
+
+    /// [`Self::receive_hash`] at `now` (tests drive the clock).
+    pub fn receive_hash_at(&mut self, hash: B256, now: Instant) -> bool {
+        if self.remember(hash, now) {
+            return true;
+        }
+        match self.seen_at.get_mut(&hash) {
+            Some(at) if now.saturating_duration_since(*at) >= REPEAT_AFTER => {
+                *at = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Insert `hash` into the global set at `now`; `true` if it was new.
     fn remember(&mut self, hash: B256, now: Instant) -> bool {
         let (new, old) = self.global.insert_evicting(hash);
@@ -699,5 +734,29 @@ mod tests {
         assert!(g.originate(&m).1.is_empty(), "one delivery per peer");
         g.unmark(&peer(3), &hash);
         assert_eq!(g.targets(&hash, Some(&peer(1))), vec![peer(3)]);
+    }
+
+    #[test]
+    fn receive_hash_accepts_repeat_after_window_and_rejects_within() {
+        let mut g = gossip(2);
+        let hash = keccak256(b"sync-info-ref-v06");
+        let t0 = Instant::now();
+        assert!(g.receive_hash_at(hash, t0), "first sight is accepted");
+        assert!(
+            !g.receive_hash_at(hash, t0 + REPEAT_AFTER - Duration::from_millis(1)),
+            "copy within REPEAT_AFTER is suppressed"
+        );
+        assert!(
+            g.receive_hash_at(hash, t0 + REPEAT_AFTER),
+            "retry at REPEAT_AFTER is accepted"
+        );
+        assert!(
+            !g.receive_hash_at(hash, t0 + REPEAT_AFTER + Duration::from_secs(1)),
+            "copy immediately after repeat waits for the next window"
+        );
+        assert!(
+            g.receive_hash_at(hash, t0 + REPEAT_AFTER + REPEAT_AFTER),
+            "subsequent retry after another REPEAT_AFTER is accepted"
+        );
     }
 }

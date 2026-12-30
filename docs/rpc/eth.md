@@ -1363,6 +1363,22 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"eth_uninstallFilter","params":[]}'
 ```
 
+## `xone_pqAccountStatus`
+
+- Class: C1 (5 units, 10 s)
+- Parameters: 1 required, at most 2 (positional)
+  - `arg0` (required)
+  - `arg1` (optional)
+- Result: JSON-RPC result for this method (shape is method-specific)
+- Errors: the common set above; `-32000` when the block or state is outside the retained window
+
+Example:
+
+```sh
+curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"xone_pqAccountStatus","params":["<arg0>"]}'
+```
+
 ## The `pending` tag (`--rpc.pending-block`)
 
 `--rpc.pending-block` (config `[limits] rpc_pending_block`) sets what a `pending` block tag

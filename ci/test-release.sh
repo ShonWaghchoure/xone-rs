@@ -30,7 +30,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok   $*"; }
 G="git -c user.name=t -c user.email=t@example.invalid"
 
-unset XONE_PUBLIC_SHA XONE_PUBLISH_KEY_ID XONE_UNSIGNED XONE_SIGN XONE_MINISIGN_SECRET XONE_MINISIGN_PUBKEY XONE_MINISIGN_BACKUP_PUBKEY XONE_RELEASE_KEY XONE_DIST
+unset XONE_PUBLIC_SHA XONE_PUBLISH_KEY_ID XONE_UNSIGNED XONE_SIGN XONE_MINISIGN_SECRET XONE_MINISIGN_PUBKEY XONE_MINISIGN_BACKUP_PUBKEY XONE_RELEASE_KEY XONE_DIST CARGO_TARGET_DIR
 DRYRUN=(XONE_DRY_RUN=1 XONE_UNSIGNED=1)
 # A placeholder, not a key: every refusal below fires before minisign would read it.
 sec=$W/sec; mkdir -m700 "$sec"; install -m600 /dev/null "$sec/placeholder.key"
@@ -74,11 +74,17 @@ out=$(rel "$W/a" "${DRYRUN[@]}" XONE_DIST="$W/a-dist" || true); [[ "$out" == *"d
 rm "$W/a/stray.txt"
 ok "refuses a dirty tree"
 
-git clone -q "$W/a" "$W/b"; (cd "$W/b" && git fetch -q --tags origin && git checkout -q "v$ver")
-(rel "$W/a" "${DRYRUN[@]}" XONE_DIST="$W/a-dist" > "$W/a.log") & pa=$!
-(rel "$W/b" "${DRYRUN[@]}" XONE_DIST="$W/b-dist" > "$W/b.log") & pb=$!
-wait $pa || { tail -20 "$W/a.log"; fail "release in A"; }
-wait $pb || { tail -20 "$W/b.log"; fail "release in B"; }
+mkdir -p "$W/different-path-b"
+git clone -q "$W/a" "$W/different-path-b/src"; (cd "$W/different-path-b/src" && git fetch -q --tags origin && git checkout -q "v$ver")
+if [ "${XONE_TEST_RELEASE_SERIAL:-0}" = 1 ] || [ -n "${CARGO_SLOT_HELD:-}" ]; then
+  rel "$W/a" "${DRYRUN[@]}" XONE_DIST="$W/a-dist" > "$W/a.log" || { tail -20 "$W/a.log"; fail "release in A"; }
+  rel "$W/different-path-b/src" "${DRYRUN[@]}" XONE_DIST="$W/b-dist" > "$W/b.log" || { tail -20 "$W/b.log"; fail "release in B"; }
+else
+  (rel "$W/a" "${DRYRUN[@]}" XONE_DIST="$W/a-dist" > "$W/a.log") & pa=$!
+  (rel "$W/different-path-b/src" "${DRYRUN[@]}" XONE_DIST="$W/b-dist" > "$W/b.log") & pb=$!
+  wait $pa || { tail -20 "$W/a.log"; fail "release in A"; }
+  wait $pb || { tail -20 "$W/b.log"; fail "release in B"; }
+fi
 ok "release.sh dry run ran in two clones"
 
 d=$W/a-dist; n=xone-$ver-linux-x86_64-musl
@@ -149,12 +155,17 @@ python3 -I -c 'import json,sys;p=json.load(open(sys.argv[1]));assert sys.argv[2]
 if "${PYTHON:-python3}" -c 'import fastjsonschema' 2>/dev/null; then "${PYTHON:-python3}" "$W/a/ci/validate-cbom.py" "$d/xone-$ver.cbom.json" >/dev/null || fail "the CBOM is not valid CycloneDX 1.7"; fi
 ok "CBOM is in SHA256SUMS and the provenance subjects"
 
-ha=$(sha256sum "$W/a/target/x86_64-unknown-linux-musl/release/xone" | cut -d' ' -f1); hb=$(sha256sum "$W/b/target/x86_64-unknown-linux-musl/release/xone" | cut -d' ' -f1)
+ha=$(sha256sum "$W/a/target/x86_64-unknown-linux-musl/release/xone" | cut -d' ' -f1); hb=$(sha256sum "$W/different-path-b/src/target/x86_64-unknown-linux-musl/release/xone" | cut -d' ' -f1)
 ta=$(sha256sum "$d/$n.tar.gz" | cut -d' ' -f1); tb=$(sha256sum "$W/b-dist/$n.tar.gz" | cut -d' ' -f1)
 echo "     binary A $ha"; echo "     binary B $hb"; echo "     tarball A $ta"; echo "     tarball B $tb"
 if [ "$ha" != "$hb" ] || [ "$ta" != "$tb" ]; then
-  objdump -h "$W/a/target/x86_64-unknown-linux-musl/release/xone" > "$W/a.h"; objdump -h "$W/b/target/x86_64-unknown-linux-musl/release/xone" > "$W/b.h"; diff "$W/a.h" "$W/b.h" | head -20
+  objdump -h "$W/a/target/x86_64-unknown-linux-musl/release/xone" > "$W/a.h"; objdump -h "$W/different-path-b/src/target/x86_64-unknown-linux-musl/release/xone" > "$W/b.h"; diff "$W/a.h" "$W/b.h" | head -20
   fail "two clones differ"
+fi
+if [ -s "$d/xone-rs-v$ver-linux-amd64-pq" ] && [ -s "$W/b-dist/xone-rs-v$ver-linux-amd64-pq" ]; then
+  pqa=$(sha256sum "$d/xone-rs-v$ver-linux-amd64-pq" | cut -d' ' -f1); pqb=$(sha256sum "$W/b-dist/xone-rs-v$ver-linux-amd64-pq" | cut -d' ' -f1)
+  echo "     pq bin A $pqa"; echo "     pq bin B $pqb"
+  [ "$pqa" = "$pqb" ] || fail "two clones differ on -pq binary"
 fi
 ok "two clones in different paths: identical binary and tarball SHA-256"
 echo "test-release: PASS"

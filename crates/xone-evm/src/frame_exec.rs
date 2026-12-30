@@ -8,17 +8,16 @@
 
 use crate::frame::{
     gas as fg, Checked, FrameError, FrameTx, Mode, APPROVE_EXECUTION, APPROVE_PAYMENT,
-    APPROVE_SCOPE, ATOMIC_BATCH, FRAME_ENTRY_POINT, MAX_NONCE_SEQ, SET_DELEGATE_DATA_LENGTH,
-    SET_DELEGATE_SELECTOR,
+    APPROVE_SCOPE, ATOMIC_BATCH, FRAME_ENTRY_POINT, MAX_NONCE_SEQ, SET_DELEGATE_SELECTOR,
 };
-use crate::frame_claim::{is_protocol_verifier_on, ClaimSet, SECP256K1_VERIFIER};
+use crate::frame_claim::{is_protocol_verifier_on, ClaimSet};
 use crate::frame_proof::{exec_proof_frame, Proven};
 use crate::handler::{XdcCtx, XdcError, XdcEvm, XdcHandler};
 use crate::journal::{StorageProbe, WideJournal};
 use crate::special::{FrameGasUsed, FrameReceipt};
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use revm::{
-    context::TxEnv,
+    context::{ContextError, TxEnv},
     context_interface::{
         journaled_state::{account::JournaledAccountTr, JournalCheckpoint, JournalLoadError},
         Block, Cfg, ContextTr, Database, JournalTr, LocalContextTr,
@@ -26,8 +25,9 @@ use revm::{
     handler::{execution::create_init_frame, pre_execution, FrameResult, Handler},
     inspector::{Inspector, InspectorHandler},
     interpreter::{
-        interpreter::EthInterpreter, interpreter_action::FrameInit, CallValue, FrameInput, Gas,
-        SharedMemory,
+        interpreter::{EthInterpreter, Interpreter},
+        interpreter_action::FrameInit,
+        CallValue, FrameInput, Gas, InputsImpl, InstructionContext, SharedMemory,
     },
     primitives::{TxKind, KECCAK_EMPTY},
 };
@@ -59,8 +59,9 @@ pub struct FrameCx {
     pub sender_approved: bool,
     /// EELS `outstanding_charge_owners`: the frame that paid each outstanding slot creation.
     pub owners: HashMap<(Address, U256), usize>,
-    /// The claims the proof frames prove (empty with no proof frame). Every claim of a
-    /// valid transaction holds, so the set is fixed before any frame runs.
+    /// The claims the proof frames prove (empty with no proof frame), without the secp256k1 ones
+    /// under [`crate::spec::XdcRules::frame_ecdsa_freeze`]. Every claim of a valid transaction
+    /// holds, so the set is fixed before any frame runs.
     pub claims: ClaimSet,
 }
 
@@ -197,6 +198,7 @@ pub fn attempt_approval<DB: Database + StorageProbe>(
 fn default_verify<DB: Database + StorageProbe>(
     j: &mut WideJournal<DB>,
     gas: &mut Gas,
+    keyed: bool,
 ) -> Result<Approval, DB::Error> {
     let Some(f) = j.frame.as_ref() else {
         return Ok(Approval::Refused);
@@ -207,48 +209,30 @@ fn default_verify<DB: Database + StorageProbe>(
     if allowed == 0 {
         return Ok(Approval::Refused);
     }
-    let proven = frame.data.is_empty()
-        && f.claims.has(
-            U256::from_be_slice(SECP256K1_VERIFIER.as_slice()),
-            U256::from_be_slice(target.as_slice()),
-            U256::from_be_bytes(f.signature_hash.0),
-        );
-    if !proven {
+    if !frame.data.is_empty() {
         return Ok(Approval::Refused);
+    }
+    let proof = proves_account_key(j, gas, target, keyed)?;
+    if !matches!(proof, Approval::Granted) {
+        return Ok(proof);
     }
     attempt_approval(j, allowed, gas)
 }
 
-/// EELS `execute_default_set_delegate_code` (hegota-devnet-0): the set-delegate operation of the
-/// default code gives the sender, an account without code, the ECDSA-disabled delegation
-/// `0xef0101 || delegate` (EIP-7851). `Refused` reverts the frame; `Halt` is a charge its pool
-/// could not cover. The write is the last step, so a halt leaves nothing to undo.
-fn set_delegate<DB: Database + StorageProbe>(
+/// Writes `0xef0101 || delegate` for the sender as EELS `execute_default_set_delegate_code` does,
+/// after the key check. `keyed`: the sender already holds an indicator, so no new code is paid for.
+fn write_indicator<DB: Database + StorageProbe>(
     j: &mut WideJournal<DB>,
     gas: &mut Gas,
-    data: &[u8],
+    sender: Address,
+    delegate: Address,
+    keyed: bool,
 ) -> Result<Approval, DB::Error> {
-    let Some(f) = j.frame.as_ref() else {
-        return Ok(Approval::Refused);
-    };
-    let sender = f.tx.sender;
-    if data.len() != SET_DELEGATE_DATA_LENGTH {
-        return Ok(Approval::Refused);
-    }
-    let delegate = Address::from_slice(&data[4..]);
-    let proven = f.claims.has(
-        U256::from_be_slice(SECP256K1_VERIFIER.as_slice()),
-        U256::from_be_slice(sender.as_slice()),
-        U256::from_be_bytes(f.signature_hash.0),
-    );
-    if delegate.is_zero() || !proven {
-        return Ok(Approval::Refused);
-    }
     let alive = !j.load_account(sender)?.data.info.is_empty();
     for (state, exec) in [
         (if alive { 0 } else { fg::NEW_ACCOUNT }, 0),
         (0, fg::SET_DELEGATE_WRITE),
-        (fg::AUTH_BASE, 0),
+        (if keyed { 0 } else { fg::AUTH_BASE }, 0),
     ] {
         if gas.reservoir() < state
             || !gas.record_state_cost(state)
@@ -260,6 +244,223 @@ fn set_delegate<DB: Database + StorageProbe>(
     let code = crate::self_delegate::indicator(delegate);
     let hash = keccak256(&code);
     j.set_code_with_hash(sender, crate::code::Code::analyse(code).into_revm(), hash);
+    Ok(Approval::Granted)
+}
+
+/// The set-delegate operation: `address` is the 20 bytes after the selector. From
+/// hegota-devnet-1, `DEFAULT_ACCOUNT` is not a delegate.
+fn set_delegate<DB: Database + StorageProbe>(
+    j: &mut WideJournal<DB>,
+    gas: &mut Gas,
+    sender: Address,
+    address: &[u8],
+    keyed: bool,
+) -> Result<Approval, DB::Error> {
+    let Ok(delegate) = Address::try_from(address) else {
+        return Ok(Approval::Refused);
+    };
+    let reserved = delegate == DEFAULT_ACCOUNT
+        && j.frame
+            .as_ref()
+            .is_some_and(|f| f.tx.profile == crate::frame::Profile::Hegota1);
+    if delegate.is_zero() || reserved {
+        return Ok(Approval::Refused);
+    }
+    let proof = proves_account_key(j, gas, sender, keyed)?;
+    if !matches!(proof, Approval::Granted) {
+        return Ok(proof);
+    }
+    write_indicator(j, gas, sender, delegate, keyed)
+}
+
+/// EELS `execute_default_set_key_code`: `fields` is the new key's verifier and the key. Both the
+/// current key and the new one must be proven.
+fn set_key<DB: Database + StorageProbe>(
+    ctx: &mut XdcCtx<DB>,
+    gas: &mut Gas,
+    sender: Address,
+    fields: &[u8],
+    keyed: bool,
+) -> Result<Approval, DB::Error> {
+    let Some((verifier, key)) = fields.split_first_chunk::<20>() else {
+        return Ok(Approval::Refused);
+    };
+    let Ok(length @ 32..=64) = u8::try_from(key.len()) else {
+        return Ok(Approval::Refused);
+    };
+    let j = &mut ctx.journaled_state;
+    let proof = proves_account_key(j, gas, sender, keyed)?;
+    if !matches!(proof, Approval::Granted) {
+        return Ok(proof);
+    }
+    if !proves_key(j, verifier, key) {
+        return Ok(Approval::Refused);
+    }
+    if !keyed {
+        let written = write_indicator(j, gas, sender, DEFAULT_ACCOUNT, false)?;
+        if !matches!(written, Approval::Granted) {
+            return Ok(written);
+        }
+    }
+    let mut stored = [&verifier[..], &[length], key].concat();
+    stored.resize(stored.len().next_multiple_of(32), 0);
+    for (i, word) in stored.chunks(32).enumerate() {
+        let slot = KEY_SLOT + U256::from(i);
+        if !sstore_as(ctx, gas, sender, slot, U256::from_be_slice(word))? {
+            return Ok(Approval::Halt);
+        }
+    }
+    Ok(Approval::Granted)
+}
+
+/// An `SSTORE` that `account` executes, with that instruction's checks, charges, refunds and
+/// slot-owner record. `false` is an exceptional halt.
+fn sstore_as<DB: Database + StorageProbe>(
+    ctx: &mut XdcCtx<DB>,
+    gas: &mut Gas,
+    account: Address,
+    slot: U256,
+    value: U256,
+) -> Result<bool, DB::Error> {
+    let mut interpreter = Interpreter::<EthInterpreter>::new(
+        SharedMemory::new(),
+        Default::default(),
+        InputsImpl {
+            target_address: account,
+            ..Default::default()
+        },
+        false,
+        *ctx.cfg().spec(),
+        0,
+    );
+    interpreter.gas = *gas;
+    if !interpreter.stack.push(value) || !interpreter.stack.push(slot) {
+        return Ok(false);
+    }
+    let done = crate::frame_ops::sstore(InstructionContext {
+        interpreter: &mut interpreter,
+        host: &mut *ctx,
+    });
+    *gas = interpreter.gas;
+    if let Err(ContextError::Db(e)) = std::mem::replace(ctx.error(), Ok(())) {
+        return Err(e);
+    }
+    Ok(done.is_ok() && gas.state_gas_spilled() == 0)
+}
+
+const DEFAULT_ACCOUNT: Address =
+    alloy_primitives::address!("0000000000000000000000000000000000008141");
+const SET_DELEGATE: u8 = 0x00;
+const SET_KEY: u8 = 0x01;
+const VOUCH_SELECTOR: u8 = 0x02;
+const COLD_STORAGE_ACCESS: u64 = 2_100;
+const KEY_SLOT: U256 = alloy_primitives::uint!(
+    0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500_U256
+);
+
+fn proves_account_key<DB: Database + StorageProbe>(
+    j: &mut WideJournal<DB>,
+    gas: &mut Gas,
+    sender: Address,
+    keyed: bool,
+) -> Result<Approval, DB::Error> {
+    let claims_match = if keyed {
+        let mut stored = [0; 96];
+        let mut length = 32u8;
+        for index in 0..3 {
+            let can_read_cold = gas.remaining() >= COLD_STORAGE_ACCESS;
+            if gas.remaining() < WARM_ACCESS {
+                return Ok(Approval::Halt);
+            }
+            let word = match j.sload_skip_cold_load(
+                sender,
+                KEY_SLOT + U256::from(index),
+                !can_read_cold,
+            ) {
+                Ok(word) => word,
+                Err(JournalLoadError::ColdLoadSkipped) => return Ok(Approval::Halt),
+                Err(JournalLoadError::DBError(e)) => return Err(e),
+            };
+            if !gas.record_regular_cost(if word.is_cold {
+                COLD_STORAGE_ACCESS
+            } else {
+                WARM_ACCESS
+            }) {
+                return Ok(Approval::Halt);
+            }
+            stored[index * 32..(index + 1) * 32].copy_from_slice(&word.data.to_be_bytes::<32>());
+            if index == 1 {
+                length = stored[20];
+                if !(32..=64).contains(&length) {
+                    return Ok(Approval::Refused);
+                }
+                if usize::from(length) + 21 <= 64 {
+                    break;
+                }
+            }
+        }
+        proves_key(j, &stored[..20], &stored[21..21 + usize::from(length)])
+    } else {
+        j.frame.as_ref().is_some_and(|f| {
+            f.claims
+                .signed_by_address(f.tx.profile, sender, f.signature_hash, &f.signature_hash_40)
+        })
+    };
+    Ok(if claims_match {
+        Approval::Granted
+    } else {
+        Approval::Refused
+    })
+}
+
+/// EELS `proves_key`: some proof frame proves, under `verifier`, the claim of `key` over the
+/// 32-byte or the 40-byte signature hash.
+fn proves_key<DB: Database + StorageProbe>(
+    j: &WideJournal<DB>,
+    verifier: &[u8],
+    key: &[u8],
+) -> bool {
+    let Ok(key_len) = u8::try_from(key.len()) else {
+        return false;
+    };
+    j.frame.as_ref().is_some_and(|f| {
+        let verifier = U256::from_be_slice(verifier);
+        [32u8, 40].into_iter().any(|message_len| {
+            let mut claim = vec![key_len, message_len];
+            claim.extend_from_slice(key);
+            claim.extend_from_slice(&f.signature_hash_40[..usize::from(message_len)]);
+            f.claims.has_encoded(verifier, &claim, &f.signature_hash_40)
+        })
+    })
+}
+
+fn default_vouch<DB: Database + StorageProbe>(
+    j: &mut WideJournal<DB>,
+    gas: &mut Gas,
+    sender: Address,
+    data: &[u8],
+    keyed: bool,
+) -> Result<Approval, DB::Error> {
+    let [_, fields @ ..] = data else {
+        return Ok(Approval::Refused);
+    };
+    let Ok(fields) = <&[u8; 64]>::try_from(fields) else {
+        return Ok(Approval::Refused);
+    };
+    let proof = proves_account_key(j, gas, sender, keyed)?;
+    if !matches!(proof, Approval::Granted) {
+        return Ok(proof);
+    }
+    if !gas.record_regular_cost(u64::from(crate::vouch::GAS)) {
+        return Ok(Approval::Halt);
+    }
+    if let Some(vouches) = j.vouches.as_mut() {
+        vouches.set(
+            sender,
+            U256::from_be_slice(&fields[..32]),
+            U256::from_be_slice(&fields[32..]),
+        );
+    }
     Ok(Approval::Granted)
 }
 
@@ -354,21 +555,29 @@ fn exec_frame<DB: Database + StorageProbe, I>(
     }
 
     let precompile = j.precompile_addresses().contains(&target);
-    if frame.mode == Mode::Verify && !precompile && !claim_only && code_hash == KECCAK_EMPTY {
-        return match default_verify(j, &mut gas)? {
+    let hegota1 = profile == Some(crate::frame::Profile::Hegota1);
+    let keyed = hegota1
+        && code_hash != KECCAK_EMPTY
+        && crate::self_delegate::retired_delegate(&j.code(target)?.data) == Some(DEFAULT_ACCOUNT);
+    let default_code = !precompile && !claim_only && (code_hash == KECCAK_EMPTY || keyed);
+    let success = |gas: &Gas| {
+        let receipt = FrameReceipt {
+            status: SUCCESS,
+            gas_used: FrameGasUsed {
+                execution: budget - gas.remaining(),
+                state: state_budget.saturating_sub(gas.reservoir()),
+            },
+            logs: vec![],
+        };
+        Ok((receipt, gas.refunded()))
+    };
+    if frame.mode == Mode::Verify && default_code {
+        return match default_verify(j, &mut gas, keyed)? {
             Approval::Halt => bail(j, cp, failed(budget)),
             Approval::Refused => bail(j, cp, failed(budget - gas.remaining())),
             Approval::Granted => {
                 j.checkpoint_commit();
-                let r = FrameReceipt {
-                    status: SUCCESS,
-                    gas_used: FrameGasUsed {
-                        execution: budget - gas.remaining(),
-                        state: state_budget.saturating_sub(gas.reservoir()),
-                    },
-                    logs: vec![],
-                };
-                Ok((r, 0))
+                success(&gas)
             }
         };
     }
@@ -383,25 +592,38 @@ fn exec_frame<DB: Database + StorageProbe, I>(
         return bail(j, cp, failed(budget));
     }
 
-    if frame.mode == Mode::Sender
-        && code_hash == KECCAK_EMPTY
-        && frame.data.starts_with(&SET_DELEGATE_SELECTOR)
-        && j.frame
-            .as_ref()
-            .is_some_and(|f| f.tx.profile.hegota0_frames() && target == f.tx.sender)
-    {
-        return match set_delegate(j, &mut gas, &frame.data)? {
+    let sender_operation = frame.mode == Mode::Sender
+        && default_code
+        && j.frame.as_ref().is_some_and(|f| target == f.tx.sender);
+    let operation = if !sender_operation {
+        None
+    } else if hegota1 {
+        match frame.data.split_first() {
+            Some((&SET_DELEGATE, address)) => {
+                Some(set_delegate(j, &mut gas, target, address, keyed)?)
+            }
+            Some((&SET_KEY, fields)) => {
+                Some(set_key(&mut evm.ctx, &mut gas, target, fields, keyed)?)
+            }
+            Some((&VOUCH_SELECTOR, _)) => {
+                Some(default_vouch(j, &mut gas, target, &frame.data, keyed)?)
+            }
+            _ => None,
+        }
+    } else {
+        match frame.data.strip_prefix(&SET_DELEGATE_SELECTOR) {
+            Some(address) if profile.is_some_and(|p| p.hegota0_frames()) => {
+                Some(set_delegate(j, &mut gas, target, address, false)?)
+            }
+            _ => None,
+        }
+    };
+    let j = &mut evm.ctx.journaled_state;
+    if let Some(outcome) = operation {
+        return match outcome {
             Approval::Granted => {
                 j.checkpoint_commit();
-                let r = FrameReceipt {
-                    status: SUCCESS,
-                    gas_used: FrameGasUsed {
-                        execution: budget - gas.remaining(),
-                        state: state_budget.saturating_sub(gas.reservoir()),
-                    },
-                    logs: vec![],
-                };
-                Ok((r, 0))
+                success(&gas)
             }
             Approval::Refused => bail(j, cp, failed(budget - gas.remaining())),
             Approval::Halt => bail(j, cp, failed(budget)),
@@ -420,8 +642,14 @@ fn exec_frame<DB: Database + StorageProbe, I>(
     let limit = ctx.cfg().memory_limit();
     let memory = frame_memory(ctx.local_mut(), limit);
     let mut input = create_init_frame(ctx, gas.tracker_mut())?;
-    // EIP-7851: a target whose own code is `0xef0101 || delegate` runs the delegate's code
-    if ctx.chain().rules.set_self_delegate {
+    // a keyed account's indicator is not followed: its frame has no code, and `DEFAULT_ACCOUNT`
+    // is not accessed
+    if keyed {
+        if let Some(FrameInput::Call(c)) = input.as_mut() {
+            c.known_bytecode = (KECCAK_EMPTY, Default::default());
+        }
+    } else if ctx.chain().rules.set_self_delegate {
+        // EIP-7851: a target whose own code is `0xef0101 || delegate` runs the delegate's code
         if let Some(i) = input.as_mut() {
             if !crate::self_delegate::resolve_first_frame(ctx, i, gas.tracker_mut())? {
                 input = None;
@@ -573,6 +801,7 @@ fn run_inner<DB: Database + StorageProbe, I>(
     pre_execution::load_accounts::<_, XdcError<DB>>(evm).map_err(ev)?;
 
     // `check_nonce_set`
+    let ecdsa_frozen = evm.ctx.chain.rules.frame_ecdsa_freeze;
     let j = &mut evm.ctx.journaled_state;
     let db = |e: DB::Error| RunError::Evm(XdcError::<DB>::Database(e));
     let legacy_nonce = j.load_account(tx.sender).map_err(db)?.data.info.nonce;
@@ -588,7 +817,7 @@ fn run_inner<DB: Database + StorageProbe, I>(
         payer: None,
         sender_approved: false,
         owners: HashMap::new(),
-        claims: ClaimSet::of(tx),
+        claims: ClaimSet::authorizing(tx, ecdsa_frozen),
     }));
 
     // `process_frames`
@@ -738,9 +967,12 @@ fn run_inner<DB: Database + StorageProbe, I>(
     // the credit: Ethereum's rule burns the base fee and pays the tip to the coinbase. XDC's
     // (`xdcFrameFeeRule` "coinbase", the XDC default) pays the whole fee but the blob fee to the
     // coinbase owner, as `fees::credit` pays every other transaction from `TIPTRC21Fee` (nothing
-    // without an owner); before that row XDC too burns the header base fee.
+    // without an owner); before that row, and from `tipBaseFeeBurnBlock`, XDC too burns the header
+    // base fee.
     let chain = &evm.ctx.chain;
-    let (to, credit) = if !chain.rules.frame_fee_burn && chain.rules.fee_to_owner {
+    let (to, credit) = if !chain.rules.frame_fee_burn && chain.rules.owner_tip_only {
+        (chain.fee_owner.filter(|_| !tip.is_zero()), tip)
+    } else if !chain.rules.frame_fee_burn && chain.rules.fee_to_owner {
         (
             chain.fee_owner,
             base_paid.saturating_sub(blob_fee).saturating_add(tip),

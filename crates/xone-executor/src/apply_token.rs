@@ -20,7 +20,7 @@
 //! The probes share one state copy: the balance probe's slot write and everything its call
 //! writes (the fake caller's nonce, any storage the token writes) are seen by the second probe.
 
-use crate::{overlay::Overlay, tx::Tx, Env, ExecError};
+use crate::{overlay::Overlay, tx::Tx, Env, ExecError, OverlayError};
 use alloy_primitives::{address, Address, Bytes, B256, U256};
 use xone_chainspec::{smc_addresses, ChainSpec};
 use xone_evm::engine::{message_call, BlockEvm, TxEnd, TxError};
@@ -154,6 +154,20 @@ impl ProbeHead {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProbeError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("database error: {0}")]
+    State(#[from] OverlayError),
+}
+
+impl From<String> for ProbeError {
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
 /// The block-import check: the probes for `t` on a copy of `overlay` (the state the block has
 /// built so far), called with `head` (the parent of the block). The caller gates on
 /// [`applies`] at the block's number. The text of a failed probe is the reason the block is
@@ -163,7 +177,7 @@ pub(crate) fn check_in_block<S: StateRead, E: Env>(
     head: &ProbeHead,
     overlay: &Overlay<'_, S, E>,
     t: &Tx,
-) -> Result<(), String> {
+) -> Result<(), ProbeError> {
     let Some((kind, token)) = classify(spec, t) else {
         return Ok(());
     };
@@ -194,7 +208,7 @@ pub fn check_at_head<V: StateRead, E: Env>(
         return Ok(());
     }
     let ctx = ProbeHead::of(spec, head).map_err(|e| e.to_string())?;
-    check_in_block(spec, &ctx, &Overlay::new(view, env), t)
+    check_in_block(spec, &ctx, &Overlay::new(view, env), t).map_err(|e| e.to_string())
 }
 
 fn probe_balance<S: StateRead, E: Env>(
@@ -202,7 +216,7 @@ fn probe_balance<S: StateRead, E: Env>(
     head: &ProbeHead,
     scratch: &mut Overlay<'_, S, E>,
     token: Address,
-) -> Result<(), String> {
+) -> Result<(), ProbeError> {
     scratch.set_slot(
         token,
         B256::from(mapping_slot(PROBE_HOLDER.into_word(), 0).to_be_bytes::<32>()),
@@ -216,10 +230,11 @@ fn probe_balance<S: StateRead, E: Env>(
         call_data(&BALANCE_OF, Some(PROBE_HOLDER)),
     ) {
         Ok(v) if v == PROBE_VALUE => Ok(()),
-        Ok(_) => Err(format!("invalid balance slot. Token: {token}")),
-        Err(e) => Err(format!(
-            "cannot get balance at slot 0 . Token: {token} . Err: {e}"
-        )),
+        Ok(_) => Err(format!("invalid balance slot. Token: {token}").into()),
+        Err(e @ ProbeError::State(_)) => Err(e),
+        Err(ProbeError::Refused(e)) => {
+            Err(format!("cannot get balance at slot 0 . Token: {token} . Err: {e}").into())
+        }
     }
 }
 
@@ -228,14 +243,15 @@ fn probe_min_fee<S: StateRead, E: Env>(
     head: &ProbeHead,
     scratch: &mut Overlay<'_, S, E>,
     token: Address,
-) -> Result<(), String> {
+) -> Result<(), ProbeError> {
     scratch.set_slot(token, trc21_issuer::min_fee_slot(), PROBE_VALUE);
     match view_call(spec, head, scratch, token, call_data(&MIN_FEE, None)) {
         Ok(v) if v == PROBE_VALUE => Ok(()),
-        Ok(_) => Err(format!("invalid minFee slot. Token: {token}")),
-        Err(e) => Err(format!(
-            "cannot get minFee at slot 1 . Token: {token}. Err: {e}"
-        )),
+        Ok(_) => Err(format!("invalid minFee slot. Token: {token}").into()),
+        Err(e @ ProbeError::State(_)) => Err(e),
+        Err(ProbeError::Refused(e)) => {
+            Err(format!("cannot get minFee at slot 1 . Token: {token}. Err: {e}").into())
+        }
     }
 }
 
@@ -244,16 +260,18 @@ fn probe_decimals<S: StateRead, E: Env>(
     head: &ProbeHead,
     scratch: &mut Overlay<'_, S, E>,
     token: Address,
-) -> Result<(), String> {
+) -> Result<(), ProbeError> {
     match view_call(spec, head, scratch, token, call_data(&DECIMALS, None)) {
         // the ABI return type is `uint8`; a larger word does not unpack
         Ok(v) if v > U256::from(u8::MAX) => Err(format!(
             "cannot get token decimal. Token: {token} . Err: improperly encoded uint8 value"
-        )),
+        )
+        .into()),
         Ok(_) => Ok(()),
-        Err(e) => Err(format!(
-            "cannot get token decimal. Token: {token} . Err: {e}"
-        )),
+        Err(e @ ProbeError::State(_)) => Err(e),
+        Err(ProbeError::Refused(e)) => {
+            Err(format!("cannot get token decimal. Token: {token} . Err: {e}").into())
+        }
     }
 }
 
@@ -293,7 +311,7 @@ fn view_call<S: StateRead, E: Env>(
     scratch: &mut Overlay<'_, S, E>,
     to: Address,
     data: Bytes,
-) -> Result<U256, String> {
+) -> Result<U256, ProbeError> {
     scratch.override_account(FAKE_CALLER, Some(FAKE_BALANCE), None, None, None, None);
     let token_fee = trc21_issuer::capacities(&View(scratch), trc21_issuer::issuer(spec))
         .get(&to)
@@ -309,23 +327,23 @@ fn view_call<S: StateRead, E: Env>(
     evm.chain().token_fee = token_fee;
     evm.set_tx(message_call(FAKE_CALLER, to, PROBE_GAS, data));
     let result = evm.run_tx().map_err(|e| match e {
-        TxError::State(e) => format!("database error: {e}"),
-        TxError::Evm(reason) => reason,
+        TxError::State(e) => ProbeError::State(e),
+        TxError::Evm(reason) => ProbeError::Refused(reason),
     })?;
     // keep the call's writes, reverted or not, on the shared copy
-    evm.commit_tx(false).map_err(|e| e.to_string())?;
+    evm.commit_tx(false)?;
     let db = evm.block_state();
     std::mem::swap(scratch, db);
     let output = match result.end {
         TxEnd::Success { output, .. } => output,
         TxEnd::Revert(output) => {
-            return Err(format!("execution reverted: {output}"));
+            return Err(format!("execution reverted: {output}").into());
         }
         TxEnd::Halt(reason) => {
-            return Err(format!("execution halted: {reason:?}"));
+            return Err(format!("execution halted: {reason:?}").into());
         }
     };
-    first_word(&output)
+    Ok(first_word(&output)?)
 }
 
 struct View<'a, 'b, S, E>(&'a Overlay<'b, S, E>);
@@ -607,6 +625,7 @@ mod block_tests {
             transactions: vec![tx.unsigned_raw()],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         run_block(
             spec,
@@ -880,6 +899,7 @@ mod block_tests {
             transactions: vec![tx.unsigned_raw()],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         execute_simulated(
             &spec,
@@ -963,6 +983,7 @@ mod block_tests {
             transactions: vec![raw],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         trace_unsealed(
             &spec,
@@ -1037,5 +1058,26 @@ mod block_tests {
         let mut tx = apply_tx(from, issuer_smc(&spec), token);
         tx.chain_id = Some(50);
         check_at_head(&spec, &mem, &mem, &head, &tx).expect("outside the window");
+    }
+
+    #[test]
+    fn a_probe_without_the_token_code_is_not_a_refusal() {
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let head = Header {
+            number: 98_000_000,
+            gas_limit: 50_000_000,
+            timestamp: 1_900_000_002,
+            ..Header::default()
+        };
+        let from = Address::repeat_byte(0x11);
+        let token = Address::repeat_byte(0x44);
+        let mut mem = funded(from);
+        deploy(&mut mem, token, token_code(5, true));
+        mem.codes.clear();
+        let mut tx = apply_tx(from, issuer_smc(&spec), token);
+        tx.chain_id = Some(50);
+        let ctx = ProbeHead::of(&spec, &head).unwrap();
+        let e = check_in_block(&spec, &ctx, &Overlay::new(&mem, &mem), &tx).unwrap_err();
+        assert!(matches!(e, ProbeError::State(OverlayError::MissingCode(_))));
     }
 }

@@ -480,6 +480,78 @@
    }
   },
   {
+   "id": "d9-107-eligible-edge",
+   "phase": "before",
+   "policy": {
+    "threshold": 0.667,
+    "floor": 90,
+    "margin": 17,
+    "max_seats_per_control": 24
+   },
+   "control_seats": [24, 24, 24, 24, 11],
+   "expect": {
+    "roster": 107,
+    "quorum": 72,
+    "margin_left": 17,
+    "state": "Eligible",
+    "identities": 5,
+    "largest_control": 0,
+    "largest_seats": 24,
+    "concentration_ok": true,
+    "min_identities_to_finalize": 3,
+    "min_identities_to_halt": 2,
+    "verdict": "Activate"
+   }
+  },
+  {
+   "id": "d9-107-one-over-limit",
+   "phase": "before",
+   "policy": {
+    "threshold": 0.667,
+    "floor": 90,
+    "margin": 17,
+    "max_seats_per_control": 24
+   },
+   "control_seats": [25, 24, 24, 23, 11],
+   "expect": {
+    "roster": 107,
+    "quorum": 72,
+    "margin_left": 17,
+    "state": "Eligible",
+    "identities": 5,
+    "largest_control": 0,
+    "largest_seats": 25,
+    "concentration_ok": false,
+    "min_identities_to_finalize": 3,
+    "min_identities_to_halt": 2,
+    "verdict": "Hold"
+   }
+  },
+  {
+   "id": "d9-106-below-margin",
+   "phase": "before",
+   "policy": {
+    "threshold": 0.667,
+    "floor": 90,
+    "margin": 17,
+    "max_seats_per_control": 24
+   },
+   "control_seats": [24, 24, 24, 24, 10],
+   "expect": {
+    "roster": 106,
+    "quorum": 71,
+    "margin_left": 16,
+    "state": "BelowMargin",
+    "identities": 5,
+    "largest_control": 0,
+    "largest_seats": 24,
+    "concentration_ok": true,
+    "min_identities_to_finalize": 3,
+    "min_identities_to_halt": 2,
+    "verdict": "Hold"
+   }
+  },
+  {
    "id": "d9-90-at-floor-below-margin",
    "phase": "after",
    "policy": {

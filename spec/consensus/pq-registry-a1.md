@@ -26,6 +26,12 @@ All mappings use standard Solidity storage derivation `keccak256(abi.encode(key,
 | `7` | `pqKeysRoot` | `mapping(uint64 epoch => bytes32)` (per-epoch active-key Merkle root committed at Stage-3 epoch switch) |
 | `8` | `latestCommittedEpoch` | Packed `uint64` in bits 0..63; upper bits reserved zero |
 | `9` | `exitBridgeNonces` | `mapping(address legacyOwner => uint64)` (Exit Path 2 consumed request counter) |
+| `10` | `legacyOwnerBound` | `mapping(address owner => bool)` (true when bound via pre-freeze `registerOwnerPQ`) |
+| `11` | `isVault` | `mapping(address addr => bool)` (deployed Stage-3 `PQOwnerVault` addresses) |
+| `12` | `ownerNonces` | `mapping(address owner => uint64)` (cold-owner key registration & rotation nonce) |
+| `13` | `voterNonces` | `mapping(address voter => uint64)` (voter key registration & rotation nonce) |
+| `14` | `candidateRegisteredOwner` | `mapping(address candidate => address)` (`0x88` owner recorded at candidate PQ registration; checked against `0x88` at gap blocks) |
+| `15` | `candidateBackupKeys` | `mapping(address candidate => BackupKeyRecord)` (3-slot optional second active PQ key: header, keyHash, pk; <= 2 active keys per candidate) |
 
 ### 2.1 `CandidateRecord` Layout (Slot 3 Mapping Value)
 Given `base = keccak256(abi.encode(candidate, uint256(3)))`:
@@ -43,6 +49,14 @@ Given `base = keccak256(abi.encode(candidate, uint256(3)))`:
   3. Else if `active` is present and `active.activation_epoch <= e`, `active` is the effective key.
   4. Otherwise the candidate is unregistered for epoch `e` (excluded from the masternode set after Deadline 1).
 - Unknown `schemeId` (`0`) or malformed/oversize `bytes` (> 24 KiB) fails closed (`None`).
+
+### 3.1 Canonical v0.6 Lifecycle Domain Separators
+- `emergencyRotateCandidatePQ`:
+  - Cold-owner authorization: `"XDC-PQ-V06-EMERG-ROT-CAND"`
+  - New candidate key proof-of-possession: `"XDC-PQ-V06-EMERG-POP-CAND"`
+- `registerBackupCandidatePQ`:
+  - Cold-owner authorization: `"XDC-PQ-V06-REG-BACKUP-CAND"`
+  - Backup candidate key proof-of-possession: `"XDC-PQ-V06-POP-BACKUP-CAND"`
 
 ## 4. Constant-Time & Side-Channel Notes
 - The consensus reader inspects public on-chain storage words only; no secret key material is

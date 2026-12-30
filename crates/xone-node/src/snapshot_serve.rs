@@ -155,7 +155,8 @@ pub fn parse_pins_file(text: &str) -> Result<Vec<Pin>, ServeError> {
             continue;
         }
         // a seeded-chunk pin (`chunk <segment> <first> <last> <keccak> [bytes]`) is not a block pin
-        if line.split_whitespace().next() == Some("chunk") {
+        // a retired-history pin (`history <first> <last> <keccak> [bytes]`) is not a block pin
+        if matches!(line.split_whitespace().next(), Some("chunk" | "history")) {
             continue;
         }
         let (n, h) = line
@@ -288,7 +289,7 @@ impl Service for SnapshotServe {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                match l.accept() {
+                match crate::endpoints::accept_blocking(&l) {
                     Ok((s, _)) => {
                         let Some(slot) = slots.take() else {
                             drop(s);
@@ -809,6 +810,20 @@ mod tests {
         drop(held);
         srv.stop();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_pins_file_skips_history_lines() {
+        let h = B256::repeat_byte(0x11);
+        let text = format!("900 {h}\nchunk headers 0 99999 {h} 12\nhistory 0 9 {h} 40\n");
+        let pins = parse_pins_file(&text).unwrap();
+        assert_eq!(
+            pins,
+            vec![Pin {
+                number: 900,
+                hash: h
+            }]
+        );
     }
     #[test]
     fn parse_pins_file_skips_chunk_lines() {

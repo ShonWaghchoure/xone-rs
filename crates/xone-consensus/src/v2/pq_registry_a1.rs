@@ -28,6 +28,8 @@ pub const SLOT_LATEST_COMMITTED_EPOCH: u64 = 8;
 pub const SLOT_EXIT_BRIDGE_NONCE: u64 = 9;
 pub const SLOT_OWNER_NONCE: u64 = 12;
 pub const SLOT_VOTER_NONCE: u64 = 13;
+pub const SLOT_CANDIDATE_REGISTERED_OWNER: u64 = 14;
+pub const SLOT_CANDIDATE_BACKUP_KEY: u64 = 15;
 
 /// Unpacked slot 0 configuration of `PQRegistry`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,17 +49,22 @@ pub struct CandidateKey {
     pub public_key: Bytes,
 }
 
-/// Full `CandidateRecord` read from slot 3 for a candidate address.
+/// Full `CandidateRecord` read from slot 3 (plus slot 14 owner and slot 15 backup key)
+/// for a candidate address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CandidateRecord {
     pub active: Option<CandidateKey>,
     pub pending: Option<CandidateKey>,
     pub retired: bool,
+    /// Optional second simultaneously active (backup) PQ key from slot 15 (WP v0.6 section 6.1).
+    pub backup: Option<CandidateKey>,
+    /// `0x88` owner address recorded at registration in slot 14 (WP v0.6 section 7.5).
+    pub registered_owner: Option<Address>,
 }
 
 impl CandidateRecord {
-    /// Effective PQ key for `epoch`: retired candidates always return `None`; otherwise a pending
-    /// rotation whose `activation_epoch <= epoch` takes precedence over `active`.
+    /// Effective primary PQ key for `epoch`: retired candidates always return `None`; otherwise a
+    /// pending rotation whose `activation_epoch <= epoch` takes precedence over `active`.
     pub fn effective_at(&self, epoch: u64) -> Option<&CandidateKey> {
         if self.retired {
             return None;
@@ -68,6 +75,71 @@ impl CandidateRecord {
             }
         }
         self.active.as_ref().filter(|a| a.activation_epoch <= epoch)
+    }
+
+    /// Up to two simultaneously active PQ keys (primary + optional backup) for `epoch`
+    /// (WP v0.6 sections 5.6, 6.1, Appendix B). Retired candidates always return an empty vector.
+    pub fn effective_keys(&self, epoch: u64) -> Vec<&CandidateKey> {
+        if self.retired {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(2);
+        if let Some(primary) = self.effective_at(epoch) {
+            out.push(primary);
+        }
+        if let Some(bak) = self.backup.as_ref().filter(|b| b.activation_epoch <= epoch) {
+            if out.first().is_none_or(|p| p.key_hash != bak.key_hash) {
+                out.push(bak);
+            }
+        }
+        out
+    }
+
+    /// Consensus owner check (WP v0.6 section 7.5): when `candidateRegisteredOwner` (slot 14) is
+    /// recorded, it must match `0x88`'s current `validatorsState[candidate].owner`. Pre-slot-14
+    /// records with `registered_owner == None` remain accepted for backwards compatibility.
+    pub fn owner_matches(&self, current_0x88_owner: Option<Address>) -> bool {
+        match self.registered_owner {
+            Some(reg) => current_0x88_owner == Some(reg),
+            None => true,
+        }
+    }
+
+    /// Up to two simultaneously active PQ keys for `epoch`, gated on the `0x88` owner check.
+    /// Returns empty (treating the candidate as unregistered) whenever `registered_owner` does not
+    /// match `current_0x88_owner`.
+    pub fn effective_keys_for_owner(
+        &self,
+        epoch: u64,
+        current_0x88_owner: Option<Address>,
+    ) -> Vec<&CandidateKey> {
+        if !self.owner_matches(current_0x88_owner) {
+            return Vec::new();
+        }
+        self.effective_keys(epoch)
+    }
+
+    /// Every key whose signatures [`Self::effective_keys_for_owner`] counts in some epoch: the
+    /// union of that set over all epochs. The set changes only at an activation epoch, so it is
+    /// enough to take the union at each key's activation epoch. A key that activates in a later
+    /// epoch is included, so a node can start before its key takes effect. A retired candidate, a
+    /// `0x88` owner mismatch and a revoked backup key (slot 15 cleared) give no key.
+    pub fn signing_keys_for_owner(
+        &self,
+        current_0x88_owner: Option<Address>,
+    ) -> Vec<&CandidateKey> {
+        let mut out: Vec<&CandidateKey> = Vec::new();
+        for k in [&self.active, &self.pending, &self.backup]
+            .into_iter()
+            .flatten()
+        {
+            for e in self.effective_keys_for_owner(k.activation_epoch, current_0x88_owner) {
+                if !out.iter().any(|o| std::ptr::eq(*o, e)) {
+                    out.push(e);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -198,7 +270,36 @@ fn read_key_entry(
     (Some(entry), retired)
 }
 
-/// Read slot 3 `CandidateRecord` for `candidate`.
+/// Read slot 14 `candidateRegisteredOwner[candidate]`; `None` if zero (unset).
+pub fn read_candidate_registered_owner(
+    candidate: Address,
+    sload: impl Fn(B256) -> U256,
+) -> Option<Address> {
+    let w = B256::from(sload(mapping_address_slot(
+        candidate,
+        SLOT_CANDIDATE_REGISTERED_OWNER,
+    )));
+    let a = Address::from_word(w);
+    (!a.is_zero()).then_some(a)
+}
+
+/// Read slot 15 optional backup PQ key for `candidate`; `None` if unset.
+pub fn read_candidate_backup_key(
+    candidate: Address,
+    sload: impl Fn(B256) -> U256,
+) -> Option<CandidateKey> {
+    let base = mapping_address_slot(candidate, SLOT_CANDIDATE_BACKUP_KEY);
+    let (backup, _) = read_key_entry(
+        base,
+        struct_field_slot(base, 1),
+        struct_field_slot(base, 2),
+        &sload,
+    );
+    backup
+}
+
+/// Read slot 3 `CandidateRecord` (plus slot 14 registered owner and slot 15 backup key)
+/// for `candidate`.
 pub fn read_candidate_record(candidate: Address, sload: impl Fn(B256) -> U256) -> CandidateRecord {
     let base = mapping_address_slot(candidate, SLOT_CANDIDATE_RECORD);
     let (active, retired) = read_key_entry(
@@ -213,10 +314,14 @@ pub fn read_candidate_record(candidate: Address, sload: impl Fn(B256) -> U256) -
         struct_field_slot(base, 5),
         &sload,
     );
+    let backup = read_candidate_backup_key(candidate, &sload);
+    let registered_owner = read_candidate_registered_owner(candidate, &sload);
     CandidateRecord {
         active,
         pending,
         retired,
+        backup,
+        registered_owner,
     }
 }
 
@@ -321,6 +426,158 @@ pub fn candidate_role_state(
     })
 }
 
+/// Multi-key role state of a candidate in `PQRegistry` (WP v0.6 sections 5.6, 6.1, 7.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CandidateRoleKeys {
+    Unregistered,
+    Revoked,
+    /// Up to two simultaneously active role keys (primary + optional backup).
+    Active(Vec<xone_primitives::pq_registry::RoleKey>),
+}
+
+/// Up to two simultaneously active PQ keys of `candidate` in `epoch`, enforcing the `0x88`
+/// consensus owner check (WP v0.6 section 7.5). A candidate whose `candidateRegisteredOwner`
+/// (slot 14) does not match `current_0x88_owner` is treated as `Unregistered`.
+pub fn candidate_role_keys_for_owner(
+    candidate: Address,
+    role: xone_primitives::pq_registry::Role,
+    epoch: u64,
+    expected_scheme: Option<u16>,
+    current_0x88_owner: Option<Address>,
+    sload: impl Fn(B256) -> U256,
+) -> CandidateRoleKeys {
+    use xone_primitives::pq_registry::{Role, RoleKey};
+    if role == Role::SignTx {
+        return CandidateRoleKeys::Unregistered;
+    }
+    let rec = read_candidate_record(candidate, &sload);
+    if !rec.owner_matches(current_0x88_owner) {
+        return CandidateRoleKeys::Unregistered;
+    }
+    if rec.retired {
+        return CandidateRoleKeys::Revoked;
+    }
+    let eff = rec.effective_keys(epoch);
+    if eff.is_empty() {
+        return CandidateRoleKeys::Unregistered;
+    }
+    let keys = eff
+        .into_iter()
+        .map(|k| {
+            let size_ok = xone_primitives::pq_sizes(k.scheme_id)
+                .is_some_and(|s| s.public_key == k.public_key.len());
+            let scheme_ok = expected_scheme.is_none_or(|e| e == k.scheme_id);
+            RoleKey {
+                alg_id: k.scheme_id,
+                public_key: if size_ok && scheme_ok {
+                    k.public_key.clone()
+                } else {
+                    Bytes::new()
+                },
+                valid_from_epoch: k.activation_epoch,
+                valid_to_epoch: 0,
+            }
+        })
+        .collect();
+    CandidateRoleKeys::Active(keys)
+}
+
+/// Storage writes that clear a Solidity `bytes` slot (short or long, capped at 24 KiB).
+fn clear_solidity_bytes_writes(slot: B256, sload: &impl Fn(B256) -> U256) -> Vec<(B256, U256)> {
+    let head = sload(slot);
+    if head.is_zero() {
+        return Vec::new();
+    }
+    let mut out = vec![(slot, U256::ZERO)];
+    let head_bytes = head.to_be_bytes::<32>();
+    if head_bytes[31] & 1 == 1 {
+        if let Ok(len) = usize::try_from(head >> 1) {
+            let words = len.min(MAX_STORED_KEY_BYTES).div_ceil(32);
+            let data_base = keccak256(slot.as_slice());
+            for i in 0..words {
+                if let Ok(idx) = u64::try_from(i) {
+                    out.push((struct_field_slot(data_base, idx), U256::ZERO));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Deterministic storage writes to clear a resigned candidate's `PQRegistry` state and retire
+/// its active, pending, and backup key hashes in slot 6 (`retiredKeys`), used by the `0x88.resign`
+/// post-transaction execution hook (WP v0.6 section 7.5).
+///
+/// Clears slot 3 (`candidates[candidate]`), slot 14 (`candidateRegisteredOwner[candidate]`), and
+/// slot 15 (`candidateBackupKeys[candidate]`) without setting `CandidateRetired`, so a future
+/// owner re-proposing the candidate on `0x88` can register a fresh key.
+pub fn candidate_resign_clear_writes(
+    candidate: Address,
+    sload: impl Fn(B256) -> U256,
+) -> Vec<(B256, U256)> {
+    let base = mapping_address_slot(candidate, SLOT_CANDIDATE_RECORD);
+    let bak_base = mapping_address_slot(candidate, SLOT_CANDIDATE_BACKUP_KEY);
+    let owner_slot = mapping_address_slot(candidate, SLOT_CANDIDATE_REGISTERED_OWNER);
+
+    let active_hdr = sload(base);
+    let active_kh = B256::from(sload(struct_field_slot(base, 1)));
+    let pending_hdr = sload(struct_field_slot(base, 2));
+    let pending_kh = B256::from(sload(struct_field_slot(base, 3)));
+    let active_pk_head = sload(struct_field_slot(base, 4));
+    let pending_pk_head = sload(struct_field_slot(base, 5));
+    let bak_hdr = sload(bak_base);
+    let bak_kh = B256::from(sload(struct_field_slot(bak_base, 1)));
+    let bak_pk_head = sload(struct_field_slot(bak_base, 2));
+    let reg_owner = sload(owner_slot);
+
+    let mut out = Vec::new();
+    for kh in [active_kh, pending_kh, bak_kh] {
+        if !kh.is_zero() {
+            out.push((mapping_bytes32_slot(kh, SLOT_RETIRED_KEY), U256::from(1u64)));
+        }
+    }
+    if !active_hdr.is_zero() {
+        out.push((base, U256::ZERO));
+    }
+    if !active_kh.is_zero() {
+        out.push((struct_field_slot(base, 1), U256::ZERO));
+    }
+    if !pending_hdr.is_zero() {
+        out.push((struct_field_slot(base, 2), U256::ZERO));
+    }
+    if !pending_kh.is_zero() {
+        out.push((struct_field_slot(base, 3), U256::ZERO));
+    }
+    if !active_pk_head.is_zero() {
+        out.extend(clear_solidity_bytes_writes(
+            struct_field_slot(base, 4),
+            &sload,
+        ));
+    }
+    if !pending_pk_head.is_zero() {
+        out.extend(clear_solidity_bytes_writes(
+            struct_field_slot(base, 5),
+            &sload,
+        ));
+    }
+    if !reg_owner.is_zero() {
+        out.push((owner_slot, U256::ZERO));
+    }
+    if !bak_hdr.is_zero() {
+        out.push((bak_base, U256::ZERO));
+    }
+    if !bak_kh.is_zero() {
+        out.push((struct_field_slot(bak_base, 1), U256::ZERO));
+    }
+    if !bak_pk_head.is_zero() {
+        out.extend(clear_solidity_bytes_writes(
+            struct_field_slot(bak_base, 2),
+            &sload,
+        ));
+    }
+    out
+}
+
 /// The storage writes of a genesis-prefilled active candidate key of `candidate` in slot 3:
 /// header `scheme_id | activation_epoch << 16`, the key hash, and the public key as Solidity
 /// `bytes`. Used by the network generator for a v0.5 network.
@@ -341,6 +598,33 @@ pub fn candidate_genesis_writes(
     ];
     out.extend(solidity_bytes_writes(
         struct_field_slot(base, 4),
+        public_key,
+    ));
+    out
+}
+
+/// The storage writes of a genesis-prefilled slot 15 backup key of `candidate`, as
+/// `registerBackupCandidatePQ` stores it: header `scheme_id | activation_epoch << 16`, the key
+/// hash, and the public key. Used by the network generator for a v0.5 Bunker Mode rehearsal.
+pub fn candidate_backup_genesis_writes(
+    candidate: Address,
+    scheme_id: u16,
+    activation_epoch: u64,
+    public_key: &[u8],
+) -> Vec<(B256, U256)> {
+    let base = mapping_address_slot(candidate, SLOT_CANDIDATE_BACKUP_KEY);
+    let mut out = vec![
+        (
+            base,
+            U256::from(scheme_id) | (U256::from(activation_epoch) << 16),
+        ),
+        (
+            struct_field_slot(base, 1),
+            U256::from_be_bytes(key_hash(scheme_id, public_key).0),
+        ),
+    ];
+    out.extend(solidity_bytes_writes(
+        struct_field_slot(base, 2),
         public_key,
     ));
     out
@@ -370,12 +654,13 @@ pub fn solidity_bytes_writes(slot: B256, data: &[u8]) -> Vec<(B256, U256)> {
 /// Pinned Solidity compiler version used to produce `PQRegistry.bin-runtime`.
 pub const PQ_REGISTRY_A1_SOLC_VERSION: &str = "0.8.28+commit.7893614a";
 
-/// Pinned historical v1 runtime bytecode hex installed on QNet 5051 at block 46,500
-/// (`pqRegistryUpgradeBlock`, 18,938 bytes). Preserved so fresh syncs reproduce live 5051 state.
+/// Pinned historical v1 runtime bytecode hex (18,938 bytes), the code of `pqRegistryUpgradeBlock`.
+/// The earlier chain 5051 had that row at the legacy height 46,500. The current QNet has both
+/// registry rows at 5400, where the v2 row wins, so it does not install v1.
 pub const PQ_REGISTRY_A1_V1_RUNTIME_HEX: &str =
     include_str!("../../contracts/PQRegistry.v1.bin-runtime");
 
-/// Expected byte length of the historical v1 `PQRegistry.sol` runtime bytecode (block 46,500).
+/// Expected byte length of the historical v1 `PQRegistry.sol` runtime bytecode.
 pub const PQ_REGISTRY_A1_V1_RUNTIME_BYTES_LEN: usize = 18938;
 
 /// Decode the historical v1 `PQRegistry.sol` runtime bytecode into raw EVM bytes.
@@ -383,15 +668,15 @@ pub fn pq_registry_a1_v1_runtime_bytes() -> Option<Vec<u8>> {
     alloy_primitives::hex::decode(PQ_REGISTRY_A1_V1_RUNTIME_HEX.trim()).ok()
 }
 
-/// Pinned v2 runtime bytecode hex of `PQRegistry.sol` compiled with
+/// Pinned current (WP v0.6) runtime bytecode hex of `PQRegistry.sol` compiled with
 /// `solc 0.8.28 --optimize --optimize-runs 200 --evm-version paris --bin-runtime --metadata-hash none`
-/// (isolates `voterNonces` in slot 13 and rejects registered voters as onboard owners).
+/// (22,267 bytes). This is not the historical 19,102-byte v2 runtime.
 pub const PQ_REGISTRY_A1_RUNTIME_HEX: &str = include_str!("../../contracts/PQRegistry.bin-runtime");
 
-/// Expected byte length of the pinned v2 `PQRegistry.sol` runtime bytecode.
-pub const PQ_REGISTRY_A1_RUNTIME_BYTES_LEN: usize = 19102;
+/// Expected byte length of the pinned current (WP v0.6) `PQRegistry.sol` runtime bytecode.
+pub const PQ_REGISTRY_A1_RUNTIME_BYTES_LEN: usize = 22267;
 
-/// Decode the pinned v2 `PQRegistry.sol` runtime bytecode into raw EVM bytes.
+/// Decode the pinned current (WP v0.6) `PQRegistry.sol` runtime bytecode into raw EVM bytes.
 pub fn pq_registry_a1_runtime_bytes() -> Option<Vec<u8>> {
     alloy_primitives::hex::decode(PQ_REGISTRY_A1_RUNTIME_HEX.trim()).ok()
 }
@@ -460,6 +745,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn signing_keys_for_owner_is_the_union_of_effective_keys_over_epochs() {
+        let key = |b: u8, epoch: u64| CandidateKey {
+            scheme_id: 0x0016,
+            activation_epoch: epoch,
+            key_hash: key_hash(0x0016, &[b; 40]),
+            public_key: Bytes::from(vec![b; 40]),
+        };
+        let owner = Address::repeat_byte(0x07);
+        let mut rec = CandidateRecord {
+            active: Some(key(1, 1)),
+            pending: Some(key(2, 10)),
+            retired: false,
+            backup: Some(key(3, 4)),
+            registered_owner: Some(owner),
+        };
+        let union = |rec: &CandidateRecord| {
+            let mut v: Vec<B256> = (0..20)
+                .flat_map(|e| rec.effective_keys_for_owner(e, Some(owner)))
+                .map(|k| k.key_hash)
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let got = |rec: &CandidateRecord, o| {
+            let mut v: Vec<B256> = rec
+                .signing_keys_for_owner(o)
+                .iter()
+                .map(|k| k.key_hash)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(got(&rec, Some(owner)).len(), 3);
+        assert_eq!(got(&rec, Some(owner)), union(&rec));
+        // a pending key active no later than the active key hides the active key in consensus
+        rec.pending = Some(key(2, 1));
+        assert_eq!(got(&rec, Some(owner)).len(), 2);
+        assert_eq!(got(&rec, Some(owner)), union(&rec));
+        // revoked backup, owner mismatch, retired
+        rec.backup = None;
+        assert_eq!(got(&rec, Some(owner)), union(&rec));
+        assert!(got(&rec, Some(Address::repeat_byte(0x08))).is_empty());
+        rec.retired = true;
+        assert!(got(&rec, Some(owner)).is_empty());
     }
 
     #[test]

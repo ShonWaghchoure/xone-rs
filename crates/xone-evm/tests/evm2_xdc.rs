@@ -692,6 +692,38 @@ fn special_transactions_agree() {
     }
 }
 
+/// On Ethereum rules a transaction to 0x89 or 0x90 is an ordinary one on both engines: the
+/// coinbase gets the tip and a price below the base fee is refused.
+#[test]
+fn ethereum_rules_treat_0x89_and_0x90_as_ordinary_targets_on_both_engines() {
+    let mut spec = Network::Apothem.spec().with_ethereum_rules();
+    spec.london = xone_chainspec::ForkBlock::At(0);
+    let r = xone_evm::spec::rules(&spec, 100).unwrap();
+    let b = XdcBlock {
+        beneficiary: COINBASE,
+        ..block(100, Some(1_000))
+    };
+    for to in [0x89u8, 0x90, 0x77] {
+        let to = Address::with_last_byte(to);
+        let pre = Mem::default().fund(SENDER);
+        let at = |price| TxInput {
+            to: Some(to),
+            ..call(100_000, price)
+        };
+        match both(&spec, &r, &b, &pre, &at(1_003)) {
+            Both::Agree(res, d) => {
+                assert_eq!((res.success, res.gas_used), (true, 21_000));
+                assert_eq!(d[&COINBASE].balance, U256::from(3 * 21_000), "{to}");
+            }
+            other => panic!("{to}: {other:?}"),
+        }
+        match both(&spec, &r, &b, &pre, &at(999)) {
+            Both::Rejected(m) => assert!(m.contains("base"), "{to}: {m}"),
+            other => panic!("{to}: {other:?}"),
+        }
+    }
+}
+
 /// The other half of `special_fee_floor.rs` on evm2: the same zero-price call to an ordinary
 /// address is refused by the base-fee floor on both engines (the named mutant "floor applied to
 /// special transactions" would make 0x89/0x90 look like this).
@@ -1167,4 +1199,52 @@ fn a_transaction_to_an_0xef0101_account_runs_its_delegate_on_revm() {
         }
         assert_eq!(gas[0], gas[1], "{fork:?}");
     }
+}
+
+#[test]
+fn the_base_fee_burn_leaves_the_owner_the_tip_on_both_engines() {
+    let mut g: serde_json::Value = serde_json::from_str(Network::Net2040.genesis_json()).unwrap();
+    for (key, n) in [
+        ("tipTRC21FeeBlock", 50),
+        ("gas50xBlock", 50),
+        ("eip1559Block", 50),
+        ("tipXDCXMinerDisableBlock", 50),
+        ("berlinBlock", 50),
+        ("londonBlock", 50),
+        ("tipXDCXCancellationFeeBlock", 50),
+        ("tipBaseFeeBurnBlock", 100),
+    ] {
+        g["config"][key] = n.into();
+    }
+    let spec = ChainSpec::from_genesis_json(&g.to_string()).unwrap();
+    let to = Address::repeat_byte(0x77);
+    let run = |n: u64, price: u128, pre: Mem| {
+        let mut r = xone_evm::spec::rules(&spec, n).unwrap();
+        r.xdcx_precompiles = false;
+        let b = XdcBlock {
+            beneficiary: COINBASE,
+            ..block(n, Some(10))
+        };
+        let tx = TxInput {
+            to: Some(to),
+            ..call(21_000, price)
+        };
+        let (res, d) = agree(both_owned(&spec, &r, &b, Some(OWNER), &pre, &tx));
+        assert_eq!(res.gas_used, 21_000);
+        assert!(!d.contains_key(&COINBASE), "{n} {price}");
+        d.get(&OWNER).map(|o| (o.balance, o.deleted))
+    };
+    let pre = || Mem::default().fund(SENDER);
+    for (n, price, want) in [
+        (99, 13, Some(273_000u64)),
+        (100, 13, Some(63_000)),
+        (101, 13, Some(63_000)),
+        (99, 10, Some(210_000)),
+        (100, 10, None),
+        (101, 10, None),
+    ] {
+        let want = want.map(|v| (U256::from(v), false));
+        assert_eq!(run(n, price, pre()), want, "{n} {price}");
+    }
+    assert_eq!(run(100, 10, pre().empty(OWNER)), None);
 }

@@ -169,7 +169,7 @@ impl Service for Ui {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                match l.accept() {
+                match crate::endpoints::accept_blocking(&l) {
                     Ok((s, _)) => {
                         let Some(slot) = slots.take() else { continue };
                         let (rpc, stop, hosts) = (rpc.clone(), stop.clone(), hosts.clone());
@@ -551,6 +551,19 @@ mod tests {
             b.len()
         ));
         assert!(w.starts_with("HTTP/1.1 403"), "{w}");
+        ui.stop();
+    }
+
+    #[test]
+    fn a_request_sent_after_the_connection_is_accepted_is_answered() {
+        let mut ui = Ui::new("127.0.0.1".into(), 0, String::new());
+        ui.start().unwrap();
+        let mut c = TcpStream::connect(ui.bound.unwrap()).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let _ = c.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let mut o = String::new();
+        let _ = c.read_to_string(&mut o);
+        assert!(o.starts_with("HTTP/1.1 200"), "{o}");
         ui.stop();
     }
 

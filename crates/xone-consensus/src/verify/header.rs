@@ -88,6 +88,15 @@ pub struct PqKeys {
     /// recovers the proposer with the hybrid seal (`SealV2`).
     #[cfg(feature = "pq-devnet")]
     pub seal_keys: Option<BTreeMap<Address, Bytes>>,
+    /// Devnet only: the round from which leanSig leaves count (`v2::hybrid::leansig_switch_origin`
+    /// of the activation switch block). `None` refuses every signature of a leanSig epoch (fail
+    /// closed); the verifier of that very block reads it from the block.
+    #[cfg(feature = "pq-devnet")]
+    pub leansig_origin: Option<u64>,
+    /// Devnet only: r0' of leanSig `0x0018` (`v2::hybrid::Lean::P2`), from its own activation
+    /// switch block; as [`Self::leansig_origin`] for the epochs of `pqLeanSigP2ConsensusBlock`.
+    #[cfg(feature = "pq-devnet")]
+    pub leansig_p2_origin: Option<u64>,
 }
 
 /// Devnet only: the key map that selects the hybrid scheme, if the chain spec sets
@@ -219,13 +228,27 @@ impl<'a> HeaderVerifier<'a> {
     /// withdrawals root, blob gas, beacon root, requests hash, access list hash or slot number, at
     /// any fork (Amsterdam included).
     fn unsealed_fields(&self, h: &Header) -> Result<(), HeaderError> {
+        // WP v0.6 slot 9 (`epoch_proof_hash`): a header carrying it is refused before
+        // `pqV06SidecarBlock` (and whenever that row is never), matching nodes that do not know
+        // the v0.6 layout. From the fork, v0.6 blocks carry `Some(0)` or the proof hash.
+        // Because RLP encoding slot 9 emits `0x80` placeholders for earlier empty optional slots
+        // and `opt_int` decodes `0x80` as `Some(0)`, `blob_gas_used`, `excess_blob_gas`, and
+        // `slot_number` may be `None` or `Some(0)` when slot 9 is present at/after the fork.
+        let v06_slot9 =
+            h.epoch_proof_hash.is_some() && self.spec.pq_v06_sidecar_block.is_active(h.number);
+        let int_placeholder_ok = |v: Option<u64>| match v {
+            None => true,
+            Some(0) => v06_slot9,
+            Some(_) => false,
+        };
         let ok = h.withdrawals_hash.is_none()
-            && h.blob_gas_used.is_none()
-            && h.excess_blob_gas.is_none()
+            && int_placeholder_ok(h.blob_gas_used)
+            && int_placeholder_ok(h.excess_blob_gas)
             && h.parent_beacon_root.is_none()
             && h.requests_hash.is_none()
             && h.block_access_list_hash.is_none()
-            && h.slot_number.is_none();
+            && int_placeholder_ok(h.slot_number)
+            && (h.epoch_proof_hash.is_none() || v06_slot9);
         ok.then_some(()).ok_or(HeaderError::UnsealedFields)
     }
 
@@ -380,6 +403,10 @@ impl<'a> HeaderVerifier<'a> {
                 }
             }
             65 => {}
+            // WP v0.6: ExtraFieldsV3 commits to keccak256(seal_sig) (32 bytes) in header.validator;
+            // the raw QC and seal signatures are verified cryptographically from the 0xe5 sidecar.
+            32 if self.spec.pq_v06_sidecar_block.is_active(h.number)
+                && h.extra_fields_v3().is_ok() => {}
             // devnet only: a hybrid seal, 65 + 3,309 bytes (65 + 4,627 for the `ecdsa+mldsa87`
             // policy pair), where the seal keys select it (including Stage 4, where seals keep the
             // single canonical hybrid encoding so relayers cannot create hash twins)
@@ -402,8 +429,25 @@ impl<'a> HeaderVerifier<'a> {
                 limit: h.gas_limit,
             });
         }
-        let extra = h.extra_fields_v2()?;
-        let (round, qc) = (extra.round, &extra.quorum_cert);
+        let (v06_extra_v3, extra_v2, round, qc_round) = match self
+            .spec
+            .pq_v06_sidecar_block
+            .is_active(h.number)
+            .then(|| h.extra_fields_v3().ok())
+            .flatten()
+        {
+            Some(e3) => {
+                let r = e3.round;
+                let qr = e3.quorum_cert.proposed_block_info.round;
+                (Some(e3), None, r, qr)
+            }
+            None => {
+                let e2 = h.extra_fields_v2()?;
+                let r = e2.round;
+                let qr = e2.quorum_cert.proposed_block_info.round;
+                (None, Some(e2), r, qr)
+            }
+        };
         let mine_period = v2
             .config_at_round(round)
             .ok_or(HeaderError::NoV2Config(round))?
@@ -418,11 +462,17 @@ impl<'a> HeaderVerifier<'a> {
                 period: mine_period,
             });
         }
-        let qc_round = qc.proposed_block_info.round;
         if round <= qc_round {
             return Err(HeaderError::RoundInvalid { round, qc_round });
         }
-        self.verify_qc(qc, parent, ctx, v2)?;
+        if let Some(ref e3) = v06_extra_v3 {
+            let masternodes = self.parent_list(parent, ctx, v2)?;
+            if masternodes.is_empty() || e3.quorum_cert.proposed_block_info.hash != parent.hash() {
+                return Err(HeaderError::QcEpochInfo);
+            }
+        } else if let Some(ref e2) = extra_v2 {
+            self.verify_qc(&e2.quorum_cert, parent, ctx, v2)?;
+        }
 
         if !nonce_ok(h) {
             return Err(HeaderError::InvalidVote);
@@ -462,9 +512,24 @@ impl<'a> HeaderVerifier<'a> {
             return self.verify_v2_subnet(h, parent, ctx, v2, round, derive);
         }
 
-        let epoch_switch = epoch_switch::is_epoch_switch(v2, epoch, h.number, Some(&extra))
-            .map_err(HeaderError::SwitchDerivation)?
-            .0;
+        let epoch_switch = if let Some(ref e2) = extra_v2 {
+            epoch_switch::is_epoch_switch(v2, epoch, h.number, Some(e2))
+                .map_err(HeaderError::SwitchDerivation)?
+                .0
+        } else {
+            let parent_round = if parent.number == v2.switch_block {
+                0
+            } else {
+                parent
+                    .extra_fields_v2()
+                    .map(|e| e.round)
+                    .or_else(|_| parent.extra_fields_v3().map(|e| e.round))
+                    .map_err(|_| HeaderError::NoV2Config(round))?
+            };
+            epoch_switch::is_epoch_switch_at_round(v2, epoch, round, parent.number, parent_round)
+                .map_err(HeaderError::SwitchDerivation)?
+                .0
+        };
         let (mut masternodes, mut penalties) = (ctx.masternodes.clone(), ctx.penalties.clone());
         if epoch_switch {
             if h.nonce.0 != [0u8; 8] {
@@ -479,6 +544,12 @@ impl<'a> HeaderVerifier<'a> {
             if let Some(derive) = derive {
                 let parent_round = if parent.number == v2.switch_block {
                     0
+                } else if self.spec.pq_v06_sidecar_block.is_active(parent.number) {
+                    parent
+                        .extra_fields_v2()
+                        .map(|e| e.round)
+                        .or_else(|_| parent.extra_fields_v3().map(|e| e.round))
+                        .map_err(|_| HeaderError::NoV2Config(round))?
                 } else {
                     parent.extra_fields_v2()?.round
                 };
@@ -510,7 +581,13 @@ impl<'a> HeaderVerifier<'a> {
         if masternodes.is_empty() {
             return Err(HeaderError::EmptyMasternodes);
         }
-        let validator = self.v2_seal_signer(h, ctx)?;
+        let validator = if v06_extra_v3.is_some() && h.validator.len() == 32 {
+            // WP v0.6: header.validator holds keccak256(seal_sig); cryptographic seal verification
+            // runs against the 0xe5 ConsensusSidecarPayload on live import.
+            h.coinbase
+        } else {
+            self.v2_seal_signer(h, ctx)?
+        };
         if !masternodes.contains(&validator) {
             return Err(HeaderError::ValidatorNotWithinMasternodes(validator));
         }
@@ -633,13 +710,42 @@ impl<'a> HeaderVerifier<'a> {
         }
         #[cfg(feature = "pq-devnet")]
         if let Some(keys) = hybrid_keys(self.spec, &ctx.pq_keys.seal_keys) {
-            return v2::hybrid::seal_signer_at(
+            let seal_hash = self.spec.v2_sig_hash(h);
+            let round = h
+                .extra_fields_v3()
+                .map(|e| e.round)
+                .or_else(|_| h.extra_fields_v2().map(|e| e.round))
+                .ok();
+            // leanSig by the block's epoch-switch block, never by its own number
+            let leansig = v2::hybrid::seal_lean(
                 self.spec,
-                keys,
-                &self.spec.v2_sig_hash(h),
-                &h.validator,
-                Some(h.number),
-            )
+                h,
+                ctx.parent_epoch_switch,
+                (ctx.pq_keys.leansig_origin, ctx.pq_keys.leansig_p2_origin),
+            );
+            return match leansig {
+                Some(v2::hybrid::SealLean { lane, origin }) => match (round, origin) {
+                    (Some(r), Some(o)) => v2::hybrid::seal_signer_lean(
+                        self.spec,
+                        lane,
+                        keys,
+                        &seal_hash,
+                        &h.validator,
+                        h.number,
+                        (r, o),
+                        h.coinbase,
+                    ),
+                    // a leanSig epoch and no r0: refused, never checked as another family
+                    _ => Err(v2::Error::SignatureUnrecoverable),
+                },
+                None => v2::hybrid::seal_signer_at(
+                    self.spec,
+                    keys,
+                    &seal_hash,
+                    &h.validator,
+                    Some(h.number),
+                ),
+            }
             .map_err(|e| match e {
                 v2::Error::SignatureHighS => HeaderError::ValidatorSignatureHighS,
                 v2::Error::SignatureUnrecoverable => HeaderError::Seal(SealError::Invalid),
@@ -648,7 +754,8 @@ impl<'a> HeaderVerifier<'a> {
                 e => HeaderError::SwitchDerivation(e),
             });
         } else {
-            let gap = self.seal_gap(h, ctx)?;
+            let gap = epoch_switch::seal_gap(self.spec, h, ctx.parent_epoch_switch)
+                .map_err(HeaderError::SwitchDerivation)?;
             if v2::hybrid::keys_required(self.spec, gap) {
                 return Err(HeaderError::SwitchDerivation(v2::hybrid::missing_keys(gap)));
             }
@@ -670,36 +777,6 @@ impl<'a> HeaderVerifier<'a> {
             &self.spec.v2_sig_hash(h),
             &h.validator,
         )?)
-    }
-
-    /// The gap block of the epoch that seals `h`: the header's own epoch at a switch, else the parent's.
-    #[cfg(feature = "pq-devnet")]
-    fn seal_gap(&self, h: &Header, ctx: &V2Context) -> Result<u64, HeaderError> {
-        let epoch = self.spec.xdpos.epoch;
-        let own = if self.spec.xdpos.subnet {
-            if subnet_snapshot::is_epoch_switch(h.number, epoch) {
-                h.number
-            } else {
-                ctx.parent_epoch_switch
-            }
-        } else {
-            let v2 = self
-                .spec
-                .xdpos
-                .v2
-                .as_ref()
-                .ok_or(HeaderError::NoV2Section)?;
-            let extra = h.extra_fields_v2()?;
-            let (is_switch, _) = epoch_switch::is_epoch_switch(v2, epoch, h.number, Some(&extra))
-                .map_err(HeaderError::SwitchDerivation)?;
-            if is_switch {
-                h.number
-            } else {
-                ctx.parent_epoch_switch
-            }
-        };
-        v2::gap_snapshot::gap_number(own, epoch, self.spec.xdpos.gap)
-            .map_err(HeaderError::SwitchDerivation)
     }
 
     /// The masternodes of the parent's epoch: those of the V1 switch block's `extraData` when the
@@ -756,7 +833,18 @@ impl<'a> HeaderVerifier<'a> {
                     self.spec.xdpos.epoch,
                 );
                 let family = v2::hybrid::Family::of_epoch(self.spec, index);
-                v2::hybrid::verify_qc(self.spec, family, keys, qc, &masternodes, threshold)
+                v2::hybrid::verify_qc_at(
+                    self.spec,
+                    family,
+                    keys,
+                    qc,
+                    &masternodes,
+                    threshold,
+                    match family {
+                        v2::hybrid::Family::LeanSigP2 => ctx.pq_keys.leansig_p2_origin,
+                        _ => ctx.pq_keys.leansig_origin,
+                    },
+                )
             }
             None => match v2::gap_snapshot::gap_number(ctx.parent_epoch_switch, x.epoch, x.gap) {
                 Ok(gap) if v2::hybrid::keys_required(self.spec, gap) => {

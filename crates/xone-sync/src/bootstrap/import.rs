@@ -40,6 +40,7 @@ use super::{
     plan::{pivot_plan, Plan},
     retention::{Class, Error as RetentionError},
 };
+use crate::mdbx::codec::enc_slot_value;
 use crate::store::{Block, Install, Record, StateRows, Store, StoreError};
 
 /// Where an interrupted import keeps its whole chunks: a byte prefix of the snapshot file.
@@ -496,7 +497,7 @@ impl DiskSink {
             {
                 return Err(content("a slot of an account that is not in the table", 0));
             }
-            tx.put(T::HashedStorages, &key, &v.to_be_bytes::<32>())
+            tx.put(T::HashedStorages, &key, &enc_slot_value(v))
                 .map_err(|e| ImportError::Io(e.to_string()))?;
         }
         for (h, p) in self.pre_batch.drain(..) {
@@ -796,6 +797,7 @@ fn assemble(
             transactions: b.txs,
             uncles: b.uncles,
             withdrawals: b.withdrawals,
+            epoch_proof: None,
         };
         if number > 0 {
             let bad = |e: &dyn std::fmt::Display| ImportError::Block {
@@ -812,6 +814,7 @@ fn assemble(
             receipts: r.receipts,
             diff: Default::default(),
             aux: Bytes::new(),
+            codes: Default::default(),
         });
     }
 

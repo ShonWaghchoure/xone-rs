@@ -134,15 +134,16 @@ fn a_newer_schema_is_refused_and_a_new_datadir_gets_the_current_schema() {
         .find(|(k, _)| k == b"schema")
         .unwrap()
         .1;
-    // schema 6 (packed TrieNodes branches); the build refuses the next one.
+    // schema 8 (no derivable TrieNodes leaf rows) for a new datadir; 6 (packed TrieNodes
+    // branches), or 7 once archive history has retired, otherwise. The build refuses the next one.
     // Keep this in step with SCHEMA in crates/xone-sync/src/mdbx/mod.rs.
-    assert_eq!(schema, 6u64.to_le_bytes());
+    assert_eq!(schema, 8u64.to_le_bytes());
     edit(&mdbx, |tx| {
-        tx.put(T::Meta, b"schema", &7u64.to_le_bytes()).unwrap()
+        tx.put(T::Meta, b"schema", &9u64.to_le_bytes()).unwrap()
     });
     let err = xone_sync::mdbx::MdbxStore::open(&mdbx, img, xone_fault::cfg(64, 4))
         .err()
         .expect("refused");
-    assert!(err.to_string().contains("schema 7"), "{err}");
+    assert!(err.to_string().contains("schema 9"), "{err}");
     let _ = B256::ZERO;
 }

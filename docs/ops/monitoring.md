@@ -209,6 +209,9 @@ overlap is not counted twice, and the pruning done once per run is not in any bl
 | `xone_bal_size_bytes` | histogram | RLP size of the EIP-7928 block access list kept with each imported block (a block without one is not counted). Buckets: 1, 4, 16, 64, 256 KiB, 1, 4 and 16 MiB, then `+Inf`. |
 | `xone_bal_accounts_total` | counter | Accounts listed in those block access lists. Divide by `xone_bal_size_bytes_count` for accounts per block. |
 | `xone_bal_storage_slots_total` | counter | Storage slots, written or read, listed in those block access lists. |
+| `xone_prewarm_speculated_txs_total` | counter | Transactions a `--engine.prewarm-workers` thread ran ahead of the serial loop. |
+| `xone_prewarm_reused_txs_total` | counter | Worker results committed without running the transaction again (`--engine.prewarm-reuse`). |
+| `xone_prewarm_conflicts_total` | counter | Worker results that were ready but not usable: a value read had changed, or a case reuse refuses. |
 | `xone_head_block_received_timestamp_seconds` | gauge | Unix time, with milliseconds, at which the current head block first reached the node: its `engine_newPayload` or its p2p `NewBlock` or `NewBlockHashes` announcement, whichever came first. A head no one announced (a downloaded or locally sealed block) takes the time it became the head. Absent until the first head. |
 
 The pair `xone_block_gas_used` and `xone_block_import_last_seconds` gives a per-block gas
@@ -217,6 +220,17 @@ which one had block N first, independent of scrape timing. Only blocks above the
 remembered for the received time (at most 512), so a flood of announcements costs nothing.
 
 `xone_txs_executed_total{type,status}` counts the transactions of imported blocks, from their receipts. `type` is `legacy`, `access_list`, `dynamic_fee`, `blob`, `set_code` or `other`; `status` is `success` or `failed` (a receipt does not tell a revert from an exceptional halt). The two panels on the sync dashboard show the rate by type and the failed rate.
+
+## Absent-slot filter
+
+With `--state.disk --state.slot-filter-mb <MB>` a read of a storage slot that was never written is
+answered zero from memory. The flag is off by default; see the [disk state page](disk-state.md).
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `xone_state_slot_filter_enabled` | gauge | 1 while the filter is in use. 0 with the flag set: the start-up warning says why. |
+| `xone_state_slot_filter_hits_total` | counter | Storage reads answered zero without a table search. |
+| `xone_state_slot_filter_false_positives_total` | counter | Storage reads the filter passed on that found no row. A rising share of false positives against hits means the filter is too small, or has many deleted slots: rebuild it. |
 
 ## Disk-state warm start
 

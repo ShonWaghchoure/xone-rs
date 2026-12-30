@@ -6,15 +6,19 @@
 //! handle from its DBI only.
 #![deny(unsafe_code)]
 
+pub mod cold;
 pub mod copymanifest;
 #[cfg(feature = "fault-injection")]
 pub mod fault;
 mod manifest;
 pub mod mdbx;
+pub mod migrations;
+pub mod prefetch_io;
 pub use mdbx::ReadAhead;
 mod recover;
 pub mod safety;
 pub mod segments;
+pub mod slotfilter;
 
 pub use alloy_primitives::{Address, B256};
 pub use manifest::{

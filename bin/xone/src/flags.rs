@@ -385,6 +385,14 @@ pub const FLAGS: &[Flag] = &[
         "xone",
     ),
     f(
+        "state.slot-filter-mb",
+        N,
+        "0",
+        "64",
+        "Megabytes of a filter over the storage slots the node holds, so a cold read of a slot that was never written answers zero without a table search. It never answers zero for a slot that is there. It is saved to <datadir>/xone/slot-filter.bin at a clean stop and used at the next start only when the database is at exactly that state; after an unclean stop, or a missing, stale or damaged file, one warning is logged and every read goes to the table until `xone db build-slot-filter` rebuilds it. A new datadir and a snap sync build it. Memory is the size set, on top of --cache. About 10 bits per stored slot keep false positives near 1 %. With --state.disk only. 0 is off. Metrics: xone_state_slot_filter_enabled, xone_state_slot_filter_hits_total, xone_state_slot_filter_false_positives_total.",
+        "xone",
+    ),
+    f(
         "state.warm-start",
         B,
         "false",
@@ -405,7 +413,7 @@ pub const FLAGS: &[Flag] = &[
         B,
         "false",
         "true",
-        "A block of an import run executes, and its state root is computed, over the head plus the block whose commit is in flight, while that commit writes its rows; the block's history and RPC visibility follow the commit. Off: each block waits for its parent's commit. With --state.disk it is ignored (it made the import slower there), and a start warns.",
+        "A block of an import run executes, and its state root is computed, over the head plus the block whose commit is in flight, while that commit writes its rows; the block's history and RPC visibility follow the commit. Off: each block waits for its parent's commit. It applies to the memory state and to --state.disk.",
         "xone",
     ),
     f(
@@ -435,9 +443,9 @@ pub const FLAGS: &[Flag] = &[
     f(
         "cache",
         N,
-        "4096",
         "1024",
-        "Megabytes of memory for internal caches. Unset: 4096, or a quarter of the effective memory limit (256 to 4096): cgroup v2 or v1 (parent slices included), else host RAM. A value above a third of the limit is lowered with a warning; see --cache.nocap. The RPC receipt cache takes 1/128 of it (32 MiB at 4096). With --state.disk, 5 % of it sizes the account and slot caches (the start-up log states the entry counts; 4096 gives about 200,000 accounts and 1,000,000 slots).",
+        "4096",
+        "Megabytes of memory for internal caches. Unset: 1024, or a quarter of the effective memory limit (256 to 1024): cgroup v2 or v1 (parent slices included), else host RAM. An explicit value above a third of the limit is lowered with a warning; see --cache.nocap. The RPC receipt cache takes 1/128 of it (8 MiB at 1024). With --state.disk, 5 % of it sizes the account and slot caches (the start-up log states the entry counts; 1024 gives about 50,000 accounts and 250,000 slots).",
         "flags.go:556",
     ),
     f(
@@ -457,6 +465,30 @@ pub const FLAGS: &[Flag] = &[
         "ethrex --precompute-witnesses",
     ),
     f(
+        "state.archive-proofs",
+        B,
+        "false",
+        "true",
+        "Keep every version of the state trie rows (the ArchiveTrie table of chain.mdbx), so eth_getProof and eth_getMultiProof at any block recorded since the flag was first on read the proof nodes by position. Needs --state.disk and --gcmode archive. A datadir that committed blocks without the flag after recording refuses it until `xone db clear ArchiveTrie --yes`. Off by default; off writes nothing.",
+        "xone",
+    ),
+    f(
+        "state.archive-proofs.shallow-interval",
+        N,
+        "32",
+        "64",
+        "With --state.archive-proofs: the most blocks between two full copies of a trie node in the top 3 levels; the versions between are stored as the bytes that differ. These nodes change in almost every block.",
+        "xone",
+    ),
+    f(
+        "state.archive-proofs.deep-interval",
+        N,
+        "256",
+        "512",
+        "With --state.archive-proofs: the most blocks between two full copies of a deeper trie node; the versions between are stored as the bytes that differ.",
+        "xone",
+    ),
+    f(
         "witness.keep",
         N,
         "0",
@@ -464,14 +496,17 @@ pub const FLAGS: &[Flag] = &[
         "Keep the execution witness of each new head in the datadir (the Witnesses table of chain.mdbx, added to an older datadir on its first open), the last <n> blocks, so debug_executionWitness still answers from storage after a restart and for blocks the in-memory cache has dropped. It makes the witnesses as --witness.precompute does (a window of 1 in memory when that flag is 0) and adds the write of each witness to the head's work. A reorg drops the rows of blocks that left the chain. 0 is off.",
         "xone",
     ),
-    f(
+    Flag {
+        aliases: &["engine.txpool-prewarm"],
+        ..f(
         "cache.prewarm-pool",
         B,
         "false",
         "true",
         "Between payloads, read the accounts and slots that the best pending pool transactions name (senders, targets, 7702 delegates, access lists), then run each of them in the EVM on the head state as a call, so the slots their code reads are warm too when the next block arrives. Best tip first. Reads only, never writes state; one background thread, at most 256 transactions and 1 s per head; stops at a new head. Ethereum rules only.",
         "xone",
-    ),
+        )
+    },
     f(
         "cpu-cores",
         N,
@@ -513,6 +548,22 @@ pub const FLAGS: &[Flag] = &[
         "not in geth-XDC at the pin",
     ),
     f(
+        "db.io-uring",
+        B,
+        "false",
+        "true",
+        "Linux only: use an io_uring batched read queue for cold DiskFlat and XSEG ranges. Off by default. When the kernel refuses the queue (restricted seccomp), the process falls back to madvise and the ordinary prefetch and logs one line.",
+        "not in geth-XDC at the pin",
+    ),
+    f(
+        "db.compat-schema",
+        Some("current|previous"),
+        "current",
+        "previous",
+        "Datadir schema of a new or snap-synced datadir. current (default) writes schema 12 with packed body and receipt static chunks; previous writes schema 11 of the previous release, so that release can open the datadir if the rollout is rolled back. An existing datadir keeps its schema until a packed chunk is published; previous refuses a datadir already at schema 12.",
+        "not in geth-XDC at the pin",
+    ),
+    f(
         "db.segment-readers",
         N,
         "16",
@@ -550,10 +601,10 @@ pub const FLAGS: &[Flag] = &[
     ),
     f(
         "history.chain",
-        Some("all|postmerge"),
+        Some("all|postmerge|postprague|postosaka|<n>:<hash>"),
         "all",
         "postmerge",
-        "geth's spelling of --history.pre-merge: all keeps every block, postmerge is --history.pre-merge drop. geth's postprague, postosaka and <number>:<hash> are refused: this store defines no such cut points (--history.bodies-from and --history.receipts-from keep from a block).",
+        "Ethereum networks: where bodies and receipts may go (headers stay). all keeps every block, postmerge is --history.pre-merge drop, postprague and postosaka cut at the pinned activation block of Mainnet, Sepolia or Hoodi, and <number>:<0x-hash> cuts at that block. The hash is checked against the stored chain before anything is pruned: a different hash, or a block the node has not reached, prunes nothing (the second is retried, the first is an error).",
         "geth cmd/utils/flags.go history.chain",
     ),
     f(
@@ -565,11 +616,35 @@ pub const FLAGS: &[Flag] = &[
         "geth cmd/utils/flags.go state.scheme",
     ),
     f(
+        "engine.persistence-threshold",
+        N,
+        "0",
+        "2",
+        "On a node that does not sign, executed blocks (tip blocks too) are kept in memory, read from there, and written by a persistence thread once more than this many are buffered; the group commit sync runs on that thread, so block imports and forkchoice updates do not wait for it; a reorg among the buffered blocks writes nothing. A crash or a kill returns to the last written block and the blocks above it are executed again. A node that signs (--mine) ignores it. 0: each block is written as it commits.",
+        "xone",
+    ),
+    f(
+        "engine.memory-block-buffer-target",
+        N,
+        "0",
+        "2",
+        "With --engine.persistence-threshold, the newest blocks a persist leaves in memory, so a reorg that deep writes nothing; 0 is taken as 1 (the head always stays).",
+        "xone",
+    ),
+    f(
+        "engine.max-buffered-blocks",
+        N,
+        "32",
+        "64",
+        "With --engine.persistence-threshold, the buffered blocks above which a block import waits for the persistence thread (also at 512 MiB of buffered rows).",
+        "xone",
+    ),
+    f(
         "engine.maxreorgdepth",
         N,
         "0",
         "0",
-        "geth's Engine API reorg-depth cap, for start lines that pass it: 0 is no limit, which is how this node runs; a positive depth is refused at start (forkchoiceUpdated rewinds are not capped).",
+        "Ethereum-rules networks: the deepest head rewind engine_forkchoiceUpdated follows. A deeper one is refused with error -38006 (Too deep reorg), the head does not move and xone_engine_reorg_refused_total counts it. 0 is no cap.",
         "geth cmd/utils/flags.go engine.maxreorgdepth",
     ),
     f(
@@ -597,6 +672,14 @@ pub const FLAGS: &[Flag] = &[
         "not in geth-XDC at the pin",
     ),
     f(
+        "logindex.catchup",
+        N,
+        "256",
+        "1000",
+        "Blocks of log index built after each new head for the retained blocks it does not cover yet (after a snap sync or a history download); 0 is off. Not on a log index of the old layout (xone db migrate-log-index).",
+        "not in geth-XDC at the pin",
+    ),
+    f(
         "history.bodies-from",
         N,
         "",
@@ -620,12 +703,55 @@ pub const FLAGS: &[Flag] = &[
         "Lowest block whose receipts should be backfilled after snap sync. Unset keeps the snap floor. 0 backfills to genesis. the history backfill after snap sync issue.",
         "not in geth-XDC at the pin",
     ),
-    f(
+    Flag {
+        aliases: &["prune.receipts.log-filter"],
+        ..f(
         "history.retain-logs",
         L,
         "",
         "0x0000000000000000000000000000000000000001",
         "Comma-separated contract addresses whose receipts (and logs) are kept after --history.receipts pruning. Each may end in :full (default), :distance:N (latest N blocks) or :before:B (blocks from B on). A window is complete from the block the address was added or the window started; older blocks are refused, never answered empty. Queries over the incomplete range that are not limited to these addresses are refused; they are never answered as empty. the selected receipt retention issue.",
+        "not in geth-XDC at the pin",
+        )
+    },
+    f(
+        "prune.bodies",
+        Some("<mode>"),
+        "",
+        "distance:100000",
+        "Bodies to keep: full (all), distance:N (the latest N blocks, N at least 64), before:B (blocks from B on) or minimal (only what consensus needs). Never below the consensus lookback or above the committed block. Deleted blocks do not come back. Replaces --history.bodies; giving both is refused, and --gcmode archive refuses every mode but full.",
+        "not in geth-XDC at the pin",
+    ),
+    f(
+        "prune.receipts",
+        Some("<mode>"),
+        "",
+        "before:100000",
+        "Receipts (and logs) to keep, with the modes of --prune.bodies. Replaces --history.receipts.",
+        "not in geth-XDC at the pin",
+    ),
+    f(
+        "prune.transaction-lookup",
+        Some("<mode>"),
+        "",
+        "minimal",
+        "Transaction index to keep, with the modes of --prune.bodies; minimal keeps the latest 64 blocks. Replaces --history.transactions.",
+        "not in geth-XDC at the pin",
+    ),
+    f(
+        "prune.account-history",
+        Some("<mode>"),
+        "",
+        "distance:100000",
+        "Account history to keep: distance:N (N at least 3213) or minimal. It is the state window of --history.state, which also holds storage history, so --prune.storage-history must have the same value.",
+        "not in geth-XDC at the pin",
+    ),
+    f(
+        "prune.storage-history",
+        Some("<mode>"),
+        "",
+        "distance:100000",
+        "Storage history to keep; see --prune.account-history.",
         "not in geth-XDC at the pin",
     ),
     f(
@@ -635,6 +761,14 @@ pub const FLAGS: &[Flag] = &[
         "0",
         "Rotate a frozen history segment file when appending would exceed this size (bytes, or KB/MB/GB/TB). 0 keeps rotation on the 100,000-block grid only. A single block larger than the ceiling still gets its own file. Early cuts are recorded in a versioned chunk index.",
         "not in geth-XDC at the pin",
+    ),
+    f(
+        "history",
+        Some("all|cl-window|none|<N>epochs"),
+        "unset",
+        "all",
+        "One retention profile. all keeps every block of state, bodies, receipts and the transaction index (--gcmode archive). cl-window and none keep the consensus lookback (3213 blocks) of each. <N>epochs keeps the latest N epochs of 900 blocks, never below that lookback. Giving it with --gcmode, --prune, --history.* or --prune.* is refused.",
+        "not in the canonical flag list",
     ),
     f(
         "history.state",
@@ -917,12 +1051,28 @@ pub const FLAGS: &[Flag] = &[
         "not in geth-XDC at the pin",
     ),
     f(
+        "snap.shard-build",
+        B,
+        "false",
+        "true",
+        "Snap sync: keep proven rows above the download frontier in sorted runs on disk instead of writing them early, keep the bulk-load sessions over a pivot move, and move the pivot forward before snap peers drop its root. Default off.",
+        "xOneRS snap sync",
+    ),
+    f(
         "snap.v2",
         S,
         "auto",
         "off",
         "Use snap/2 access lists (EIP-8189) instead of GetTrieNodes healing when the snap pivot moves over a finished download. `auto`: when Amsterdam is active at the pivot. `on` forces it, `off` keeps snap/1 healing. Needs peers that speak snap/2 (`--snap.offer2` on the serving side); otherwise it heals as before.",
         "not in geth-XDC at the pin",
+    ),
+    f(
+        "snap.xpre3",
+        S,
+        "off",
+        "on",
+        "Download snap state with xpre/3 chunks when a connected peer shares xpre/3. `off` (default) keeps the download on snap/1. `on` uses chunks and falls back to snap/1 when chunks are missing, slow, or fail the root check.",
+        "xOneRS snap sync",
     ),
     f(
         "p2p.addr",
@@ -1176,6 +1326,22 @@ pub const FLAGS: &[Flag] = &[
         "xone",
     ),
     f(
+        "engine.prewarm-workers",
+        N,
+        "min(cores / 2, 4)",
+        "4",
+        "Worker threads that run a block's later transactions against the parent state while the serial loop executes it, so the state and code caches are warm when the loop reaches them. Workers read only; the block's result does not depend on them. They stop when the loop ends or fails, after the transaction each is in. 0 turns it off.",
+        "xone",
+    ),
+    f(
+        "engine.prewarm-reuse",
+        B,
+        "false",
+        "true",
+        "With --engine.prewarm-workers, commit a worker's result in place of running the transaction when every account and slot the worker read still holds that value; otherwise run it. Special transactions, TRC21 fee payments, contract creations, deletions, wide balances, traces and Amsterdam or pre-Byzantium blocks always run on the serial loop.",
+        "xone",
+    ),
+    f(
         "exec.backend",
         Some("revm|evm2"),
         "evm2 (revm without evm2-backend)",
@@ -1292,7 +1458,47 @@ pub const FLAGS: &[Flag] = &[
         B,
         "false",
         "true",
-        "Compact chain.mdbx automatically at the next start after prune or finalization, only when the minimum interval has passed. The live database is never replaced while it is open. The foreground command is xone db compact.",
+        "Compact chain.mdbx automatically at a clean stop after a snap sync (once the store is closed) or at the next start after prune or finalization, only when the minimum interval has passed. The live database is never replaced while it is open. The foreground command is xone db compact. A clean stop with pending compaction can take several minutes (238 s on Mainnet). Under systemd with NOTIFY_SOCKET, the node requests 15 minutes only when this compaction starts; otherwise allow 15 minutes in the service or container stop timeout.",
+        "xone",
+    ),
+    f(
+        "cold.datadir",
+        P,
+        "",
+        "/mnt/cold",
+        "Copy closed, finalized history chunks (headers, bodies, receipts) to this existing directory on a second volume, verified by keccak256. State and history indexes stay on the datadir volume. An absent volume does not stop the node; a volume of another chain or datadir does. Empty is off.",
+        "xone",
+    ),
+    f(
+        "cold.copy-batch",
+        N,
+        "1024",
+        "4096",
+        "Blocks of chunks one --cold.datadir pass copies before it pauses (always at least one chunk per segment).",
+        "xone",
+    ),
+    f(
+        "cold.evict-hot",
+        B,
+        "false",
+        "true",
+        "With --cold.datadir: replace each verified hot chunk below cold_head with a link to its cold copy, which frees the hot space. Reads of evicted blocks need the cold volume, mounted at the same path.",
+        "xone",
+    ),
+    f(
+        "cold.hot-keep-blocks",
+        N,
+        "4096",
+        "100000",
+        "With --cold.evict-hot: chunks within this many blocks below cold_head stay on the datadir volume.",
+        "xone",
+    ),
+    f(
+        "cold.poll-interval-ms",
+        N,
+        "2000",
+        "10000",
+        "Milliseconds between two --cold.datadir passes; errors back off to 60 s.",
         "xone",
     ),
     f(
@@ -1309,6 +1515,30 @@ pub const FLAGS: &[Flag] = &[
         "1h",
         "1h",
         "Minimum interval between two prunes started by --prune.trigger.free-space (seconds or a duration such as 1h).",
+        "xone",
+    ),
+    f(
+        "pruning.full-trigger-free-mb",
+        S,
+        "0",
+        "20480",
+        "Start the online prune of the state trie rows (admin_prune) when free space on the datadir volume falls below this many MiB (0 is off). Set it above the disk guard's stop line. Needs --state.disk; never on an --gcmode archive node.",
+        "xone",
+    ),
+    f(
+        "pruning.full-trigger-size-gb",
+        S,
+        "0",
+        "500",
+        "Start the online prune of the state trie rows (admin_prune) when the live state database grows above this many GiB (0 is off). Needs --state.disk; never on an --gcmode archive node.",
+        "xone",
+    ),
+    f(
+        "pruning.full-trigger-cooldown",
+        S,
+        "24h",
+        "24h",
+        "Minimum interval between two state prunes started by the --pruning.full-trigger flags (seconds or a duration such as 24h).",
         "xone",
     ),
     f(
@@ -1560,6 +1790,14 @@ pub const FLAGS: &[Flag] = &[
         "xone",
     ),
     f(
+        "rpc.method-filter",
+        P,
+        "unset",
+        "/d/rpc-methods.txt",
+        "File of RPC method rules for every HTTP and WebSocket caller, with or without a JWT: one `allow <method>` or `deny <method>` per line, where a method is an exact name or a prefix such as debug_*. Deny wins; with any allow rule, everything else is refused (-32601). Also applies to GraphQL. Does NOT protect the IPC socket or the Engine API. A missing, empty or malformed file stops the start. See docs/ops/rpc-method-filter.md.",
+        "xone",
+    ),
+    f(
         "authrpc.addr",
         S,
         "localhost",
@@ -1648,6 +1886,14 @@ pub const FLAGS: &[Flag] = &[
         "flags_legacy.go:125",
     ),
     f(
+        "producer.tx-select-max-ms",
+        N,
+        "50",
+        "20",
+        "Wall-clock budget per block for a custom transaction selector registered with NodeBuilder::with_tx_selector. After it the selector is not called again and the default fee order fills the block (counted in xone_producer_tx_select_timeout_total). No effect without a selector.",
+        "xone",
+    ),
+    f(
         "mine.shadow",
         B,
         "false",
@@ -1723,6 +1969,16 @@ pub const FLAGS: &[Flag] = &[
         "Lab only, a pq-profiles-lab build: refuse to start the profile signer when its leaf log is behind the safety record (the record has signed a round that no log line or restore floor covers: the log is an older copy). On by default. Set false to start and warn. Restore such a log with xone pq profile-leaf-restore, which writes the chain floor.",
         "xone",
     ),
+    // lab only: a `pq-profiles-lab` build; not in docs/cli/flags.md (`LAB_ONLY_FLAGS`)
+    #[cfg(feature = "pq-profiles-lab")]
+    f(
+        "mine.pq-leaf-safety-margin",
+        N,
+        "4096",
+        "0",
+        "Lab only, a pq-profiles-lab build: the pre-exhaustion safety stop margin of the profile signer. It refuses to sign once a stateful key has this many or fewer leaves left. Default 4096, the production policy.",
+        "xone",
+    ),
     f(
         "pq.epoch-prover",
         B,
@@ -1736,15 +1992,39 @@ pub const FLAGS: &[Flag] = &[
         N,
         "1",
         "2",
-        "Worker threads of the epoch prover daemon, 1 to 4. Read only with --pq.epoch-prover.",
+        "Worker threads of the epoch prover daemon, 1 to max(4, num_cpus / 2). Read only with --pq.epoch-prover.",
+        "xone",
+    ),
+    f(
+        "pq.sidecar.disk-entries",
+        N,
+        "65536",
+        "262144",
+        "Disk budget of the post-quantum sidecar store, in files. Over it, the oldest sidecars are dropped, unproven epochs included, so raise it on a chain with no committed epoch proofs.",
+        "xone",
+    ),
+    f(
+        "pq.sidecar.disk-bytes",
+        N,
+        "4294967296",
+        "17179869184",
+        "Disk budget of the post-quantum sidecar store, in bytes (default 4 GiB). See --pq.sidecar.disk-entries.",
+        "xone",
+    ),
+    f(
+        "pq.sidecar.retain-blocks",
+        N,
+        "50000",
+        "100000",
+        "Blocks a proven epoch's post-quantum sidecars are kept after its epoch proof is final, so a node that was down for about a day can still fetch them. The disk budget still wins, oldest first. At the default disk budget, 1,000 blocks take at most 64 MiB; 0 prunes at once.",
         "xone",
     ),
     f(
         "pq.epoch-prover.backend",
         S,
-        "none",
-        "none",
-        "Epoch prover backend: none (default, no prover configured), option-b (built-in cryptographic PQ-quorum Option B prover and verifier for 0xe6-0xe8), or external (a backend registered by the embedding caller).",
+        "option-b",
+        "external",
+        "Epoch prover backend: option-b (default, built-in cryptographic PQ-quorum Option B prover and verifier for 0xe6-0xe8), external (a backend registered by the embedding caller, the slot for a succinct STARK prover), or none (no prover; refused with --pq.epoch-prover).",
         "xone",
     ),
     f(
@@ -2191,7 +2471,7 @@ pub const FLAGS: &[Flag] = &[
         S,
         "unset",
         "apothem",
-        "Built-in XDC network by name: mainnet, apothem, devnet, net2040 (retired on 2026-12-01, no public peers) or qnet (alias 5051); same as the profile flags. `--network mainnet` is XDC chain 50, not Ethereum. qnet is XDC QNet, chain 5051, a hybrid-PQ XDPoS devnet: it needs a binary built with the pq-devnet and rlpx-pq features (the release binary xone-rs-v<version>-linux-<arch>-pq; refused otherwise), runs with --rlpx.pq strict (the default there; weaker modes are refused) and no discovery, dials its built-in bootnodes, and syncs full (--syncmode snap is refused there until snap can anchor on hybrid QCs).",
+        "Built-in XDC network by name: mainnet, apothem, devnet, net2040 (retired on 2026-12-01, no public peers) or qnet (alias 5051); same as the profile flags. `--network mainnet` is XDC chain 50, not Ethereum. qnet is XDC QNet, chain 5051, a hybrid-PQ XDPoS devnet: it needs a binary built with the pq-devnet and rlpx-pq features (the release binary xone-rs-v<version>-linux-<arch>-pq; refused otherwise), runs with --rlpx.pq strict (the default there; weaker modes are refused) and no discovery, dials its built-in bootnodes, and defaults to full sync (--syncmode snap anchors on hybrid QCs and WP v0.6 consensus sidecars in pq-devnet builds).",
         "xone",
     ),
     f(
@@ -2379,6 +2659,30 @@ pub const FLAGS: &[Flag] = &[
         "xone",
     ),
     f(
+        "health.webhook-url",
+        Some("<url>"),
+        "unset",
+        "https://alerts.example/xone",
+        "A URL that gets one JSON POST (timestamp, chainId, healthy, previousHealthy, reasons, head, peers) when the node's health, as /readyz reports it, changes: once on the change (after two samples in a row) and again every cooldown while it stays unhealthy. 5 s timeouts, one retry; a dead endpoint never slows the node. Config: health_webhook_url.",
+        "xone",
+    ),
+    f(
+        "health.webhook-interval-secs",
+        N,
+        "30",
+        "30",
+        "Seconds between the health samples of --health.webhook-url. Config: health_webhook_interval_secs.",
+        "xone",
+    ),
+    f(
+        "health.webhook-cooldown-secs",
+        N,
+        "300",
+        "300",
+        "Seconds between reminders of --health.webhook-url while the node stays unhealthy. Config: health_webhook_cooldown_secs.",
+        "xone",
+    ),
+    f(
         "metrics.push.url",
         S,
         "",
@@ -2400,6 +2704,22 @@ pub const FLAGS: &[Flag] = &[
         "15",
         "30",
         "Seconds between metrics pushes.",
+        "xone",
+    ),
+    f(
+        "metrics.otlp",
+        S,
+        "",
+        "http://127.0.0.1:4318",
+        "Export the metrics over OTLP/HTTP JSON to this collector (http:// or https://, no credentials in the URL; an empty path becomes /v1/metrics). Honours --metrics.categories. Off when empty.",
+        "reth --metrics.otlp",
+    ),
+    f(
+        "metrics.otlp.interval",
+        N,
+        "15",
+        "30",
+        "Seconds between OTLP metrics exports.",
         "xone",
     ),
     f(
@@ -2643,6 +2963,22 @@ pub const FLAGS: &[Flag] = &[
         "flags.go:441 (XDPoSChain, as --rpc-logquerylimit)",
     ),
     f(
+        "rpc.method-concurrency",
+        Some("<method=n,...>"),
+        "unset",
+        "eth_getLogs=4,debug_traceTransaction=2",
+        "Most calls of one RPC method that run at once, as method=count pairs (exact method names). A call over the cap is refused with -32005. Config: [limits] rpc_method_concurrency.",
+        "xone",
+    ),
+    f(
+        "rpc.method-timeout",
+        Some("<method=duration,...>"),
+        "unset",
+        "eth_getLogs=30s",
+        "Time budget of one RPC method, as method=duration pairs, in place of its class deadline. Config: [limits] rpc_method_timeout.",
+        "xone",
+    ),
+    f(
         "rpc.max-filters",
         N,
         "1024",
@@ -2838,6 +3174,14 @@ pub const FLAGS: &[Flag] = &[
         "reth --txpool.max-tx-gas",
     ),
     f(
+        "txpool.account-share-pct",
+        N,
+        "0",
+        "10",
+        "Percent of --txpool.globalslots one sender may hold as executable transactions (at least 1 slot); its highest nonces are dropped first. 0 is off. Local and special-transaction senders are exempt. Config: [txpool] account_share_pct.",
+        "xone",
+    ),
+    f(
         "txpool.max-tx-size",
         Some("<size>"),
         "131072",
@@ -2972,6 +3316,30 @@ pub const FLAGS: &[Flag] = &[
         "4",
         "Ethereum-rules networks: blob transactions one sender may hold in the pool; a further one is refused (a replacement of the same nonce is not). 0: no limit.",
         "geth blobpool maxTxsPerAccount; reth max_account_slots",
+    ),
+    f(
+        "blobpool.datadir",
+        P,
+        "<datadir>/blobpool",
+        "/fast/blobpool",
+        "Ethereum-rules networks: directory of the blob sidecar files (one <hash>.blob each). Files a crash left, torn or unreadable, are removed at start. Config: [txpool] blob_datadir.",
+        "geth --blobpool.datadir",
+    ),
+    f(
+        "blobpool.pricebump",
+        N,
+        "100",
+        "100",
+        "Ethereum-rules networks: percent a blob transaction replacing another of the same nonce must raise every fee cap, the blob fee cap included (at least 100). Config: [txpool] blob_price_bump.",
+        "geth --blobpool.pricebump",
+    ),
+    f(
+        "blobpool.fetchprobability",
+        N,
+        "15",
+        "15",
+        "Ethereum-rules networks: percent of blob announcements this node fetches in full as a provider; the others are sampled by custody columns (EIP-8070). 15 to 100. Config: [txpool] blob_fetch_probability.",
+        "geth blobpool fetch probability",
     ),
     f(
         "txpool.rejournal",
@@ -3831,6 +4199,10 @@ pub const NON_FLAG_ENV: &[&str] = &[
     "XONE_PUBLIC_REPO_URL",
     // ci/release.sh: the commit `engine_getClientVersionV1` reports, read at build time
     "XONE_GIT_SHA",
+    // ci/release.sh: opt-in post-link layout and PGO release path
+    "XONE_RELEASE_OPT",
+    "XONE_PGO_PROFILE",
+    "XONE_BOLT_PROFILE",
     // crates/xone-node/src/setup.rs: the `xone setup` language, between `--lang` and the saved choice
     "XONE_LANG",
     // crates/xone-node/src/publish.rs: `xone snapshot publish` object-store credentials
@@ -4405,6 +4777,70 @@ fn network() -> Command {
                         .help("With --pq, in a pq-devnet build only: a v0.5 network. the canonical WP v0.5 rows are kept (pqVerifyBlock and pqV05Stage1Block at 5400), the v0.5 PQRegistry 0x...009b is installed with each masternode's seal key as its candidate key, and the legacy role-key registry 0x...5051 is not installed."),
                 )
                 .arg(
+                    Arg::new("pq-v06-native")
+                        .long("pq-v06-native")
+                        .action(clap::ArgAction::SetTrue)
+                        .conflicts_with_all(["pq", "keys", "faucet", "v2", "switch-block"])
+                        .hide(!xone_node::PQ_DEVNET_BUILD)
+                        .help("In a pq-devnet build only: a post-quantum devnet whose masternodes hold leanSig 0x0017 consensus keys from genesis (NET/pq/<address>-leansig.json) in PQRegistry 0x...009b, with no ML-DSA consensus key. Early schedule: base rows to the epoch as the private-latest ladder divided by 10, every later row and the post-quantum rows at epoch + 1, pqConsensusBlock and pqLeanSigConsensusBlock at two epochs, V2 from the epoch. Also writes four funded ML-DSA-65 frame accounts (NET/accounts), schedule.json, pop.json and accounts.json. Building a key hashes every leaf: minutes for 2^20 leaves."),
+                )
+                .arg(
+                    Arg::new("devnet")
+                        .long("devnet")
+                        .action(clap::ArgAction::SetTrue)
+                        .requires("pq-v06-native")
+                        .hide(!xone_node::PQ_DEVNET_BUILD)
+                        .help("With --pq-v06-native: epoch 90, gap 45 (default epoch 900, gap 450, every block above 60 times 10)."),
+                )
+                .arg(
+                    Arg::new("leaves-log2")
+                        .long("leaves-log2")
+                        .value_name("n")
+                        .default_value("20")
+                        .hide(!xone_node::PQ_DEVNET_BUILD)
+                        .help("With --pq-v06-native: 2^n leaves per leanSig key, from leaf 0 (17..=32)."),
+                )
+                .arg(
+                    Arg::new("genesis-time")
+                        .long("genesis-time")
+                        .value_name("unix")
+                        .requires("pq-v06-native")
+                        .hide(!xone_node::PQ_DEVNET_BUILD)
+                        .help("With --pq-v06-native: the genesis timestamp (default now); bogotaTime is 600 s later."),
+                )
+                .arg(
+                    Arg::new("stage4")
+                        .long("stage4")
+                        .value_name("block|none")
+                        .default_value("none")
+                        .hide(true)
+                        .help("With --pq-v06-native: pqV05Stage4Block, or none to leave it out."),
+                )
+                .arg(
+                    Arg::new("first-v2")
+                        .long("first-v2")
+                        .action(clap::ArgAction::SetTrue)
+                        .requires("pq-v06-native")
+                        .hide(!xone_node::PQ_DEVNET_BUILD)
+                        .help("With --pq-v06-native: a chain born at v0.6. One pqV06NativeBlock row at the V2 switch block replaces the stage rows and the two consensus rows, so every block from the first V2 block is sealed with leanSig and carries leanSig votes."),
+                )
+                .arg(
+                    Arg::new("leansig-p2-switch")
+                        .long("leansig-p2-switch")
+                        .value_name("block")
+                        .requires("pq-v06-native")
+                        .hide(!xone_node::PQ_DEVNET_BUILD)
+                        .help("With --pq-v06-native: switch consensus from leanSig 0x0017 to 0x0018 (WP v0.6 as written, Poseidon2) at the first epoch-switch block at or above this block (pqLeanSigP2ConsensusBlock, a multiple of the epoch above pqLeanSigConsensusBlock). Each masternode also gets NET/pq/<address>-leansig-p2.json, held in PQRegistry as its backup key from epoch 0."),
+                )
+                .arg(
+                    Arg::new("lightkdf")
+                        .long("lightkdf")
+                        .action(clap::ArgAction::SetTrue)
+                        .requires("pq-v06-native")
+                        .hide(!xone_node::PQ_DEVNET_BUILD)
+                        .help("With --pq-v06-native: light scrypt parameters for the key files (tests only)."),
+                )
+                .arg(
                     Arg::new("faucet")
                         .long("faucet")
                         .value_name("ADDR[:WEI]")
@@ -4458,6 +4894,39 @@ fn network() -> Command {
                 .about("Stop only the processes this workspace started. Data is retained unless --purge.")
                 .arg(Arg::new("out").long("out").required(true).value_name("dir"))
                 .arg(Arg::new("purge").long("purge").action(clap::ArgAction::SetTrue).help("Also delete the workspace directory.")),
+        )
+}
+
+fn stage() -> Command {
+    let dir = || Arg::new("datadir").long("datadir").value_name("dir");
+    Command::new("stage")
+        .about("Look at, clear and copy out the pipeline stages of a datadir.")
+        .subcommand_required(true)
+        .subcommand(
+            Command::new("checkpoints")
+                .about("The stored checkpoint of each pipeline stage (headers, bodies, senders, execution, finish) and how far it is behind the head. The node's own import writes none. Read-only; works while the node runs.")
+                .arg(dir())
+                .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("One JSON object instead of a table.")),
+        )
+        .subcommand(
+            Command::new("drop")
+                .about("Clear the staged rows and checkpoint of one stage: headers (with bodies), bodies, senders or finish. execution is refused: its rows are the chain and its state. The node must be stopped. Prints what it would clear and changes nothing without --yes.")
+                .arg(Arg::new("stage").value_name("stage").required(true))
+                .arg(dir())
+                .arg(Arg::new("yes").long("yes").action(ArgAction::SetTrue).help("Clear.")),
+        )
+        .subcommand(
+            Command::new("dump")
+                .about("Write a standalone datadir at --output whose head is --to, to run the blocks --from to --to again (xone db re-execute) without the source. The source is only read, also while its node runs. The copy is a whole datadir with the later blocks removed, so it needs the space of one; --to must be inside the history the datadir can unwind to. execution, hashing and merkle give the same copy: this node hashes and builds the state tries inside execution.")
+                .arg(Arg::new("stage").value_name("stage").required(true).value_parser(["execution", "hashing", "merkle"]))
+                .arg(dir())
+                .arg(Arg::new("from").long("from").value_name("n").required(true).help("First block to run again (at least 1)."))
+                .arg(Arg::new("to").long("to").value_name("n").required(true).help("Last block; the head of the output."))
+                .arg(Arg::new("output").long("output").value_name("dir").required(true).help("Empty or missing directory for the new datadir."))
+                .arg(Arg::new("genesis").long("genesis").value_name("file").help("Genesis JSON of a private chain (as --override.genesis)."))
+                        .arg(Arg::new("chainspec").long("chainspec").value_name("file").requires("genesis").help("Fork table of a private chain (as --chainspec)."))
+                        .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).conflicts_with("genesis").help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
+                        .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with_all(["network", "genesis"]).help("Built-in Ethereum network of the datadir (default: the network its chain marker records).")),
         )
 }
 
@@ -4525,6 +4994,11 @@ fn snapshot() -> Command {
                 .arg(dir())
                 .arg(Arg::new("in").long("in").required_unless_present_any(["seed", "fallback-providers"]).value_name("file|url").help("Local snapshot file, or an https:// URL (http:// is only allowed on loopback). Required unless --seed or --fallback-providers is set."))
                 .arg(download_max_arg("snapshot archive", "2TiB", false))
+                .arg(Arg::new("mirrors").long("mirrors").action(clap::ArgAction::Append).value_name("url").help("Extra HTTPS URLs of the same snapshot (repeatable, or comma-separated). Used with --pieces for a parallel piece download. Plaintext HTTP is only allowed on loopback."))
+                .arg(Arg::new("pieces").long("pieces").value_name("file|url").help("Hash-pinned piece list of the snapshot (JSON version 1: file length, SHA-256, and each piece offset, length and SHA-256). Required with --mirrors. The list is checked against --pieces-checksum before any piece is fetched."))
+                .arg(Arg::new("pieces-checksum").long("pieces-checksum").value_name("sha256:hex").help("SHA-256 of the --pieces document (sha256:<64 hex>). Required when --pieces is set."))
+                .arg(Arg::new("concurrency").long("concurrency").value_name("n").help("Parallel piece fetches when --pieces is set (default 4)."))
+                .arg(Arg::new("rate-limit").long("rate-limit").value_name("bytes").help("Optional download cap in bytes per second, shared by every piece worker."))
                 .arg(Arg::new("fallback-providers").long("fallback-providers").action(clap::ArgAction::Append).value_name("url").help("Allowlisted HTTPS checkpoint providers. Used when --in is omitted or that source is unavailable. Plaintext HTTP is only allowed on loopback."))
                 .arg(Arg::new("checkpoint").long("checkpoint").value_name("0xhash").help("Pinned checkpoint hash. When set, only a provider that advertises this hash is accepted."))
                 .arg(Arg::new("quorum").long("quorum").value_name("n").help("Minimum agreeing providers when no pin is set (default: majority of the allowlist)."))
@@ -4535,6 +5009,7 @@ fn snapshot() -> Command {
                 .arg(Arg::new("pins").long("pins").value_name("file").help("Pins file: one `<block number> <0x block hash>` line per trusted checkpoint. With --seed it also needs one `chunk <segment> <first> <last> <0x keccak256> [bytes]` line per seeded history chunk."))
                 .arg(Arg::new("staging").long("staging").value_name("dir").help("Directory for the buffer of the chunks already checked (default: <datadir>/xone/snapshot.part). It may sit on another filesystem; a run with the same --staging resumes from it."))
                 .arg(Arg::new("datadir.staging").long("datadir.staging").value_name("dir").help("Same as --staging."))
+                .arg(Arg::new("json").long("json").action(clap::ArgAction::SetTrue).help("Emit machine-readable JSON with download/verify/install phase timings and explicit snapshot-import trust-mode disclosure."))
                 .arg(secs("max-age-cap"))
                 .arg(net())
                 .arg(genesis())
@@ -4812,7 +5287,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("import-erae")
-                .about("Import pre- and post-merge history from EraE noproofs files (.ere / .erae) in a directory into the datadir of an Ethereum network (--chain). With --remote-url, missing epoch files are downloaded from that https mirror (or http on a loopback host) first, checked against --checksums or the mirror's checksums_sha256.txt, and an interrupted download resumes on the next run. Every file is verified (layout, chain links, total difficulty and accumulator when present, and sha256 against --checksums or the directory's checksums_sha256.txt when that file exists), then each block goes through the node's block validation and durable commit. Proof-profile files are refused.")
+                .about("Import pre- and post-merge history from EraE noproofs files (.ere / .erae) in a directory into the datadir of an Ethereum network (--chain) or an XDC network. With --remote-url, missing epoch files are downloaded from that https mirror (or http on a loopback host) first, checked against --checksums or the mirror's checksums_sha256.txt, and an interrupted download resumes on the next run. Every file is verified (layout, chain links, total difficulty and accumulator when present, and sha256 against --checksums or the directory's checksums_sha256.txt when that file exists), then each block goes through the node's block validation and durable commit. On an XDC network every file is also checked against the chain's genesis, held blocks and required blocks before the first block is written. Proof-profile files are refused.")
                 .arg(download_max_arg("era file", "4GiB", true))
                 .arg(Arg::new("dir").value_name("dir").required(true))
                 .arg(Arg::new("from").long("from").value_name("block"))
@@ -4829,7 +5304,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("download-erae")
-                .about("Download EraE history files (.ere / .erae) from a mirror (an https URL, or http on a loopback host, whose index lists them) into a directory. Each file is checked against the sha256 of --checksums or of the mirror's checksums_sha256.txt, and a file without one is refused. An interrupted download resumes on the next run. With --import (and --chain) the files are then imported as by import-erae. Proof-profile files are refused on import.")
+                .about("Download EraE history files (.ere / .erae) from a mirror (an https URL, or http on a loopback host, whose index lists them) into a directory. Each file is checked against the sha256 of --checksums or of the mirror's checksums_sha256.txt, and a file without one is refused. An interrupted download resumes on the next run. With --import (Ethereum networks only, with --chain) the files are then imported as by import-erae. Proof-profile files are refused on import.")
                 .arg(download_max_arg("era file", "4GiB", true))
                 .arg(Arg::new("server").value_name("url").required(true))
                 .arg(Arg::new("dir").value_name("dir").required(true))
@@ -4840,13 +5315,24 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("export-erae")
-                .about("Write blocks of the datadir of an Ethereum network (--chain) as EraE noproofs files (.ere), one per 8192 blocks, into a directory, including post-merge history. Also writes checksums_sha256.txt.")
+                .about("Write blocks of the datadir of an Ethereum network (--chain) or an XDC network as EraE noproofs files (.ere), one per 8192 blocks, into a directory, including post-merge history. Also writes checksums_sha256.txt.")
                 .arg(Arg::new("dir").value_name("dir").required(true))
                 .arg(Arg::new("from").long("from").value_name("block"))
                 .arg(Arg::new("to").long("to").value_name("block")),
         )
         .subcommand(snapshot())
+        .subcommand(stage())
         .subcommand(account())
+        .subcommand(
+            Command::new("check-db")
+                .about("Offline check of a datadir: every xone db integrity check (state-root included), xone db scrub, xone db verify-state, and every retired static/history file. Opens the datadir read-only and writes nothing. Exit 0 when all checks pass, 1 when any check fails, 2 when the datadir cannot be opened.")
+                .arg(Arg::new("datadir").long("datadir").value_name("dir"))
+                .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("One JSON object instead of text."))
+                .arg(Arg::new("genesis").long("genesis").value_name("file").help("Genesis JSON of a private chain (as --override.genesis)."))
+                .arg(Arg::new("chainspec").long("chainspec").value_name("file").requires("genesis").help("Fork table of a private chain (as --chainspec)."))
+                .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).conflicts_with("genesis").help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
+                .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with_all(["network", "genesis"]).help("Built-in Ethereum network of the datadir (default: the network its chain marker records).")),
+        )
         .subcommand(
             Command::new("db")
                 .about("Inspect the datadir's database.")
@@ -4896,7 +5382,31 @@ pub fn command() -> Command {
                                 .about("Read every frame of every segment file, check its CRC-32C and that each header hashes to the canonical hash in chain.mdbx. A torn tail is allowed only in the active file. Prints each bad frame and exits 1.")
                                 .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                                 .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("One JSON object instead of a table.")),
+                        )
+                        .subcommand(
+                            Command::new("index")
+                                .about("The offset index of the segment files (SegIdx) against the committed manifest: block range and entry count of each segment, one entry per block, offsets rising inside a file, each pointing at the frame of its block. Exit 1 if an entry is missing, out of range or wrong.")
+                                .arg(Arg::new("datadir").long("datadir").value_name("dir"))
+                                .arg(Arg::new("verify").long("verify").action(ArgAction::SetTrue).help("Also read each frame and check its CRC-32C."))
+                                .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("One JSON object instead of a table.")),
                         ),
+                )
+                .subcommand(
+                    Command::new("inspect-account")
+                        .about("One account: its row, storage slots and code, the storage root of the flat slots against the row, and with --state.disk trie rows the account and slots walked down the tries. Read-only; works while the node runs. Exit 1 on a mismatch.")
+                        .arg(Arg::new("account").value_name("address-or-hash").required(true).help("A 20-byte address or the 32-byte keccak of one."))
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir"))
+                        .arg(Arg::new("slots").long("slots").value_name("n").help("Slots to list (default 0; all are counted and hashed)."))
+                        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("One JSON object instead of text.")),
+                )
+                .subcommand(
+                    Command::new("dumptrie")
+                        .about("The stored nodes (TrieNodes) of the account trie, or with --account of one storage trie: path, kind, size and hash. Read-only; works while the node runs. Exit 1 if a row does not decode. A datadir without --state.disk has no rows.")
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir"))
+                        .arg(Arg::new("account").long("account").value_name("address-or-hash"))
+                        .arg(Arg::new("max-depth").long("max-depth").value_name("nibbles").help("Deepest path printed (default 64)."))
+                        .arg(Arg::new("limit").long("limit").value_name("n").help("Nodes printed (default 1000)."))
+                        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("One JSON object instead of text.")),
                 )
                 .subcommand(
                     Command::new("inspect")
@@ -4926,6 +5436,14 @@ pub fn command() -> Command {
                     Command::new("compact-history")
                         .about("Rewrite closed history segment files below the committed floor as zstd-compressed XSEG v2. The node must not be running.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir")),
+                )
+                .subcommand(
+                    Command::new("retire-history")
+                        .about("Move finalized archive changesets and change heights out of chain.mdbx into immutable files under static/history/. Archive datadirs only; the node must not be running. Run db compact afterwards to return the freed pages to the file system. Retired blocks cannot be unwound, and older builds cannot read them.")
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir"))
+                        .arg(Arg::new("margin").long("margin").value_name("blocks").value_parser(clap::value_parser!(u64).range(4096..)).help("Blocks below the head that stay in chain.mdbx (default 90000, at least 4096). The finalized and committed blocks bound it too."))
+                        .arg(Arg::new("epoch").long("epoch").value_name("blocks").value_parser(clap::value_parser!(u64).range(1..)).help("Blocks per history file (default 100000). Fixed by the first run."))
+                        .arg(Arg::new("status").long("status").action(ArgAction::SetTrue).help("Print what is retired (epoch files, bytes, retired end, rows a stopped run left) and change nothing.")),
                 )
                 .subcommand(
                     Command::new("compact")
@@ -4967,10 +5485,26 @@ pub fn command() -> Command {
                         .arg(Arg::new("datadir").long("datadir").value_name("dir")),
                 )
                 .subcommand(
+                    Command::new("schema-version")
+                        .about("Print the schema version of chain.mdbx, the range this build reads, an interrupted migration if any, and the registered migration steps. Read-only; works while the node runs.")
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir")),
+                )
+                .subcommand(
+                    Command::new("migrate")
+                        .about("Run the registered schema migration steps of chain.mdbx up or down to --target, one committed step at a time. Takes the datadir lock: the node must be stopped. A downgrade across an irreversible step is refused before anything changes. To roll a release back, run this with the newer build, then start the older one.")
+                        .arg(Arg::new("target").long("target").value_name("version").required(true).value_parser(clap::value_parser!(u32).range(1..)).help("Schema version to move to."))
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir")),
+                )
+                .subcommand(
                     Command::new("clear")
                         .about("Empty one optional table that the node refills or does not need (CodeAnalysis, LogIndex, SelectiveReceipts, TxStateHist, Witnesses, Rewards). Refuses any other table and a running node. Canonical tables (headers, bodies, state) and the segment families are refused by design, with no override flag and no --segment option: the node has no way to rebuild them, so use `xone db drop --chain-data` to resync from genesis. Prints the row count and changes nothing without --yes. Clearing LogIndex also drops its coverage row, and the node rebuilds the index from the first retained block once its head is fresh.")
                         .arg(Arg::new("table").value_name("table").required(true))
                         .arg(Arg::new("yes").long("yes").action(clap::ArgAction::SetTrue).help("Confirm the clear."))
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir")),
+                )
+                .subcommand(
+                    Command::new("migrate-log-index")
+                        .about("Rewrite the log index of a stopped node from one row per block to compressed bitmap shards, in batches that resume after an interrupt. Until the last batch the node reads and writes the old layout; a node run in between restarts the rewrite. A datadir made by this build already has the new layout. Needs free space for the new table; `xone db compact` returns the space of the old one to the disk.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir")),
                 )
                 .subcommand(
@@ -4992,15 +5526,19 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("unwind")
-                        .about("Roll a stopped node's chain head back to block N. Uses the same unwind as a peer reorg (Core::unwind_to). Refuses to go below the committed block or above the current head. The node must not be running.")
+                        .about("Roll a stopped node's chain head back to block N. Uses the same unwind as a peer reorg (Core::unwind_to). Refuses to go below the committed block (on XDPoS V2 usually the head less 3) unless --below-committed is given, or above the current head. The node must not be running.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("to").long("to").value_name("n").required(true).help("Block number to become the new head."))
-                        .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
-                        .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with("network").help("Built-in Ethereum network of the datadir (default: the network its chain marker records).")),
+                        .arg(Arg::new("below-committed").long("below-committed").action(ArgAction::SetTrue).help("Offline recovery: allow --to below the committed block. WARNING: this can undo blocks the network committed; use it only for a block the network agrees on. It recovers one node. A halted network goes on from that block only if a quorum of the committee of the next block has signed nothing past its round. Head, committed and finalized move together. Refused, with nothing changed and the lowest reachable block printed, when the history needed is pruned or --to is below the XDPoS V2 switch block. The signing safety record is kept, so a validator signs nothing for a round it may have signed before."))
+                        .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).conflicts_with("genesis").help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
+                        .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with_all(["network", "genesis"]).help("Built-in Ethereum network of the datadir (default: the network its chain marker records)."))
+                        .arg(Arg::new("genesis").long("genesis").alias("override.genesis").value_name("file").help("Genesis JSON the node runs with (as --override.genesis; that name is accepted too). Needed for a chain started from its own genesis file; the datadir's genesis hash must match."))
+                        .arg(Arg::new("chainspec").long("chainspec").value_name("file").requires("genesis").help("Fork table the node runs with (as --chainspec)."))
+                        .arg(Arg::new("chainspec.update").long("chainspec.update").action(ArgAction::SetTrue).help("As the node flag: record a changed schedule whose changes all lie ahead of the head.")),
                 )
                 .subcommand(
                     Command::new("reconstruct")
-                        .about("Rebuild historical post-states from a complete retained block history. Starts at the nearest verified state, replays in bounded batches, writes a versioned frontier atomically, and refuses a gap or a request that would move the frontier backward. The node must be stopped.")
+                        .about("Check that a complete retained block history is present, and record its header state roots as a resumable frontier. Blocks are not executed and state is not rebuilt. Writes the frontier atomically in bounded batches, and refuses a gap or a request that would move the frontier backward. The node must be stopped.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("from").long("from").value_name("n").help("First block (default: 0)."))
                         .arg(Arg::new("to").long("to").value_name("n").help("Last block (default: the current head)."))
@@ -5013,14 +5551,61 @@ pub fn command() -> Command {
                         .arg(Arg::new("history.bodies").long("history.bodies").value_name("n").help("Blocks of bodies to keep; 0 keeps all."))
                         .arg(Arg::new("history.receipts").long("history.receipts").value_name("n").help("Blocks of receipts to keep; 0 keeps all."))
                         .arg(Arg::new("history.logs").long("history.logs").value_name("n").help("RPC log window; receipts on disk follow --history.receipts."))
-                        .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
-                        .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with("network").help("Built-in Ethereum network of the datadir (default: the network its chain marker records)."))
+                        .arg(Arg::new("prune.bodies").long("prune.bodies").value_name("mode").help("As the node flag: full, distance:N, before:B or minimal."))
+                        .arg(Arg::new("prune.receipts").long("prune.receipts").value_name("mode").help("As the node flag: full, distance:N, before:B or minimal."))
+                        .arg(Arg::new("prune.transaction-lookup").long("prune.transaction-lookup").value_name("mode").help("As the node flag: full, distance:N, before:B or minimal."))
+                        .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).conflicts_with("genesis").help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
+                        .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with_all(["network", "genesis"]).help("Built-in Ethereum network of the datadir (default: the network its chain marker records)."))
+                        .arg(Arg::new("genesis").long("genesis").alias("override.genesis").value_name("file").help("Genesis JSON the node runs with (as --override.genesis; that name is accepted too). Needed for a chain started from its own genesis file; the datadir's genesis hash must match."))
+                        .arg(Arg::new("chainspec").long("chainspec").value_name("file").requires("genesis").help("Fork table the node runs with (as --chainspec)."))
+                        .arg(Arg::new("chainspec.update").long("chainspec.update").action(ArgAction::SetTrue).help("As the node flag: record a changed schedule whose changes all lie ahead of the head."))
                         // test hook: reach the restart-after-header-pruning path on a short chain
                         .arg(Arg::new("test.headers-below").long("test.headers-below").value_name("n").hide(true)),
                 )
                 .subcommand(
+                    Command::new("prune-checkpoints")
+                        .about("Print the PruneCheckpoints row of every segment of a datadir: the configured mode and the first block the segment still holds. Read-only.")
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir"))
+                        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("Print JSON.")),
+                )
+                .subcommand(
+                    Command::new("integrity")
+                        .about("Check a sample of blocks across the storage layers: segment files, canonical rows, body and receipt roots, the log index and the history rows. The same --seed and --sample pick the same blocks. Read-only, takes no lock, works while the node runs (a finding at the newest blocks during a reorg can pass on a second run). Prints the seed first. Exit 1 if any check fails.")
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir"))
+                        .arg(Arg::new("check").long("check").value_name("name").action(ArgAction::Append).value_delimiter(',').value_parser(["all", "segments", "canonical", "receipts", "logindex", "history", "state-root"]).help("Run these checks only (default: all but state-root, which walks the whole state for up to 4 blocks)."))
+                        .arg(Arg::new("skip-check").long("skip-check").value_name("name").action(ArgAction::Append).value_delimiter(',').value_parser(["segments", "canonical", "receipts", "logindex", "history", "state-root"]).help("Leave these checks out."))
+                        .arg(Arg::new("sample").long("sample").value_name("share").help("Share of the blocks to check, 0.0 to 1.0 (default 0.01). Segment files are always read whole."))
+                        .arg(Arg::new("seed").long("seed").value_name("n").help("Seed of the sample (default: from the clock)."))
+                        .arg(Arg::new("cache").long("cache").value_name("file").help("Keep the size, mtime and SHA-256 of each closed segment file that passed, outside the datadir; a file with the same size and mtime is not read again."))
+                        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("One JSON object instead of text."))
+                        .arg(Arg::new("genesis").long("genesis").value_name("file").help("Genesis JSON of a private chain (as --override.genesis)."))
+                        .arg(Arg::new("chainspec").long("chainspec").value_name("file").requires("genesis").help("Fork table of a private chain (as --chainspec)."))
+                        .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).conflicts_with("genesis").help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
+                        .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with_all(["network", "genesis"]).help("Built-in Ethereum network of the datadir (default: the network its chain marker records).")),
+                )
+                .subcommand(
+                    Command::new("replay-profile")
+                        .about("Measure what importing a stored block range costs: copy the datadir to a scratch directory (it needs that much free space), unwind the copy below --from and import the range again with the node's own import. Reports the time of sender recovery, header verification, execution, trie commitment and MDBX commit, the page deltas of each table, and the bytes written per byte of state diff. The source datadir is only read; the copy is removed. --from must be inside the history the datadir can unwind to.")
+                        .arg(Arg::new("state.disk").long("state.disk").action(ArgAction::SetTrue).help("The node runs with --state.disk (an XDC public chain datadir records it itself)."))
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir"))
+                        .arg(Arg::new("from").long("from").value_name("n").required(true).help("First block (at least 1)."))
+                        .arg(Arg::new("to").long("to").value_name("n").required(true).help("Last block."))
+                        .arg(Arg::new("scratch").long("scratch").value_name("dir").help("Where the copy is made (default: the temporary directory)."))
+                        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("One JSON object instead of text."))
+                        .arg(Arg::new("genesis").long("genesis").value_name("file").help("Genesis JSON of a private chain (as --override.genesis)."))
+                        .arg(Arg::new("chainspec").long("chainspec").value_name("file").requires("genesis").help("Fork table of a private chain (as --chainspec)."))
+                        .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).conflicts_with("genesis").help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
+                        .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with_all(["network", "genesis"]).help("Built-in Ethereum network of the datadir (default: the network its chain marker records).")),
+                )
+                .subcommand(
+                    Command::new("tui")
+                        .about("Browse the chain.mdbx tables on a terminal: table list with entries and size, pages of keys and values, prefix search. Read-only; works while the node runs.")
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir"))
+                        .arg(Arg::new("page").long("page").value_name("n").help("Rows per page (default 20).")),
+                )
+                .subcommand(
                     Command::new("stage-run")
-                        .about("Deprecated, has no effect: the node never writes stage checkpoints, so no stage can run. Exits 1 with a deprecation error before it reads or copies the datadir. Removed in a later release.")
+                        .about("Deprecated, has no effect: the node never writes stage checkpoints, so no stage can run. Exits 1 with a deprecation error before it reads or copies the datadir. Removed in a later release; use xone db replay-profile.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
                         .arg(Arg::new("copy").long("copy").value_name("dir").required(true).help("Empty destination for the isolated copy; must not already exist."))
                         .arg(Arg::new("stage").long("stage").value_name("name").required(true).help("headers, bodies, senders, execution or finish"))
@@ -5112,11 +5697,22 @@ pub fn command() -> Command {
                         .arg(Arg::new("scratch").long("scratch").value_name("dir").help("Directory under which the scratch database is made, as a child xone-repair-trie-<pid>.tmp (default <datadir>/xone). Only that child is removed at the end; the directory and its other files are kept.")),
                 )
                 .subcommand(
-                    Command::new("orphans")
-                        .about("Count storage rows whose account is not in the account table; with --code also the bytecode rows no account of the head state names. Read-only, bounded, removes nothing; works while the node runs.")
+                    Command::new("build-slot-filter")
+                        .about("Build the absent-slot filter of --state.slot-filter-mb from the HashedStorages rows, in one pass, and save it to <datadir>/xone/slot-filter.bin. Run it after an unclean stop or on a datadir that was synced without the filter; start the node with the same size. The node must be stopped.")
                         .arg(Arg::new("datadir").long("datadir").value_name("dir"))
-                        .arg(Arg::new("code").long("code").action(ArgAction::SetTrue))
-                        .arg(Arg::new("sample").long("sample").value_name("n").help("Examples to list (default 10).")),
+                        .arg(Arg::new("state.slot-filter-mb").long("state.slot-filter-mb").value_name("n").required(true).help("Size of the filter in megabytes, as the node flag.")),
+                )
+                .subcommand(
+                    Command::new("orphans")
+                        .about("Count storage rows whose account is not in the account table; with --code also the bytecode rows no account of the head state names. Without --prune it is read-only, removes nothing and works while the node runs. --prune deletes the storage rows it counts (and with --code the bytecode rows) in bounded transactions; the node must be stopped. It is refused while the datadir keeps state history or side branches, which can still need those rows (--force overrides), and during a snap download.")
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir"))
+                        .arg(Arg::new("code").long("code").action(ArgAction::SetTrue).help("Also the bytecode rows; pruned only with this flag."))
+                        .arg(Arg::new("sample").long("sample").value_name("n").help("Examples to list (default 10)."))
+                        .arg(Arg::new("prune").long("prune").action(ArgAction::SetTrue).help("Delete the orphan rows."))
+                        .arg(Arg::new("dry-run").long("dry-run").action(ArgAction::SetTrue).requires("prune").help("Check the gates and count what --prune would delete."))
+                        .arg(Arg::new("yes").long("yes").action(ArgAction::SetTrue).requires("prune").help("Delete; without it --prune changes nothing."))
+                        .arg(Arg::new("force").long("force").action(ArgAction::SetTrue).requires("prune").help("Prune although history or side branches are retained."))
+                        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("One JSON object instead of text.")),
                 )
                 .subcommand(
                     Command::new("usage")
@@ -5207,7 +5803,8 @@ pub fn command() -> Command {
                                 .long("state.eth")
                                 .action(ArgAction::SetTrue)
                                 .help("Use Ethereum fork rules so official EEST fixtures can run."),
-                        ),
+                        )
+                        .arg(hegota_devnet1_arg()),
                 )
                 .subcommand(
                     Command::new("statetest")
@@ -5225,6 +5822,7 @@ pub fn command() -> Command {
                                 .action(ArgAction::SetTrue)
                                 .help("Use Ethereum fork rules (EIP-2028 at Istanbul, EIP-2929 at Berlin, no XDCx precompiles) so official EEST fixtures can run."),
                         )
+                        .arg(hegota_devnet1_arg())
                         .arg(
                             Arg::new("json")
                                 .long("json")
@@ -5289,6 +5887,7 @@ pub fn command() -> Command {
                                 .action(ArgAction::SetTrue)
                                 .help("Use Ethereum fork rules so official EEST fixtures can run."),
                         )
+                        .arg(hegota_devnet1_arg())
                         .arg(
                             Arg::new("exec.parallel")
                                 .long("exec.parallel")
@@ -5316,7 +5915,8 @@ pub fn command() -> Command {
                         .about("Run EEST transaction_tests fixtures (geth evm t9n): per fork, decode the bytes, recover the sender, compute the hash and intrinsic gas, apply the fork's validity rules and compare with the fixture. One JSON row per case on stdout; exit 1 when a case fails.")
                         .arg(Arg::new("file").required(true).value_name("file|dir").help("A fixture file or a directory of them."))
                         .arg(Arg::new("state.chainid").long("state.chainid").value_name("id").default_value("1"))
-                        .arg(Arg::new("state.eth").long("state.eth").action(clap::ArgAction::SetTrue).help("Accepted for the EEST gate; t9n always applies Ethereum rules.")),
+                        .arg(Arg::new("state.eth").long("state.eth").action(clap::ArgAction::SetTrue).help("Accepted for the EEST gate; t9n always applies Ethereum rules."))
+                        .arg(hegota_devnet1_arg()),
                 )
                 .subcommand(
                     Command::new("run")
@@ -5476,11 +6076,79 @@ pub fn command() -> Command {
                 )
                 .subcommand(
                     Command::new("keygen")
-                        .about("Make the validator's three role keys (seal, vote, timeout), ML-DSA-65 unless --scheme mldsa87, each from its own operating-system random seed, as <prefix>-seal.json, <prefix>-vote.json and <prefix>-timeout.json (xone-pq-2, mode 0600) under one password. No file is written if any of the three is already there. Prints each file and the keccak256 of its public key; never a seed or the password. The files are what xone pq register --pq.keyfile <prefix>-seal.json and --mine.pq-key read.")
-                        .arg(Arg::new("out").long("out").value_name("prefix").required(true).help("Path prefix of the three key files: <prefix>-seal.json, <prefix>-vote.json, <prefix>-timeout.json"))
-                        .arg(Arg::new("scheme").long("scheme").value_name("scheme").default_value("mldsa65").value_parser(["mldsa65", "mldsa87"]).help("Hybrid consensus scheme of the three keys: mldsa65 (id 0x0002, default; the keys xone pq register sends to the registry 0x...5051) or mldsa87 (id 0x0003, the ecdsa+mldsa87 pair; the registry does not take them, they go in the genesis)"))
-                        .arg(Arg::new("password").long("password").value_name("file").required(true).help("Password file (mode 0600) that encrypts all three keys"))
+                        .about("Make validator post-quantum keys: three ML-DSA role keys (mldsa65/mldsa87) or an encrypted EIP-8310 stateful XMSS/leanSig candidate keystore (xmss/leanxmss160), mode 0600, never overwriting existing files.")
+                        .arg(Arg::new("out").long("out").value_name("path").required(true).help("Path prefix for ML-DSA role files (<prefix>-{seal,vote,timeout}.json) or output path for an XMSS keystore (<path>.json + <path>.cache)"))
+                        .arg(Arg::new("scheme").long("scheme").value_name("scheme").default_value("mldsa65").value_parser(["mldsa65", "mldsa87", "xmss", "leanxmss160"]).help("Consensus PQ scheme: mldsa65 (0x0002), mldsa87 (0x0003), or xmss / leanxmss160 (0x0016, stateful EIP-8310 keystore)"))
+                        .arg(Arg::new("password").long("password").value_name("file").required(true).help("Password file (mode 0600) that encrypts the keystore"))
+                        .arg(Arg::new("leaves").long("leaves").value_name("n").default_value("4096").help("Number of XMSS leaves to build (leaf 0 reserved for PoP, leaves 1.. for signing; --scheme xmss only)"))
+                        .arg(Arg::new("first-leaf").long("first-leaf").value_name("n").default_value("0").help("First XMSS leaf index (must be 0 so leaf 0 is available for PoP; --scheme xmss only)"))
+                        .arg(Arg::new("threads").long("threads").value_name("n").default_value("1").help("Parallel threads for XMSS tree build (1..=256; --scheme xmss only)"))
                         .arg(Arg::new("lightkdf").long("lightkdf").action(clap::ArgAction::SetTrue).help("scrypt N = 2^12 instead of 2^18 (test keys only)")),
+                )
+                .subcommand(
+                    Command::new("leansig-rotate")
+                        .about("Make a leanSig 0x0017 consensus key <prefix>-leansig.json beside the role keys (mode 0600; an existing one is reused, never overwritten) and the self-rotation PQRegistry.rotateCandidatePQ calldata: the current ML-DSA candidate key <prefix>-seal.json signs the rotation, the new key proves possession at leaf 0. Prints JSON with the calldata; sends nothing. A self-rotation does not bump the nonce, so it can be made ahead; the key takes effect at targetEpoch() of the including block. Building a key hashes every leaf of its range: minutes for 2^20 leaves. --auth leansig: for a seat with only a leanSig key, the current leanSig key signs the rotation at the last leaf of its range (the signer never uses that leaf), on a scratch copy of its key cache.")
+                        .arg(Arg::new("pq.keyfile").long("pq.keyfile").value_name("file").required(true).help("The <prefix>-seal.json ML-DSA candidate key (0600); the leanSig key is written beside it. With --auth leansig: the <prefix>-leansig.json current key"))
+                        .arg(Arg::new("auth").long("auth").value_name("kind").default_value("mldsa").value_parser(["mldsa", "leansig"]).help("Who signs the rotation: mldsa (the current ML-DSA candidate key, writes <prefix>-leansig.json) or leansig (the current leanSig key <prefix>-leansig.json, at the last leaf of its range, a leaf no consensus message uses; writes the next key to --out, default <prefix>-leansig-next.json)"))
+                        .arg(Arg::new("out").long("out").value_name("file").help("--auth leansig: the next key file (default <prefix>-leansig-next.json; never the current key file)"))
+                        .arg(Arg::new("password").long("password").value_name("file").required(true).help("Password file of the current key; it encrypts the new leanSig key too"))
+                        .arg(Arg::new("candidate").long("candidate").value_name("address").required(true).help("The masternode (candidate) address"))
+                        .arg(Arg::new("leaves-log2").long("leaves-log2").value_name("n").default_value("22").help("log2 of the leaf range (17..=32); 4 leaves per round"))
+                        .arg(Arg::new("first-leaf").long("first-leaf").value_name("n").default_value("0").help("First leaf; 0 for the first leanSig key (leaf 0 is its proof of possession)"))
+                        .arg(Arg::new("chain-id").long("chain-id").value_name("id").help("Chain id (required unless --rpc is given)"))
+                        .arg(Arg::new("nonce").long("nonce").value_name("n").help("PQRegistry nonces[candidate] (required unless --rpc is given)"))
+                        .arg(Arg::new("rpc").long("rpc").value_name("url").help("Node RPC to read the chain id and the nonce (read only)"))
+                        .arg(Arg::new("lightkdf").long("lightkdf").action(clap::ArgAction::SetTrue).help("scrypt N = 2^12 instead of 2^18 (test keys only)")),
+                )
+                .subcommand(
+                    Command::new("mldsa-rotate")
+                        .about("The abort path of a leanSig 0x0017 switch: make a fresh ML-DSA-65 candidate key in --out-dir (the file name of --pq.keyfile, with copies of its -vote.json and -timeout.json siblings; mode 0600; an existing one is reused, never overwritten) and the self-rotation PQRegistry.rotateCandidatePQ calldata signed by the current ML-DSA key. Included while targetEpoch() is the epoch of a pending leanSig key, it replaces that key, which the registry retires; the node signs with the new key from that epoch. Prints JSON with the calldata; sends nothing.")
+                        .arg(Arg::new("pq.keyfile").long("pq.keyfile").value_name("file").required(true).help("The <prefix>-seal.json current ML-DSA candidate key (0600)"))
+                        .arg(Arg::new("out-dir").long("out-dir").value_name("dir").required(true).help("Existing directory for the new key (not the directory of --pq.keyfile)"))
+                        .arg(Arg::new("password").long("password").value_name("file").required(true).help("Password file of the ML-DSA key; it encrypts the new key too"))
+                        .arg(Arg::new("candidate").long("candidate").value_name("address").required(true).help("The masternode (candidate) address"))
+                        .arg(Arg::new("chain-id").long("chain-id").value_name("id").help("Chain id (required unless --rpc is given)"))
+                        .arg(Arg::new("nonce").long("nonce").value_name("n").help("PQRegistry nonces[candidate] (required unless --rpc is given)"))
+                        .arg(Arg::new("rpc").long("rpc").value_name("url").help("Node RPC to read the chain id and the nonce (read only)"))
+                        .arg(Arg::new("lightkdf").long("lightkdf").action(clap::ArgAction::SetTrue).help("scrypt N = 2^12 instead of 2^18 (test keys only)")),
+                )
+                .subcommand(
+                    Command::new("register-candidate")
+                        .about("Build the 3-signature PQRegistry.registerCandidatePQ bundle: signs the candidate leaf-0 PQ Proof of Possession and candidate ECDSA co-signature, prints the cold-owner consent digest, and emits full calldata when owner fields are provided.")
+                        .arg(Arg::new("keystore").long("keystore").value_name("file").required(true).help("Candidate ECDSA keystore v3 file"))
+                        .arg(Arg::new("pq-key").long("pq-key").value_name("file").required(true).help("Candidate PQ keystore file (xone-pq-2; XMSS signs strictly at leaf 0)"))
+                        .arg(Arg::new("password").long("password").value_name("file").required(true).help("Password file for the ECDSA keystore (and PQ keystore unless --pq-password is set)"))
+                        .arg(Arg::new("pq-password").long("pq-password").value_name("file").help("Separate password file for --pq-key"))
+                        .arg(Arg::new("chain-id").long("chain-id").value_name("id").help("Chain id (required unless --rpc is given)"))
+                        .arg(Arg::new("nonce").long("nonce").value_name("n").help("Candidate PQRegistry nonce (default 0, or read from --rpc)"))
+                        .arg(Arg::new("rpc").long("rpc").value_name("url").help("Optional node RPC URL to read chainId and PQRegistry nonces[candidate]"))
+                        .arg(Arg::new("owner-scheme").long("owner-scheme").value_name("id").help("Cold-owner PQ scheme id (decimal or 0x hex) to assemble full calldata"))
+                        .arg(Arg::new("owner-pk").long("owner-pk").value_name("hex|@file").help("Cold-owner PQ public key bytes (0x hex or @file)"))
+                        .arg(Arg::new("owner-sig").long("owner-sig").value_name("hex|@file").help("Cold-owner PQ consent signature over ownerConsentDigest (0x hex or @file)"))
+                        .arg(Arg::new("genesis-hash").long("genesis-hash").value_name("0xHASH").help("32-byte genesis hash for --interchange-out chain binding"))
+                        .arg(Arg::new("interchange-out").long("interchange-out").value_name("file").help("Optional new file (mode 0600) to write initial EIP-8559 used_leaf_ranges recording leaf 0"))
+                        .arg(Arg::new("out").long("out").value_name("file").help("Optional new file (mode 0600) to write the JSON bundle")),
+                )
+                .subcommand(
+                    Command::new("leaf-export")
+                        .about("Export EIP-8559 used_leaf_ranges from a stateful XMSS leaf log, bound to genesis_hash, and lock the source log against further signing.")
+                        .arg(Arg::new("log").long("log").value_name("file").required(true).help("Source pq-leaf.log file"))
+                        .arg(Arg::new("key").long("key").value_name("file").required(true).help("Encrypted XMSS keystore file (xone-pq-2)"))
+                        .arg(Arg::new("password").long("password").value_name("file").required(true).help("Password file for --key"))
+                        .arg(Arg::new("genesis").long("genesis").value_name("file").help("Genesis JSON file to derive genesis_hash and leaf rule"))
+                        .arg(Arg::new("genesis-hash").long("genesis-hash").value_name("0xHASH").help("32-byte genesis_hash for EIP-8559 chain binding"))
+                        .arg(Arg::new("no-pop-leaf-zero").long("no-pop-leaf-zero").action(clap::ArgAction::SetTrue).help("Do not include PoP leaf 0 in exported used_leaf_ranges"))
+                        .arg(Arg::new("out").long("out").value_name("file").required(true).help("New output JSON file (mode 0600; never overwrites)")),
+                )
+                .subcommand(
+                    Command::new("leaf-import")
+                        .about("Monotonically import EIP-8559 used_leaf_ranges into a destination stateful XMSS leaf log after verifying genesis_hash chain binding and key match.")
+                        .arg(Arg::new("in").long("in").value_name("file").required(true).help("Input EIP-8559 used_leaf_ranges JSON file"))
+                        .arg(Arg::new("log").long("log").value_name("file").required(true).help("Destination pq-leaf.log file (created or monotonically updated)"))
+                        .arg(Arg::new("key").long("key").value_name("file").required(true).help("Encrypted XMSS keystore file (xone-pq-2)"))
+                        .arg(Arg::new("password").long("password").value_name("file").required(true).help("Password file for --key"))
+                        .arg(Arg::new("genesis").long("genesis").value_name("file").help("Genesis JSON file to derive genesis_hash and leaf rule"))
+                        .arg(Arg::new("genesis-hash").long("genesis-hash").value_name("0xHASH").help("32-byte genesis_hash for EIP-8559 chain binding")),
                 )
                 .subcommand(
                     Command::new("account-keygen")
@@ -5579,12 +6247,54 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("rpcdaemon")
-                .about("Run a read-only JSON-RPC worker in a separate process against the node's authenticated pinned state service. Killing this process does not stop the node. Remote access requires --rpc.state-token (or <datadir>/rpc-state.token). Stale view IDs after a reorg are refused.")
-                .arg(Arg::new("rpc.state-url").long("rpc.state-url").value_name("addr-or-path").required(true).help("State service address (host:port) or Unix socket path"))
-                .arg(Arg::new("rpc.state-token").long("rpc.state-token").value_name("token").help("Shared token; default is <datadir>/rpc-state.token"))
-                .arg(Arg::new("datadir").long("datadir").value_name("dir").help("Datadir used to find rpc-state.token (default: xone-data)"))
+                .about("Run a read-only JSON-RPC worker in a separate process. With --datadir it reads chain.mdbx and the segment files of a datadir directly, also while the node writes it; with --rpc.state-url it asks the node's authenticated pinned state service. Killing this process does not stop the node.")
+                .arg(Arg::new("rpc.state-url").long("rpc.state-url").value_name("addr-or-path").required_unless_present("datadir").help("State service address (host:port) or Unix socket path: proxy mode"))
+                .arg(Arg::new("rpc.state-token").long("rpc.state-token").value_name("token").requires("rpc.state-url").help("Shared token; default is <datadir>/rpc-state.token"))
+                .arg(Arg::new("datadir").long("datadir").value_name("dir").help("Without --rpc.state-url: serve this datadir read-only. With it: where rpc-state.token is read (default: xone-data)"))
                 .arg(Arg::new("http.addr").long("http.addr").value_name("addr").help("HTTP listen address (default 127.0.0.1)"))
-                .arg(Arg::new("http.port").long("http.port").value_name("port").help("HTTP listen port (default 8545)")),
+                .arg(Arg::new("http.port").long("http.port").value_name("port").help("HTTP listen port (default 8545)"))
+                .arg(Arg::new("http.api").long("http.api").value_name("list").conflicts_with("rpc.state-url").help("--datadir: namespaces to serve, comma separated (default eth,net,web3,trace,debug,ots,overlay,txpool). Writing and signing methods are never served."))
+                .arg(Arg::new("ws").long("ws").action(ArgAction::SetTrue).conflicts_with("rpc.state-url").help("--datadir: also serve WebSocket on the HTTP port"))
+                .arg(Arg::new("rpc.tx-forward-url").long("rpc.tx-forward-url").value_name("url").conflicts_with("rpc.state-url").help("--datadir: forward eth_sendRawTransaction to this endpoint (else it is not served)"))
+                .arg(Arg::new("rpc.state-pool-size").long("rpc.state-pool-size").value_name("n").requires("rpc.state-url").help("Proxy mode: state service connections kept open (default 16; 0 opens one per request)"))
+                .arg(Arg::new("rpc.state-idle-timeout").long("rpc.state-idle-timeout").value_name("secs").requires("rpc.state-url").help("Proxy mode: close a kept connection idle this long (default 25; the state service drops one after 30)"))
+                .arg(Arg::new("genesis").long("genesis").value_name("file").conflicts_with("rpc.state-url").help("Genesis JSON of a private chain (as --override.genesis)."))
+                .arg(Arg::new("chainspec").long("chainspec").value_name("file").requires("genesis").help("Fork table of a private chain (as --chainspec)."))
+                .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).conflicts_with_all(["genesis", "rpc.state-url"]).help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
+                .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with_all(["network", "genesis", "rpc.state-url"]).help("Built-in Ethereum network of the datadir (default: the network its chain marker records).")),
+        )
+        .subcommand(
+            Command::new("fork")
+                .about("Serve a read-only fork of a datadir with state branches held in memory: xone_setBalance, xone_setNonce, xone_setCode and xone_setStorageAt write to the active branch, xone_createBranch, xone_switchBranch and xone_listBranches manage them, xone_simulateBranches runs one call on several, xone_profileCall counts its opcodes and call frames. Nothing is written to the datadir; no transaction is mined.")
+                .arg(Arg::new("datadir").long("datadir").value_name("dir").required(true))
+                .arg(Arg::new("fork-block").long("fork-block").value_name("n").help("Block to pin (default: the head). Below the head the datadir must be --gcmode archive."))
+                .arg(Arg::new("http.addr").long("http.addr").value_name("addr").help("HTTP listen address (default 127.0.0.1)"))
+                .arg(Arg::new("http.port").long("http.port").value_name("port").help("HTTP listen port (default 8545)"))
+                .arg(Arg::new("ws").long("ws").action(ArgAction::SetTrue).help("Also serve WebSocket on the HTTP port"))
+                .arg(Arg::new("genesis").long("genesis").value_name("file").help("Genesis JSON of a private chain (as --override.genesis)."))
+                .arg(Arg::new("chainspec").long("chainspec").value_name("file").requires("genesis").help("Fork table of a private chain (as --chainspec)."))
+                .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).conflicts_with("genesis").help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
+                .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with_all(["network", "genesis"]).help("Built-in Ethereum network of the datadir (default: the network its chain marker records).")),
+        )
+        .subcommand(
+            Command::new("dry-run")
+                .about("Rehearse an operation on a datadir without writing to it.")
+                .subcommand_required(true)
+                .subcommand(
+                    Command::new("upgrade")
+                        .about("Replay the last blocks of a datadir under a candidate fork schedule. chain.mdbx is opened read-only; the state before the window is rebuilt in memory from the changesets. Each block runs under the datadir's rules, which must reproduce the stored receipts, then under the candidate. Exit 1 when a check fails: a block the datadir's rules cannot replay from the datadir alone (a reward checkpoint), a block the candidate refuses or changes, a pending schema migration, or a broken invariant. A window that starts below the retired archive history is refused. Stop the node, or run it on a snapshot.")
+                        .arg(Arg::new("datadir").long("datadir").value_name("dir"))
+                        .arg(Arg::new("chainspec").long("chainspec").value_name("file").help("Candidate fork table or genesis of the datadir's chain id."))
+                        .arg(Arg::new("override-fork").long("override-fork").value_name("row=block").action(ArgAction::Append).help("Schedule one fork row at a block in the candidate, as pragueBlock=<n>. The block must be at or below the head: the run fails when no replayed block runs under the change. XDC chains only; repeatable."))
+                        .arg(Arg::new("replay-blocks").long("replay-blocks").value_name("n").default_value("16").value_parser(clap::value_parser!(u64).range(1..)).help("Blocks up to the head to replay."))
+                        .arg(Arg::new("max-overlay-mb").long("max-overlay-mb").value_name("n").default_value("2048").value_parser(clap::value_parser!(u64)).help("Fail when the in-memory copy of prior values would be larger."))
+                        .arg(Arg::new("check-migrations").long("check-migrations").action(ArgAction::SetTrue).help("Fail when the datadir has a pending schema migration."))
+                        .arg(Arg::new("check-invariants").long("check-invariants").action(ArgAction::SetTrue).help("Check the state root of the head tables, and on XDC chains the system contract rules of xone invariants on the state after the replay."))
+                        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("One JSON report instead of text."))
+                        .arg(Arg::new("genesis").long("genesis").value_name("file").help("Genesis JSON of the datadir's private chain (as --override.genesis)."))
+                        .arg(Arg::new("network").long("network").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(["mainnet", "apothem", "devnet", "net2040"])).conflicts_with("genesis").help("Built-in XDC network of the datadir (default: the network its chain marker records)."))
+                        .arg(Arg::new("chain").long("chain").value_name("name").value_parser(clap::builder::PossibleValuesParser::new(xone_chainspec::EthereumNetwork::NAMES)).conflicts_with_all(["network", "genesis"]).help("Built-in Ethereum network of the datadir (default: the network its chain marker records).")),
+                ),
         )
         .subcommand(
             Command::new("upgrade")
@@ -5598,7 +6308,7 @@ pub fn command() -> Command {
                         .arg(Arg::new("name").long("name").value_name("name").help("Upgrade name (default: block-<at>)"))
                         .arg(Arg::new("sums").long("sums").value_name("SHA256SUMS").help("Release SHA256SUMS manifest that lists <binary> (required unless --gpg)"))
                         .arg(Arg::new("sig").long("sig").value_name("file").help("Signature of --sums: minisign (default <sums>.minisig), or with --gpg a detached GPG signature of --sums or the binary"))
-                        .arg(Arg::new("pubkey").long("pubkey").value_name("file").help("minisign public key file (default: the pinned release keys keys/xone-release.minisign.pub and keys/xone-release-2026-v1.minisign.pub, built in; a signature by either verifies)"))
+                        .arg(Arg::new("pubkey").long("pubkey").value_name("file").help("minisign public key file (default: the pinned release keys keys/xone-release.minisign.pub, keys/xone-release-2026-v1.minisign.pub, keys/xone-release-2026-v2.minisign.pub and keys/xone-release-2026-v3.minisign.pub, built in; a signature by any of them verifies)"))
                         .arg(Arg::new("gpg").long("gpg").action(ArgAction::SetTrue).help("Verify a packager GPG signature (--sig, --keyring) instead of the minisign release signature"))
                         .arg(Arg::new("keyring").long("keyring").value_name("pub.gpg").requires("gpg").help("With --gpg: public key file to import into an isolated GPG keyring"))
                         .arg(Arg::new("sha256").long("sha256").value_name("hex").help("Expected SHA-256 digest of <binary>"))
@@ -5675,6 +6385,13 @@ pub fn command() -> Command {
                 .arg(Arg::new("timeout").long("timeout").value_name("secs").default_value("300"))
                 .arg(Arg::new("interval").long("interval").value_name("secs").default_value("2"))
                 .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("Print the final status as one JSON line")),
+        )
+        .subcommand(
+            Command::new("rlp")
+                .about("Offline RLP tool: decode a hex item to nested JSON, or encode nested JSON (hex strings and arrays) to hex. Input is an argument or - for stdin.")
+                .subcommand_required(true)
+                .subcommand(Command::new("decode").arg(Arg::new("input").value_name("hex|-").default_value("-")))
+                .subcommand(Command::new("encode").arg(Arg::new("input").value_name("json|-").default_value("-"))),
         )
         .subcommand(
             Command::new("dumpgenesis")
@@ -5780,6 +6497,14 @@ pub fn manpage() -> Vec<u8> {
 
 /// the size limit of a downloading command. `always`: the limit applies even when the
 /// server declares a length (the file is read whole into memory).
+fn hegota_devnet1_arg() -> Arg {
+    Arg::new("state.hegota-devnet1")
+        .long("state.hegota-devnet1")
+        .action(ArgAction::SetTrue)
+        .requires("state.eth")
+        .help("Run Bogota networks with the hegota-devnet-1 rules (EEST tests-hegota-devnet@v1.0.0) instead of the hegota-devnet-0 rules. Needs --state.eth.")
+}
+
 fn download_max_arg(what: &str, default: &str, always: bool) -> Arg {
     let when = if always {
         "it applies to every download"
@@ -5988,14 +6713,80 @@ fn pq_v05_subcommands() -> Vec<Command> {
                 .arg(Arg::new("signature").long("signature").value_name("hex|@file").help("The owner PQ signature over the printed digest, hex or @file; without it the calldata carries an empty signature"))
                 .arg(Arg::new("rpc").long("rpc").value_name("url").default_value("http://127.0.0.1:8545").help("RPC of a node of the chain: http:// or https://"))
                 .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("Print one JSON object")),
+                        )
+                        .subcommand(
+                    Command::new("propose")
+                        .about("vaultProposePQ: propose the vault's candidate on 0x88 with --value wei stake (default 10,000,000 XDC).")
+                        .arg(Arg::new("vault").long("vault").value_name("addr").required(true).help("The PQOwnerVault address"))
+                        .arg(Arg::new("target").long("target").value_name("addr").required(true).help("The vault's candidate address"))
+                        .arg(Arg::new("value").long("value").value_name("wei").default_value("10000000000000000000000000").help("Stake to send with the call, in wei (default 10,000,000 XDC); part of the signed statement"))
+                .arg(Arg::new("owner-pk").long("owner-pk").value_name("hex|@file").required(true).help("The owner PQ public key, hex or @file"))
+                .arg(Arg::new("scheme").long("scheme").value_name("id").default_value("0x2").help("Scheme id of the owner PQ key (default 0x2, ML-DSA-65)"))
+                .arg(Arg::new("signature").long("signature").value_name("hex|@file").help("The owner PQ signature over the printed digest, hex or @file; without it the calldata carries an empty signature"))
+                .arg(Arg::new("rpc").long("rpc").value_name("url").default_value("http://127.0.0.1:8545").help("RPC of a node of the chain: http:// or https://"))
+                .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("Print one JSON object")),
                         ),
+                )
+                .subcommand(
+                    Command::new("frame-address")
+                        .about("Derive the deterministic CREATE2 post-quantum Type 0x06 frame account address for an xone-pq-2 account keystore (created by xone pq account-keygen).")
+                        .arg(Arg::new("key").long("key").value_name("file").required(true).help("PQ account keystore file (xone-pq-2, mode 0600)"))
+                        .arg(Arg::new("password").long("password").value_name("file").required(true).help("Password file for --key"))
+                        .arg(Arg::new("salt").long("salt").value_name("0xHASH").help("Optional 32-byte CREATE2 salt (default 0x00..00)"))
+                        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("Print one JSON object")),
+                )
+                .subcommand(
+                    Command::new("frame-send")
+                        .about("Build, sign and submit a post-freeze Type 0x06 post-quantum frame transaction via eth_sendRawTransaction (auto-deploys the PQ frame account via CREATE2 on first use).")
+                        .arg(Arg::new("rpc").long("rpc").value_name("url").default_value("http://127.0.0.1:8545").help("RPC of a node of the chain: http:// or https://"))
+                        .arg(Arg::new("key").long("key").value_name("file").required(true).help("PQ account keystore file (xone-pq-2, mode 0600)"))
+                        .arg(Arg::new("password").long("password").value_name("file").required(true).help("Password file for --key"))
+                        .arg(Arg::new("to").long("to").value_name("addr").required(true).help("Target contract or recipient address for the SENDER frame"))
+                        .arg(Arg::new("value").long("value").value_name("wei").default_value("0").help("Value in wei to send with the SENDER frame (decimal or 0x hex)"))
+                        .arg(Arg::new("data").long("data").value_name("hex|@file").help("Calldata for the SENDER frame, hex or @file"))
+                        .arg(Arg::new("salt").long("salt").value_name("0xHASH").help("Optional 32-byte CREATE2 salt (default 0x00..00)"))
+                        .arg(Arg::new("nonce").long("nonce").value_name("n").help("Override frame account nonce (default: eth_getTransactionCount pending)"))
+                        .arg(Arg::new("gas").long("gas").value_name("n").help("Execution gas limit for the SENDER frame (default 1000000)"))
+                        .arg(Arg::new("state-gas").long("state-gas").value_name("n").help("State gas limit for the SENDER frame (default 500000)"))
+                        .arg(Arg::new("max-fee").long("max-fee").value_name("wei").help("Total max_fee in wei for the Type 0x06 frame transaction"))
+                        .arg(Arg::new("max-priority-fee").long("max-priority-fee").value_name("wei").help("Max priority fee per gas in wei"))
+                        .arg(Arg::new("deploy").long("deploy").action(ArgAction::SetTrue).help("Force including the CREATE2 DEPLOY frame even if code already exists"))
+                        .arg(Arg::new("dry-run").long("dry-run").action(ArgAction::SetTrue).help("Build and sign the Type 0x06 transaction without submitting it"))
+                        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("Print one JSON object")),
+                )
+                .subcommand(
+                    Command::new("onboard-newcomer")
+                        .about("End-to-end post-freeze newcomer validator onboarding via Type 0x06 PQ frame transactions: calls PQRegistry.onboardPQNewcomer (and optionally PQOwnerVault.vaultProposePQ with --propose).")
+                        .arg(Arg::new("rpc").long("rpc").value_name("url").default_value("http://127.0.0.1:8545").help("RPC of a node of the chain: http:// or https://"))
+                        .arg(Arg::new("key").long("key").value_name("file").required(true).help("Funded PQ frame-account keystore file (xone-pq-2, mode 0600) that relays and pays gas/stake"))
+                        .arg(Arg::new("password").long("password").value_name("file").required(true).help("Password file for --key (also default for --owner-key and --candidate-key)"))
+                        .arg(Arg::new("owner").long("owner").value_name("addr").required(true).help("Newcomer cold owner address (must have no code and no legacy 0x88 history)"))
+                        .arg(Arg::new("owner-key").long("owner-key").value_name("file").required(true).help("Newcomer cold owner PQ keystore file (xone-pq-2, mode 0600)"))
+                        .arg(Arg::new("owner-password").long("owner-password").value_name("file").help("Separate password file for --owner-key"))
+                        .arg(Arg::new("candidate").long("candidate").value_name("addr").required(true).help("Newcomer validator candidate/coinbase address"))
+                        .arg(Arg::new("candidate-key").long("candidate-key").value_name("file").required(true).help("Newcomer candidate PQ keystore file (xone-pq-2, mode 0600)"))
+                        .arg(Arg::new("candidate-password").long("candidate-password").value_name("file").help("Separate password file for --candidate-key"))
+                        .arg(Arg::new("salt").long("salt").value_name("0xHASH").help("Optional 32-byte CREATE2 salt for the relayer frame account (default 0x00..00)"))
+                        .arg(Arg::new("propose").long("propose").action(ArgAction::SetTrue).help("After onboardPQNewcomer mines, also submit PQOwnerVault.vaultUploadKYCPQ with --kyc (0x88.propose is onlyKYCWhitelisted) and then vaultProposePQ with --stake"))
+                        .arg(Arg::new("kyc").long("kyc").value_name("string").help("KYC string the new vault uploads to 0x88 before --propose (required with --propose)"))
+                        .arg(Arg::new("stake").long("stake").value_name("wei").default_value("10000000000000000000000000").help("Stake in wei for --propose (default 10,000,000 XDC)"))
+                        .arg(Arg::new("gas").long("gas").value_name("n").help("Execution gas limit for onboardPQNewcomer SENDER frame (default 8000000)"))
+                        .arg(Arg::new("state-gas").long("state-gas").value_name("n").help("State gas limit for onboardPQNewcomer SENDER frame (default 20000000)"))
+                        .arg(Arg::new("max-fee").long("max-fee").value_name("wei").help("Total max_fee in wei for each Type 0x06 frame transaction"))
+                        .arg(Arg::new("max-priority-fee").long("max-priority-fee").value_name("wei").help("Max priority fee per gas in wei"))
+                        .arg(Arg::new("dry-run").long("dry-run").action(ArgAction::SetTrue).help("Build and sign onboardPQNewcomer without submitting"))
+                        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("Print one JSON object")),
                 );
     pq.get_subcommands().cloned().collect()
 }
 
 /// Flags of a lab build only: `docs/cli/flags.md` is the page of the default build and does not list them.
 #[cfg(test)]
-const LAB_ONLY_FLAGS: &[&str] = &["mine.pq-profile-key", "mine.pq-leaf-log-strict"];
+const LAB_ONLY_FLAGS: &[&str] = &[
+    "mine.pq-profile-key",
+    "mine.pq-leaf-log-strict",
+    "mine.pq-leaf-safety-margin",
+];
 
 /// The body of `docs/cli/flags.md`.
 #[cfg(test)]

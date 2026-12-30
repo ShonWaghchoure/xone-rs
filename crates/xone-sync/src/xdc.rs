@@ -129,8 +129,8 @@ impl BlockReader for Ctx {
 }
 
 impl Env for Ctx {
-    fn hash_of(&self, number: u64) -> Option<B256> {
-        Some(self.blocks.get(&number)?.hash)
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, xone_executor::ReadError> {
+        Ok(self.blocks.get(&number).map(|b| b.hash))
     }
     fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
         checkpoint::masternodes_of(&self.blocks.get(&checkpoint)?.header.extra_data).ok()
@@ -138,8 +138,8 @@ impl Env for Ctx {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         self.wide.iter().map(|(a, w)| (*a, w.clone())).collect()
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
-        self.codes.get(&hash).cloned()
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, xone_executor::ReadError> {
+        Ok(self.codes.get(&hash).cloned())
     }
     // V1 only: this context holds no V2 gap snapshots or burn records, so a V2 checkpoint block
     // is refused by the executor (`ExecError::NoBurn`, no standby pool) and never mis-paid.
@@ -168,7 +168,10 @@ impl Ctx {
                 .ok_or_else(|| ExecError::Failed(format!("no checkpoint header {cp}")))?
                 .header
         };
-        checkpoint::masternodes_of(&h.extra_data).map_err(|e| ExecError::Failed(e.to_string()))
+        checkpoint::masternodes_of(&h.extra_data).map_err(|e| match cp == own.number {
+            true => ExecError::Invalid(e.to_string()),
+            false => ExecError::Failed(e.to_string()),
+        })
     }
 
     /// The V1 inputs of the header verifier for `header`, whose parent is the tip.
@@ -490,12 +493,11 @@ impl BlockExecutor for XdcExecutor {
                 env: ctx,
                 derive: None,
             },
-        )
-        .map_err(fail)?;
+        )?;
         let mut snap = ctx
             .snap
             .apply(std::slice::from_ref(header), self.spec.xdpos.epoch)
-            .map_err(fail)?;
+            .map_err(|e| ExecError::Invalid(e.to_string()))?;
         reseed(&self.spec, &mut snap, &After(parent, &o.diff), n)?;
         if !snap.votes.is_empty() || !snap.tally.is_empty() {
             return Err(fail("a snapshot with votes in flight cannot be stored"));
@@ -545,7 +547,9 @@ impl BlockExecutor for XdcExecutor {
         let stored = Stored {
             hash: o.hash,
             header: header.clone(),
-            miner: header.v1_signer().map_err(fail)?,
+            miner: header
+                .v1_signer()
+                .map_err(|e| ExecError::Invalid(e.to_string()))?,
             signs: o.signs,
         };
         let ex = Execution {
@@ -556,6 +560,7 @@ impl BlockExecutor for XdcExecutor {
             access_list_hash: None,
             requests_hash: None,
             aux: aux.into(),
+            codes: Vec::new(),
             roots: Some(ReceiptRoots {
                 root: o.receipt_root,
                 bloom: o.bloom,

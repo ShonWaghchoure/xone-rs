@@ -129,6 +129,7 @@ fn install() -> Install {
                 receipts: vec![],
                 diff: Default::default(),
                 aux: Default::default(),
+                codes: Default::default(),
             })
             .collect(),
         headers: hs,

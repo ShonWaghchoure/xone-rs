@@ -42,6 +42,15 @@ pub fn decode_block(raw: &[u8]) -> Result<(Header, Body), FileError> {
 
 /// Like [`decode_block`], using the official subnet header layout when `subnet`.
 pub fn decode_block_layout(raw: &[u8], subnet: bool) -> Result<(Header, Body), FileError> {
+    decode_block_pq_v06(raw, subnet, None)
+}
+
+/// Like [`decode_block_layout`], enabling WP v0.6 slot-9 header decoding at or after `pq_v06_from`.
+pub fn decode_block_pq_v06(
+    raw: &[u8],
+    subnet: bool,
+    pq_v06_from: Option<u64>,
+) -> Result<(Header, Body), FileError> {
     let mut buf = raw;
     let outer = RlpHeader::decode(&mut buf)?;
     if !outer.list {
@@ -50,7 +59,11 @@ pub fn decode_block_layout(raw: &[u8], subnet: bool) -> Result<(Header, Body), F
     if buf.len() != outer.payload_length {
         return Err(FileError::Trailing);
     }
-    let header = Header::decode_spec(&mut buf, subnet)?;
+    let header = if subnet {
+        Header::decode_spec(&mut buf, true)?
+    } else {
+        Header::decode_pq_v06(&mut buf, pq_v06_from)?
+    };
     let list = RlpHeader::decode(&mut buf)?;
     if !list.list {
         return Err(alloy_rlp::Error::UnexpectedString.into());
@@ -112,6 +125,7 @@ pub fn decode_block_layout(raw: &[u8], subnet: bool) -> Result<(Header, Body), F
             transactions,
             uncles,
             withdrawals,
+            epoch_proof: None,
         },
     ))
 }

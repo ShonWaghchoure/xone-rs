@@ -231,6 +231,10 @@ pub fn fetch(
             pc.versions = xone_net::eth::PUBLIC_VERSIONS.to_vec();
         }
         pc.subnet = spec.xdpos.subnet;
+        pc.pq_v06_sidecar_from = match spec.pq_v06_sidecar_block {
+            xone_chainspec::ForkBlock::At(fork) => Some(fork),
+            _ => None,
+        };
         pc.handshake_timeout = deadline;
         pc.dial_timeout = deadline;
         pc.shutdown_grace = Duration::from_secs(1);
@@ -247,6 +251,8 @@ pub fn fetch(
                         return Err(format!("{addr}: disconnected at Status"))
                     }
                     Event::Message { .. } => {}
+                    #[cfg(feature = "pq-devnet")]
+                    Event::RetainedSidecarRequest { .. } => {}
                 }
             };
             let rid = |n: u64| (version >= 66).then_some(n);

@@ -209,3 +209,100 @@ fn a_dropped_recreation_leaves_the_head_trie_right() {
     p.commit_block(hash(17), hash(16), &next).unwrap();
     assert_eq!(p.root(), xone_state::trie::flat_root(p.flat()));
 }
+
+/// A disk-state head trie holds part of a storage trie, the rest as stubs, while a root is taken
+/// below the head: the copy shares those stubs, and each must still find its row.
+#[test]
+fn a_root_below_the_head_loads_the_stubs_it_shares_with_the_head() {
+    stubs_below_the_head(0, true);
+}
+
+/// `--state.trie-cache` keeps the storage tries of committed blocks: no other root is needed.
+#[test]
+fn a_root_below_the_head_loads_the_stubs_the_trie_cache_kept() {
+    stubs_below_the_head(1 << 20, false);
+}
+
+/// `held`: a root on the head, not committed, loads part of the storage trie.
+fn stubs_below_the_head(trie_cache: usize, held: bool) {
+    use xone_state::{Flush, NodeRows, StateTrie};
+    #[derive(Default)]
+    struct TrieRows(Mutex<BTreeMap<Vec<u8>, Vec<u8>>>);
+    impl NodeRows for TrieRows {
+        fn node(&self, key: &[u8]) -> Option<Vec<u8>> {
+            self.0.lock().unwrap().get(key).cloned()
+        }
+    }
+    impl TrieRows {
+        fn apply(&self, f: &Flush) {
+            let mut m = self.0.lock().unwrap();
+            for p in &f.del_prefix {
+                m.retain(|k, _| !k.starts_with(p));
+            }
+            for k in &f.del {
+                m.remove(k);
+            }
+            m.extend(f.put.iter().cloned());
+        }
+    }
+    let contract = Address::with_last_byte(0x89);
+    let write = |nonce: u64, slots: std::ops::Range<u64>| {
+        let mut d = StateDiff::default();
+        d.accounts.insert(
+            contract,
+            Some(Account {
+                nonce,
+                ..Default::default()
+            }),
+        );
+        for s in slots {
+            d.storage
+                .insert((contract, B256::from(U256::from(s))), U256::from(nonce));
+        }
+        d
+    };
+    let blocks = [write(1, 0..500), write(2, 0..1), write(3, 1..2)];
+    let rows = Arc::new(TrieRows::default());
+    let trie = StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH)
+        .with_prune_depth(1)
+        .with_trie_cache(trie_cache);
+    let mut p = StateProvider::from_head_with(MemFlat::default(), (0, hash(0)), vec![], 64, trie);
+    let mut plain = StateProvider::new(MemFlat::default(), 0, hash(0), 64);
+    for (n, d) in (1u64..).zip(&blocks[..2]) {
+        let (_, f) = p.trie_rows(d).unwrap();
+        rows.apply(&f);
+        p.commit_block(hash(n), hash(n - 1), d).unwrap();
+        p.trie_finish();
+        plain.commit_block(hash(n), hash(n - 1), d).unwrap();
+    }
+    let mut delete = write(9, 0..0);
+    for s in 100..140u64 {
+        let slot = B256::from(U256::from(s));
+        delete.storage.insert((contract, slot), U256::ZERO);
+    }
+    let probes = [write(9, 100..101), delete];
+    let below = |p: &StateProvider<MemFlat>| {
+        let v = p.at(hash(1)).unwrap();
+        probes.each_ref().map(|d| v.root_with(d))
+    };
+    let want = below(&plain);
+    assert!(want.iter().all(Result::is_ok));
+    let on_head = |p: &StateProvider<MemFlat>| p.at(hash(2)).unwrap().root_with(&blocks[2]);
+    let next = on_head(&plain).unwrap();
+    if held {
+        assert_eq!(below(&p), want, "nothing held by the head");
+        assert_eq!(on_head(&p), Ok(next));
+    }
+    let got = below(&p);
+    // the head is unharmed: the next block still gets its root and commits
+    let (root, f) = p.trie_rows(&blocks[2]).unwrap();
+    assert_eq!(root, next, "the head after the root below it");
+    rows.apply(&f);
+    p.commit_block(hash(3), hash(2), &blocks[2]).unwrap();
+    p.trie_finish();
+    assert!(!p.trie_failed());
+    assert_eq!(
+        got, want,
+        "insert and delete, part of the storage trie held by the head"
+    );
+}

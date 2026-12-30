@@ -30,6 +30,39 @@ pub fn register(r: &mut crate::server::Registry) {
     r.add("eth_getPqKeysRoot", Cost::C1, keys_root);
     r.add("eth_getPqMigrationStage", Cost::C0, migration_stage);
     r.add("eth_getPqEpochProof", Cost::C0, epoch_proof);
+    r.add(
+        "eth_getPqRegistrationReadiness",
+        Cost::C1,
+        registration_readiness,
+    );
+    r.add(
+        "eth_getPqLeafAllowanceStatus",
+        Cost::C0,
+        leaf_allowance_status,
+    );
+}
+
+/// `eth_getPqLeafAllowanceStatus`: the remaining-leaf status of every stateful profile key set
+/// this node loaded, refreshed when a key loads, when the leaf policy is set, and after each
+/// signature. An empty list when no profile signer runs in this process.
+#[cfg(feature = "pq-devnet")]
+fn leaf_allowance_status(_c: &crate::server::Ctx, _p: &Params) -> R {
+    let rows: Vec<Value> = xone_consensus::v2::pq_metrics::leaf_status()
+        .into_iter()
+        .map(|r| {
+            json!({
+                "keysetVersion": r.keyset_version,
+                "totalLeaves": r.total_leaves,
+                "remainingLeaves": r.remaining_leaves,
+                "remainingPctBps": r.remaining_pct_bps,
+                "estimatedRemainingSeconds": r.estimated_remaining_seconds,
+                "alertLevel": r.alert_level,
+                "safetyStopTriggered": r.safety_stop_triggered,
+                "safetyStopMargin": r.safety_stop_margin,
+            })
+        })
+        .collect();
+    Ok(Value::Array(rows))
 }
 
 fn row(f: ForkBlock) -> Value {
@@ -144,11 +177,15 @@ fn account(c: &crate::server::Ctx, p: &Params) -> R {
     let block_i = if is_block_ref(p, 1) { 1 } else { 2 };
     let epoch = if block_i == 1 { None } else { epoch_arg(p, 1)? };
     let (n, mut v) = at(c, p, block_i, |s| {
+        use xone_state::system_contracts::validator_0x88;
         let get = |k: B256| sload(s, k);
         let latest = a1::read_latest_committed_epoch(get);
         let epoch = epoch.unwrap_or(latest);
         let rec = a1::read_candidate_record(who, get);
-        let effective = rec.effective_at(epoch).map(key_json);
+        let current_owner = validator_0x88::candidate_owner(&s, who);
+        let effective_keys = rec.effective_keys_for_owner(epoch, current_owner);
+        let effective = effective_keys.first().copied().map(key_json);
+        let effective_list: Vec<Value> = effective_keys.into_iter().map(key_json).collect();
         json!({
             "address": addr(who),
             "epoch": q(epoch),
@@ -157,8 +194,11 @@ fn account(c: &crate::server::Ctx, p: &Params) -> R {
             "candidate": {
                 "active": rec.active.as_ref().map(key_json),
                 "pending": rec.pending.as_ref().map(key_json),
+                "backup": rec.backup.as_ref().map(key_json),
+                "registeredOwner": rec.registered_owner.map_or(Value::Null, addr),
                 "retired": rec.retired,
                 "effective": effective,
+                "effectiveKeys": effective_list,
             },
             "nonce": q(a1::read_nonce(who, get)),
             "vault": a1::read_vault(who, get).map_or(Value::Null, addr),
@@ -259,4 +299,67 @@ fn migration_stage(c: &crate::server::Ctx, p: &Params) -> R {
         _ => crate::eth::state_block(c, p, 0)?.0,
     };
     Ok(stage_json(c.be.chain.spec(), n))
+}
+
+/// P1 entry threshold of WP v0.6 section 9.1: at least 90 percent of candidate stake registered.
+#[cfg(feature = "pq-devnet")]
+const P1_REGISTRATION_THRESHOLD_BPS: u64 = 9_000;
+
+/// `eth_getPqRegistrationReadiness(block?)`: live P0 stake-weighted post-quantum registration of
+/// the `0x88` candidates in the state of `block` (default `latest`). A candidate counts as
+/// registered when `PQRegistry` `0x…009b` holds an effective candidate key for it at the epoch of
+/// `block`; its stake is its `0x88` cap. `registeredStakeBps` is `floor(registeredStake *
+/// 10000 / totalStake)` (0 when the total stake is zero) and `meets90PctThreshold` is true from
+/// 9000 bps.
+#[cfg(feature = "pq-devnet")]
+fn registration_readiness(c: &crate::server::Ctx, p: &Params) -> R {
+    use xone_state::system_contracts::validator_0x88;
+    let epoch_len = c.be.chain.spec().xdpos.epoch.max(1);
+    let n = match crate::eth::state_at(c, p, 0)? {
+        crate::eth::StateAt::Block(n, _) => n,
+        crate::eth::StateAt::Pending => c.be.chain.head().0.saturating_add(1),
+    };
+    let epoch = n / epoch_len;
+    let (registered, total, registered_stake, total_stake) = crate::eth::query_at(c, p, 0, |s| {
+        let mut registered = 0u64;
+        let mut total = 0u64;
+        let mut registered_stake = U256::ZERO;
+        let mut total_stake = U256::ZERO;
+        for candidate in validator_0x88::candidates(&s) {
+            if candidate.is_zero() {
+                continue;
+            }
+            let cap = validator_0x88::candidate_cap(&s, candidate);
+            total = total.saturating_add(1);
+            total_stake = total_stake.saturating_add(cap);
+            let current_owner = validator_0x88::candidate_owner(&s, candidate);
+            let record = a1::read_candidate_record(candidate, |k| sload(s, k));
+            if !record
+                .effective_keys_for_owner(epoch, current_owner)
+                .is_empty()
+            {
+                registered = registered.saturating_add(1);
+                registered_stake = registered_stake.saturating_add(cap);
+            }
+        }
+        (registered, total, registered_stake, total_stake)
+    })?;
+    let bps = if total_stake.is_zero() {
+        0
+    } else {
+        u64::try_from(registered_stake.saturating_mul(U256::from(10_000u64)) / total_stake)
+            .unwrap_or(10_000)
+            .min(10_000)
+    };
+    Ok(json!({
+        "block": q(n),
+        "epoch": q(epoch),
+        "registeredCandidates": q(registered),
+        "totalCandidates": q(total),
+        "registeredStake": crate::json::qu(registered_stake),
+        "totalStake": crate::json::qu(total_stake),
+        "registeredStakeBps": q(bps),
+        "thresholdBps": q(P1_REGISTRATION_THRESHOLD_BPS),
+        "meets90PctThreshold": bps >= P1_REGISTRATION_THRESHOLD_BPS,
+    }))
 }

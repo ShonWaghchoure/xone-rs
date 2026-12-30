@@ -575,6 +575,16 @@
           "minimum": 0,
           "type": "integer"
         },
+        "rpc_method_concurrency": {
+          "default": "",
+          "description": "`--rpc.method-concurrency`: `method=N` pairs, comma-separated; empty is no cap.",
+          "type": "string"
+        },
+        "rpc_method_timeout": {
+          "default": "",
+          "description": "`--rpc.method-timeout`: `method=duration` pairs, comma-separated; empty is none.",
+          "type": "string"
+        },
         "rpc_pending_block": {
           "$ref": "#/$defs/PendingBlock",
           "default": "full",
@@ -862,6 +872,21 @@
           "default": "xone",
           "type": "string"
         },
+        "otlp": {
+          "default": null,
+          "description": "`--metrics.otlp`: OTLP/HTTP collector for metrics (`http://` or `https://`, no credentials).\nOff when unset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "otlp_interval_secs": {
+          "default": 15,
+          "description": "`--metrics.otlp.interval`: seconds between exports.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "url": {
           "default": null,
           "description": "`http://host:port[/prefix]`; credentials in the URL are refused.",
@@ -1077,6 +1102,13 @@
             "string",
             "null"
           ]
+        },
+        "tx_select_max_ms": {
+          "default": 50,
+          "description": "`--producer.tx-select-max-ms`: wall-clock budget of a custom transaction selector per block\n(`NodeBuilder::with_tx_selector`). After it the default fee order fills the block.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "unlock": {
           "default": [],
@@ -1373,6 +1405,25 @@
     "SyncCfg": {
       "additionalProperties": false,
       "properties": {
+        "archive_proofs": {
+          "default": false,
+          "description": "`--state.archive-proofs`: keep every version of the state trie rows, so `eth_getProof`\nanswers for any block recorded since. With `--state.disk` and `--gcmode archive` only.",
+          "type": "boolean"
+        },
+        "archive_proofs_deep": {
+          "default": 256,
+          "description": "`--state.archive-proofs.deep-interval`: blocks between checkpoints of a deeper node.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "archive_proofs_shallow": {
+          "default": 32,
+          "description": "`--state.archive-proofs.shallow-interval`: blocks between checkpoints of a top-level node.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "batch_blocks": {
           "default": 0,
           "description": "`--sync.batch-blocks`: during catch-up, up to this many blocks share one MDBX write\ntransaction on a node that does not sign; 0 or 1 is one transaction per block.",
@@ -1427,7 +1478,7 @@
           "type": "integer"
         },
         "cache_mb": {
-          "default": 4096,
+          "default": 1024,
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -1464,12 +1515,22 @@
             "null"
           ]
         },
+        "db_compat_schema": {
+          "default": "current",
+          "description": "`--db.compat-schema`: `current` or `previous` (a new or snap-synced datadir stays at the\nschema of the previous release).",
+          "type": "string"
+        },
         "db_growth_step": {
           "default": 67108864,
           "description": "`--db.growth-step`: bytes the MDBX database grows by.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "db_io_uring": {
+          "default": false,
+          "description": "`--db.io-uring`: Linux batched read queue for cold DiskFlat and XSEG ranges. Off by default.",
+          "type": "boolean"
         },
         "db_max_size": {
           "default": 1099511627776,
@@ -1520,7 +1581,7 @@
         },
         "gcmode": {
           "default": "full",
-          "description": "full, or archive: the state of every block from genesis (`gc_mode`, [`Config::check`]).",
+          "description": "full, or archive: the state of every block from genesis (`gc_mode`, [`Config::check`]).\nArchive mode (`--gcmode archive` or `--prune archive`) also retains post-quantum consensus\nsidecars across all epochs instead of pruning after `K = 10` epochs.",
           "enum": [
             "full",
             "archive"
@@ -1547,6 +1608,11 @@
             "null"
           ]
         },
+        "history_cut": {
+          "default": "",
+          "description": "`--history.chain postprague|postosaka|<number>:<hash>`; empty is none.",
+          "type": "string"
+        },
         "keccak_lanes": {
           "default": false,
           "description": "`--state.keccak-lanes`: hash the children of one trie branch together during the state-root\ncommit, with four-lane Keccak when the CPU has AVX2 and the one-lane hash otherwise. The\nroot is the same either way. Default off.",
@@ -1568,9 +1634,37 @@
             "null"
           ]
         },
+        "log_catchup": {
+          "default": 256,
+          "description": "`--logindex.catchup`: blocks the log index catch-up adds after a head; 0 is off.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "log_history": {
           "default": 0,
           "description": "`--history.logs`: recent blocks whose logs are served; 0 is the whole chain.\nDisk follows `--history.receipts` (logs live in receipts); this is the RPC window.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_buffered_blocks": {
+          "default": 32,
+          "description": "`--engine.max-buffered-blocks`: buffered blocks at which an import waits for the persist.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_reorg_depth": {
+          "default": 0,
+          "description": "`--engine.maxreorgdepth`: the deepest head rewind `engine_forkchoiceUpdated` follows; 0 is no cap.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "memory_block_buffer_target": {
+          "default": 0,
+          "description": "`--engine.memory-block-buffer-target`: newest blocks a persist leaves in memory.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -1597,6 +1691,13 @@
           "description": "`--sync.overlap`: a block executes over the head plus the block whose commit is in flight.",
           "type": "boolean"
         },
+        "persistence_threshold": {
+          "default": 0,
+          "description": "`--engine.persistence-threshold`: blocks kept in memory before a persistence thread\nwrites them, on a node that does not sign; 0 (the default) writes each block as it commits.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "pre_merge_drop": {
           "default": false,
           "description": "`--history.pre-merge=drop`: no bodies or receipts below the merge block (Ethereum networks).",
@@ -1606,6 +1707,46 @@
           "default": "all",
           "description": "`--history.preimages`: `all` or `required` (address preimages only).",
           "type": "string"
+        },
+        "prune_account_history": {
+          "default": null,
+          "description": "`--prune.account-history`: `distance:N` or `minimal`; the state window, so it must equal\n`prune_storage_history`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prune_bodies": {
+          "default": null,
+          "description": "`--prune.bodies`: `full`, `distance:N`, `before:B` or `minimal`; replaces `body_history`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prune_receipts": {
+          "default": null,
+          "description": "`--prune.receipts`: as `prune_bodies`, for receipts.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prune_storage_history": {
+          "default": null,
+          "description": "`--prune.storage-history`: as `prune_account_history`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prune_transaction_lookup": {
+          "default": null,
+          "description": "`--prune.transaction-lookup`: as `prune_bodies`, for the transaction index.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "readahead": {
           "default": "auto",
@@ -1633,6 +1774,13 @@
           "default": "",
           "description": "`--history.retain-logs`: comma-separated contract addresses whose receipts are kept\nafter receipt pruning, each with an optional `:full`, `:distance:N` or `:before:B`\nwindow. Empty: no selection.",
           "type": "string"
+        },
+        "slot_filter_mb": {
+          "default": 0,
+          "description": "`--state.slot-filter-mb`: megabytes of the absent-slot filter over `HashedStorages` on disk\nstate; 0 is off.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         },
         "snap_beacon": {
           "default": null,
@@ -1675,9 +1823,19 @@
             "null"
           ]
         },
+        "snap_shard_build": {
+          "default": false,
+          "description": "`--snap.shard-build`: hold snap rows above the download frontier in sorted runs on disk\ninstead of writing them early, keep the bulk-load sessions over a pivot move, and move the\npivot forward before snap peers drop its root. Default off.",
+          "type": "boolean"
+        },
         "snap_v2": {
           "default": "auto",
           "description": "`--snap.v2`: use snap/2 access lists (EIP-8189) instead of trie healing when the pivot moves\nover a finished download. `auto` (default): when Amsterdam is active at the pivot; `on`;\n`off`. Without a snap/2 peer or a window it heals as before.",
+          "type": "string"
+        },
+        "snap_xpre3": {
+          "default": "off",
+          "description": "`--snap.xpre3`: download snap state with xpre/3 chunks when a peer shares that capability.\n`off` (default) keeps the download on snap/1. `on` uses chunks and falls back to snap/1.",
           "type": "string"
         },
         "state_disk": {
@@ -1752,6 +1910,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "account_share_pct": {
+          "default": 0,
+          "description": "`--txpool.account-share-pct`: percent of `global_slots` one sender may hold; 0 is off.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
         "account_slots": {
           "default": 16,
           "format": "uint64",
@@ -1765,11 +1931,31 @@
           "minimum": 0,
           "type": "integer"
         },
+        "blob_datadir": {
+          "default": "",
+          "description": "`--blobpool.datadir`: where blob sidecars are kept; empty is `<datadir>/blobpool`.",
+          "type": "string"
+        },
+        "blob_fetch_probability": {
+          "default": 15,
+          "description": "`--blobpool.fetchprobability`: percent of blob announcements fetched in full (15 to 100).",
+          "format": "uint64",
+          "maximum": 100,
+          "minimum": 15,
+          "type": "integer"
+        },
         "blob_per_account": {
           "default": 16,
           "description": "`--blobpool.maxperaccount`: blob transactions one sender may hold; 0 is no limit.",
           "format": "uint64",
           "minimum": 0,
+          "type": "integer"
+        },
+        "blob_price_bump": {
+          "default": 100,
+          "description": "`--blobpool.pricebump`: percent a blob replacement raises every fee cap (at least 100).",
+          "format": "uint64",
+          "minimum": 100,
           "type": "integer"
         },
         "censor_addresses": {
@@ -2035,6 +2221,40 @@
       "description": "Record a changed consensus schedule whose changes all lie ahead of the head\n(`--chainspec.update`); a change at an active rule is refused regardless.",
       "type": "boolean"
     },
+    "cold_copy_batch": {
+      "default": 1024,
+      "description": "`--cold.copy-batch`: blocks of chunks one cold-tier pass copies (at least one chunk).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "cold_datadir": {
+      "default": null,
+      "description": "`--cold.datadir`: a second volume finalized history chunks are copied to. None: off.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "cold_evict_hot": {
+      "default": false,
+      "description": "`--cold.evict-hot`: replace verified hot chunks with links to the cold copies.",
+      "type": "boolean"
+    },
+    "cold_hot_keep_blocks": {
+      "default": 4096,
+      "description": "`--cold.hot-keep-blocks`: chunks within this many blocks below `cold_head` stay hot.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "cold_poll_interval_ms": {
+      "default": 2000,
+      "description": "`--cold.poll-interval-ms`: the pause between two cold-tier passes.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
     "datadir": {
       "default": "xone-data",
       "type": "string"
@@ -2127,6 +2347,21 @@
         "seed": null
       }
     },
+    "engine_prewarm_reuse": {
+      "default": false,
+      "description": "`--engine.prewarm-reuse`: commit a worker's result whose reads still hold.",
+      "type": "boolean"
+    },
+    "engine_prewarm_workers": {
+      "default": null,
+      "description": "`--engine.prewarm-workers`: threads that run a block's later transactions ahead of the\nserial loop. `None`: `min(cores / 2, 4)`.",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "engine_vops_profiles": {
       "default": false,
       "description": "`--engine.vops-profiles`: `engine_getInclusionListV1` offers only what the EIP-8369 VOPS\nProfile 1 covers (decision record 5953). Devnet only: refused on Ethereum mainnet, Sepolia,\nHoodi and XDC networks. Default off: the offered list does not change.",
@@ -2172,6 +2407,28 @@
       "default": false,
       "description": "`--graphql`: serve EIP-1767 at `/graphql` on the HTTP listener.",
       "type": "boolean"
+    },
+    "health_webhook_cooldown_secs": {
+      "default": 300,
+      "description": "`--health.webhook-cooldown-secs`: seconds between reminders while the node stays unhealthy.",
+      "format": "uint64",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "health_webhook_interval_secs": {
+      "default": 30,
+      "description": "`--health.webhook-interval-secs`: seconds between health samples.",
+      "format": "uint64",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "health_webhook_url": {
+      "default": null,
+      "description": "`--health.webhook-url`: a URL that gets one JSON POST when the node's health changes; off when unset.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "history_serve": {
       "default": null,
@@ -2271,6 +2528,8 @@
         "rpc_ipc_connections": 16,
         "rpc_log_query_limit": 1000,
         "rpc_logs_max_results": 10000,
+        "rpc_method_concurrency": "",
+        "rpc_method_timeout": "",
         "rpc_pending_block": "full",
         "rpc_proof_views_mb": 0,
         "rpc_range_limit": 10000,
@@ -2346,6 +2605,8 @@
         "influx_v2": false,
         "interval_secs": 15,
         "job": "xone",
+        "otlp": null,
+        "otlp_interval_secs": 15,
         "url": null
       }
     },
@@ -2377,6 +2638,7 @@
         "signer_tls_key_password": null,
         "signer_tls_policy": "compatible",
         "signer_token_file": null,
+        "tx_select_max_ms": 50,
         "unlock": []
       }
     },
@@ -2505,6 +2767,27 @@
       "minimum": 0,
       "type": "integer"
     },
+    "pruning_full_trigger_cooldown": {
+      "default": 86400,
+      "description": "`--pruning.full-trigger-cooldown`: minimum seconds between two triggered state prunes\n(default 86400).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "pruning_full_trigger_free_mb": {
+      "default": 0,
+      "description": "`--pruning.full-trigger-free-mb`: MiB free on the datadir volume below which the online\nstate prune starts (0 = off, the default).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "pruning_full_trigger_size_gb": {
+      "default": 0,
+      "description": "`--pruning.full-trigger-size-gb`: GiB of live state database above which the online state\nprune starts (0 = off, the default).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
     "readyz_max_head_age_secs": {
       "default": 180,
       "description": "`--metrics.readyz.maxheadage`: /readyz stale_head threshold, seconds.",
@@ -2531,6 +2814,14 @@
     "rpc_historical": {
       "default": null,
       "description": "`--rpc.historical`: an archive JSON-RPC URL (https, or http on a loopback host) that\nanswers the reads below this node's history or state floor.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rpc_method_filter": {
+      "default": null,
+      "description": "`--rpc.method-filter`: `allow <method>` and `deny <method>` rules for HTTP and WebSocket callers, with or\nwithout a JWT. Not applied to IPC or the Engine API. Off when None.",
       "type": [
         "string",
         "null"
@@ -2777,6 +3068,9 @@
     "sync": {
       "$ref": "#/$defs/SyncCfg",
       "default": {
+        "archive_proofs": false,
+        "archive_proofs_deep": 256,
+        "archive_proofs_shallow": 32,
         "batch_blocks": 0,
         "beacon_api_headers": [],
         "beacon_checkpoint": null,
@@ -2784,13 +3078,15 @@
         "beacon_light_head": false,
         "bodies_from": null,
         "body_history": 0,
-        "cache_mb": 4096,
+        "cache_mb": 1024,
         "cache_nocap": false,
         "cache_prewarm_pool": false,
         "chunk_bytes": 2147483648,
         "commit_per_run": false,
         "cpu_cores": null,
+        "db_compat_schema": "current",
         "db_growth_step": 67108864,
+        "db_io_uring": false,
         "db_max_size": 1099511627776,
         "db_page_size": 0,
         "db_segment_readers": 16,
@@ -2801,26 +3097,40 @@
         "gcmode": "full",
         "halt_block": null,
         "halt_time": null,
+        "history_cut": "",
         "keccak_lanes": false,
         "light_checkpoint": null,
         "light_upstream": null,
+        "log_catchup": 256,
         "log_history": 0,
+        "max_buffered_blocks": 32,
+        "max_reorg_depth": 0,
+        "memory_block_buffer_target": 0,
         "minimal": false,
         "mode": "full",
         "overlap": false,
+        "persistence_threshold": 0,
         "pre_merge_drop": false,
         "preimages": "all",
+        "prune_account_history": null,
+        "prune_bodies": null,
+        "prune_receipts": null,
+        "prune_storage_history": null,
+        "prune_transaction_lookup": null,
         "readahead": "auto",
         "receipt_history": 0,
         "receipts_from": null,
         "retain_logs": "",
+        "slot_filter_mb": 0,
         "snap_beacon": null,
         "snap_builtin_root": false,
         "snap_fallback_full_after": 0,
         "snap_gap_rpc": null,
         "snap_pin_chain": false,
         "snap_pins": null,
+        "snap_shard_build": false,
         "snap_v2": "auto",
+        "snap_xpre3": "off",
         "state_disk": null,
         "state_history": null,
         "target": null,
@@ -2852,9 +3162,13 @@
       "$ref": "#/$defs/TxPool",
       "default": {
         "account_queue": 64,
+        "account_share_pct": 0,
         "account_slots": 16,
         "blob_datacap": 1073741824,
+        "blob_datadir": "",
+        "blob_fetch_probability": 15,
         "blob_per_account": 16,
+        "blob_price_bump": 100,
         "censor_addresses": [],
         "censor_blocks": 5,
         "censor_detect": false,

@@ -199,6 +199,7 @@ fn run(spec: &ChainSpec, w: &World, txs: Vec<Bytes>, number: u64) -> BlockOutcom
         transactions: txs,
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     execute_unsealed(spec, w, &header, Address::ZERO, &body, &parent, w).unwrap()
 }
@@ -444,4 +445,312 @@ fn exit_withdraw_does_not_sweep_before_stage_3() {
     assert_eq!(balance(&w, &o, OWNER), U256::from(PRE_OWNER));
     assert_eq!(balance(&w, &o, SWEEP), U256::from(PRE_SWEEP));
     assert_eq!(balance(&w, &o, V88), U256::from(STAKE));
+}
+
+// ---- 0x88.resign execution hook + gap_commit owner & dual-key checks ----
+
+/// Runtime that emits non-indexed `Resign(address _owner, address _candidate)` and stops (or reverts).
+fn resign_emitter_code(owner: Address, candidate: Address, revert: bool) -> Vec<u8> {
+    let topic0 = keccak256("Resign(address,address)");
+    let mut code = Vec::new();
+    // MSTORE owner at 0x00, candidate at 0x20
+    code.push(0x7f);
+    code.extend_from_slice(owner.into_word().as_slice());
+    code.extend_from_slice(&[0x60, 0x00, 0x52]);
+    code.push(0x7f);
+    code.extend_from_slice(candidate.into_word().as_slice());
+    code.extend_from_slice(&[0x60, 0x20, 0x52]);
+    // LOG1(offset=0, size=64, topic0)
+    code.push(0x7f);
+    code.extend_from_slice(topic0.as_slice());
+    code.extend_from_slice(&[0x60, 0x40, 0x60, 0x00, 0xa1]);
+    if revert {
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
+    } else {
+        code.push(0x00);
+    }
+    code
+}
+
+fn world_with_full_candidate_record(
+    owner: Address,
+    candidate: Address,
+    revert_resign: bool,
+) -> (World, B256, B256, B256) {
+    use xone_consensus::v2::pq_registry_a1::{
+        mapping_address_slot, solidity_bytes_writes, struct_field_slot, SLOT_CANDIDATE_BACKUP_KEY,
+        SLOT_CANDIDATE_RECORD, SLOT_CANDIDATE_REGISTERED_OWNER,
+    };
+
+    let mut w = world();
+    // Deploy resign emitter at 0x88
+    put_code(
+        &mut w,
+        V88,
+        &resign_emitter_code(owner, candidate, revert_resign),
+    );
+
+    // Populate active, pending, registeredOwner (slot 14), and backup (slot 15) in PQRegistry.
+    let base = mapping_address_slot(candidate, SLOT_CANDIDATE_RECORD);
+    let active_kh = keccak256(PK);
+    let pending_pk = [0x66u8; 40];
+    let pending_kh = keccak256(pending_pk);
+    let backup_pk = [0x77u8; 40];
+    let backup_kh = keccak256(backup_pk);
+
+    w.slots.insert(
+        (REG, struct_field_slot(base, 1)),
+        U256::from_be_bytes(active_kh.0),
+    );
+    w.slots.insert(
+        (REG, struct_field_slot(base, 2)),
+        U256::from(2u64) | (U256::from(5u64) << 16),
+    );
+    w.slots.insert(
+        (REG, struct_field_slot(base, 3)),
+        U256::from_be_bytes(pending_kh.0),
+    );
+    for (s, v) in solidity_bytes_writes(struct_field_slot(base, 5), &pending_pk) {
+        w.slots.insert((REG, s), v);
+    }
+    w.slots.insert(
+        (
+            REG,
+            mapping_address_slot(candidate, SLOT_CANDIDATE_REGISTERED_OWNER),
+        ),
+        U256::from_be_bytes(owner.into_word().0),
+    );
+    let bak_base = mapping_address_slot(candidate, SLOT_CANDIDATE_BACKUP_KEY);
+    w.slots
+        .insert((REG, bak_base), U256::from(2u64) | (U256::from(1u64) << 16));
+    w.slots.insert(
+        (REG, struct_field_slot(bak_base, 1)),
+        U256::from_be_bytes(backup_kh.0),
+    );
+    for (s, v) in solidity_bytes_writes(struct_field_slot(bak_base, 2), &backup_pk) {
+        w.slots.insert((REG, s), v);
+    }
+    (w, active_kh, pending_kh, backup_kh)
+}
+
+#[test]
+fn resign_hook_clears_active_pending_backup_and_retires_keys() {
+    use xone_consensus::v2::pq_registry_a1::{
+        mapping_address_slot, mapping_bytes32_slot, struct_field_slot, SLOT_CANDIDATE_BACKUP_KEY,
+        SLOT_CANDIDATE_RECORD, SLOT_CANDIDATE_REGISTERED_OWNER, SLOT_RETIRED_KEY,
+    };
+
+    let (w, active_kh, pending_kh, backup_kh) =
+        world_with_full_candidate_record(OWNER, CAND, false);
+    let s = spec(Some((1, 100, 200)));
+    let o = run(&s, &w, vec![signed(V88, 0, s.chain_id)], 10);
+    assert!(o.receipts[0].success);
+
+    // Active, pending, registeredOwner, and backup slots are cleared to zero.
+    let base = mapping_address_slot(CAND, SLOT_CANDIDATE_RECORD);
+    for off in 0..=5 {
+        assert_eq!(
+            stored(&o, REG, struct_field_slot(base, off)),
+            Some(U256::ZERO)
+        );
+    }
+    assert_eq!(
+        stored(
+            &o,
+            REG,
+            mapping_address_slot(CAND, SLOT_CANDIDATE_REGISTERED_OWNER)
+        ),
+        Some(U256::ZERO)
+    );
+    let bak_base = mapping_address_slot(CAND, SLOT_CANDIDATE_BACKUP_KEY);
+    for off in 0..=2 {
+        assert_eq!(
+            stored(&o, REG, struct_field_slot(bak_base, off)),
+            Some(U256::ZERO)
+        );
+    }
+    // All three key hashes are retired in slot 6.
+    for kh in [active_kh, pending_kh, backup_kh] {
+        assert_eq!(
+            stored(&o, REG, mapping_bytes32_slot(kh, SLOT_RETIRED_KEY)),
+            Some(U256::from(1u64))
+        );
+    }
+}
+
+#[test]
+fn resign_hook_is_noop_on_reverted_tx_and_spoofed_emitter() {
+    use xone_consensus::v2::pq_registry_a1::{mapping_bytes32_slot, SLOT_RETIRED_KEY};
+
+    // 1. Reverted 0x88 tx: no PQRegistry writes.
+    let (w_rev, active_kh, _, _) = world_with_full_candidate_record(OWNER, CAND, true);
+    let s = spec(Some((1, 100, 200)));
+    let o_rev = run(&s, &w_rev, vec![signed(V88, 0, s.chain_id)], 10);
+    assert!(!o_rev.receipts[0].success);
+    assert_eq!(
+        stored(
+            &o_rev,
+            REG,
+            mapping_bytes32_slot(active_kh, SLOT_RETIRED_KEY)
+        ),
+        None
+    );
+
+    // 2. Spoofed Resign event emitted by a non-0x88 contract: no PQRegistry writes.
+    let (mut w_spoof, active_kh2, _, _) = world_with_full_candidate_record(OWNER, CAND, false);
+    let attacker = Address::repeat_byte(0xee);
+    put_code(
+        &mut w_spoof,
+        attacker,
+        &resign_emitter_code(OWNER, CAND, false),
+    );
+    let o_spoof = run(&s, &w_spoof, vec![signed(attacker, 0, s.chain_id)], 10);
+    assert!(o_spoof.receipts[0].success);
+    assert_eq!(
+        stored(
+            &o_spoof,
+            REG,
+            mapping_bytes32_slot(active_kh2, SLOT_RETIRED_KEY)
+        ),
+        None
+    );
+}
+
+#[test]
+fn gap_commit_enforces_owner_check_and_commits_dual_keys() {
+    use xone_consensus::v2::pq_registry_a1::{
+        mapping_address_slot, solidity_bytes_writes, struct_field_slot, SLOT_CANDIDATE_BACKUP_KEY,
+        SLOT_CANDIDATE_REGISTERED_OWNER,
+    };
+    use xone_state::system_contracts::validator_0x88;
+
+    // 1. Stale registeredOwner != 0x88 owner -> candidate excluded from pqKeysRoot.
+    let mut w = world();
+    let other_owner = Address::repeat_byte(0x77);
+    let val_owner_slot = mapping_address_slot(CAND, validator_0x88::VALIDATORS_STATE);
+    w.slots.insert(
+        (V88, val_owner_slot),
+        U256::from_be_bytes(other_owner.into_word().0),
+    );
+    w.slots.insert(
+        (
+            REG,
+            mapping_address_slot(CAND, SLOT_CANDIDATE_REGISTERED_OWNER),
+        ),
+        U256::from_be_bytes(OWNER.into_word().0),
+    );
+    let s = spec(Some((1, 100, 200)));
+    let o_stale = run(&s, &w, vec![], 30);
+    // Empty active key set -> empty root (different from expected_root())
+    let root_slot = mapping_u64_slot(1, 7);
+    assert_ne!(
+        stored(&o_stale, REG, root_slot),
+        Some(U256::from_be_bytes(expected_root().0))
+    );
+
+    // 2. Matching owner + backup key -> gap_commit commits primary || backup into pqKeysRoot.
+    w.slots.insert(
+        (V88, val_owner_slot),
+        U256::from_be_bytes(OWNER.into_word().0),
+    );
+    let backup_pk = [0x88u8; 32];
+    let bak_base = mapping_address_slot(CAND, SLOT_CANDIDATE_BACKUP_KEY);
+    w.slots
+        .insert((REG, bak_base), U256::from(2u64) | (U256::from(1u64) << 16));
+    w.slots.insert(
+        (REG, struct_field_slot(bak_base, 1)),
+        U256::from_be_bytes(keccak256(backup_pk).0),
+    );
+    for (sl, v) in solidity_bytes_writes(struct_field_slot(bak_base, 2), &backup_pk) {
+        w.slots.insert((REG, sl), v);
+    }
+    let o_dual = run(&s, &w, vec![], 30);
+    let mut combined = PK.to_vec();
+    combined.extend_from_slice(&backup_pk);
+    let want_dual = pq_keys_root(&[ActiveKeyLeaf {
+        candidate: CAND,
+        scheme_id: 2,
+        active_pk: combined,
+    }])
+    .unwrap();
+    assert_eq!(
+        stored(&o_dual, REG, root_slot),
+        Some(U256::from_be_bytes(want_dual.0))
+    );
+}
+
+#[test]
+fn gap_commit_preserves_legacy_cadence_before_activation_and_switches_at_activation() {
+    let mut s = spec(Some((1, 100, 200)));
+    s.xdpos.epoch = 90;
+    s.xdpos.gap = 45;
+    s.pq_gap_commit_spec_epoch_block = ForkBlock::At(900);
+    let mut w = world();
+    w.slots.remove(&(REG, slot(0)));
+
+    // Pre-activation with slot 0 unset: block 45 (90/45 gap) is a no-op (exact legacy behavior).
+    let pre_45 = run(&s, &w, vec![], 45);
+    assert!(pre_45.diff.storage.keys().all(|(a, _)| *a != REG));
+
+    // Pre-activation with slot 0 unset: block 450 (legacy 900/450 gap) commits epoch 1.
+    let pre_450 = run(&s, &w, vec![], 450);
+    assert_eq!(
+        stored(&pre_450, REG, mapping_u64_slot(1, 7)),
+        Some(U256::from_be_bytes(expected_root().0))
+    );
+    assert_eq!(stored(&pre_450, REG, slot(8)), Some(U256::from(1u64)));
+
+    // Carry the legacy block-450 commit forward in state, matching live chain history.
+    for ((addr, sl), val) in &pre_450.diff.storage {
+        w.slots.insert((*addr, *sl), *val);
+    }
+
+    // Post-activation with slot 0 still unset: block 945 (90/45 gap of consensus epoch 11)
+    // commits pqKeysRoot[11] and advances latestCommittedEpoch monotonically from 1 to 11.
+    let post_945 = run(&s, &w, vec![], 945);
+    assert_eq!(
+        stored(&post_945, REG, mapping_u64_slot(11, 7)),
+        Some(U256::from_be_bytes(expected_root().0))
+    );
+    assert_eq!(stored(&post_945, REG, slot(8)), Some(U256::from(11u64)));
+
+    // Post-activation: legacy 900/450 gap block 1350 is not a 90/45 gap block.
+    let post_1350 = run(&s, &w, vec![], 1350);
+    assert!(post_1350.diff.storage.keys().all(|(a, _)| *a != REG));
+}
+
+#[test]
+fn gap_commit_honors_explicit_registry_slot0_before_and_after_activation() {
+    // Even with pq_gap_commit_spec_epoch_block = Never, an explicit slot-0 config runs at 90/45.
+    let mut s = spec(Some((1, 100, 200)));
+    s.xdpos.epoch = 90;
+    s.xdpos.gap = 45;
+    s.pq_gap_commit_spec_epoch_block = ForkBlock::Never;
+    let mut w = world();
+    w.slots.insert(
+        (REG, slot(0)),
+        U256::from(90u64) | (U256::from(45u64) << 64),
+    );
+    let o = run(&s, &w, vec![], 45);
+    assert_eq!(
+        stored(&o, REG, mapping_u64_slot(1, 7)),
+        Some(U256::from_be_bytes(expected_root().0))
+    );
+    assert_eq!(stored(&o, REG, slot(8)), Some(U256::from(1u64)));
+
+    // Post-activation, an explicit non-zero slot-0 config still wins over xdpos.epoch / xdpos.gap.
+    s.pq_gap_commit_spec_epoch_block = ForkBlock::At(1);
+    let mut w2 = world();
+    w2.slots.insert(
+        (REG, slot(0)),
+        U256::from(120u64) | (U256::from(60u64) << 64),
+    );
+    let o45 = run(&s, &w2, vec![], 45);
+    assert!(o45.diff.storage.keys().all(|(a, _)| *a != REG));
+    let o60 = run(&s, &w2, vec![], 60);
+    assert_eq!(
+        stored(&o60, REG, mapping_u64_slot(1, 7)),
+        Some(U256::from_be_bytes(expected_root().0))
+    );
+    assert_eq!(stored(&o60, REG, slot(8)), Some(U256::from(1u64)));
 }

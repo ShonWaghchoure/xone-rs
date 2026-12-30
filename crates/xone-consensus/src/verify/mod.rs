@@ -7,7 +7,10 @@ mod error;
 mod eth_header;
 mod header;
 
-pub use body::{tx_recipient, Body, BodyVerifier, Receipt, SizeBudget};
+pub use body::{
+    decode_body_epoch_proof, encode_body_epoch_proof, tx_recipient, Body, BodyVerifier, Receipt,
+    SizeBudget, MAX_BODY_EPOCH_PROOF_BYTES,
+};
 pub use error::{BodyError, HeaderError};
 pub use eth_header::{
     calc_difficulty, next_excess_blob_gas, validate_header, validate_ommers, Ancestor,

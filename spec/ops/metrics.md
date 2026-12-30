@@ -8,16 +8,26 @@ Rust: `xone_node::observe::metrics` (`Snapshot`, `encode`, `MetricsServer`). The
 | `xone_head_block_number` | gauge | head number (absent without a head) |
 | `xone_head_block_age_seconds` | gauge | now minus head timestamp |
 | `xone_syncing`, `xone_peers` | gauge | |
+| `xone_peers_by_direction{direction}` | gauge | inbound or outbound connected peers |
+| `xone_discv4_table_nodes` | gauge | discv4 table size at the last discovery tick |
+| `xone_dial_attempts_total` | counter | outbound dials started |
+| `xone_dial_outcomes_total{reason}` | counter | `ok`, `too_many_peers`, `timeout`, `refused`, `closed`, `unreachable`, `other` |
+| `xone_dial_skipped_total{reason}` | counter | `connected`, `backoff`, `group_full`, `cooldown` |
 | `xone_txpool_pending`, `xone_txpool_queued` | gauge | |
 | `xone_blocks_imported_total` | counter | blocks this process imported onto the head (`Core::imported`); starts at 0 on each start, never decreases on reorg or set-head, excludes failed imports, side blocks and start-up replay; `rate()` is the import rate. Chain height is `xone_head_block_number` |
 | `xone_rpc_in_flight{class}` | gauge | running requests per ADR-007 section 4 class |
 | `xone_queue_depth{queue}`, `xone_queue_overflow_total{queue}` | gauge, counter | ADR-007 queue ids `Q1`..`Q18` |
-| `xone_watchdog_lag_seconds` | gauge | lateness of the watchdog tick |
+| `xone_watchdog_lag_seconds` | gauge | how late the block producer is; 0 on a node without one |
 | `xone_consensus_round`, `xone_highest_qc_round` | gauge | |
 | `xone_timeouts_total`, `xone_missed_eligible_turns_total` | counter | the miss counter increments in `scrape_missed_turn_and_health_endpoints` |
 | `xone_storage_bytes` | gauge | datadir size |
 | `xone_log_suppressed_lines_total`, `xone_log_dropped_lines_total` | counter | from `Logs::counters` |
 | `xone_slow_blocks_total` | counter | imported blocks at or above `--debug.logslowblock` (`observe::slow`) |
+| `xone_snap_refused_rate_total`, `xone_snap_refused_sessions_total`, `xone_snap_refused_per_peer_total`, `xone_snap_refused_budget_total` | counter | snap/1 requests the server refused, by reason |
+| `xone_snap_disconnects_total` | counter | snap/1 peers disconnected after consecutive refusals |
+| `xone_snap_slow_answers_total` | counter | snap/1 answers that took at least the client request timeout (10 s) |
+| `xone_xpre_chunk_refused_rate_total`, `xone_xpre_chunk_refused_sessions_total`, `xone_xpre_chunk_refused_per_peer_total`, `xone_xpre_chunk_refused_budget_total` | counter | xpre/3 chunk requests the server refused, by reason |
+| `xone_xpre_chunk_slow_answers_total` | counter | xpre/3 chunk answers that took at least the client chunk timeout (120 s) |
 
 **Head hash.** There is no head-hash metric: a label that changes every block makes one new Prometheus series per block. The removed `xone_head_block_hash_info{hash}` is replaced by `eth_getBlockByNumber("latest", false)` (`.hash`) on the RPC endpoint; `xone_head_block_number` and `xone_head_block_age_seconds` are unchanged.
 

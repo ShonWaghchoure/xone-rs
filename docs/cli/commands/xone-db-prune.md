@@ -20,6 +20,15 @@ Options:
       --history.logs <n>
           RPC log window; receipts on disk follow --history.receipts.
 
+      --prune.bodies <mode>
+          As the node flag: full, distance:N, before:B or minimal.
+
+      --prune.receipts <mode>
+          As the node flag: full, distance:N, before:B or minimal.
+
+      --prune.transaction-lookup <mode>
+          As the node flag: full, distance:N, before:B or minimal.
+
       --network <name>
           Built-in XDC network of the datadir (default: the network its chain marker records).
 
@@ -29,6 +38,15 @@ Options:
           Built-in Ethereum network of the datadir (default: the network its chain marker records).
 
           [possible values: mainnet, sepolia, hoodi]
+
+      --genesis <file>
+          Genesis JSON the node runs with (as --override.genesis; that name is accepted too). Needed for a chain started from its own genesis file; the datadir's genesis hash must match.
+
+      --chainspec <file>
+          Fork table the node runs with (as --chainspec).
+
+      --chainspec.update
+          As the node flag: record a changed schedule whose changes all lie ahead of the head.
 
   -h, --help
           Print help

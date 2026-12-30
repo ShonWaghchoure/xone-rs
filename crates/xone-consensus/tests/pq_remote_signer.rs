@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use alloy_primitives::{keccak256, Address, Bytes, B256};
 use xone_chainspec::{ChainSpec, Network};
-use xone_consensus::unit::{Fenced, SafetyUnit, Sealer, UnitError};
+use xone_consensus::unit::{Fenced, SafetyUnit, Sealer, SigningMode, UnitError};
 use xone_consensus::v2::cert::{self, TcContext};
 use xone_consensus::v2::hybrid::{
     seal_signer, verify_qc, verify_tc, Family, PqKey, PqKeys, RoleKeys, HYBRID_SIG,
@@ -212,7 +212,9 @@ fn a_node_with_no_local_pq_key_signs_hybrid_through_the_remote_signer() {
     let mut u = unit(Mem::default(), remote, 100);
     for kind in KINDS {
         let (i, payload) = intent(kind, 9, 1);
-        let sig = u.sign_payload(i, &payload, None).unwrap();
+        let sig = u
+            .sign_payload(i, &payload, None, SigningMode::HybridPrimary)
+            .unwrap();
         assert_eq!(sig.bytes.len(), HYBRID_SIG, "{kind:?}");
         assert!(counts(kind, 9, 1, remote_addr(), &sig), "{kind:?}");
         // the role keys are not interchangeable: the vote is not a seal
@@ -271,38 +273,48 @@ fn a_signer_restart_at_any_step_never_signs_a_round_twice_and_the_node_resumes()
             let mut u = unit(store.clone(), dies, 100);
             let (i, payload) = intent(kind, 9, 1);
             assert!(
-                u.sign_payload(i, &payload, None).is_err(),
+                u.sign_payload(i, &payload, None, SigningMode::HybridPrimary)
+                    .is_err(),
                 "{kind:?} {at_pq}"
             );
             // the intent is on record before any half was asked for
             assert_eq!(u.signed_up_to(kind), 9);
             // restart the signer process on the same state and socket
             start_signer(dir.path());
-            let a = u.sign_payload(i, &payload, None).unwrap();
+            let a = u
+                .sign_payload(i, &payload, None, SigningMode::HybridPrimary)
+                .unwrap();
             assert!(counts(kind, 9, 1, remote_addr(), &a), "{kind:?} {at_pq}");
             assert_eq!(
-                u.sign_payload(i, &payload, None).unwrap(),
+                u.sign_payload(i, &payload, None, SigningMode::HybridPrimary)
+                    .unwrap(),
                 a,
                 "a retry signs the same bytes"
             );
             // the node restarts too: the record is the store's, not the process's
             drop(u);
             let mut u = unit(store, client(&url), 100);
-            assert_eq!(u.sign_payload(i, &payload, None).unwrap(), a);
+            assert_eq!(
+                u.sign_payload(i, &payload, None, SigningMode::HybridPrimary)
+                    .unwrap(),
+                a
+            );
             let (other, other_payload) = intent(kind, 9, 2);
-            let second = u.sign_payload(other, &other_payload, None);
+            let second = u.sign_payload(other, &other_payload, None, SigningMode::HybridPrimary);
             match kind {
                 Kind::Timeout => {
                     let (low, low_payload) = intent(kind, 8, 2);
                     assert!(matches!(
-                        u.sign_payload(low, &low_payload, None),
+                        u.sign_payload(low, &low_payload, None, SigningMode::HybridPrimary),
                         Err(UnitError::Refused(_))
                     ));
                 }
                 _ => assert!(matches!(second, Err(UnitError::Refused(_))), "{kind:?}"),
             }
             let (next, next_payload) = intent(kind, 10, 1);
-            let n = u.sign_payload(next, &next_payload, None).unwrap();
+            let n = u
+                .sign_payload(next, &next_payload, None, SigningMode::HybridPrimary)
+                .unwrap();
             assert!(counts(kind, 10, 1, remote_addr(), &n), "{kind:?} {at_pq}");
         }
     }
@@ -316,10 +328,14 @@ fn a_stale_fence_gets_neither_half() {
     let url = start_signer(dir.path());
     let mut newer = unit(Mem::default(), client(&url), 200);
     let (i, payload) = intent(Kind::Vote, 9, 1);
-    newer.sign_payload(i, &payload, None).unwrap();
+    newer
+        .sign_payload(i, &payload, None, SigningMode::HybridPrimary)
+        .unwrap();
     start_signer(dir.path());
     let mut older = unit(Mem::default(), client(&url), 100);
-    let e = older.sign_payload(i, &payload, None).unwrap_err();
+    let e = older
+        .sign_payload(i, &payload, None, SigningMode::HybridPrimary)
+        .unwrap_err();
     assert!(e.to_string().contains("stale fencing token"), "{e}");
     let m = xone_consensus::v2::hybrid::message(Domain::VoteV2, &spec(), &payload);
     let e = client(&url)
@@ -352,7 +368,9 @@ fn a_remote_answer_under_another_key_is_refused() {
     let wrong = |i: u8| PqKey::remote(role(i).public_key()).unwrap();
     u.set_pq_keys(PqKeys::new(&spec(), wrong(4), wrong(5), wrong(6)).unwrap());
     let (i, payload) = intent(Kind::Vote, 9, 1);
-    let e = u.sign_payload(i, &payload, None).unwrap_err();
+    let e = u
+        .sign_payload(i, &payload, None, SigningMode::HybridPrimary)
+        .unwrap_err();
     assert!(e.to_string().contains("does not verify"), "{e}");
 }
 
@@ -379,7 +397,9 @@ fn remote_role_keys_are_complete_devnet_only_and_need_a_remote_backend() {
             .unwrap();
     local.set_pq_keys(PqKeys::remote(&spec(), &all).unwrap());
     let (i, payload) = intent(Kind::Vote, 9, 1);
-    let e = local.sign_payload(i, &payload, None).unwrap_err();
+    let e = local
+        .sign_payload(i, &payload, None, SigningMode::HybridPrimary)
+        .unwrap_err();
     assert!(e.to_string().contains("holds no ML-DSA-65 role key"), "{e}");
     let remote = PqKey::remote(role(1).public_key()).unwrap();
     assert!(remote.sign(b"m").is_err());

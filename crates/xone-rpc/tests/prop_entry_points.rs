@@ -408,3 +408,36 @@ proptest! {
         prop_assert_eq!(r.methods.in_flight(), [0; 4]);
     }
 }
+
+#[test]
+fn a_graphql_document_over_the_field_limit_is_refused_before_a_resolver_runs() {
+    let chain = Arc::new(common::Chain::new(xone_chainspec::apothem()));
+    let r = Rpc::new(
+        Backend {
+            chain: chain.clone(),
+            state: Arc::new(St),
+            pool: Arc::new(Pool),
+            net: Arc::new(Net),
+            consensus: Arc::new(Cons),
+        },
+        Limits::default(),
+    );
+    let over = "document has more than 100000 fields";
+    let leaves = |n: usize| "number ".repeat(n);
+    let g = gql_as(&r, None, &format!("{{block{{{}}}}}", leaves(99_999)));
+    assert_eq!(g, json!({ "data": { "block": { "number": "0x64" } } }));
+    let loads = chain.bodies.load(Ordering::Relaxed);
+    assert!(loads > 0);
+    for q in [
+        format!("{{block{{{}}}}}", leaves(100_000)),
+        format!(
+            "query A{{block{{number}}}} query B{{block{{{}}}}}",
+            leaves(99_998)
+        ),
+    ] {
+        let g = gql_as(&r, None, &q);
+        assert_eq!(g["errors"][0]["message"], over);
+        assert!(g.get("data").is_none());
+    }
+    assert_eq!(chain.bodies.load(Ordering::Relaxed), loads);
+}

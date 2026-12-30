@@ -37,9 +37,9 @@ const SLH: Address = Address::new([
 const MLDSA_TSV: &str = include_str!("../../../labs/pq/testdata/bor-2516/mldsa65.tsv");
 const SLH_TSV: &str = include_str!("../../../labs/pq/testdata/bor-2516/slhdsa-sha2-128s.tsv");
 
-/// Blocks that are not an epoch switch (900 and 1800 are) and sit either side of `PQ_BLOCK`.
-const BELOW: [u64; 2] = [1798, 1799];
-const FROM: [u64; 3] = [1801, 1802, 2701];
+/// Blocks that are not an epoch switch (every 900 blocks) and sit either side of `PQ_BLOCK` (5400).
+const BELOW: [u64; 2] = [PQ_BLOCK - 2, PQ_BLOCK - 1];
+const FROM: [u64; 3] = [PQ_BLOCK + 1, PQ_BLOCK + 2, PQ_BLOCK + 901];
 
 fn bor(tsv: &str, name: &str) -> Vec<u8> {
     tsv.lines()
@@ -99,7 +99,7 @@ fn build_spec() -> ChainSpec {
         spec.pq_block = ForkBlock::At(PQ_BLOCK);
     }
     assert_eq!(spec.pq_block, ForkBlock::At(PQ_BLOCK));
-    assert_eq!(PQ_BLOCK, 1801);
+    assert_eq!(PQ_BLOCK, 5400);
     spec
 }
 
@@ -272,6 +272,7 @@ fn run(spec: &ChainSpec, number: u64, precompile: Address, input: &[u8]) -> (Hea
         transactions: vec![signed(0, PROBE, input, spec.chain_id)],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     let out = execute_unsealed(
         spec,

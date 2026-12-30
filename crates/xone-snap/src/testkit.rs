@@ -2,11 +2,12 @@
 //! the real [`Server`] admission, and a deterministic state with wide balances, storage and code.
 
 use alloy_primitives::{keccak256, Address, Bytes, B256, B512, U256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use xone_primitives::WideBalance;
 use xone_state::{Account, FlatWrite, MemFlat};
 
 use crate::{
+    chunks::{GetStateChunks, StateChunks},
     client::{Fault, PeerError, PeerSource},
     codec::{AccessLists, Message},
     server::{Handled, Server},
@@ -23,6 +24,12 @@ pub struct Loopback {
     pub tick_ms: u64,
     pub log: Vec<Message>,
     pub budget: Option<usize>,
+    /// When set, this peer answers xpre/3 `GetStateChunks` from the same snapshot.
+    pub serve_chunks: bool,
+    /// Concurrent chunk requests this source keeps in flight.
+    pub chunk_inflight: usize,
+    chunk_q: VecDeque<GetStateChunks>,
+    chunk_ready: VecDeque<(u64, Result<StateChunks, PeerError>)>,
 }
 
 impl Loopback {
@@ -34,7 +41,23 @@ impl Loopback {
             tick_ms: 100,
             log: Vec::new(),
             budget: None,
+            serve_chunks: false,
+            chunk_inflight: 3,
+            chunk_q: VecDeque::new(),
+            chunk_ready: VecDeque::new(),
         }
+    }
+
+    /// Serves xpre/3 chunks as well as snap/1, with `depth` concurrent chunk requests.
+    pub fn with_chunks(mut self, depth: usize) -> Self {
+        self.serve_chunks = true;
+        self.chunk_inflight = depth.max(1);
+        self
+    }
+
+    fn advance_clock(&mut self) {
+        let took = u64::try_from(self.server.serve_took().as_millis()).unwrap_or(u64::MAX);
+        self.now_ms = self.now_ms.saturating_add(self.tick_ms.max(took));
     }
 }
 
@@ -49,12 +72,61 @@ impl PeerSource for Loopback {
         let wire =
             Message::decode(req.code(), &req.encode()).map_err(|_| PeerError::Disconnected)?;
         self.log.push(req);
-        self.now_ms += self.tick_ms;
+        self.advance_clock();
         let reply = match self.server.handle(self.peer, self.now_ms, &wire) {
             Handled::Reply(m) | Handled::RateExceeded { reply: m, .. } => m,
             Handled::Disconnect => return Err(PeerError::Disconnected),
         };
         Message::decode(reply.code(), &reply.encode()).map_err(|_| PeerError::Disconnected)
+    }
+
+    fn has_state_chunks(&self) -> bool {
+        self.serve_chunks
+    }
+
+    fn chunk_depth(&self) -> usize {
+        if self.serve_chunks {
+            self.chunk_inflight
+        } else {
+            0
+        }
+    }
+
+    fn state_chunks(&mut self, req: &GetStateChunks) -> Result<StateChunks, PeerError> {
+        self.advance_clock();
+        Ok(self.server.handle_chunk(self.peer, self.now_ms, req))
+    }
+
+    fn submit_state_chunks(&mut self, req: GetStateChunks) {
+        self.chunk_q.push_back(req);
+    }
+
+    fn poll_state_chunks(&mut self) -> Option<(u64, Result<StateChunks, PeerError>)> {
+        if self.chunk_ready.is_empty() {
+            if self.chunk_q.is_empty() {
+                return None;
+            }
+            let n = self.chunk_inflight.min(self.chunk_q.len()).max(1);
+            let mut batch = Vec::with_capacity(n);
+            for _ in 0..n {
+                if let Some(req) = self.chunk_q.pop_front() {
+                    batch.push(req);
+                }
+            }
+            self.advance_clock();
+            let answers = self
+                .server
+                .handle_chunks_concurrent(self.peer, self.now_ms, &batch);
+            for (req, ans) in batch.into_iter().zip(answers) {
+                self.chunk_ready.push_back((req.id, Ok(ans)));
+            }
+        }
+        self.chunk_ready.pop_front()
+    }
+
+    fn cancel_state_chunks(&mut self) {
+        self.chunk_q.clear();
+        self.chunk_ready.clear();
     }
 }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Bounded proofs of the PROVABLE invariants. Harnesses live in `#[cfg(kani)] mod proofs`
-# next to each function; the pinned build never sees them. GitHub Actions is on billing hold: run locally.
+# next to each function; the pinned build never sees them. Gates run locally.
 # Setup once, no root: cargo install --locked kani-verifier && cargo kani setup
 # Each harness stops after KANI_TIMEOUT (default 10m) and is reported as a failure.
 # Usage: ci/kani.sh [crate ...] [-- extra cargo-kani args, e.g. --harness NAME]

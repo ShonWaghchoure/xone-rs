@@ -1,0 +1,50 @@
+{
+  "pin": "tests-hegota-devnet@v1.0.0",
+  "args": [
+    "--state.hegota-devnet1"
+  ],
+  "forks": [
+    "bogota",
+    "amsterdamtobogotaattime15k",
+    "bogotabpodecrease",
+    "bogotabpoincrease",
+    "bogotatobpodecreaseattime15k",
+    "bogotatobpoincreaseattime15k"
+  ],
+  "counts": {
+    "state_tests/bogota": {
+      "run": 31383,
+      "passed": 31383
+    },
+    "blockchain_tests/amsterdamtobogotaattime15k": {
+      "run": 94,
+      "passed": 94
+    },
+    "blockchain_tests/bogota": {
+      "run": 41056,
+      "passed": 41056
+    },
+    "blockchain_tests/bogotabpodecrease": {
+      "run": 190,
+      "passed": 190
+    },
+    "blockchain_tests/bogotabpoincrease": {
+      "run": 190,
+      "passed": 190
+    },
+    "blockchain_tests/bogotatobpodecreaseattime15k": {
+      "run": 24,
+      "passed": 24
+    },
+    "blockchain_tests/bogotatobpoincreaseattime15k": {
+      "run": 25,
+      "passed": 25
+    },
+    "transaction_tests/bogota": {
+      "run": 210,
+      "passed": 210
+    }
+  },
+  "allow": [],
+  "allow_max": 0
+}

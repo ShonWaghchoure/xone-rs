@@ -203,6 +203,7 @@ fn serial_frame(time: u64) -> BlockOutcome {
         ],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     set_parallel_execution(false);
     execute_unsealed(&spec, &w, &header, AUTHOR, &body, &parent, &w)
@@ -260,6 +261,7 @@ fn parallel_plain(time: u64) -> BlockOutcome {
         transactions: txs,
         uncles: vec![],
         withdrawals: Some(vec![]),
+        epoch_proof: None,
     };
     let before = speculative_parallel_blocks();
     set_parallel_execution(true);
@@ -354,6 +356,7 @@ fn bal_plain(time: u64) -> BlockOutcome {
         transactions: txs.iter().map(Tx::unsigned_raw).collect(),
         uncles: vec![],
         withdrawals: Some(vec![]),
+        epoch_proof: None,
     };
     let senders: Vec<Address> = txs.iter().map(|t| t.from).collect();
     set_parallel_execution(false);

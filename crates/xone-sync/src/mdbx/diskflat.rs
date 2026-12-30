@@ -7,16 +7,18 @@
 //! and `set_hashed_slot` only touch the caches), so a cache entry is always what the table holds.
 //! A cache entry may say "absent" (`None`, zero).
 //!
-//! A cache is two generations of a map: a read finds an entry in the young or the old one (and
-//! moves it to the young); when the young one is full the old one is dropped and the young becomes
-//! old. That is LRU within a factor of two, with no per-entry bookkeeping.
+//! A cache is a SIEVE queue per shard ([`Gen`]): a read sets the entry's visited bit and moves
+//! nothing; when the shard is full the hand evicts the oldest unvisited entry. The cache keeps its
+//! entries across blocks, and a scan of cold keys does not drop the entries that are read again.
 //!
 //! The scans ([`FlatRead::hashed_accounts`], [`FlatRead::hashed_slots`]) read pages of [`PAGE`] rows
 //! in short read transactions, so the iterator holds no transaction and no copy of the table.
 //!
 //! A read that fails (a damaged page, a full disk) cannot be reported through [`FlatRead`]: it
-//! answers "absent" and sets [`DiskFlat::failed`], which the store checks before it commits and
-//! after, and then stops. A block executed on a wrong answer never matches its header's state root.
+//! answers "absent" and is counted ([`DiskFlat::failures`]). A view the store lent
+//! ([`DiskFlat::watch`]) reports it to its user, who drops what it computed. A read of the store
+//! itself also sets [`DiskFlat::failed`], which the store checks before it commits and after, and
+//! then stops.
 
 use std::{
     cell::RefCell,
@@ -30,7 +32,10 @@ use std::{
 };
 
 use alloy_primitives::{B256, U256};
-use xone_db::mdbx::{prefix_end, Env, T};
+use xone_db::{
+    mdbx::{prefix_end, Env, T},
+    slotfilter,
+};
 use xone_state::{Account, ChangeSet, CowFlat, FlatRead, FlatWrite, HashedDiff};
 
 use super::codec::dec_account;
@@ -40,12 +45,12 @@ pub const PAGE: usize = 20_000;
 
 /// Entries of the young generation of the account cache and of the slot cache (the cache holds up
 /// to twice as many).
-pub const ACCOUNTS_GEN: usize = 100_000;
-pub const SLOTS_GEN: usize = 500_000;
+pub const ACCOUNTS_GEN: usize = 25_000;
+pub const SLOTS_GEN: usize = 125_000;
 
 /// `--cache` of a default node, in megabytes: [`caps_for`] of it is about [`ACCOUNTS_GEN`] and
 /// [`SLOTS_GEN`].
-pub const DEFAULT_CACHE_MB: u32 = 4096;
+pub const DEFAULT_CACHE_MB: u32 = 1024;
 
 /// Estimated bytes of one cache entry, key, value and map overhead (not measured): the budget is
 /// spent against these.
@@ -64,59 +69,210 @@ pub fn caps_for(cache_mb: u32) -> (usize, usize) {
     )
 }
 
+/// No node.
+const NIL: usize = usize::MAX;
+
+struct Node<K, V> {
+    key: K,
+    val: V,
+    /// The SIEVE visited bit: set by a read or a write of the entry, cleared by the hand.
+    visited: bool,
+    /// The newer neighbour (toward the head), or [`NIL`].
+    prev: usize,
+    /// The older neighbour (toward the tail), or [`NIL`].
+    next: usize,
+}
+
+/// A SIEVE cache (Zhang et al., NSDI 2024): one FIFO queue from the head (newest) to the tail
+/// (oldest), one visited bit per entry, and a hand that moves from the tail toward the head only
+/// when an entry is evicted. A read sets the visited bit and moves nothing. On eviction the hand
+/// clears the bit of a visited entry and passes it; the first unvisited entry it meets leaves, and
+/// the hand stays at the newer neighbour. A scan of cold keys therefore passes through once and is
+/// evicted before the entries that were read again, which a two-generation cache could drop whole.
+///
+/// `cap` is the generation size the cache was sized with; it holds up to twice that, as the two
+/// generations did, so the memory budget is unchanged.
 struct Gen<K, V> {
-    young: HashMap<K, V>,
-    old: HashMap<K, V>,
+    map: HashMap<K, usize>,
+    nodes: Vec<Node<K, V>>,
+    free: Vec<usize>,
+    head: usize,
+    tail: usize,
+    hand: usize,
     cap: usize,
+    limit: usize,
 }
 
 impl<K: Hash + Eq + Copy, V: Clone> Gen<K, V> {
     fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
         Self {
-            young: HashMap::new(),
-            old: HashMap::new(),
-            cap: cap.max(1),
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: NIL,
+            tail: NIL,
+            hand: NIL,
+            cap,
+            limit: cap.saturating_mul(2),
         }
+    }
+
+    fn node(&self, i: usize) -> &Node<K, V> {
+        &self.nodes[i]
     }
 
     fn get(&mut self, k: &K) -> Option<V> {
-        if let Some(v) = self.young.get(k) {
-            return Some(v.clone());
-        }
-        let v = self.old.remove(k)?;
-        self.put(*k, v.clone());
-        Some(v)
+        let i = *self.map.get(k)?;
+        self.nodes[i].visited = true;
+        Some(self.nodes[i].val.clone())
     }
 
     fn put(&mut self, k: K, v: V) {
-        self.old.remove(&k);
-        self.young.insert(k, v);
-        if self.young.len() >= self.cap {
-            self.old = mem::take(&mut self.young);
+        if let Some(&i) = self.map.get(&k) {
+            let n = &mut self.nodes[i];
+            n.val = v;
+            n.visited = true;
+            return;
+        }
+        if self.map.len() >= self.limit {
+            self.evict();
+        }
+        let node = Node {
+            key: k,
+            val: v,
+            visited: false,
+            prev: NIL,
+            next: self.head,
+        };
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.nodes[i] = node;
+                i
+            }
+            None => {
+                self.nodes.push(node);
+                self.nodes.len() - 1
+            }
+        };
+        if self.head != NIL {
+            self.nodes[self.head].prev = i;
+        } else {
+            self.tail = i;
+        }
+        self.head = i;
+        self.map.insert(k, i);
+    }
+
+    /// Unlinks node `i` from the queue and frees its slot.
+    fn unlink(&mut self, i: usize) {
+        let (p, n) = (self.node(i).prev, self.node(i).next);
+        if p != NIL {
+            self.nodes[p].next = n;
+        } else {
+            self.head = n;
+        }
+        if n != NIL {
+            self.nodes[n].prev = p;
+        } else {
+            self.tail = p;
+        }
+        let key = self.node(i).key;
+        self.map.remove(&key);
+        self.free.push(i);
+    }
+
+    /// Evicts one entry: the first unvisited one the hand meets, moving from the tail to the head
+    /// and wrapping at the head.
+    fn evict(&mut self) {
+        if self.tail == NIL {
+            return;
+        }
+        loop {
+            if self.hand == NIL {
+                self.hand = self.tail;
+            }
+            let h = self.hand;
+            let toward_head = self.node(h).prev;
+            if self.node(h).visited {
+                self.nodes[h].visited = false;
+                self.hand = toward_head;
+                continue;
+            }
+            self.hand = toward_head;
+            self.unlink(h);
+            return;
         }
     }
 
     fn len(&self) -> usize {
-        self.young.len() + self.old.len()
+        self.map.len()
     }
 
     fn remove(&mut self, k: &K) {
-        self.young.remove(k);
-        self.old.remove(k);
+        let Some(&i) = self.map.get(k) else {
+            return;
+        };
+        if self.hand == i {
+            self.hand = self.node(i).prev;
+        }
+        self.unlink(i);
     }
 
-    /// Whether `k` is cached, without promoting it.
+    /// Whether `k` is cached, without visiting it.
     fn contains(&self, k: &K) -> bool {
-        self.young.contains_key(k) || self.old.contains_key(k)
+        self.map.contains_key(k)
     }
 
-    /// Up to `max` cached keys, the young generation (used most recently) first, without promoting any.
+    /// Up to `max` cached keys, newest first, without visiting any.
     fn hot(&self, max: usize) -> Vec<K> {
-        self.young
-            .keys()
-            .chain(self.old.keys().filter(|k| !self.young.contains_key(k)))
+        let mut out = Vec::new();
+        let mut i = self.head;
+        while i != NIL && out.len() < max {
+            out.push(self.node(i).key);
+            i = self.node(i).next;
+        }
+        out
+    }
+}
+
+/// The most shards of one cache.
+const SHARDS: usize = 16;
+/// A shard holds at least this many entries per generation, so a tiny cache has one shard.
+const SHARD_MIN: usize = 1024;
+
+/// A [`Gen`] (SIEVE) cache behind one lock per shard, so the execution thread and the threads that warm
+/// the cache beside it do not queue on one. The shard is picked by a byte of the key's keccak.
+struct Sharded<K, V>(Box<[Mutex<Gen<K, V>>]>);
+
+impl<K: Hash + Eq + Copy, V: Clone> Sharded<K, V> {
+    /// `cap` entries per generation over all shards.
+    fn new(cap: usize) -> Self {
+        let n = (cap / SHARD_MIN).clamp(1, SHARDS);
+        // the shards' caps add up to `cap` exactly
+        let each = |i| cap / n + usize::from(i < cap % n);
+        Self((0..n).map(|i| Mutex::new(Gen::new(each(i)))).collect())
+    }
+
+    fn shard(&self, byte: u8) -> std::sync::MutexGuard<'_, Gen<K, V>> {
+        lock(&self.0[usize::from(byte) % self.0.len()])
+    }
+
+    fn len(&self) -> usize {
+        self.0.iter().map(|g| lock(g).len()).sum()
+    }
+
+    fn cap(&self) -> usize {
+        self.0.iter().map(|g| lock(g).cap).sum()
+    }
+
+    /// Up to `max` cached keys, taken in turn from each shard's [`Gen::hot`].
+    fn hot(&self, max: usize) -> Vec<K> {
+        let per: Vec<Vec<K>> = self.0.iter().map(|g| lock(g).hot(max)).collect();
+        let longest = per.iter().map(Vec::len).max().unwrap_or(0);
+        (0..longest)
+            .flat_map(|i| per.iter().filter_map(move |v| v.get(i).copied()))
             .take(max)
-            .copied()
             .collect()
     }
 }
@@ -284,15 +440,24 @@ pub struct DiskFlat {
     /// answer (and fill the cache of) the store's own flat on the same thread.
     id: u64,
     env: Arc<Env>,
-    accounts: Mutex<Gen<B256, Option<Account>>>,
-    slots: Mutex<Gen<(B256, B256), U256>>,
+    accounts: Sharded<B256, Option<Account>>,
+    slots: Sharded<(B256, B256), U256>,
     failed: AtomicBool,
     /// Every failed read since creation, never cleared: readers other than the store (the RPC)
     /// compare it around their reads without touching [`Self::failed`].
     failures: AtomicU64,
+    watchers: AtomicU64,
     counts: [AtomicU64; 5],
     /// MDBX read transactions this view started.
     tx_opens: AtomicU64,
+}
+
+pub(crate) struct Watch<'a>(&'a DiskFlat);
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        self.0.watchers.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -314,10 +479,11 @@ impl DiskFlat {
         Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             env,
-            accounts: Mutex::new(Gen::new(accounts)),
-            slots: Mutex::new(Gen::new(slots)),
+            accounts: Sharded::new(accounts),
+            slots: Sharded::new(slots),
             failed: AtomicBool::new(false),
             failures: AtomicU64::new(0),
+            watchers: AtomicU64::new(0),
             counts: Default::default(),
             tx_opens: AtomicU64::new(0),
         }
@@ -330,7 +496,7 @@ impl DiskFlat {
 
     pub fn stats(&self) -> Stats {
         let c = |i: usize| self.counts[i].load(Ordering::Relaxed);
-        let (accounts, slots) = (lock(&self.accounts), lock(&self.slots));
+        let (accounts, slots) = (&self.accounts, &self.slots);
         Stats {
             account_hits: c(0),
             account_misses: c(1),
@@ -338,8 +504,8 @@ impl DiskFlat {
             slot_misses: c(3),
             read_ns: c(4),
             cached: accounts.len() + slots.len(),
-            account_cap: accounts.cap,
-            slot_cap: slots.cap,
+            account_cap: accounts.cap(),
+            slot_cap: slots.cap(),
         }
     }
 
@@ -349,7 +515,14 @@ impl DiskFlat {
 
     fn fail(&self) {
         self.failures.fetch_add(1, Ordering::Relaxed);
-        self.failed.store(true, Ordering::Relaxed);
+        if self.watchers.load(Ordering::Acquire) == 0 {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn watch(&self) -> Watch<'_> {
+        self.watchers.fetch_add(1, Ordering::AcqRel);
+        Watch(self)
     }
 
     /// Failed reads since this view was created; unlike [`Self::failed`] never cleared.
@@ -537,7 +710,10 @@ impl DiskFlat {
     /// reads that follow. The caches, the counters and the failure flag are not touched, so a
     /// row read here from a newer transaction than the pinned one can never be served.
     fn warm_rows(&self, cold: &[(T, Key)]) {
-        if cold.is_empty() || cold.len() < WARM_MIN.load(Ordering::Relaxed) {
+        if cold.is_empty() {
+            return;
+        }
+        if cold.len() < WARM_MIN.load(Ordering::Relaxed) {
             return;
         }
         let cores = xone_primitives::cpus::cpus();
@@ -563,16 +739,17 @@ impl DiskFlat {
 
     /// The table keys of the uncached `keys`, each once.
     fn cold_keys(&self, keys: &[(B256, Option<B256>)]) -> Vec<(T, Key)> {
-        let accounts = lock(&self.accounts);
-        let slots = lock(&self.slots);
+        // a slot the filter does not hold is not in the table: nothing to warm
+        let filter = self.env.slot_filter();
         let mut seen = std::collections::HashSet::new();
         keys.iter()
             .filter(|k| seen.insert(**k))
             .filter_map(|(ha, hs)| match hs {
-                None => (!accounts.contains(ha)).then(|| (T::HashedAccounts, Key::account(ha))),
-                Some(hs) => {
-                    (!slots.contains(&(*ha, *hs))).then(|| (T::HashedStorages, Key::slot(ha, hs)))
-                }
+                None => (!self.accounts.shard(ha.0[0]).contains(ha))
+                    .then(|| (T::HashedAccounts, Key::account(ha))),
+                Some(hs) => (!self.slots.shard(ha.0[0] ^ hs.0[0]).contains(&(*ha, *hs))
+                    && filter.is_none_or(|f| f.may_contain(ha, hs)))
+                .then(|| (T::HashedStorages, Key::slot(ha, hs))),
             })
             .collect()
     }
@@ -591,8 +768,6 @@ impl DiskFlat {
             return;
         };
         self.add_read_ns(start);
-        let mut accounts = lock(&self.accounts);
-        let mut slots = lock(&self.slots);
         for ((t, key), row) in cold.into_iter().zip(rows) {
             let Ok(row) = row else {
                 self.fail();
@@ -612,7 +787,7 @@ impl DiskFlat {
                     },
                 };
                 self.count(1);
-                accounts.put(ha, acc);
+                self.accounts.shard(ha.0[0]).put(ha, acc);
             } else {
                 let v = match row {
                     None => U256::ZERO,
@@ -623,7 +798,8 @@ impl DiskFlat {
                     }
                 };
                 self.count(3);
-                slots.put((ha, B256::from_slice(&key[32..])), v);
+                let hs = B256::from_slice(&key[32..]);
+                self.slots.shard(ha.0[0] ^ hs.0[0]).put((ha, hs), v);
             }
         }
     }
@@ -640,8 +816,8 @@ impl DiskFlat {
     /// (`xone_node::warm_keys`): the young generation of each cache first, at most a fifth of `max`
     /// accounts (the share of the account cache in `caps_for`) and the rest slots. No value.
     pub fn hot_keys(&self, max: usize) -> HotKeys {
-        let accounts = lock(&self.accounts).hot(max / 5);
-        let slots = lock(&self.slots).hot(max - accounts.len());
+        let accounts = self.accounts.hot(max / 5);
+        let slots = self.slots.hot(max - accounts.len());
         (accounts, slots)
     }
 
@@ -694,7 +870,7 @@ impl FlatRead for DiskFlat {
     }
 
     fn hashed_account(&self, ha: B256) -> Option<Account> {
-        if let Some(a) = lock(&self.accounts).get(&ha) {
+        if let Some(a) = self.accounts.shard(ha.0[0]).get(&ha) {
             self.count(0);
             return a;
         }
@@ -707,18 +883,25 @@ impl FlatRead for DiskFlat {
                 return None;
             }
         };
-        lock(&self.accounts).put(ha, acc.clone());
+        self.accounts.shard(ha.0[0]).put(ha, acc.clone());
         acc
     }
 
     fn hashed_storage(&self, ha: B256, hs: B256) -> U256 {
-        if let Some(v) = lock(&self.slots).get(&(ha, hs)) {
+        if let Some(v) = self.slots.shard(ha.0[0] ^ hs.0[0]).get(&(ha, hs)) {
             self.count(2);
             return v;
         }
         self.count(3);
-        let key = [ha.as_slice(), hs.as_slice()].concat();
-        let v = match self.row_with(T::HashedStorages, &key, |r| {
+        // "not held" is exact for every snapshot (no bit is cleared), so no cache entry is needed
+        let filter = self.env.slot_filter();
+        if filter.is_some_and(|f| !f.may_contain(&ha, &hs)) {
+            slotfilter::HITS.fetch_add(1, Ordering::Relaxed);
+            return U256::ZERO;
+        }
+        // the 64-byte key on the stack: a cold slot read allocates nothing for its key
+        let key = Key::slot(&ha, &hs);
+        let v = match self.row_with(T::HashedStorages, key.as_slice(), |r| {
             if r.len() <= 32 {
                 Ok(U256::from_be_slice(r))
             } else {
@@ -726,14 +909,19 @@ impl FlatRead for DiskFlat {
             }
         }) {
             None => return U256::ZERO,
-            Some(None) => U256::ZERO,
+            Some(None) => {
+                if filter.is_some() {
+                    slotfilter::FALSE_POSITIVES.fetch_add(1, Ordering::Relaxed);
+                }
+                U256::ZERO
+            }
             Some(Some(Ok(v))) => v,
             Some(Some(Err(()))) => {
                 self.fail();
                 return U256::ZERO;
             }
         };
-        lock(&self.slots).put((ha, hs), v);
+        self.slots.shard(ha.0[0] ^ hs.0[0]).put((ha, hs), v);
         v
     }
 
@@ -814,30 +1002,27 @@ impl Iterator for Scan<'_> {
 /// is about to read them back (an unwind).
 impl FlatWrite for DiskFlat {
     fn set_hashed_account(&mut self, ha: B256, account: Option<Account>) {
-        lock(&self.accounts).put(ha, account);
+        self.accounts.shard(ha.0[0]).put(ha, account);
     }
 
     fn set_hashed_slot(&mut self, ha: B256, hs: B256, value: U256) {
-        lock(&self.slots).put((ha, hs), value);
+        self.slots.shard(ha.0[0] ^ hs.0[0]).put((ha, hs), value);
     }
 
     /// Writes the block through to the caches: every account the diff lists, every slot it lists,
     /// and every slot the changeset lists that the diff does not (those of a deleted account, now
     /// zero).
     fn commit_written(&mut self, diff: &HashedDiff, cs: &ChangeSet) {
-        let mut slots = lock(&self.slots);
         for &(ha, hs) in cs.storage.keys().chain(diff.storage.keys()) {
             let v = if matches!(diff.accounts.get(&ha), Some(None)) {
                 U256::ZERO
             } else {
                 diff.storage.get(&(ha, hs)).copied().unwrap_or(U256::ZERO)
             };
-            slots.put((ha, hs), v);
+            self.slots.shard(ha.0[0] ^ hs.0[0]).put((ha, hs), v);
         }
-        drop(slots);
-        let mut accounts = lock(&self.accounts);
         for (ha, new) in &diff.accounts {
-            accounts.put(*ha, new.clone());
+            self.accounts.shard(ha.0[0]).put(*ha, new.clone());
         }
         // the diff holds the storage root before the block; the row holds the trie's
         for ha in diff
@@ -846,7 +1031,7 @@ impl FlatWrite for DiskFlat {
             .map(|k| k.0)
             .chain(diff.wiped.iter().copied())
         {
-            accounts.remove(&ha);
+            self.accounts.shard(ha.0[0]).remove(&ha);
         }
     }
 }
@@ -918,6 +1103,13 @@ impl FlatWrite for Flat {
 }
 
 impl Flat {
+    pub(crate) fn watch(&self) -> Option<Watch<'_>> {
+        match self {
+            Self::Disk(f) => Some(f.watch()),
+            Self::Mem(_) => None,
+        }
+    }
+
     /// [`DiskFlat::pin`] when this is a disk flat; `None` for the in-memory one.
     pub fn pin(&self) -> Option<PinGuard> {
         match self {
@@ -1346,6 +1538,31 @@ mod tests {
         );
     }
 
+    /// Linux `warm_rows` keeps the thread-pool reads. A B-tree walk that remaps `mdbx.dat`
+    /// and faults the same pages added wait on a cold 80 GiB table, so the default path
+    /// issues no page hint. Re-enabling the walk raises the hint counter and fails this test.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warming_issues_no_flat_page_hint() {
+        let dir = Dir::new();
+        let env = dir.env();
+        let a = keccak256(addr(0));
+        let tx = env.write().unwrap();
+        put_account(&tx, &a, &acc(1).rlp()).unwrap();
+        tx.commit().unwrap();
+        let flat = DiskFlat::new(env);
+        set_warm_min(0);
+        let before = xone_db::prefetch_io::hints();
+        flat.warm_rows(&[(T::HashedAccounts, Key::of(&[a.as_slice()]))]);
+        set_warm_min(64);
+        assert_eq!(
+            xone_db::prefetch_io::hints(),
+            before,
+            "warm_rows leaves page hints off"
+        );
+        assert_eq!(flat.hashed_account(a), Some(acc(1)));
+    }
+
     /// a pinned session answers from its own snapshot, through the batched warm and the
     /// single reads alike: rows written after the pin are not seen, and absent rows are cached as
     /// absent, so a second read of them is a hit.
@@ -1513,6 +1730,8 @@ mod tests {
         assert!(s.abs_diff(SLOTS_GEN) * 10 <= SLOTS_GEN, "{s}");
         let (a2, s2) = caps_for(DEFAULT_CACHE_MB * 2);
         assert!(a2 > a && s2 > s);
+        let (a4, s4) = caps_for(4096);
+        assert!(a4 >= a * 3 && s4 >= s * 3);
         assert_eq!(caps_for(0), (1, 1));
         assert!(caps_for(u32::MAX).0 > a);
         let dir = std::env::temp_dir().join(format!("xone-cap-{}", std::process::id()));
@@ -1599,5 +1818,61 @@ mod tests {
         let ghost = keccak256(addr(9));
         let _ = disk.hashed_account(ghost);
         assert_eq!(disk.tx_opens(), 2);
+    }
+
+    fn k(i: u8) -> B256 {
+        B256::repeat_byte(i)
+    }
+
+    /// SIEVE keeps the entries that were read again when a scan of cold keys passes through, and
+    /// never holds more than twice the generation size.
+    #[test]
+    fn sieve_keeps_visited_entries_across_a_cold_scan_and_stays_bounded() {
+        let mut g: Gen<B256, u8> = Gen::new(4);
+        for i in 0..8 {
+            g.put(k(i), i);
+        }
+        assert_eq!(g.len(), 8, "twice the generation size");
+        for i in 0..4 {
+            assert_eq!(g.get(&k(i)), Some(i));
+        }
+        // a scan of cold keys, none read twice
+        for i in 8..16 {
+            g.put(k(i), i);
+            assert!(g.len() <= 8, "bounded: {}", g.len());
+        }
+        let kept = (0..4).filter(|i| g.contains(&k(*i))).count();
+        assert_eq!(kept, 4, "the visited entries stay");
+        // an updated entry keeps its place and takes the new value
+        g.put(k(0), 100);
+        assert_eq!(g.get(&k(0)), Some(100));
+        g.remove(&k(0));
+        assert!(!g.contains(&k(0)));
+        assert!(g.len() <= 8);
+    }
+
+    /// A state update through the production write-through replaces the cached value, and a
+    /// removed account's slots read zero afterwards (unwind and reorg invalidation).
+    #[test]
+    fn a_write_through_replaces_cached_values() {
+        let d = tests::Dir::new();
+        let env = d.env();
+        let mut disk = DiskFlat::with_caps(env.clone(), 4, 4);
+        let ha = keccak256(addr(0));
+        let hs = keccak256(B256::repeat_byte(1));
+        let tx = env.write().unwrap();
+        put_account(&tx, &ha, &acc(1).rlp()).unwrap();
+        put_slot(&tx, &ha, &hs, &U256::from(5).to_be_bytes_trimmed_vec()).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(disk.hashed_account(ha), Some(acc(1)));
+        assert_eq!(disk.hashed_storage(ha, hs), U256::from(5));
+        disk.set_hashed_account(ha, Some(acc(2)));
+        disk.set_hashed_slot(ha, hs, U256::from(9));
+        assert_eq!(disk.hashed_account(ha), Some(acc(2)));
+        assert_eq!(disk.hashed_storage(ha, hs), U256::from(9));
+        disk.set_hashed_account(ha, None);
+        disk.set_hashed_slot(ha, hs, U256::ZERO);
+        assert_eq!(disk.hashed_account(ha), None);
+        assert_eq!(disk.hashed_storage(ha, hs), U256::ZERO);
     }
 }

@@ -94,7 +94,7 @@ impl Pool {
         from: Address,
         tx: &Tx,
     ) -> Option<Result<bool, Error>> {
-        if !(tx.is_special() && self.authority.is_signer(&from) && known_calldata(tx)) {
+        if !(self.is_special(tx) && self.authority.is_signer(&from) && known_calldata(tx)) {
             return None;
         }
         let pending_n = self.nonces.get(state, from);

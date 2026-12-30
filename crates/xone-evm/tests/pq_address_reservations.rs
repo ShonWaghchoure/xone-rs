@@ -1,4 +1,4 @@
-//! No address a PQ draft names is taken by a live row, except the two devnet verifiers on QNet.
+//! No address a PQ draft names is taken by a live row, except the five QNet verifiers.
 //!
 //! Candidate addresses, each from the spec text (pinned in `docs/pq/precompile-lab.md` section 6):
 //! EIP-8355 ML-DSA 0x12-0x14; EIP-8800 SLH-DSA as written 0x14-0x16 and in its reference
@@ -8,7 +8,7 @@
 //! network's row at genesis, at each fork height and far in the future must execute none of
 //! them, so a PQ id stays `never_active` and a later fork that wants one of these addresses has
 //! to change this test on purpose. The one exception is QNet (chain 5051) in a `pq-devnet`
-//! build: from its `pqBlock` 1801 it executes exactly 0x0113 and 0x0115, and none before. Its
+//! build. It executes the five addresses in `QNET_PQ_LIVE` from block 5,400 and none before. Its
 //! expected set and height are literals here, not read from the chain spec, so a change to its
 //! row fails this test.
 
@@ -32,11 +32,10 @@ fn addr(n: u16) -> Address {
 
 /// QNet's `pqBlock` (chain 5051 genesis); the devnet verifiers execute from this block on.
 const QNET_PQ_BLOCK: u64 = 5_400;
-/// The PQ candidates QNet executes from [`QNET_PQ_BLOCK`] in a `pq-devnet` build: the generic
-/// `PQ_VERIFY` at 0x0101 (QNet's `pqVerifyBlock` is 1 too) and the two fixed verifiers.
+/// The generic verifier and four fixed verifiers activate together on reset QNet.
 const QNET_PQ_LIVE: [u16; 5] = [0x26, 0x101, 0x113, 0x114, 0x115];
 
-/// The PQ candidates `net` must execute at block `n`: none, except QNet's two devnet verifiers
+/// The PQ candidates `net` must execute at block `n`: none, except QNet's five verifiers
 /// from its `pqBlock` in a build that reads its PQ rows (`pq-devnet`).
 fn expected_pq(net: Network, n: u64) -> BTreeSet<Address> {
     if cfg!(feature = "pq-devnet") && net == Network::Qnet && n >= QNET_PQ_BLOCK {
@@ -119,7 +118,15 @@ fn pq_registry_address_is_free_and_pq_tx_is_off_everywhere() {
         for n in [0u64, 1, 18_000, 19_800, 100_000_000, 1 << 40] {
             let Ok(r) = rules(&spec, n) else { continue };
             assert!(!r.pq_tx, "{} at {n}", net.name());
-            assert!(!r.ecdsa_freeze, "{} at {n}", net.name());
+            assert_eq!(
+                r.ecdsa_freeze,
+                xone_evm::spec::ecdsa_freeze_at(&spec, n),
+                "{} at {n}",
+                net.name()
+            );
+            if matches!(spec.chain_id, 50 | 51) {
+                assert!(!r.ecdsa_freeze, "{} at {n}", net.name());
+            }
             assert!(!row(&spec, &r, n).executing().contains(&reg));
             chains.insert(spec.chain_id);
         }

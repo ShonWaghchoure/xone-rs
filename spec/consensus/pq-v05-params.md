@@ -6,6 +6,8 @@
 > **Activation rule:** Nothing in this spec activates on any live network (mainnet 50, Apothem 51,
 > or QNet 5051) without an explicit fork-block decision by the owner.
 
+> **White paper v0.6 profile:** See `spec/consensus/pq-v06-params.md` for the Poseidon1-KoalaBear / base-8 / dim-46 parameter comparison and v0.6 leaf slot order (`seal=0, vote=1, timeout=2`). All v0.5 constants below remain unchanged.
+
 ---
 
 ## 1. `0x0101` `PQ_VERIFY` Precompile (U1)
@@ -22,36 +24,60 @@
 - **Canonical ABI check:** `schemeId` must have upper 240 bits zero; dynamic offsets and lengths must stay within `input.len()` with zero-padded 32-byte tails.
 
 ### 1.3 `schemeId` Table
-Reuses `xone_primitives::pq_scheme` 16-bit identifiers so precompile, transaction type `0x50`, and registry share one registry:
+The IDs and byte lengths come from `xone_primitives::pq_scheme::SCHEMES`. The last
+three columns give the base gas for `0x0101` by [QNet 5051 block number](../../crates/xone-chainspec/genesis/qnet.json) through block 107,099.
+The verifier and extended schemes activate at 5,400. Core prices change at
+`pqMeasuredGasBlock` (12,600). Seven extended SLH-DSA prices change at
+`pqExtendedMeasuredGasBlock` (14,400).
 
-| `schemeId` | Scheme | Mode / Notes | Public Key | Signature | Base Accept Gas |
-|---|---|---|---|---|---|
-| `0x0002` | ML-DSA-65 (FIPS 204) | Pure, empty context; default cold `owner_pq` / `voter_pq` | 1,952 B | 3,309 B | 16,000 |
-| `0x0003` | ML-DSA-87 (FIPS 204) | Pure, empty context | 2,592 B | 4,627 B | 30,000 |
-| `0x0004` | SLH-DSA-SHA2-128s (FIPS 205) | Pure, empty context | 32 B | 7,856 B | 60,000 |
-| `0x0006` | leanXMSS-2^16 | Hot `candidate_pq` devnet profile (leaf index bound in sig) | scheme-pinned | scheme-pinned | 25,000 (placeholder) |
-| `0x0008` | ML-DSA-44 (FIPS 204) | Pure, empty context | 1,312 B | 2,420 B | 13,000 |
-| `0x0009` | Falcon-512 (NIST R3) | Extended (`pqVerifyExtendedBlock`) | 897 B | 666 B | 16,000 (placeholder) |
-| `0x000a` | Falcon-1024 (NIST R3) | Extended (`pqVerifyExtendedBlock`) | 1,793 B | 1,280 B | 64,000 (placeholder) |
-| `0x000b` | SLH-DSA-SHA2-128f (FIPS 205) | Extended (`pqVerifyExtendedBlock`) | 32 B | 17,088 B | 190,000 (placeholder) |
-| `0x000c` | SLH-DSA-SHA2-192s (FIPS 205) | Extended (`pqVerifyExtendedBlock`) | 48 B | 16,224 B | 135,000 (placeholder) |
-| `0x000d` | SLH-DSA-SHA2-192f (FIPS 205) | Extended (`pqVerifyExtendedBlock`) | 48 B | 35,664 B | 395,000 (placeholder) |
-| `0x000e` | SLH-DSA-SHA2-256s (FIPS 205) | Extended (`pqVerifyExtendedBlock`) | 64 B | 29,792 B | 275,000 (placeholder) |
-| `0x000f` | SLH-DSA-SHA2-256f (FIPS 205) | Extended (`pqVerifyExtendedBlock`) | 64 B | 49,856 B | 555,000 (placeholder) |
-| `0x0010` | SLH-DSA-SHAKE-128s (FIPS 205) | Extended (`pqVerifyExtendedBlock`) | 32 B | 7,856 B | 150,000 |
-| `0x0011` | SLH-DSA-SHAKE-128f (FIPS 205) | Extended (`pqVerifyExtendedBlock`) | 32 B | 17,088 B | 190,000 (placeholder) |
-| `0x0012` | SLH-DSA-SHAKE-192s (FIPS 205) | Extended (`pqVerifyExtendedBlock`) | 48 B | 16,224 B | 220,000 |
-| `0x0013` | SLH-DSA-SHAKE-192f (FIPS 205) | Extended (`pqVerifyExtendedBlock`) | 48 B | 35,664 B | 395,000 (placeholder) |
-| `0x0014` | SLH-DSA-SHAKE-256s (FIPS 205) | Extended (`pqVerifyExtendedBlock`) | 64 B | 29,792 B | 260,000 |
-| `0x0015` | SLH-DSA-SHAKE-256f (FIPS 205) | Extended (`pqVerifyExtendedBlock`) | 64 B | 49,856 B | 600,000 |
-| `0x0016` | leanXMSS-Keccak256-160 (h=32, w=4, T=160) | Extended (`pqVerifyExtendedBlock`); signable hot `candidate_pq` | 40 B | 2,264 B | 5,000 (measured 623, floored at reject gas) |
+On other devnets, use the configured fork heights. The two price changes are
+independent. If a fork key is absent, its rows keep their earlier prices.
+Extended schemes still require `pqVerifyExtendedBlock`.
+
+| `schemeId` | Scheme | Mode / Notes | Public Key | Signature | 5,400–12,599 | 12,600–14,399 | 14,400–107,099 |
+|---|---|---|---:|---:|---:|---:|---:|
+| `0x0002` | ML-DSA-65 (FIPS 204) | Pure, empty context, default cold `owner_pq` / `voter_pq` | 1,952 B | 3,309 B | 16,000 | 20,000 | 20,000 |
+| `0x0003` | ML-DSA-87 (FIPS 204) | Pure, empty context | 2,592 B | 4,627 B | 30,000 | 30,000 | 30,000 |
+| `0x0004` | SLH-DSA-SHA2-128s (FIPS 205) | Pure, empty context | 32 B | 7,856 B | 60,000 | 105,000 | 105,000 |
+| `0x0006` | leanXMSS-Keccak256-2L16 | Hot `candidate_pq` devnet profile (leaf index bound in sig) | 32 B | 2,404 B | 25,000 | 5,000 | 5,000 |
+| `0x0008` | ML-DSA-44 (FIPS 204) | Pure, empty context | 1,312 B | 2,420 B | 13,000 | 13,000 | 13,000 |
+| `0x0009` | Falcon-512 (NIST R3) | Extended, placeholder gas | 897 B | 666 B | 16,000 | 16,000 | 16,000 |
+| `0x000a` | Falcon-1024 (NIST R3) | Extended, placeholder gas | 1,793 B | 1,280 B | 64,000 | 64,000 | 64,000 |
+| `0x000b` | SLH-DSA-SHA2-128f (FIPS 205) | Extended, measured from 14,400 | 32 B | 17,088 B | 170,000 | 170,000 | 300,000 |
+| `0x000c` | SLH-DSA-SHA2-192s (FIPS 205) | Extended, measured from 14,400 | 48 B | 16,224 B | 85,000 | 85,000 | 154,000 |
+| `0x000d` | SLH-DSA-SHA2-192f (FIPS 205) | Extended, measured from 14,400 | 48 B | 35,664 B | 250,000 | 250,000 | 439,000 |
+| `0x000e` | SLH-DSA-SHA2-256s (FIPS 205) | Extended, measured from 14,400 | 64 B | 29,792 B | 125,000 | 125,000 | 213,000 |
+| `0x000f` | SLH-DSA-SHA2-256f (FIPS 205) | Extended, measured from 14,400 | 64 B | 49,856 B | 255,000 | 255,000 | 440,000 |
+| `0x0010` | SLH-DSA-SHAKE-128s (FIPS 205) | Extended, measured gas | 32 B | 7,856 B | 159,000 | 159,000 | 159,000 |
+| `0x0011` | SLH-DSA-SHAKE-128f (FIPS 205) | Extended, measured from 14,400 | 32 B | 17,088 B | 170,000 | 170,000 | 448,000 |
+| `0x0012` | SLH-DSA-SHAKE-192s (FIPS 205) | Extended, measured gas | 48 B | 16,224 B | 227,000 | 227,000 | 227,000 |
+| `0x0013` | SLH-DSA-SHAKE-192f (FIPS 205) | Extended, measured from 14,400 | 48 B | 35,664 B | 250,000 | 250,000 | 645,000 |
+| `0x0014` | SLH-DSA-SHAKE-256s (FIPS 205) | Extended, measured gas | 64 B | 29,792 B | 331,000 | 331,000 | 331,000 |
+| `0x0015` | SLH-DSA-SHAKE-256f (FIPS 205) | Extended, measured gas | 64 B | 49,856 B | 649,000 | 649,000 | 649,000 |
+| `0x0016` | leanXMSS-Keccak256-160 (h=32, w=4, T=160) | Extended, signable hot `candidate_pq` | 40 B | 2,264 B | 5,000 | 5,000 | 5,000 |
+| `0x0017` | leanSig-Poseidon1-KoalaBear-B8D46 (leanSig `c08a3bae`, WP v0.6) | Disabled until `pqLeanSigV06Block` at 107,100 | 52 B | 2,540 B | reject | reject | reject |
+| `0x0018` | leanSig-Poseidon2-KoalaBear-B8D46 (WP v0.6 as written: leanSig `f4773484`, Poseidon2) | Only from `pqLeanSigP2Block`, which QNet 5051 does not set: a flat 5,000 rejection | 52 B | 2,540 B | reject | reject | reject |
+
+From block 107,100, QNet enables `0x0017` with a provisional base of 50,000 gas.
+The other rows keep their last-column prices. QNet has no `pqLeanSigP2Block`,
+so `0x0018` still incurs the flat 5,000 gas rejection charge.
+
+The [verification benchmarks](../../docs/pq/precompile-lab.md) cover four SHAKE
+sets (section 9), ML-DSA-87 and ML-DSA-44 (section 10), the three core price
+changes (section 11) and the seven extended price changes (section 12).
+Both leanXMSS profiles have a measured base below the 5,000 gas rejection
+charge, so their measured prices use that floor.
+
+Falcon-512 and Falcon-1024 still use placeholder prices. With extended schemes
+active, `gasIsPlaceholder` for `0x0101` therefore remains true after block 14,400.
+The Falcon rows describe the current devnet encoding only.
 
 Any other `schemeId` (including `0x0000`, non-zero upper bits, or an unenabled scheme) rejects.
 
 ### 1.4 Return Encoding & Gas Schedule
-- **Output:** Always 32 bytes — `0x00..0001` on valid signature, `0x00..0000` on invalid signature, malformed ABI, unknown `schemeId`, or input > 24,576 B. Never reverts; halts only on gas shortfall.
-- **Reject gas:** Flat **5,000 gas** charged before full decode whenever input exceeds 24,576 B, ABI decode fails, or `schemeId` is unknown/disabled.
-- **Accept/verify gas:** `base_gas(schemeId) + 6 * ceil(msg.len() / 32)` charged before cryptographic verification. If `gas_limit` is below the required charge, halt out-of-gas. leanXMSS base gas is a devnet placeholder until x86 producer-class benchmarking completes.
+- **Output:** A completed call returns a 32-byte word, 1 for a valid signature and 0 otherwise. A gas shortfall halts the call.
+- **Reject gas:** Charge a flat **5,000 gas** for input above the active size cap in section 1.2, malformed ABI or an unknown or disabled scheme.
+- **Verify gas:** Charge `base_gas(schemeId) + 6 * ceil(msg.len() / 32)` before verification. This charge also applies when verification returns 0.
 
 ---
 
@@ -61,7 +87,7 @@ Any other `schemeId` (including `0x0000`, non-zero upper bits, or an unenabled s
 - **Address:** `0x000000000000000000000000000000000000009b` (free on all XDC networks; injected at the PQ fork block beside untouched `XDCValidator` at `0x0000…0088`).
 - **Compiler pin:** `solc 0.8.28+commit.7893614a` with `--optimize --optimize-runs 200 --evm-version paris --bin-runtime --metadata-hash none` (matches this repository's pinned toolchain and avoids `PUSH0`/`MCOPY`). Reconcilable to `0.8.24` if upstream freezes `0.8.24` bytecode.
 
-### 2.2 Fixed Storage Slot Map (Slots 0–9)
+### 2.2 Fixed Storage Slot Map (Slots 0–13)
 
 | Slot | Type / Layout | Purpose |
 |---|---|---|
@@ -75,6 +101,10 @@ Any other `schemeId` (including `0x0000`, non-zero upper bits, or an unenabled s
 | `7` | `mapping(uint64 epoch => bytes32 pqKeysRoot)` | Per-epoch active-key Merkle root committed at Stage-3 epoch switch |
 | `8` | Packed `uint64 latestCommittedEpoch` (0..63) + reserved zero bits (64..255) | Monotonic watermark for epoch-root commits |
 | `9` | `mapping(address legacyOwner => uint64 exitBridgeNonce)` | Consumed Exit Path 2 request counter per legacy `0x88` owner |
+| `10` | `mapping(address => bool legacyOwnerBound)` | Bound via pre-freeze `registerOwnerPQ` |
+| `11` | `mapping(address => bool isVault)` | Deployed `PQOwnerVault` addresses |
+| `12` | `mapping(address => uint64 ownerNonce)` | Owner key registration and rotation nonce |
+| `13` | `mapping(address => uint64 voterNonce)` | Voter key registration and rotation nonce |
 
 ---
 

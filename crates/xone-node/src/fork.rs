@@ -1005,18 +1005,21 @@ impl xone_consensus::chain::BlockReader for ReplayEnv<'_> {
 }
 
 impl xone_executor::Env for ReplayEnv<'_> {
-    fn hash_of(&self, number: u64) -> Option<B256> {
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, xone_executor::ReadError> {
         let mut m = self.hashes.lock().unwrap_or_else(|e| e.into_inner());
-        *m.entry(number).or_insert_with(|| {
-            let b = self
-                .fork
-                .call(
-                    "eth_getBlockByNumber",
-                    json!([format!("0x{number:x}"), false]),
-                )
-                .ok()?;
-            hash_of(&b["hash"]).ok()
-        })
+        if let Some(h) = m.get(&number) {
+            return Ok(*h);
+        }
+        let b = self
+            .fork
+            .call(
+                "eth_getBlockByNumber",
+                json!([format!("0x{number:x}"), false]),
+            )
+            .map_err(|e| xone_executor::ReadError(format!("the hash of block {number}: {e}")))?;
+        let h = hash_of(&b["hash"]).ok();
+        m.insert(number, h);
+        Ok(h)
     }
     fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
         None
@@ -1024,8 +1027,8 @@ impl xone_executor::Env for ReplayEnv<'_> {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         vec![]
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
-        self.fork.code(hash)
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, xone_executor::ReadError> {
+        Ok(self.fork.code(hash))
     }
     fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
         None
@@ -1458,6 +1461,7 @@ mod tests {
             ],
             uncles: vec![],
             withdrawals: Some(vec![]),
+            epoch_proof: None,
         };
         let ok = json!({"status": "0x1", "gasUsed": "0x5208", "cumulativeGasUsed": "0x5208", "logs": []});
         let r = replay_prefix(
@@ -1541,6 +1545,7 @@ mod tests {
             ],
             uncles: vec![],
             withdrawals: Some(vec![]),
+            epoch_proof: None,
         };
         let one = json!({"status": "0x1", "gasUsed": "0x5208", "cumulativeGasUsed": "0x5208", "logs": []});
         let two = json!({"status": "0x1", "gasUsed": "0x5208", "cumulativeGasUsed": "0xa410", "logs": []});

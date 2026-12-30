@@ -75,5 +75,15 @@ mkdir -p "$T/ms2"; chmod 700 "$T/ms2"; minisign -G -W -p "$T/other.pub" -s "$T/m
 rel "$T/r4" 1.3.0 'xOne/v1.3.0-abcd1237-17112026/linux/rustc1'
 (cd "$T/r4" && minisign -S -W -s "$T/ms2/minisign.key" -m SHA256SUMS -x SHA256SUMS.minisig >/dev/null 2>&1)
 "$I" install --from "$T/r4" --version 1.3.0 --no-activate >/dev/null 2>&1 && fail "release signed by an unpinned key accepted"
-ok "install: a signature by either pinned key is accepted, another key is not"
+mkdir -p "$T/ms3"; chmod 700 "$T/ms3"
+minisign -G -W -p "$T/tree/keys/xone-release-2026-v2.minisign.pub" -s "$T/ms3/minisign.key" >/dev/null 2>&1
+rel "$T/r5" 1.4.0 'xOne/v1.4.0-abcd1238-18112026/linux/rustc1'
+(cd "$T/r5" && minisign -S -W -s "$T/ms3/minisign.key" -m SHA256SUMS -x SHA256SUMS.minisig >/dev/null 2>&1)
+"$I" install --from "$T/r5" --version 1.4.0 --no-activate >/dev/null || fail "release signed by the 2026 v2 key refused"
+mkdir -p "$T/ms4"; chmod 700 "$T/ms4"
+minisign -G -W -p "$T/tree/keys/xone-release-2026-v3.minisign.pub" -s "$T/ms4/minisign.key" >/dev/null 2>&1
+rel "$T/r6" 1.5.0 'xOne/v1.5.0-abcd1239-19112026/linux/rustc1'
+(cd "$T/r6" && minisign -S -W -s "$T/ms4/minisign.key" -m SHA256SUMS -x SHA256SUMS.minisig >/dev/null 2>&1)
+"$I" install --from "$T/r6" --version 1.5.0 --no-activate >/dev/null || fail "release signed by the 2026 v3 key refused"
+ok "install: a signature by any pinned key is accepted, another key is not"
 echo "xone-install: all fixtures pass"

@@ -22,7 +22,7 @@ pub const VOTE_RESULTS: [&str; 3] = ["counted", "refused", "invalid"];
 /// Label values of `reason` in `xone_pq_leaflog_refusals_total`, in the order of
 /// [`Snapshot::leaflog_refusals`]. They name the refusals of `xone_pq_profile::leaflog::Refusal` and
 /// the signer's own "no key for this key set".
-pub const REFUSAL_REASONS: [&str; 11] = [
+pub const REFUSAL_REASONS: [&str; 14] = [
     "leaf_range",
     "leaf_used_for_other_message",
     "corrupt",
@@ -34,6 +34,9 @@ pub const REFUSAL_REASONS: [&str; 11] = [
     "wrong_key",
     "sign",
     "no_key_for_keyset",
+    "self_verify_failed",
+    "leaf_safety_margin",
+    "equivocation_halt",
 ];
 
 /// One key set the signer holds a key for.
@@ -61,6 +64,29 @@ pub struct Snapshot {
     /// The first round of the next key set of the profile row after the head round the signer last saw;
     /// `None` when no later key set is scheduled or no signer runs.
     pub next_keyset_switch_round: Option<u64>,
+    /// Post-sign self-verification failures (signature refused before broadcast).
+    pub self_verify_failures: u64,
+    /// Total live inbound double-sign alarms emitted across all signers.
+    pub double_sign_alarms: u64,
+    /// Live inbound double-sign alarms involving our own validator identity.
+    pub self_double_sign_alarms: u64,
+    /// Highest proactive leaf-exhaustion alert level across loaded stateful key sets (0=ok..=3=exhausted).
+    pub leaf_alert_level: u64,
+    /// Estimated seconds of leaf allowance remaining for the active stateful key set (None when unset).
+    pub estimated_remaining_seconds: Option<u64>,
+}
+
+/// One stateful key set's remaining-leaf status, as the leaf allowance RPC method reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeafStatusRow {
+    pub keyset_version: u32,
+    pub total_leaves: u64,
+    pub remaining_leaves: u64,
+    pub remaining_pct_bps: u64,
+    pub estimated_remaining_seconds: u64,
+    pub alert_level: u64,
+    pub safety_stop_triggered: bool,
+    pub safety_stop_margin: u64,
 }
 
 /// The counters. One process-wide instance is behind the free functions; a test makes its own.
@@ -75,6 +101,15 @@ pub struct Metrics {
     active: AtomicU64,
     /// `u64::MAX` when no later key set is scheduled.
     next_switch: AtomicU64,
+    self_verify_failures: AtomicU64,
+    double_sign_alarms: AtomicU64,
+    self_double_sign_alarms: AtomicU64,
+    leaf_alert_level: AtomicU64,
+    /// `u64::MAX` when unset.
+    estimated_remaining_seconds: AtomicU64,
+    /// Remaining-leaf status of every loaded stateful key set, refreshed when a key loads, when
+    /// the policy changes, and after each signature. Read by the leaf allowance RPC method.
+    leaf_status: Mutex<Vec<LeafStatusRow>>,
 }
 
 impl Default for Metrics {
@@ -119,6 +154,12 @@ impl Metrics {
             keysets: Mutex::new(Vec::new()),
             active: AtomicU64::new(u64::MAX),
             next_switch: AtomicU64::new(u64::MAX),
+            self_verify_failures: AtomicU64::new(0),
+            double_sign_alarms: AtomicU64::new(0),
+            self_double_sign_alarms: AtomicU64::new(0),
+            leaf_alert_level: AtomicU64::new(0),
+            estimated_remaining_seconds: AtomicU64::new(u64::MAX),
+            leaf_status: Mutex::new(Vec::new()),
         }
     }
 
@@ -192,9 +233,30 @@ impl Metrics {
         self.next_switch.store(round.unwrap_or(u64::MAX), Relaxed);
     }
 
+    /// Record a post-sign self-verification failure before broadcast.
+    pub fn record_self_verify_failure(&self) {
+        self.self_verify_failures.fetch_add(1, Relaxed);
+    }
+
+    /// Record a live inbound double-sign alarm.
+    pub fn record_double_sign_alarm(&self, is_self: bool) {
+        self.double_sign_alarms.fetch_add(1, Relaxed);
+        if is_self {
+            self.self_double_sign_alarms.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Update the proactive leaf-exhaustion alert level and estimated remaining seconds.
+    pub fn set_leaf_alert(&self, level: u64, estimated_remaining_seconds: Option<u64>) {
+        self.leaf_alert_level.store(level, Relaxed);
+        self.estimated_remaining_seconds
+            .store(estimated_remaining_seconds.unwrap_or(u64::MAX), Relaxed);
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let active = self.active.load(Relaxed);
         let next = self.next_switch.load(Relaxed);
+        let est = self.estimated_remaining_seconds.load(Relaxed);
         Snapshot {
             votes: [0, 1, 2].map(|i| self.votes[i].load(Relaxed)),
             qc_bytes: self.qc_bytes.load(Relaxed),
@@ -208,6 +270,11 @@ impl Metrics {
                 .clone(),
             active_keyset: u32::try_from(active).ok(),
             next_keyset_switch_round: (next != u64::MAX).then_some(next),
+            self_verify_failures: self.self_verify_failures.load(Relaxed),
+            double_sign_alarms: self.double_sign_alarms.load(Relaxed),
+            self_double_sign_alarms: self.self_double_sign_alarms.load(Relaxed),
+            leaf_alert_level: self.leaf_alert_level.load(Relaxed),
+            estimated_remaining_seconds: (est != u64::MAX).then_some(est),
         }
     }
 }
@@ -234,9 +301,38 @@ pub fn set_keyset(row: KeySetRow, signed: bool) {
     GLOBAL.set_keyset(row, signed);
 }
 
+/// Stores the remaining-leaf status rows of the loaded stateful key sets.
+pub fn set_leaf_status(rows: Vec<LeafStatusRow>) {
+    *GLOBAL.leaf_status.lock().unwrap_or_else(|e| e.into_inner()) = rows;
+}
+
+/// The remaining-leaf status rows last stored by the profile signer.
+pub fn leaf_status() -> Vec<LeafStatusRow> {
+    GLOBAL
+        .leaf_status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// See [`Metrics::set_next_switch_round`].
 pub fn set_next_switch_round(round: Option<u64>) {
     GLOBAL.set_next_switch_round(round);
+}
+
+/// See [`Metrics::record_self_verify_failure`].
+pub fn record_self_verify_failure() {
+    GLOBAL.record_self_verify_failure();
+}
+
+/// See [`Metrics::record_double_sign_alarm`].
+pub fn record_double_sign_alarm(is_self: bool) {
+    GLOBAL.record_double_sign_alarm(is_self);
+}
+
+/// See [`Metrics::set_leaf_alert`].
+pub fn set_leaf_alert(level: u64, estimated_remaining_seconds: Option<u64>) {
+    GLOBAL.set_leaf_alert(level, estimated_remaining_seconds);
 }
 
 /// The process-wide counters.

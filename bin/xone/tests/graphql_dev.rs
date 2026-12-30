@@ -44,7 +44,7 @@ fn graphql_eip1767_on_a_local_dev_node() {
     // Keep the head still while we query.
     n.rpc("evm_setAutomine", "[false]");
 
-    let (st, v) = gql(&n, "{block{number} chainID gasPrice syncing}");
+    let (st, v) = gql(&n, "{block{number} chainID gasPrice syncing{currentBlock}}");
     assert_eq!(st, 200, "{v}");
     assert!(
         v.get("errors").is_none() || v["errors"].as_array().is_some_and(|e| e.is_empty()),

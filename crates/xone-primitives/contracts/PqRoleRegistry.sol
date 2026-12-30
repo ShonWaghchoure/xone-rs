@@ -5,10 +5,9 @@ pragma solidity 0.8.28;
 /// 0x0000000000000000000000000000000000005051. No named network has it.
 /// Storage layout and validity rules: docs/pq/proposals/validators-qc-tc.md section 3.1, read by
 /// `xone_primitives::pq_registry::read`.
-/// NOT YET COMPILED: no runtime is embedded and no genesis installs this code. The pinned output
-/// (solc 0.8.28, `--optimize --optimize-runs 200 --evm-version paris --bin-runtime
-/// --metadata-hash none`; paris so no PUSH0 or MCOPY is needed on any devnet row), with the sha256
-/// of this file and of the runtime hex, comes with the V-B10 to V-B13 tests in xone-evm.
+/// The node embeds PqRoleRegistry.bin-runtime for legacy `xone network init --pq` genesis files.
+/// The `--pq-v05` path installs a separate registry at 0x009b instead.
+/// See `xone_primitives::pq_registry` for the solc flags and pinned source and runtime hashes.
 ///
 /// - The ECDSA key is `msg.sender`: only the validator itself changes its own roles.
 /// - Every change carries a proof of possession or an authorisation checked by STATICCALL to the

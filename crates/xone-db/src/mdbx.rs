@@ -14,19 +14,36 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs, mem,
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Mutex, PoisonError, RwLock},
     time::{Duration, Instant},
 };
 
 use libmdbx::{
     Database, DatabaseOptions, Mode, ReadWriteOptions, SyncMode, Table, TableFlags, Transaction,
-    TransactionKind, WriteFlags, WriteMap, RO, RW,
+    WriteFlags, WriteMap, RO, RW,
 };
 
-use crate::Cause;
+use crate::{
+    migrations,
+    slotfilter::{self, SlotFilter, Stamp},
+    Cause,
+};
+use alloy_primitives::B256;
+
+/// The bound of a function that reads through a read or a write transaction ([`Tx`]).
+pub use libmdbx::TransactionKind;
 
 mod batch;
 mod hsdup;
+mod hspack;
+mod reclaim;
+mod reclaim_layout;
+mod sorted;
+pub use reclaim::{
+    reclaim, reclaim_pending, reclaim_with, recover_reclaim_geometry, ReclaimLimits, Reclaimed,
+};
+pub use sorted::SortedReader;
 
 /// The tables of `chain.mdbx`. Block-keyed tables put the block number first (big endian), so an
 /// unwind deletes a key range; the others carry a changeset (ADR-005 section 1, unwind rule).
@@ -101,6 +118,10 @@ pub enum T {
     /// Address/topic-to-block log index: `0 || address(20) || block u64 BE` or
     /// `1 || topic(32) || block u64 BE`. Coverage lives in `Meta` key `logindex`.
     LogIndex,
+    /// The v2 layout of the log index: `0 || address(20) || chunk u32 BE` or
+    /// `1 || topic(32) || chunk u32 BE` to the block offsets in that chunk of 65,536 blocks.
+    /// `Meta` key `logindex2` publishes it (see `xone_sync::mdbx::logindex`).
+    LogBitmaps,
     /// Receipts kept below the receipt floor for selected contracts:
     /// `block u64 BE || index u32 BE` to the receipt's `MarshalBinary` bytes.
     SelectiveReceipts,
@@ -125,10 +146,32 @@ pub enum T {
     /// (geth `--store-reward` file; amounts as decimal strings). Written after the block's state is
     /// final, dropped with the block on an unwind, kept by history pruning.
     Rewards,
+    /// `--state.archive-proofs`: the versions of the [`T::TrieNodes`] rows (key and value in
+    /// `xone_sync::mdbx::archive_trie`). Created empty on open (no schema change; an older build
+    /// ignores the table).
+    ArchiveTrie,
+    /// Segment id (u8) to the prune mode and the first block the segment still holds
+    /// (`xone_sync::mdbx::prune`). Created empty on open; an older build ignores it.
+    PruneCheckpoints,
+}
+
+static HS_APPEND_BATCHES: AtomicU64 = AtomicU64::new(0);
+static HS_OVERLAP_BATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one `HashedStorages` batch by the path it took ([`Tx::hashed_storage_write_paths`]).
+fn count_hs_write_path(t: T, append: bool) {
+    if t == T::HashedStorages {
+        let c = if append {
+            &HS_APPEND_BATCHES
+        } else {
+            &HS_OVERLAP_BATCHES
+        };
+        c.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl T {
-    pub const ALL: [T; 36] = [
+    pub const ALL: [T; 39] = [
         T::Meta,
         T::CanonicalHeaders,
         T::HeaderNumbers,
@@ -158,6 +201,7 @@ impl T {
         T::StorageHistory,
         T::TotalDifficulty,
         T::LogIndex,
+        T::LogBitmaps,
         T::SelectiveReceipts,
         T::AccountHistIdx,
         T::StorageHistIdx,
@@ -165,6 +209,8 @@ impl T {
         T::BlockAccessLists,
         T::Witnesses,
         T::Rewards,
+        T::ArchiveTrie,
+        T::PruneCheckpoints,
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -201,6 +247,7 @@ impl T {
             T::StorageHistory => "StorageHistory",
             T::TotalDifficulty => "TotalDifficulty",
             T::LogIndex => "LogIndex",
+            T::LogBitmaps => "LogBitmaps",
             T::SelectiveReceipts => "SelectiveReceipts",
             T::CodeAnalysis => "CodeAnalysis",
             T::AccountHistIdx => "AccountHistIdx",
@@ -209,6 +256,8 @@ impl T {
             T::BlockAccessLists => "BlockAccessLists",
             T::Witnesses => "Witnesses",
             T::Rewards => "Rewards",
+            T::ArchiveTrie => "ArchiveTrie",
+            T::PruneCheckpoints => "PruneCheckpoints",
         }
     }
 }
@@ -280,6 +329,8 @@ pub struct ReaderStats {
     pub slots_all: usize,
     /// Bytes of free pages that `xone db compact` would give back; 0 when unreadable.
     pub freelist_bytes: u64,
+    /// Bytes up to the last used page (free pages included); 0 when unreadable.
+    pub used_bytes: u64,
 }
 
 /// Lag in transactions at which a reader is logged as one that blocks page reuse.
@@ -442,18 +493,72 @@ impl Geometry {
     }
 }
 
-/// The layout of `HashedStorages` (DUP_SORT) is recorded in its own small table, written when `HashedStorages` is made
+/// The layout of `HashedStorages` is recorded in its own small table, written when `HashedStorages` is made
 /// or migrated. It is not in `Meta` or `Aux`: callers count the rows of those.
+/// The layout of `HashedStorages`: one of three mutually exclusive layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum HsMode {
+    /// Unique-key rows of 64-byte keys, as a datadir written before DUP_SORT keeps them.
+    LegacyUnique = 0,
+    /// DUP_SORT account keys plus slot subkeys.
+    DupSort = 1,
+    /// Unique-key packed multi-slot buckets (schema 11+).
+    Packed = 2,
+}
+
+impl HsMode {
+    /// The mode a stored byte stands for; an unknown byte reads as [`HsMode::LegacyUnique`].
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::DupSort,
+            2 => Self::Packed,
+            _ => Self::LegacyUnique,
+        }
+    }
+}
+
 const HS_LAYOUT_TABLE: &str = "_HashedStoragesLayout";
 const HS_LAYOUT: &[u8] = b"layout";
 
-fn hs_record(tx: &Transaction<'_, RW, WriteMap>) -> R<()> {
-    let tb = match tx.open_table(Some(HS_LAYOUT_TABLE)) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HsLayout {
+    Dup,
+    Packed,
+}
+
+fn hs_layout_table<'t>(tx: &'t Transaction<'_, RW, WriteMap>) -> R<Table<'t>> {
+    Ok(match tx.open_table(Some(HS_LAYOUT_TABLE)) {
         Ok(tb) => tb,
         Err(_) => tx.create_table(Some(HS_LAYOUT_TABLE), TableFlags::default())?,
+    })
+}
+
+fn hs_record(tx: &Transaction<'_, RW, WriteMap>) -> R<()> {
+    hs_record_layout(tx, HsLayout::Dup)
+}
+
+fn hs_record_layout(tx: &Transaction<'_, RW, WriteMap>, layout: HsLayout) -> R<()> {
+    let tb = hs_layout_table(tx)?;
+    let val: &[u8] = match layout {
+        HsLayout::Dup => b"dup",
+        HsLayout::Packed => b"packed",
     };
-    tx.put(&tb, HS_LAYOUT, b"dup", WriteFlags::UPSERT)?;
+    tx.put(&tb, HS_LAYOUT, val, WriteFlags::UPSERT)?;
     Ok(())
+}
+
+fn hs_recorded_layout<K: TransactionKind>(
+    tx: &Transaction<'_, K, WriteMap>,
+    tb: &Table<'_>,
+) -> R<Option<HsLayout>> {
+    Ok(tx
+        .get::<Cow<'_, [u8]>>(tb, HS_LAYOUT)?
+        .and_then(|v| match &*v {
+            b"dup" => Some(HsLayout::Dup),
+            b"packed" => Some(HsLayout::Packed),
+            _ => None,
+        }))
 }
 
 /// The layout of `TrieNodes`: a database created by this version keeps it DUP_SORT by owner
@@ -484,13 +589,44 @@ fn tn_dup_in<K: TransactionKind>(tx: &Transaction<'_, K, WriteMap>, tb: &Table<'
         .is_some_and(|v| &*v == b"dup"))
 }
 
-fn hs_recorded(tx: &Transaction<'_, RW, WriteMap>) -> R<Option<bool>> {
+fn hs_recorded(tx: &Transaction<'_, RW, WriteMap>) -> R<Option<HsLayout>> {
     let Ok(tb) = tx.open_table(Some(HS_LAYOUT_TABLE)) else {
         return Ok(None);
     };
-    Ok(tx
-        .get::<Cow<'_, [u8]>>(&tb, HS_LAYOUT)?
-        .map(|v| &*v == b"dup"))
+    hs_recorded_layout(tx, &tb)
+}
+
+/// The layout of `HashedStorages`, read without writing: the recorded layout, else what libmdbx
+/// says about the table, else what its rows say (a DUP_SORT row is keyed by the 32-byte account).
+/// A missing table whose rows wait in TMP (an interrupted migration) is DUP_SORT.
+fn hs_mode_in<K: TransactionKind>(tx: &Transaction<'_, K, WriteMap>) -> R<HsMode> {
+    if let Ok(tb) = tx.open_table(Some(HS_LAYOUT_TABLE)) {
+        match hs_recorded_layout(tx, &tb)? {
+            Some(HsLayout::Packed) => return Ok(HsMode::Packed),
+            Some(HsLayout::Dup) => return Ok(HsMode::DupSort),
+            None => {}
+        }
+    }
+    let Ok(tb) = tx.open_table(Some(hsdup::NAME)) else {
+        return Ok(if tx.open_table(Some(hsdup::TMP)).is_ok() {
+            HsMode::DupSort
+        } else {
+            HsMode::LegacyUnique
+        });
+    };
+    let dup = match tx.table_flags(&tb) {
+        Ok(f) => f.contains(TableFlags::DUP_SORT),
+        Err(_) => {
+            let mut cur = tx.cursor(&tb)?;
+            cur.first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()?
+                .is_some_and(|(k, _)| k.len() != 64)
+        }
+    };
+    Ok(if dup {
+        HsMode::DupSort
+    } else {
+        HsMode::LegacyUnique
+    })
 }
 
 impl MdbxError {
@@ -547,23 +683,180 @@ fn wide(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
+/// The snap tables a bulk-load session covers, in [BulkLoad::slots] order.
+pub const BULK_TABLES: [T; 3] = [T::HashedAccounts, T::HashedStorages, T::Bytecodes];
+
+/// One table's bulk-load session.
+#[derive(Debug, Default, Clone)]
+struct BulkSlot {
+    /// The session is on: the table was empty when it began and every write since was appended.
+    on: bool,
+    /// A session began on this table at some point.
+    began: bool,
+    appended_rows: u64,
+    appended_batches: u64,
+    /// Batches written by the upsert path after the session ended, or while it never began.
+    other_batches: u64,
+    ended: Option<String>,
+}
+
+/// Bulk-load sessions of [BULK_TABLES]: while a table's session is on, its ordered writes that
+/// lie strictly above the last stored key go in with MDBX_APPEND (dense pages); the first
+/// ordered write that overlaps stored rows, or the first plain put, delete or clear of the table,
+/// ends the session for good and later writes use the current paths.
+#[derive(Debug, Default)]
+pub struct BulkLoad {
+    slots: [BulkSlot; 3],
+}
+
+/// What one table's bulk-load session did ([Env::snap_bulk_load_report]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkLoadReport {
+    pub table: &'static str,
+    pub on: bool,
+    pub began: bool,
+    pub appended_rows: u64,
+    pub appended_batches: u64,
+    pub other_batches: u64,
+    pub ended: Option<String>,
+}
+
+fn bulk_index(t: T) -> Option<usize> {
+    BULK_TABLES.iter().position(|b| *b == t)
+}
+
+impl BulkLoad {
+    /// Notes an ordered write of t that took the append path (append) or not.
+    fn note_ordered(&mut self, t: T, append: bool, rows: usize) {
+        let Some(i) = bulk_index(t) else { return };
+        let s = &mut self.slots[i];
+        if append && s.on {
+            s.appended_rows += rows as u64;
+            s.appended_batches += 1;
+        } else {
+            s.other_batches += 1;
+            if s.on && !append {
+                s.on = false;
+                s.ended = Some("a write overlapped stored rows".into());
+            }
+        }
+    }
+
+    /// Ends the session of t for good, if it is on.
+    fn end(&mut self, t: T, reason: &str) {
+        let Some(i) = bulk_index(t) else { return };
+        let s = &mut self.slots[i];
+        if s.on {
+            s.on = false;
+            s.ended = Some(reason.to_string());
+        }
+    }
+}
+
+impl Env {
+    /// Begins a bulk-load session on each empty table of [BULK_TABLES]. A table that holds rows
+    /// (a resumed download) gets none. Returns the tables whose session began.
+    pub fn begin_snap_bulk_load(&self) -> R<Vec<T>> {
+        let rd = self.read()?;
+        let mut empty = Vec::new();
+        for t in BULK_TABLES {
+            if rd.is_empty(t)? {
+                empty.push(t);
+            }
+        }
+        drop(rd);
+        let mut b = self.bulk.lock().unwrap_or_else(PoisonError::into_inner);
+        for t in &empty {
+            if let Some(i) = bulk_index(*t) {
+                let s = &mut b.slots[i];
+                *s = BulkSlot {
+                    on: true,
+                    began: true,
+                    ..BulkSlot::default()
+                };
+            }
+        }
+        Ok(empty)
+    }
+
+    /// Ends every bulk-load session for good (heal, reconcile, catch-up, a pivot move).
+    pub fn end_snap_bulk_load(&self, reason: &str) {
+        let mut b = self.bulk.lock().unwrap_or_else(PoisonError::into_inner);
+        for t in BULK_TABLES {
+            b.end(t, reason);
+        }
+    }
+
+    /// Ends the bulk-load session of one table of [BULK_TABLES] for good.
+    pub fn end_snap_bulk_load_of(&self, t: T, reason: &str) {
+        let mut b = self.bulk.lock().unwrap_or_else(PoisonError::into_inner);
+        b.end(t, reason);
+    }
+
+    /// Whether the bulk-load session of t is on.
+    pub fn snap_bulk_load_on(&self, t: T) -> bool {
+        let b = self.bulk.lock().unwrap_or_else(PoisonError::into_inner);
+        bulk_index(t).is_some_and(|i| b.slots[i].on)
+    }
+
+    /// Per table of [BULK_TABLES]: its bulk-load session.
+    pub fn snap_bulk_load_report(&self) -> Vec<BulkLoadReport> {
+        let b = self.bulk.lock().unwrap_or_else(PoisonError::into_inner);
+        BULK_TABLES
+            .iter()
+            .zip(b.slots.iter())
+            .map(|(t, s)| BulkLoadReport {
+                table: t.name(),
+                on: s.on,
+                began: s.began,
+                appended_rows: s.appended_rows,
+                appended_batches: s.appended_batches,
+                other_batches: s.other_batches,
+                ended: s.ended.clone(),
+            })
+            .collect()
+    }
+}
+
 /// An open `chain.mdbx`.
 pub struct Env {
     db: Database<WriteMap>,
+    /// The directory `open` was given.
+    path: std::path::PathBuf,
     readers: Arc<Mutex<Readers>>,
     /// Cached MDBX table handles. Valid for the life of this environment.
     dbis: RwLock<HashMap<String, u32>>,
     /// `--db.readahead`.
     pub readahead: ReadAhead,
-    /// The layout of `HashedStorages`: true for DUP_SORT. Recorded in the `Meta` row [`HS_LAYOUT`] because
+    /// The layout of `HashedStorages` ([`HsMode`]). Recorded in [`HS_LAYOUT_TABLE`] because
     /// libmdbx `table_flags` fails with `InvalidValue` on a table opened in a fresh write transaction.
-    hs_dup: std::sync::atomic::AtomicBool,
+    hs_mode: std::sync::atomic::AtomicU8,
     /// The layout of `TrieNodes`: true for DUP_SORT ([`TN_LAYOUT_TABLE`]).
     tn_dup: std::sync::atomic::AtomicBool,
     /// The open batch ([`Env::begin_batch`]); `None`: every write transaction commits to MDBX.
     batch: RwLock<Option<Arc<batch::Overlay>>>,
     /// Held by a write transaction of a batch and by a flush ([`batch::Gate`]).
     gate: batch::Gate,
+    /// Used database bytes observed at the last [`Env::release_pages`] call.
+    last_release_used: std::sync::atomic::AtomicU64,
+    /// Estimated bytes written since the last [`Env::release_pages`] call.
+    written_since_release: std::sync::atomic::AtomicU64,
+    /// The database page size, read once at open ([`read_page_bytes`]). [`Env::release_pages`],
+    /// [`Env::maybe_release_pages`], [`Env::size`], [`Env::page_size`] and [`Env::readers`] use it
+    /// instead of `mdbx_env_stat_ex`, which can borrow a write transaction that another thread owns
+    /// (`MDBX_NOTLS`) and walk its dirty page list.
+    page_bytes: u64,
+    /// [`Env::attach_slot_filter`].
+    slot_filter: std::sync::OnceLock<SlotFilter>,
+    /// The bulk-load sessions of the snap tables ([`Env::begin_snap_bulk_load`]).
+    bulk: Mutex<BulkLoad>,
+    /// Stops the snap page-release thread ([`Env::watch_scan_pages`]); `true` while none runs.
+    scan_watch_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// The snap page-release thread, while it runs.
+    scan_watch: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// `RssFile` cap of [`Env::release_clean_pages_above_cap`]: [`Self::SCAN_RELEASE_RSS_FILE_BYTES`].
+    /// A test lowers it so it does not depend on the `RssFile` of the whole test process.
+    post_sync_release_cap: std::sync::atomic::AtomicU64,
 }
 
 /// A transaction. [`Rd`] reads, [`Wr`] also writes; dropping a `Wr` without `commit` aborts it.
@@ -574,15 +867,31 @@ pub struct Tx<'e, K: TransactionKind> {
     _reader: Option<ReaderGuard>,
     /// Environment-scoped DBI cache.
     dbis: &'e RwLock<HashMap<String, u32>>,
-    /// [`Env::hs_dup`].
-    hs_dup: &'e std::sync::atomic::AtomicBool,
+    /// [`Env::hs_mode`].
+    hs_mode: &'e std::sync::atomic::AtomicU8,
     /// [`Env::tn_dup`].
     tn_dup: &'e std::sync::atomic::AtomicBool,
+    /// [`Env::path`].
+    env_path: &'e Path,
+    /// [`Env::slot_filter`].
+    slot_filter: &'e std::sync::OnceLock<SlotFilter>,
+    /// [`Env::bulk`].
+    bulk: &'e Mutex<BulkLoad>,
     /// The batch this transaction reads (and, for a write transaction, writes) through.
     ov: batch::Ov<'e>,
 }
 pub type Rd<'e> = Tx<'e, RO>;
 pub type Wr<'e> = Tx<'e, RW>;
+
+/// The page size of an open environment, from `mdbx_dbi_stat` on the main table in a read
+/// transaction of its own. Unlike `mdbx_env_stat_ex`, this reads only that transaction, so it
+/// never borrows a write transaction that another thread owns (`MDBX_NOTLS`). A failure is
+/// returned, not replaced by a default page size.
+fn read_page_bytes(db: &Database<WriteMap>) -> R<u64> {
+    let tx = db.begin_ro_txn()?;
+    let main = tx.open_table(None)?;
+    Ok(u64::from(tx.table_stat(&main)?.page_size()))
+}
 
 impl Env {
     pub fn open(path: &Path, tables: &[&str]) -> R<Env> {
@@ -609,7 +918,46 @@ impl Env {
         g: Geometry,
         readahead: ReadAhead,
     ) -> R<Env> {
-        Self::open_layout(path, tables, durable, g, readahead, true)
+        Self::open_layout(path, tables, durable, g, readahead, true, false)
+    }
+
+    /// [`Env::open_geometry_with`], creating a missing `HashedStorages` in the schema-11 packed
+    /// bucket layout. An existing `HashedStorages` table keeps its layout either way.
+    pub fn open_geometry_packed(
+        path: &Path,
+        tables: &[&str],
+        durable: bool,
+        g: Geometry,
+        readahead: ReadAhead,
+    ) -> R<Env> {
+        Self::open_layout(path, tables, durable, g, readahead, true, true)
+    }
+
+    /// [`Env::open_geometry_packed`] for a new datadir kept at the previous layout
+    /// (`--db.compat-schema previous`): a missing `HashedStorages` is created in the DUP_SORT
+    /// layout of schema 10 and earlier, which a build that reads up to schema 10 reads. An
+    /// existing `HashedStorages` table keeps its layout.
+    pub fn open_geometry_previous(
+        path: &Path,
+        tables: &[&str],
+        durable: bool,
+        g: Geometry,
+        readahead: ReadAhead,
+    ) -> R<Env> {
+        Self::open_geometry_with(path, tables, durable, g, readahead)
+    }
+
+    /// [`Env::open`], creating a missing `HashedStorages` in the schema-11 packed bucket layout.
+    pub fn open_packed_hs(path: &Path, tables: &[&str]) -> R<Env> {
+        Self::open_layout(
+            path,
+            tables,
+            true,
+            Geometry::default(),
+            ReadAhead::Auto,
+            true,
+            true,
+        )
     }
 
     /// [`Env::open`], creating a missing `TrieNodes` in the unique-key layout of older versions: a
@@ -623,6 +971,7 @@ impl Env {
             Geometry::default(),
             ReadAhead::Auto,
             false,
+            false,
         )
     }
 
@@ -633,23 +982,39 @@ impl Env {
         g: Geometry,
         readahead: ReadAhead,
         trie_dup: bool,
+        hs_packed: bool,
     ) -> R<Env> {
         fs::create_dir_all(path).map_err(|_| libmdbx::Error::Access)?;
+        if reclaim::reclaim_pending(path) {
+            reclaim::recover_reclaim_geometry(path).map_err(|_| libmdbx::Error::Incompatible)?;
+        }
         let mode = if durable {
             SyncMode::Durable
         } else {
             SyncMode::SafeNoSync
         };
         let db = Database::<WriteMap>::open_with_options(path, options(mode, g, readahead))?;
+        let page_bytes = read_page_bytes(&db)?;
         let env = Env {
             db,
+            path: path.to_owned(),
             readers: Arc::default(),
             dbis: RwLock::default(),
             readahead,
-            hs_dup: std::sync::atomic::AtomicBool::new(false),
+            hs_mode: std::sync::atomic::AtomicU8::new(HsMode::LegacyUnique as u8),
             tn_dup: std::sync::atomic::AtomicBool::new(false),
             batch: RwLock::default(),
             gate: batch::Gate::default(),
+            last_release_used: std::sync::atomic::AtomicU64::new(0),
+            written_since_release: std::sync::atomic::AtomicU64::new(0),
+            page_bytes,
+            slot_filter: std::sync::OnceLock::new(),
+            bulk: Mutex::default(),
+            scan_watch_stop: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            scan_watch: Mutex::new(None),
+            post_sync_release_cap: std::sync::atomic::AtomicU64::new(
+                Self::SCAN_RELEASE_RSS_FILE_BYTES,
+            ),
         };
         let tx = env.db.begin_rw_txn()?;
         {
@@ -663,16 +1028,22 @@ impl Env {
                         continue
                     }
                     Err(_) => {
-                        let flags = if *t == hsdup::TRIE && !trie_dup {
+                        let flags = if (*t == hsdup::TRIE && !trie_dup)
+                            || (*t == hsdup::NAME && hs_packed)
+                        {
                             TableFlags::default()
                         } else {
                             hsdup::flags_for(t)
                         };
                         let tb = tx.create_table(Some(t), flags)?;
                         if *t == hsdup::NAME {
-                            // created here, so DUP_SORT: write the layout down
-                            hs_record(&tx)?;
-                            env.hs_dup.store(true, std::sync::atomic::Ordering::Relaxed);
+                            if hs_packed {
+                                hs_record_layout(&tx, HsLayout::Packed)?;
+                                env.set_hs_mode(HsMode::Packed);
+                            } else {
+                                hs_record(&tx)?;
+                                env.set_hs_mode(HsMode::DupSort);
+                            }
                         }
                         if *t == hsdup::TRIE {
                             tn_record(&tx, trie_dup)?;
@@ -688,6 +1059,12 @@ impl Env {
             let tn = tn_dup_in(&tx, &tb)?;
             env.tn_dup.store(tn, std::sync::atomic::Ordering::Relaxed);
         }
+        if tables.contains(&hsdup::NAME) {
+            let tb = hs_layout_table(&tx)?;
+            if hs_recorded_layout(&tx, &tb)? == Some(HsLayout::Packed) {
+                env.set_hs_mode(HsMode::Packed);
+            }
+        }
         tx.commit()?;
         env.migrate_hashed_storages()?;
         Ok(env)
@@ -698,7 +1075,6 @@ impl Env {
     /// keys and slot values are unchanged, so the state root is preserved.
     #[allow(unsafe_code)]
     fn migrate_hashed_storages(&self) -> R<()> {
-        use std::sync::atomic::Ordering::Relaxed;
         let tx = self.db.begin_rw_txn()?;
         let Ok(tb) = tx.open_table(Some(hsdup::NAME)) else {
             if tx.open_table(Some(hsdup::TMP)).is_ok() {
@@ -709,8 +1085,13 @@ impl Env {
         };
         // the layout: the recorded one, else what libmdbx says, else what the rows say
         let recorded = hs_recorded(&tx)?;
+        if recorded == Some(HsLayout::Packed) {
+            self.set_hs_mode(HsMode::Packed);
+            return Ok(());
+        }
         let dup = match recorded {
-            Some(d) => d,
+            Some(HsLayout::Dup) => true,
+            Some(HsLayout::Packed) => unreachable!(),
             None => match tx.table_flags(&tb) {
                 Ok(f) => f.contains(TableFlags::DUP_SORT),
                 Err(_) => {
@@ -729,7 +1110,7 @@ impl Env {
                             hsdup::remember(&self.dbis, hsdup::NAME, new.dbi());
                             hs_record(&tx)?;
                             tx.commit()?;
-                            self.hs_dup.store(true, Relaxed);
+                            self.set_hs_mode(HsMode::DupSort);
                             return Ok(());
                         }
                     }
@@ -740,7 +1121,7 @@ impl Env {
             if recorded.is_none() {
                 hs_record(&tx)?;
             }
-            self.hs_dup.store(true, Relaxed);
+            self.set_hs_mode(HsMode::DupSort);
             if let Ok(tmp) = tx.open_table(Some(hsdup::TMP)) {
                 // leftover of a finished migration
                 unsafe { tx.drop_table(tmp)? };
@@ -796,8 +1177,7 @@ impl Env {
         hsdup::forget(&self.dbis, hsdup::TMP);
         hsdup::remember(&self.dbis, hsdup::NAME, new.dbi());
         tx.commit()?;
-        self.hs_dup
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.set_hs_mode(HsMode::DupSort);
         Ok(())
     }
 
@@ -813,22 +1193,35 @@ impl Env {
                 ..Default::default()
             },
         )?;
-        let tn = {
+        let (tn, hs_mode) = {
             let tx = db.begin_ro_txn()?;
-            match tx.open_table(Some(TN_LAYOUT_TABLE)) {
+            let tn = match tx.open_table(Some(TN_LAYOUT_TABLE)) {
                 Ok(tb) => tn_dup_in(&tx, &tb)?,
                 Err(_) => false,
-            }
+            };
+            (tn, hs_mode_in(&tx)?)
         };
+        let page_bytes = read_page_bytes(&db)?;
         Ok(Env {
             db,
+            path: path.to_owned(),
             readers: Arc::default(),
             dbis: RwLock::default(),
             readahead: ReadAhead::Auto,
-            hs_dup: std::sync::atomic::AtomicBool::new(true),
+            hs_mode: std::sync::atomic::AtomicU8::new(hs_mode as u8),
             tn_dup: std::sync::atomic::AtomicBool::new(tn),
             batch: RwLock::default(),
             gate: batch::Gate::default(),
+            last_release_used: std::sync::atomic::AtomicU64::new(0),
+            written_since_release: std::sync::atomic::AtomicU64::new(0),
+            page_bytes,
+            slot_filter: std::sync::OnceLock::new(),
+            bulk: Mutex::default(),
+            scan_watch_stop: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            scan_watch: Mutex::new(None),
+            post_sync_release_cap: std::sync::atomic::AtomicU64::new(
+                Self::SCAN_RELEASE_RSS_FILE_BYTES,
+            ),
         })
     }
 
@@ -838,15 +1231,65 @@ impl Env {
         self.tn_dup.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The page size the database was created with.
-    pub fn page_size(&self) -> R<usize> {
-        Ok(self.db.stat()?.page_size() as usize)
+    /// The layout of `HashedStorages` on this environment.
+    fn hs_mode(&self) -> HsMode {
+        HsMode::from_u8(self.hs_mode.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// (map size, bytes up to the last used page) of the environment.
+    fn set_hs_mode(&self, mode: HsMode) {
+        self.hs_mode
+            .store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Physical packed buckets this thread has deleted whole in `del_range` of
+    /// `HashedStorages`. Tests use it to tell a range delete from per-slot deletes.
+    #[doc(hidden)]
+    pub fn hs_whole_bucket_deletes(&self) -> usize {
+        hspack::WHOLE_BUCKET_DELETES.with(|c| c.get())
+    }
+
+    /// Restarts the count read by [`Env::hs_whole_bucket_deletes`] on this thread.
+    #[doc(hidden)]
+    pub fn hs_reset_whole_bucket_deletes(&self) {
+        hspack::WHOLE_BUCKET_DELETES.with(|c| c.set(0));
+    }
+
+    /// Stored `HashedStorages` rows this thread deleted to rewrite them in the non-append
+    /// merge of `put_ordered`. Tests use it to check that a sparse update rewrites only the
+    /// buckets that hold its slots.
+    #[doc(hidden)]
+    pub fn hs_merged_row_rewrites(&self) -> usize {
+        hspack::MERGED_ROW_REWRITES.with(|c| c.get())
+    }
+
+    /// Restarts the count read by [`Env::hs_merged_row_rewrites`] on this thread.
+    #[doc(hidden)]
+    pub fn hs_reset_merged_row_rewrites(&self) {
+        hspack::MERGED_ROW_REWRITES.with(|c| c.set(0));
+    }
+
+    /// Whether `HashedStorages` uses unique-key packed multi-slot buckets on this environment.
+    pub fn hs_packed(&self) -> bool {
+        self.hs_mode() == HsMode::Packed
+    }
+
+    /// The directory of the environment (`<store>/chain.mdbx`).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The page size the database was created with, read once at open. Does not call
+    /// `mdbx_env_stat_ex`, so it is safe while another thread holds or commits a write transaction.
+    pub fn page_size(&self) -> R<usize> {
+        Ok(self.page_bytes as usize)
+    }
+
+    /// (map size, bytes up to the last used page) of the environment, from `mdbx_env_info_ex` and
+    /// the page size read at open. Does not call `mdbx_env_stat_ex`, so it is safe while another
+    /// thread holds or commits a write transaction.
     pub fn size(&self) -> R<(u64, u64)> {
         let info = self.db.info()?;
-        let page = u64::from(self.db.stat()?.page_size());
+        let page = self.page_bytes;
         Ok((
             wide(info.map_size()),
             wide(info.last_pgno())
@@ -855,10 +1298,257 @@ impl Env {
         ))
     }
 
+    /// Default write threshold (`256 MiB`) between automatic page-release calls during bulk loads.
+    pub const RELEASE_THRESHOLD_BYTES: u64 = 256 << 20;
+
+    /// Resident file-backed memory (`RssFile`) above which the snap page-release thread drops the
+    /// mapped pages of `mdbx.dat` (`512 MiB`).
+    pub const SCAN_RELEASE_RSS_FILE_BYTES: u64 = 512 << 20;
+
+    /// How often the snap page-release thread reads `RssFile`.
+    const SCAN_RELEASE_PERIOD: Duration = Duration::from_millis(500);
+
+    /// What a slot filter taken now must be stamped with.
+    fn filter_stamp(&self, head: B256) -> R<Stamp> {
+        Ok(Stamp {
+            txnid: self.db.info()?.last_txnid() as u64,
+            entries: self.read()?.entries(T::HashedStorages)? as u64,
+            head,
+        })
+    }
+
+    /// Attaches the absent-slot filter of `bytes` bytes kept at `path`, for the head `head`: empty
+    /// over an empty `HashedStorages`, else the file, if it was saved at exactly this state. `Err`
+    /// is why the file was refused; reads then go to the table. Call it while nothing writes.
+    pub fn attach_slot_filter(&self, path: &Path, bytes: u64, head: B256) -> Result<(), String> {
+        let stamp = self.filter_stamp(head).map_err(|e| e.to_string())?;
+        let filter = if stamp.entries == 0 {
+            SlotFilter::new(bytes, path)
+        } else {
+            SlotFilter::load(path, bytes, stamp)?
+        };
+        if self.slot_filter.set(filter).is_ok() {
+            slotfilter::ENABLED.store(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Builds the filter of the rows `HashedStorages` holds, in one pass, and saves it
+    /// (`xone db build-slot-filter`). Returns the rows. Call it while nothing writes.
+    pub fn build_slot_filter(&self, path: &Path, bytes: u64, head: B256) -> Result<u64, String> {
+        let filter = SlotFilter::new(bytes, path);
+        self.read()
+            .and_then(|rd| {
+                rd.scan_pages(T::HashedStorages, &[], None, 4096, |k, _| {
+                    filter.insert_key(k);
+                    Ok(())
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        // A read-only environment wrote nothing, so there is nothing to flush, and the sync
+        // call is refused on it.
+        match self.sync() {
+            Err(e) if matches!(e.0, libmdbx::Error::Access) => {}
+            other => other.map_err(|e| e.to_string())?,
+        }
+        let stamp = self.filter_stamp(head).map_err(|e| e.to_string())?;
+        filter.save(stamp).map_err(|e| e.to_string())?;
+        Ok(stamp.entries)
+    }
+
+    /// After compaction copied every row into a new environment with a new transaction id: makes
+    /// an existing `slot-filter.bin` usable again. `before_txnid` is the last transaction id of
+    /// the source database, read before it was compacted. A whole file stamped with exactly that
+    /// id was current before the rewrite, and compaction copies every row, so its bits still
+    /// describe the rows: it is re-stamped with the new transaction id. Any other file is rebuilt
+    /// from the rows. The entry count cannot stand in for the transaction id: on the packed
+    /// `HashedStorages` layout it counts buckets, and slots added inside a bucket leave it as is.
+    /// `Ok(None)` when there is no file. Call it while nothing writes.
+    pub fn refresh_slot_filter(
+        &self,
+        path: &Path,
+        head: B256,
+        before_txnid: u64,
+    ) -> Result<Option<String>, String> {
+        let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
+            return Ok(None);
+        };
+        let stamp = self.filter_stamp(head).map_err(|e| e.to_string())?;
+        if let Ok(got) = SlotFilter::file_stamp(path) {
+            if got.txnid == before_txnid {
+                if got.txnid != stamp.txnid {
+                    SlotFilter::restamp_txnid(path, stamp.txnid)?;
+                }
+                return Ok(Some("absent-slot filter re-stamped".into()));
+            }
+        }
+        let bytes = len.saturating_sub(68) / 64 * 64;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let n = self.build_slot_filter(path, bytes, head)?;
+        Ok(Some(format!(
+            "absent-slot filter rebuilt over {n} storage rows"
+        )))
+    }
+
+    /// Writes the attached filter to its file, after the last write of the process. No-op without
+    /// one. The environment is synced first, so the database cannot roll back below the file.
+    pub fn save_slot_filter(&self, head: B256) -> Result<(), String> {
+        let Some(filter) = self.slot_filter.get() else {
+            return Ok(());
+        };
+        self.sync().map_err(|e| e.to_string())?;
+        let stamp = self.filter_stamp(head).map_err(|e| e.to_string())?;
+        filter.save(stamp).map_err(|e| e.to_string())
+    }
+
+    pub fn slot_filter(&self) -> Option<&SlotFilter> {
+        self.slot_filter.get()
+    }
+
     /// Flushes the environment: the last commit is on the device and steady.
     pub fn sync(&self) -> R<()> {
         self.db.sync(true)?;
         Ok(())
+    }
+
+    /// Bytes up to the last used page, from `mdbx_env_info_ex` and the page size read at open.
+    /// Does not call `mdbx_env_stat_ex`, so it is safe on a thread while another thread holds or
+    /// commits a write transaction. `0` if `mdbx_env_info_ex` fails.
+    fn used_bytes(&self) -> u64 {
+        self.db.info().map_or(0, |info| {
+            wide(info.last_pgno())
+                .saturating_add(1)
+                .saturating_mul(self.page_bytes)
+        })
+    }
+
+    /// Advises the kernel to release resident page-table entries and clean page-cache pages for
+    /// `mdbx.dat`. Does not sync the environment: a forced `mdbx_env_sync_ex` from this call can
+    /// race a write transaction that commits on another thread (`WriteMap` + `SafeNoSync`) and
+    /// abort in `dxb_sync_locked` (`legal4overwrite`). Steady syncs stay on [`Env::sync`].
+    ///
+    /// Returns the number of mapped bytes advised (`0` on non-Linux targets or if no matching
+    /// `MAP_SHARED` mapping is found). Safe to call while read or write transactions run on other
+    /// threads: on Linux, `MADV_DONTNEED` on a `MAP_SHARED` file-backed mapping only zaps PTEs of
+    /// clean pages, and dirty pages stay in the mapping, so later accesses fault the file contents
+    /// back in without losing data.
+    pub fn release_pages(&self) -> R<u64> {
+        let used = self.used_bytes();
+        self.last_release_used
+            .store(used, std::sync::atomic::Ordering::Relaxed);
+        self.written_since_release
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        Ok(release_mdbx_pages(&self.path))
+    }
+
+    /// Starts a thread that, every [`Self::SCAN_RELEASE_PERIOD`], drops the mapped pages of
+    /// `mdbx.dat` while the resident file-backed memory of the process is above
+    /// [`Self::SCAN_RELEASE_RSS_FILE_BYTES`]. The release calls that follow writes do not see the
+    /// pages that read scans of heal, verify and the root rebuild fault in, and those pages stay
+    /// resident until something else releases them. A second call while the thread runs does
+    /// nothing. [`Self::stop_scan_page_watch`] ends it. Linux only; nothing starts elsewhere.
+    pub fn watch_scan_pages(self: &Arc<Self>) {
+        self.watch_scan_pages_with(Self::SCAN_RELEASE_RSS_FILE_BYTES, Self::SCAN_RELEASE_PERIOD);
+    }
+
+    fn watch_scan_pages_with(self: &Arc<Self>, cap: u64, period: Duration) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut slot = self
+            .scan_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        self.scan_watch_stop.store(false, Relaxed);
+        let weak = Arc::downgrade(self);
+        let stop = Arc::clone(&self.scan_watch_stop);
+        let t = std::thread::Builder::new()
+            .name("snap-page-release".into())
+            .spawn(move || {
+                while !stop.load(Relaxed) {
+                    std::thread::sleep(period);
+                    if stop.load(Relaxed) {
+                        break;
+                    }
+                    let Some(env) = weak.upgrade() else {
+                        break;
+                    };
+                    if rss_file_bytes() > cap {
+                        let _ = env.release_pages();
+                    }
+                }
+            });
+        *slot = t.ok();
+    }
+
+    /// Ends the snap page-release thread ([`Self::watch_scan_pages`]) and waits for it.
+    pub fn stop_scan_page_watch(&self) {
+        self.scan_watch_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let t = self
+            .scan_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(t) = t {
+            let _ = t.join();
+        }
+    }
+
+    /// Calls [`Env::release_pages`] when the resident file-backed memory of the process
+    /// (`RssFile`) is above [`Self::SCAN_RELEASE_RSS_FILE_BYTES`], and returns the advised bytes
+    /// (`0` when it does not advise). The caller must have synced the environment on its own
+    /// thread just before, so the `WriteMap` pages are clean and `MADV_DONTNEED` can drop them.
+    /// This call does not sync: a sync here could race a commit on another thread.
+    /// Below the cap it does nothing, so a small warm mapping stays resident.
+    pub fn release_clean_pages_above_cap(&self) -> R<u64> {
+        if rss_file_bytes() <= self.post_sync_release_cap.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        self.release_pages()
+    }
+
+    /// Whether a deferred group should end before its time period because its mapped database
+    /// pages have grown large. Faster commits otherwise accumulate more mapped pages between the
+    /// timed steady points. The caller syncs on its own thread before releasing the pages.
+    pub fn group_commit_pages_above_cap(&self) -> bool {
+        const CAP: u64 = 960 << 20;
+        cfg!(target_os = "linux") && rss_file_bytes() > CAP
+    }
+
+    /// Sets the `RssFile` cap of [`Env::release_clean_pages_above_cap`]. Only tests call this.
+    #[doc(hidden)]
+    pub fn set_post_sync_release_cap(&self, cap: u64) {
+        self.post_sync_release_cap.store(cap, Ordering::Relaxed);
+    }
+
+    /// Records `written_bytes` since the last page release and calls [`Env::release_pages`] once
+    /// either the accumulated written bytes or the growth in used database bytes reaches
+    /// `threshold`.
+    pub fn maybe_release_pages(&self, written_bytes: u64, threshold: u64) -> R<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if threshold == 0 {
+            return self.release_pages();
+        }
+        let acc = self
+            .written_since_release
+            .fetch_add(written_bytes, Relaxed)
+            .saturating_add(written_bytes);
+        if acc >= threshold {
+            return self.release_pages();
+        }
+        let used = self.used_bytes();
+        let prev = self.last_release_used.load(Relaxed);
+        if used.saturating_sub(prev) >= threshold {
+            return self.release_pages();
+        }
+        Ok(0)
     }
 
     pub fn read(&self) -> R<Rd<'_>> {
@@ -900,8 +1590,11 @@ impl Env {
                 readers: self.readers.clone(),
             }),
             dbis: &self.dbis,
-            hs_dup: &self.hs_dup,
+            hs_mode: &self.hs_mode,
             tn_dup: &self.tn_dup,
+            env_path: &self.path,
+            slot_filter: &self.slot_filter,
+            bulk: &self.bulk,
             ov,
         })
     }
@@ -924,10 +1617,39 @@ impl Env {
             tx: self.db.begin_rw_txn()?,
             _reader: None,
             dbis: &self.dbis,
-            hs_dup: &self.hs_dup,
+            hs_mode: &self.hs_mode,
             tn_dup: &self.tn_dup,
+            env_path: &self.path,
+            slot_filter: &self.slot_filter,
+            bulk: &self.bulk,
             ov,
         })
+    }
+
+    /// The one write transaction, only while no batch is open: `None` while a batch is open
+    /// ([`Env::begin_batch`]), so a writer outside the store never puts its rows in the batch.
+    /// The check and the start of the transaction hold the gate, so no batch opens between them.
+    pub fn write_outside_batch(&self) -> R<Option<Wr<'_>>> {
+        let gate = self.gate.lock();
+        if self
+            .batch
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(Tx {
+            tx: self.db.begin_rw_txn()?,
+            _reader: None,
+            dbis: &self.dbis,
+            hs_mode: &self.hs_mode,
+            tn_dup: &self.tn_dup,
+            env_path: &self.path,
+            slot_filter: &self.slot_filter,
+            bulk: &self.bulk,
+            ov: batch::Ov::Direct { _gate: gate },
+        }))
     }
 
     /// A write transaction that commits to MDBX, batch or not (the flush).
@@ -936,8 +1658,11 @@ impl Env {
             tx: self.db.begin_rw_txn()?,
             _reader: None,
             dbis: &self.dbis,
-            hs_dup: &self.hs_dup,
+            hs_mode: &self.hs_mode,
             tn_dup: &self.tn_dup,
+            env_path: &self.path,
+            slot_filter: &self.slot_filter,
+            bulk: &self.bulk,
             ov: batch::Ov::None,
         })
     }
@@ -977,6 +1702,54 @@ impl Env {
         self.flush(true)
     }
 
+    /// The sequence number of the last commit that entered the open batch; 0 without one.
+    pub fn batch_seq(&self) -> u64 {
+        self.batch
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |o| o.seq())
+    }
+
+    /// The id of the last transaction MDBX committed. A commit into a batch does not move it.
+    pub fn last_txn_id(&self) -> R<u64> {
+        Ok(self.db.info()?.last_txnid() as u64)
+    }
+
+    /// Writes to MDBX, in one transaction, what the open batch held at sequence `upto`
+    /// ([`Env::batch_seq`]); the later changes stay in the batch. On an error nothing is written
+    /// and the batch keeps its rows.
+    pub fn flush_batch_through(&self, upto: u64) -> R<()> {
+        let _g = self.gate.lock();
+        let Some(ov) = self
+            .batch
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(());
+        };
+        let tx = self.write_direct()?;
+        let mut rest = std::collections::HashMap::new();
+        let mut bytes = 0;
+        {
+            let tables = ov.tables.read().unwrap_or_else(PoisonError::into_inner);
+            let mut names: Vec<&String> = tables.keys().collect();
+            names.sort();
+            for name in names {
+                let (head, tail, n) = tables[name].split(upto);
+                tx.write_batch_table(name, &head)?;
+                bytes += n;
+                rest.insert(name.clone(), tail);
+            }
+        }
+        // as `flush`: a reader sees the flushed rows in MDBX or in the batch it holds
+        let mut b = self.batch.write().unwrap_or_else(PoisonError::into_inner);
+        tx.commit()?;
+        *b = Some(Arc::new(batch::Overlay::rest(rest, ov.seq(), bytes)));
+        Ok(())
+    }
+
     /// [`Env::flush_batch`], then closes the batch: write transactions commit to MDBX again.
     pub fn end_batch(&self) -> R<()> {
         self.flush(false)
@@ -1002,9 +1775,12 @@ impl Env {
                     tx.write_batch_table(name, &tables[name])?;
                 }
             }
+            let batch_bytes = ov.bytes();
             let mut b = self.batch.write().unwrap_or_else(PoisonError::into_inner);
             tx.commit()?;
             *b = keep.then(Arc::default);
+            drop(b);
+            let _ = self.maybe_release_pages(batch_bytes, Self::RELEASE_THRESHOLD_BYTES);
             return Ok(());
         }
         *self.batch.write().unwrap_or_else(PoisonError::into_inner) = keep.then(Arc::default);
@@ -1024,6 +1800,7 @@ impl Env {
             },
             slots_all: self.db.info().map_or(0, |i| i.num_readers()),
             freelist_bytes: self.freelist_bytes().unwrap_or(0),
+            used_bytes: self.used_bytes(),
         }
     }
 
@@ -1068,6 +1845,11 @@ impl Env {
 /// Pass the geometry the node opens with: MDBX's own defaults are RAM-derived and would shrink the
 /// file and change its maximum. The caller holds the datadir lock.
 pub fn recover(path: &Path, g: Geometry) -> R<()> {
+    // An interrupted in-place reclamation left its geometry in a separate record: restore it
+    // and remove the record before recovering, as every other writable open does.
+    if reclaim::reclaim_pending(path) {
+        reclaim::recover_reclaim_geometry(path).map_err(|_| libmdbx::Error::Incompatible)?;
+    }
     let db = Database::<WriteMap>::open_with_options(
         path,
         options(SyncMode::Durable, g, ReadAhead::Auto),
@@ -1080,7 +1862,22 @@ pub fn recover(path: &Path, g: Geometry) -> R<()> {
 /// a test there keeps the two equal). Every opener of `chain.mdbx` in this build refuses a
 /// datadir above it: a table layout this build does not know would be read through the wrong
 /// shape, and a compact or recover could then rewrite or delete it.
-pub const KNOWN_SCHEMA: u64 = 6;
+/// 7 is the version 6 layout of a datadir whose archive history has retired into
+/// `static/history/`: a build that reads up to 6 refuses it. 8 is a datadir whose `TrieNodes`
+/// omits the leaf rows that the flat tables give; a build that reads up to 7 refuses it.
+/// 9 is a datadir that also omits a branch whose children are all leaves; a build that
+/// reads up to 8 refuses it. 10 is a datadir that omits every `TrieNodes` row whose subtree
+/// has at most 64 leaves and encodes `Bytecodes` with Zstd; a build that reads up to 9 refuses it.
+/// 11 is a new datadir with the schema-10 `TrieNodes` and `Bytecodes` layout whose
+/// `HashedStorages` packs slots into bounded unique-key multi-slot buckets with optional Zstd
+/// value compression; a build that reads up to 10 refuses it.
+pub const PACKED_HS_SCHEMA: u64 = 11;
+
+/// 12 is a datadir that holds at least one packed body or receipt chunk (payloads behind the
+/// XPK1 header); a build that reads up to 11 refuses it.
+pub const PACKED_STATIC_SCHEMA: u64 = 12;
+
+pub const KNOWN_SCHEMA: u64 = PACKED_STATIC_SCHEMA;
 
 /// The `Meta` schema marker row, as `parse_schema` in `xone-sync` reads it: no row, a version, or
 /// a row that is not exactly 8 bytes or is 0 (`parse_schema` refuses both at open).
@@ -1122,12 +1919,32 @@ fn malformed_schema_message(what: &str) -> String {
     )
 }
 
-/// The schema marker of the database at `db`, if it can be opened and read. `Err` when the
-/// environment cannot be opened (a damaged file, a missing path).
-fn read_schema(db: &Path) -> Result<Marker, String> {
-    let env = Env::open_read_only(db).map_err(|e| e.to_string())?;
+/// Why the `schema_version` rows of an open database keep this build out ([`migrations`]).
+fn check_version(rd: &Rd<'_>, strict: bool) -> Result<(), String> {
+    let s = migrations::status(rd).map_err(|e| e.to_string())?;
+    migrations::refusal(s, migrations::CURRENT, strict).map_or(Ok(()), Err)
+}
+
+/// Refuses only a newer or malformed `schema` marker: the guard of `xone db migrate`, which must
+/// open a database whose `schema_version` rows the other openers refuse.
+pub(crate) fn refuse_newer_layout(db: &Path) -> Result<(), String> {
+    check_marker(read_schema(&open_to_check(db)?)?, true)
+}
+
+/// The schema marker of an open environment.
+fn read_schema(env: &Env) -> Result<Marker, String> {
     let rd = env.read().map_err(|e| e.to_string())?;
     schema_marker(&rd).map_err(|e| e.to_string())
+}
+
+/// Both guards of one database: the `schema` marker and the `schema_version` rows.
+fn check_env(env: &Env, strict: bool) -> Result<(), String> {
+    check_marker(read_schema(env)?, strict)?;
+    check_version(&env.read().map_err(|e| e.to_string())?, strict)
+}
+
+fn open_to_check(db: &Path) -> Result<Env, String> {
+    Env::open_read_only(db).map_err(|e| e.to_string())
 }
 
 /// `strict`: also refuse a marker that is present but not 8 bytes or is 0, as `parse_schema` does.
@@ -1145,22 +1962,22 @@ fn check_marker(m: Marker, strict: bool) -> Result<(), String> {
 /// this build's table shapes (compact, copy, autocompact, compact-code, analyze-code,
 /// preimages import, stage-run).
 pub fn refuse_newer_schema(db: &Path) -> Result<(), String> {
-    check_marker(read_schema(db)?, true)
+    check_env(&open_to_check(db)?, true)
 }
 
 /// Like [`refuse_newer_schema`] for the read-only tools (`stats`, `get`, `inspect`, `orphans`,
 /// ...): a newer schema is refused, but a present-and-malformed marker is not, so the tools
 /// that could show the bad row (`db get Meta schema`) still work on a datadir the node refuses.
 pub fn refuse_newer_schema_read_only(db: &Path) -> Result<(), String> {
-    check_marker(read_schema(db)?, false)
+    check_env(&open_to_check(db)?, false)
 }
 
 /// Like [`refuse_newer_schema_read_only`], but an unreadable database is allowed too: `db
 /// recover` still has to run when the file is damaged. A readable newer schema is refused.
 pub fn refuse_newer_schema_if_readable(db: &Path) -> Result<(), String> {
-    match read_schema(db) {
-        Ok(m) => check_marker(m, false),
-        Err(_) => Ok(()),
+    match open_to_check(db) {
+        Ok(env) if read_schema(&env).is_ok() => check_env(&env, false),
+        _ => Ok(()),
     }
 }
 
@@ -1173,9 +1990,11 @@ pub fn compact(src: &Path, dst: &Path) -> R<u64> {
 }
 
 /// Rows read from the source per range read in [`compact`].
-const COMPACT_BATCH: usize = 1024;
+const COMPACT_BATCH: usize = 4096;
 /// Rows written per destination transaction in [`compact`].
-const COMPACT_COMMIT_ROWS: u64 = 10_000;
+const COMPACT_COMMIT_ROWS: u64 = 250_000;
+/// Copied key and value bytes between page releases during [`compact`].
+const COMPACT_RELEASE_BYTES: u64 = 32 << 20;
 
 /// [`compact`] with its batch and commit sizes; returns the rows written and the commits made.
 /// The commit counts rows since the last commit, not a multiple of the total, so it runs every
@@ -1194,7 +2013,7 @@ pub fn compact_from(rd: &Rd<'_>, dst: &Path) -> R<u64> {
 
 fn compact_rd(rd: &Rd<'_>, dst: &Path, batch_rows: usize, commit_rows: u64) -> R<(u64, u64)> {
     // before the destination is created: a newer layout is not copied through this build's shapes
-    if check_marker(schema_marker(rd)?, true).is_err() {
+    if check_marker(schema_marker(rd)?, true).is_err() || check_version(rd, true).is_err() {
         return Err(MdbxError(libmdbx::Error::Incompatible));
     }
     let names: Vec<&str> = T::ALL.iter().map(|t| t.name()).collect();
@@ -1202,43 +2021,67 @@ fn compact_rd(rd: &Rd<'_>, dst: &Path, batch_rows: usize, commit_rows: u64) -> R
     // next start) and may grow at least as large as the source's map, so a database above the
     // 1 TiB default fits; the next open of the node sets its own maximum and step again
     let db = rd.tx.db();
+    // the page size from the caller's read transaction (`mdbx_dbi_stat`), not `mdbx_env_stat_ex`
+    let main = rd.tx.open_table(None)?;
+    let page_size = rd.tx.table_stat(&main)?.page_size() as usize;
     let g = Geometry {
         max_size: DEFAULT_MAX_SIZE.max(db.info()?.map_size()),
-        page_size: Some(db.stat()?.page_size() as usize),
+        page_size: Some(page_size),
         ..Geometry::default()
     };
-    // the copy keeps the layout of TrieNodes: an older database may hold legacy keys
+    // the copy keeps the layout of TrieNodes and HashedStorages of the source database
     let trie_dup = rd.trie_nodes_dup()?;
-    let dst = Env::open_layout(dst, &names, true, g, ReadAhead::Auto, trie_dup)?;
+    let hs_packed = rd.hs_packed();
+    let dst = Env::open_layout(dst, &names, true, g, ReadAhead::Auto, trie_dup, hs_packed)?;
     let mut written = 0u64;
     let mut since_commit = 0u64;
     let mut commits = 0u64;
+    let mut since_release = 0u64;
     let mut wr = dst.write()?;
     for t in T::ALL {
         let mut from = Vec::new();
         loop {
-            let batch = rd.range_limit(t, &from, None, batch_rows)?;
+            let batch = match rd.range_limit(t, &from, None, batch_rows) {
+                // a table of this build that the source, made by an older one, does not have yet
+                Err(MdbxError(libmdbx::Error::NotFound)) => break,
+                r => r?,
+            };
             let Some((last, _)) = batch.last() else {
                 break;
             };
             from = last.clone();
             from.push(0);
-            for (k, v) in &batch {
-                wr.put(t, k, v)?;
-                written += 1;
-                since_commit += 1;
-            }
+            let batch_bytes: u64 = batch.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum();
+            let (n, _) = wr.put_ordered(t, batch.iter().map(|(k, v)| (k, v)))?;
+            written += n as u64;
+            since_commit += n as u64;
+            since_release = since_release.saturating_add(batch_bytes);
             if since_commit >= commit_rows {
                 wr.commit()?;
                 commits += 1;
                 since_commit = 0;
                 wr = dst.write()?;
             }
+            if since_release >= COMPACT_RELEASE_BYTES {
+                // Commit the open destination transaction before advising its pages away.
+                if since_commit > 0 {
+                    wr.commit()?;
+                    commits += 1;
+                    since_commit = 0;
+                }
+                dst.sync()?;
+                let _ = release_mdbx_pages(dst.path());
+                let _ = release_mdbx_pages(rd.env_path());
+                wr = dst.write()?;
+                since_release = 0;
+            }
         }
     }
     wr.commit()?;
     commits += 1;
     dst.sync()?;
+    let _ = release_mdbx_pages(dst.path());
+    let _ = release_mdbx_pages(rd.env_path());
     Ok((written, commits))
 }
 
@@ -1277,15 +2120,44 @@ fn table_from_dbi<'txn>(dbi: u32) -> Table<'txn> {
 impl<K: TransactionKind> Tx<'_, K> {
     /// DUP_SORT or not, for `HashedStorages`: libmdbx when it answers, else the layout the environment recorded.
     fn hs_is_dup(&self, tb: &Table<'_>) -> R<bool> {
-        Ok(hsdup::is_dup(&self.tx, tb)
-            .unwrap_or_else(|_| self.hs_dup.load(std::sync::atomic::Ordering::Relaxed)))
+        Ok(hsdup::is_dup(&self.tx, tb).unwrap_or_else(|_| self.hs_mode() == HsMode::DupSort))
     }
 
-    /// The DUP_SORT layout `t` is kept in, if any: `HashedStorages`, and `TrieNodes` of a database
-    /// made by this version.
+    /// Whether `t` is `HashedStorages` in the schema-11 unique-key packed bucket layout.
+    fn is_hs_packed(&self, t: T) -> bool {
+        t == T::HashedStorages && self.hs_packed()
+    }
+
+    fn is_hs_packed_name(&self, name: &str) -> bool {
+        name == hsdup::NAME && self.hs_packed()
+    }
+
+    /// The layout of `HashedStorages` on this environment.
+    fn hs_mode(&self) -> HsMode {
+        HsMode::from_u8(self.hs_mode.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Whether `HashedStorages` uses unique-key packed multi-slot buckets on this environment.
+    pub fn hs_packed(&self) -> bool {
+        self.hs_mode() == HsMode::Packed
+    }
+
+    /// Logical slot count of `HashedStorages` (accounts for packed multi-slot buckets).
+    pub fn hs_logical_entries(&self) -> R<usize> {
+        let tb = self.table(T::HashedStorages.name())?;
+        if self.hs_packed() {
+            return hspack::logical_entries(&self.tx, &tb);
+        }
+        Ok(self.tx.table_stat(&tb)?.entries())
+    }
+
+    /// The DUP_SORT layout `t` is kept in, if any: `HashedStorages` (schema <= 9), and `TrieNodes`
+    /// of a database made by this version.
     fn dup_of(&self, t: T, tb: &Table<'_>) -> R<Option<hsdup::Shape>> {
         Ok(match t {
-            T::HashedStorages => self.hs_is_dup(tb)?.then_some(hsdup::Shape::Hs),
+            T::HashedStorages => {
+                (!self.hs_packed() && self.hs_is_dup(tb)?).then_some(hsdup::Shape::Hs)
+            }
             T::TrieNodes => hsdup::is_dup(&self.tx, tb)
                 .unwrap_or_else(|_| self.tn_dup.load(std::sync::atomic::Ordering::Relaxed))
                 .then_some(hsdup::Shape::Tn),
@@ -1352,6 +2224,9 @@ impl<K: TransactionKind> Tx<'_, K> {
 
     fn base_get_with<X>(&self, t: T, key: &[u8], f: impl FnOnce(&[u8]) -> X) -> R<Option<X>> {
         let tb = self.table(t.name())?;
+        if self.is_hs_packed(t) {
+            return hspack::get_with(&self.tx, &tb, key, f);
+        }
         if let Some(sh) = self.dup_of(t, &tb)? {
             return hsdup::get_with(sh, &self.tx, &tb, key, f);
         }
@@ -1367,6 +2242,9 @@ impl<K: TransactionKind> Tx<'_, K> {
 
     fn base_get_in(&self, table: &str, key: &[u8]) -> R<Option<Vec<u8>>> {
         let tb = self.table(table)?;
+        if self.is_hs_packed_name(table) {
+            return hspack::get_val(&self.tx, &tb, key);
+        }
         if let Some(sh) = self.dup_of_name(table, &tb)? {
             return hsdup::get_val(sh, &self.tx, &tb, key);
         }
@@ -1403,6 +2281,9 @@ impl<K: TransactionKind> Tx<'_, K> {
         limit: usize,
     ) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
         let tb = self.table(t.name())?;
+        if self.is_hs_packed(t) {
+            return hspack::range_limit(&self.tx, &tb, from, to, limit);
+        }
         if let Some(sh) = self.dup_of(t, &tb)? {
             return hsdup::range_limit(sh, &self.tx, &tb, from, to, limit);
         }
@@ -1420,6 +2301,64 @@ impl<K: TransactionKind> Tx<'_, K> {
             out.push((k.into_owned(), v.into_owned()));
         }
         Ok(out)
+    }
+
+    /// Whether `t` holds strictly more than `limit` rows with `from <= key < to` for which
+    /// `pred(key, value)` returns `true`. Avoids copying keys and values on plain tables when no
+    /// write overlay is active.
+    pub fn count_gt(
+        &self,
+        t: T,
+        from: &[u8],
+        to: Option<&[u8]>,
+        limit: usize,
+        mut pred: impl FnMut(&[u8], &[u8]) -> R<bool>,
+    ) -> R<bool> {
+        let has_ov = self.with_ov(t.name(), |v| v.is_some());
+        if !has_ov {
+            let tb = self.table(t.name())?;
+            if !self.is_hs_packed(t) && self.dup_of(t, &tb)?.is_none() {
+                let mut cur = self.tx.cursor(&tb)?;
+                let mut count = 0usize;
+                for kv in cur.iter_from::<Cow<'_, [u8]>, Cow<'_, [u8]>>(from) {
+                    let (k, v) = kv?;
+                    if &*k < from {
+                        continue;
+                    }
+                    if to.is_some_and(|to| &*k >= to) {
+                        break;
+                    }
+                    if pred(&k, &v)? {
+                        count += 1;
+                        if count > limit {
+                            return Ok(true);
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+        }
+        let page = limit.saturating_add(1).max(64);
+        let mut at = from.to_vec();
+        let mut count = 0usize;
+        loop {
+            let rows = self.range_limit(t, &at, to, page)?;
+            for (k, v) in &rows {
+                if pred(k, v)? {
+                    count += 1;
+                    if count > limit {
+                        return Ok(true);
+                    }
+                }
+            }
+            if rows.len() < page {
+                return Ok(false);
+            }
+            match rows.last() {
+                Some((k, _)) => at = [k.as_slice(), &[0]].concat(),
+                None => return Ok(false),
+            }
+        }
     }
 
     /// Visits the rows with `from <= key < to` in pages of at most `page` rows: one page is copied
@@ -1473,6 +2412,9 @@ impl<K: TransactionKind> Tx<'_, K> {
             return Ok(self.range_limit(t, &[], None, 1)?.into_iter().next());
         }
         let tb = self.table(t.name())?;
+        if self.is_hs_packed(t) {
+            return hspack::first(&self.tx, &tb);
+        }
         if let Some(sh) = self.dup_of(t, &tb)? {
             return hsdup::first(sh, &self.tx, &tb);
         }
@@ -1484,13 +2426,17 @@ impl<K: TransactionKind> Tx<'_, K> {
 
     pub fn last(&self, t: T) -> R<Option<(Vec<u8>, Vec<u8>)>> {
         let tb = self.table(t.name())?;
+        let packed = self.is_hs_packed(t);
         let dup = self.dup_of(t, &tb)?;
         if self.ov_holds(t.name()) {
-            if dup.is_some() {
-                // no reverse walk over the duplicates: the last row of a forward one
+            if dup.is_some() || packed {
+                // no reverse walk over packed/dup rows: the last row of a forward one
                 return Ok(self.range(t, &[], None)?.pop());
             }
             return Ok(self.rev_merged(t.name(), &[], None, 1)?.pop());
+        }
+        if packed {
+            return hspack::last(&self.tx, &tb);
         }
         if let Some(sh) = dup {
             return hsdup::last(sh, &self.tx, &tb);
@@ -1648,6 +2594,11 @@ impl<K: TransactionKind> Tx<'_, K> {
     }
 
     /// The number of rows of a table (from its metadata, no row is visited).
+    /// The directory of the environment this transaction reads ([`Env::path`]).
+    pub fn env_path(&self) -> &Path {
+        self.env_path
+    }
+
     pub fn entries(&self, t: T) -> R<usize> {
         let tb = self.table(t.name())?;
         Ok(self.tx.table_stat(&tb)?.entries())
@@ -1679,13 +2630,29 @@ impl<K: TransactionKind> Tx<'_, K> {
 
 impl Tx<'_, RW> {
     pub fn put(&self, t: T, key: &[u8], val: &[u8]) -> R<()> {
+        // a plain put (heal, reconcile, catch-up) may land below the last key
+        if bulk_index(t).is_some() {
+            self.bulk
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .end(t, "a plain write");
+        }
         self.put_in(t.name(), key, val)
     }
 
     pub fn put_in(&self, table: &str, key: &[u8], val: &[u8]) -> R<()> {
         let tb = self.table(table)?;
+        // before the write and for a batch row too: a reader must never see a row without its bits
+        if table == hsdup::NAME {
+            if let Some(f) = self.slot_filter.get() {
+                f.insert_key(key);
+            }
+        }
         if let batch::Ov::Write(_, own, _) = &self.ov {
-            // a key the DUP_SORT layout cannot hold is refused here, as MDBX would at the flush
+            // a key the layout cannot hold is refused here, as MDBX would at the flush
+            if self.is_hs_packed_name(table) && !hspack::holds(key) {
+                return Err(libmdbx::Error::Corrupted.into());
+            }
             if let Some(sh) = self.dup_of_name(table, &tb)? {
                 if !hsdup::holds(sh, key) {
                     return Err(libmdbx::Error::Corrupted.into());
@@ -1693,6 +2660,9 @@ impl Tx<'_, RW> {
             }
             own.put(table, key, val);
             return Ok(());
+        }
+        if self.is_hs_packed_name(table) {
+            return hspack::put(&self.tx, &tb, key, val);
         }
         if let Some(sh) = self.dup_of_name(table, &tb)? {
             return hsdup::put(sh, &self.tx, &tb, key, val);
@@ -1704,9 +2674,16 @@ impl Tx<'_, RW> {
     pub fn del_in(&self, table: &str, key: &[u8]) -> R<()> {
         let tb = self.table(table)?;
         if let batch::Ov::Write(_, own, _) = &self.ov {
-            let sh = self.dup_of_name(table, &tb)?;
+            let sh = if self.is_hs_packed_name(table) {
+                Some(hsdup::Shape::Hs)
+            } else {
+                self.dup_of_name(table, &tb)?
+            };
             self.own_del(own, table, sh, key);
             return Ok(());
+        }
+        if self.is_hs_packed_name(table) {
+            return hspack::del(&self.tx, &tb, key);
         }
         if let Some(sh) = self.dup_of_name(table, &tb)? {
             return hsdup::del(sh, &self.tx, &tb, key);
@@ -1752,26 +2729,80 @@ impl Tx<'_, RW> {
         t: T,
         rows: impl IntoIterator<Item = (K, V)>,
     ) -> R<(usize, bool)> {
+        let (n, append, _) = self.put_ordered_counted(t, rows, false)?;
+        Ok((n, append))
+    }
+
+    /// `HashedStorages` batches written above the table tail (the append path) and batches that
+    /// overlapped stored rows, since the process started.
+    pub fn hashed_storage_write_paths() -> (u64, u64) {
+        (
+            HS_APPEND_BATCHES.load(Ordering::Relaxed),
+            HS_OVERLAP_BATCHES.load(Ordering::Relaxed),
+        )
+    }
+
+    /// [`Self::put_ordered`], and the number of rows whose key `t` did not hold before this write.
+    /// The count is only computed when `count_new` is set.
+    fn put_ordered_counted<K: AsRef<[u8]>, V: AsRef<[u8]>>(
+        &self,
+        t: T,
+        rows: impl IntoIterator<Item = (K, V)>,
+        count_new: bool,
+    ) -> R<(usize, bool, usize)> {
         let tb = self.table(t.name())?;
+        let overlay = matches!(&self.ov, batch::Ov::Write(..));
         if let batch::Ov::Write(..) = &self.ov {
             let mut prev: Option<Vec<u8>> = None;
             let mut n = 0;
+            let mut inserted_new = 0;
             for (k, v) in rows {
                 let k = k.as_ref();
                 if prev.as_deref().is_some_and(|p| k <= p) {
                     return Err(libmdbx::Error::KeyMismatch.into());
                 }
+                // a batch keeps logical rows, so the read sees the batch as `get` does
+                if count_new && self.get(t, k)?.is_none() {
+                    inserted_new += 1;
+                }
                 self.put(t, k, v.as_ref())?;
                 prev = Some(k.to_vec());
                 n += 1;
             }
-            return Ok((n, false));
+            return Ok((n, false, inserted_new));
+        }
+        let filter = (t == T::HashedStorages)
+            .then(|| self.slot_filter.get())
+            .flatten();
+        let rows = rows.into_iter().inspect(move |(k, _)| {
+            if let Some(f) = filter {
+                f.insert_key(k.as_ref());
+            }
+        });
+        if self.is_hs_packed(t) {
+            let r = hspack::put_ordered(&self.tx, &tb, rows)?;
+            if r.0 > 0 {
+                self.bulk
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .note_ordered(t, r.1, r.0);
+            }
+            count_hs_write_path(t, r.1);
+            return Ok(r);
         }
         if let Some(sh) = self.dup_of(t, &tb)? {
-            return hsdup::put_ordered(sh, &self.tx, &tb, rows);
+            let r = hsdup::put_ordered(sh, &self.tx, &tb, rows)?;
+            if r.0 > 0 {
+                self.bulk
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .note_ordered(t, r.1, r.0);
+            }
+            count_hs_write_path(t, r.1);
+            return Ok(r);
         }
         let mut last = self.last(t)?.map(|(k, _)| k);
-        let mut rows = rows.into_iter().peekable();
+        let mut rows = rows.peekable();
         let append = match (rows.peek(), &last) {
             (Some((k, _)), Some(l)) => k.as_ref() > l.as_slice(),
             _ => true,
@@ -1786,6 +2817,7 @@ impl Tx<'_, RW> {
         let first: Option<Vec<u8>> = if append { last.take() } else { None };
         let mut prev: Option<K> = None;
         let mut n = 0;
+        let mut inserted_new = 0;
         for (k, v) in rows {
             let kr = k.as_ref();
             let low = match &prev {
@@ -1795,19 +2827,93 @@ impl Tx<'_, RW> {
             if low {
                 return Err(libmdbx::Error::KeyMismatch.into());
             }
+            if count_new && !append && self.tx.get::<Cow<'_, [u8]>>(&tb, kr)?.is_none() {
+                inserted_new += 1;
+            }
             self.tx.put(&tb, kr, v.as_ref(), flags)?;
             prev = Some(k);
             n += 1;
         }
-        Ok((n, append))
+        if append {
+            inserted_new = n;
+        }
+        if !overlay && n > 0 {
+            self.bulk
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .note_ordered(t, append, n);
+        }
+        count_hs_write_path(t, append);
+        Ok((n, append, inserted_new))
+    }
+
+    /// Sorts `rows` ascending by key (keeping the last value when a key appears more than once)
+    /// and writes them via [`Self::put_ordered`]. Strictly ascending keys above the table tail use
+    /// `MDBX_APPEND` / `MDBX_APPENDDUP`; overlapping keys fall back to safe upserts, so unsorted,
+    /// resumed, or overlapping batches never fail with `KeyMismatch` or `KeyExist`.
+    pub fn put_sorted<K: AsRef<[u8]>, V: AsRef<[u8]>>(
+        &self,
+        t: T,
+        rows: impl IntoIterator<Item = (K, V)>,
+    ) -> R<(usize, bool)> {
+        let mut sorted: Vec<(K, V)> = rows.into_iter().collect();
+        if sorted.is_empty() {
+            return Ok((0, true));
+        }
+        sorted.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+        let mut dedup: Vec<(K, V)> = Vec::with_capacity(sorted.len());
+        for kv in sorted {
+            match dedup.last_mut() {
+                Some(last) if last.0.as_ref() == kv.0.as_ref() => *last = kv,
+                _ => dedup.push(kv),
+            }
+        }
+        self.put_ordered(t, dedup)
+    }
+
+    /// [`Self::put_sorted`], returning how many distinct keys of `rows` `t` did not hold before
+    /// this write. A key repeated in `rows` counts once. The count comes from the write itself,
+    /// so a caller that needs it does not look every key up first.
+    pub fn put_sorted_new<K: AsRef<[u8]>, V: AsRef<[u8]>>(
+        &self,
+        t: T,
+        rows: impl IntoIterator<Item = (K, V)>,
+    ) -> R<usize> {
+        let mut sorted: Vec<(K, V)> = rows.into_iter().collect();
+        if sorted.is_empty() {
+            return Ok(0);
+        }
+        sorted.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+        let mut dedup: Vec<(K, V)> = Vec::with_capacity(sorted.len());
+        for kv in sorted {
+            match dedup.last_mut() {
+                Some(last) if last.0.as_ref() == kv.0.as_ref() => *last = kv,
+                _ => dedup.push(kv),
+            }
+        }
+        let (_, _, inserted_new) = self.put_ordered_counted(t, dedup, true)?;
+        Ok(inserted_new)
     }
 
     pub fn del(&self, t: T, key: &[u8]) -> R<()> {
+        if bulk_index(t).is_some() {
+            self.bulk
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .end(t, "a delete");
+        }
         let tb = self.table(t.name())?;
         if let batch::Ov::Write(_, own, _) = &self.ov {
-            let sh = self.dup_of(t, &tb)?;
+            let sh = if self.is_hs_packed(t) {
+                Some(hsdup::Shape::Hs)
+            } else {
+                self.dup_of(t, &tb)?
+            };
             self.own_del(own, t.name(), sh, key);
             return Ok(());
+        }
+        if self.is_hs_packed(t) {
+            return hspack::del(&self.tx, &tb, key);
         }
         if let Some(sh) = self.dup_of(t, &tb)? {
             return hsdup::del(sh, &self.tx, &tb, key);
@@ -1829,6 +2935,12 @@ impl Tx<'_, RW> {
 
     /// Empties a table (fast: its pages are freed, no row is visited).
     pub fn clear(&self, t: T) -> R<()> {
+        if bulk_index(t).is_some() {
+            self.bulk
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .end(t, "the table was cleared");
+        }
         if let batch::Ov::Write(_, own, _) = &self.ov {
             own.del_range(t.name(), &[], None);
             return Ok(());
@@ -1843,6 +2955,12 @@ impl Tx<'_, RW> {
     /// again from the deleted key (`set_range`), which does not depend on where MDBX leaves a
     /// cursor after `mdbx_cursor_del` at the end of a page or of the table.
     pub fn del_range(&self, t: T, from: &[u8], to: Option<&[u8]>) -> R<()> {
+        if bulk_index(t).is_some() {
+            self.bulk
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .end(t, "a range delete");
+        }
         if let batch::Ov::Write(_, own, _) = &self.ov {
             own.del_range(t.name(), from, to);
             return Ok(());
@@ -1852,6 +2970,9 @@ impl Tx<'_, RW> {
 
     fn del_range_in(&self, table: &str, from: &[u8], to: Option<&[u8]>) -> R<()> {
         let tb = self.table(table)?;
+        if self.is_hs_packed_name(table) {
+            return hspack::del_range(&self.tx, &tb, from, to);
+        }
         if let Some(sh) = self.dup_of_name(table, &tb)? {
             return hsdup::del_range(sh, &self.tx, &tb, from, to);
         }
@@ -1959,6 +3080,24 @@ mod tests {
     /// an environment that lists `HashedStorages` opens, reopens, and keeps a logical 64-byte key readable:
     /// libmdbx `table_flags` fails with `InvalidValue` on a table opened in a fresh write transaction, so the layout
     /// is recorded when the table is made and read from there.
+    /// A datadir that an older build made lacks this build's newer tables: it is still copied.
+    #[test]
+    fn compact_copies_a_database_that_lacks_a_newer_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let names: Vec<&str> = T::ALL
+            .iter()
+            .filter(|t| **t != T::LogBitmaps)
+            .map(|t| t.name())
+            .collect();
+        let env = Env::open(&dir.join("old"), &names).unwrap();
+        let tx = env.write().unwrap();
+        tx.put(T::Meta, b"k", b"v").unwrap();
+        tx.commit().unwrap();
+        drop(env);
+        assert_eq!(compact(&dir.join("old"), &dir.join("new")).unwrap(), 1);
+    }
+
     #[test]
     fn hashed_storages_opens_and_reopens_without_table_flags() {
         let d = tmp("hs-new");
@@ -2977,6 +4116,250 @@ mod tests {
         assert!(Env::open_read_only(&d.join("absent")).is_err());
         let _ = fs::remove_dir_all(&d);
     }
+    /// `put_sorted_new` reports exactly the distinct logical slots that were not stored before
+    /// the write: fresh inserts, overwrites, repeats in one batch, and slots inside packed buckets.
+    #[test]
+    fn put_sorted_new_counts_only_slots_not_stored_yet() {
+        let names = [T::HashedStorages.name()];
+        let key = |a: u8, s: u16| {
+            let mut k = [0u8; 64];
+            k[..32].copy_from_slice(&[a; 32]);
+            k[62..].copy_from_slice(&s.to_be_bytes());
+            k
+        };
+        for packed in [false, true] {
+            for batch in [false, true] {
+                let d = tmp(&format!("sorted-new-{packed}-{batch}"));
+                let env = if packed {
+                    Env::open_packed_hs(&d, &names).unwrap()
+                } else {
+                    Env::open_with(&d, &names, true).unwrap()
+                };
+                assert_eq!(env.read().unwrap().hs_packed(), packed);
+                if batch {
+                    env.begin_batch();
+                }
+                let logical = || {
+                    env.read()
+                        .unwrap()
+                        .range(T::HashedStorages, &[], None)
+                        .unwrap()
+                        .len()
+                };
+                let write = |rows: Vec<([u8; 64], Vec<u8>)>| {
+                    let before = logical();
+                    let w = env.write().unwrap();
+                    let n = w.put_sorted_new(T::HashedStorages, rows).unwrap();
+                    w.commit().unwrap();
+                    (n, logical() - before)
+                };
+                // fresh inserts above the tail, appended and packed into buckets
+                let fresh: Vec<_> = (0..300u16).map(|s| (key(1, s * 2), vec![1u8; 8])).collect();
+                assert_eq!(
+                    write(fresh),
+                    (300, 300),
+                    "fresh packed={packed} batch={batch}"
+                );
+                // a second account above the tail
+                let fresh2: Vec<_> = (0..100u16).map(|s| (key(2, s), vec![2u8; 32])).collect();
+                assert_eq!(
+                    write(fresh2),
+                    (100, 100),
+                    "second account packed={packed} batch={batch}"
+                );
+                // overlap below the tail: odd slots are new gaps, even slots overwrite,
+                // and some keys repeat inside the batch (unsorted input)
+                let mut mixed: Vec<_> = (0..300u16)
+                    .map(|s| (key(1, s * 2 + 1), vec![3u8; 16]))
+                    .collect();
+                mixed.extend((0..300u16).map(|s| (key(1, s * 2), vec![4u8; 4])));
+                mixed.extend((0..50u16).map(|s| (key(1, s * 2 + 1), vec![5u8; 2])));
+                mixed.extend((10..20u16).map(|s| (key(2, s), vec![6u8; 1])));
+                mixed.reverse();
+                assert_eq!(
+                    write(mixed),
+                    (300, 300),
+                    "mixed packed={packed} batch={batch}"
+                );
+                // pure overwrites add nothing
+                let over: Vec<_> = (0..100u16).map(|s| (key(2, s), vec![7u8; 3])).collect();
+                assert_eq!(
+                    write(over),
+                    (0, 0),
+                    "overwrite packed={packed} batch={batch}"
+                );
+                // overwrites of slots the overlapping write stored one by one, plus new gaps
+                let mut again: Vec<_> = (0..600u16).map(|s| (key(1, s), vec![1u8; 5])).collect();
+                again.extend((0..20u16).map(|s| (key(1, 1000 + s), vec![1u8; 5])));
+                assert_eq!(
+                    write(again),
+                    (20, 20),
+                    "after overlap packed={packed} batch={batch}"
+                );
+                // repeats of a brand-new key count once
+                let rep = vec![
+                    (key(3, 1), vec![8u8; 1]),
+                    (key(3, 1), vec![9u8; 1]),
+                    (key(3, 2), vec![9u8; 1]),
+                ];
+                assert_eq!(write(rep), (2, 2), "repeats packed={packed} batch={batch}");
+                assert_eq!(logical(), 722);
+                for (a, s) in [(1u8, 1u16), (1, 0), (2, 15), (3, 1)] {
+                    assert!(env
+                        .read()
+                        .unwrap()
+                        .get(T::HashedStorages, &key(a, s))
+                        .unwrap()
+                        .is_some());
+                }
+                assert_eq!(
+                    env.read()
+                        .unwrap()
+                        .get(T::HashedStorages, &key(3, 1))
+                        .unwrap()
+                        .as_deref(),
+                    Some(&[9u8; 1][..]),
+                    "a repeated key keeps its last value"
+                );
+                drop(env);
+                let _ = fs::remove_dir_all(&d);
+            }
+        }
+    }
+    /// Packed del_range deletes fully covered interior buckets whole (one physical delete per
+    /// bucket) instead of decoding and rewriting them, finds a bucket that starts before from
+    /// through its last slot hash, and keeps the logical result of a BTreeMap model.
+    #[test]
+    fn packed_del_range_deletes_interior_buckets_whole() {
+        let names = [T::HashedStorages.name()];
+        let key = |a: u8, s: u16| {
+            let mut k = [0u8; 64];
+            k[..32].copy_from_slice(&[a; 32]);
+            k[62..].copy_from_slice(&s.to_be_bytes());
+            k
+        };
+        let d = tmp("del-range-whole");
+        let env = Env::open_packed_hs(&d, &names).unwrap();
+        assert!(env.read().unwrap().hs_packed());
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        for a in 1..=3u8 {
+            let rows: Vec<_> = (0..640u16).map(|s| (key(a, s), vec![a; 8])).collect();
+            let w = env.write().unwrap();
+            w.put_ordered(T::HashedStorages, rows.iter().map(|(k, v)| (k, v)))
+                .unwrap();
+            w.commit().unwrap();
+            model.extend(rows.into_iter().map(|(k, v)| (k.to_vec(), v)));
+        }
+        let phys_before = env.read().unwrap().entries(T::HashedStorages).unwrap();
+        assert!(phys_before < 1920 / 4, "slots are packed: {phys_before}");
+
+        // from lies inside the first bucket of account 2 (after its first slot), to lies inside
+        // a later bucket of account 2, so whole buckets between them are interior buckets.
+        let mut from = key(2, 1).to_vec();
+        from.push(0);
+        let to = key(2, 600).to_vec();
+        hspack::WHOLE_BUCKET_DELETES.with(|c| c.set(0));
+        {
+            let w = env.write().unwrap();
+            w.del_range(T::HashedStorages, &from, Some(&to)).unwrap();
+            w.commit().unwrap();
+        }
+        let whole = hspack::WHOLE_BUCKET_DELETES.with(|c| c.get());
+        model.retain(|k, _| k.as_slice() < from.as_slice() || k.as_slice() >= to.as_slice());
+        let got = env
+            .read()
+            .unwrap()
+            .range(T::HashedStorages, &[], None)
+            .unwrap();
+        let want: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert_eq!(got, want);
+        assert!(
+            whole >= 5,
+            "interior buckets are deleted whole, saw {whole} whole-bucket deletes"
+        );
+        let phys_after = env.read().unwrap().entries(T::HashedStorages).unwrap();
+        assert!(phys_after <= phys_before - whole);
+
+        // the slot before from stays, the slot at to stays
+        let rd = env.read().unwrap();
+        assert!(rd.get(T::HashedStorages, &key(2, 1)).unwrap().is_some());
+        assert!(rd.get(T::HashedStorages, &key(2, 600)).unwrap().is_some());
+        assert!(rd.get(T::HashedStorages, &key(2, 2)).unwrap().is_none());
+        assert!(rd.get(T::HashedStorages, &key(2, 599)).unwrap().is_none());
+        drop(rd);
+        drop(env);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The three `HashedStorages` layouts round-trip through the one `HsMode` byte, and every open
+    /// path (read-write, and read-only without migrating) records the layout the datadir has.
+    #[test]
+    fn hs_mode_round_trips_and_every_open_records_the_layout() {
+        for mode in [HsMode::LegacyUnique, HsMode::DupSort, HsMode::Packed] {
+            assert_eq!(HsMode::from_u8(mode as u8), mode);
+        }
+        assert_eq!(HsMode::from_u8(3), HsMode::LegacyUnique);
+
+        let names: &[&str] = &["HashedStorages", "TrieNodes", "Meta"];
+        let key = [7u8; 64];
+
+        // DUP_SORT: a new datadir
+        let d = tmp("hs-mode-dup");
+        {
+            let env = Env::open_with(&d, names, true).unwrap();
+            assert_eq!(env.hs_mode(), HsMode::DupSort);
+            let w = env.write().unwrap();
+            assert_eq!(w.hs_mode(), HsMode::DupSort);
+            w.put(T::HashedStorages, &key, b"slot").unwrap();
+            w.commit().unwrap();
+        }
+        let ro = Env::open_read_only(&d).unwrap();
+        assert_eq!(ro.hs_mode(), HsMode::DupSort);
+        assert!(!ro.hs_packed());
+        assert_eq!(
+            ro.read().unwrap().get(T::HashedStorages, &key).unwrap(),
+            Some(b"slot".to_vec())
+        );
+        drop(ro);
+        let _ = fs::remove_dir_all(&d);
+
+        // packed buckets
+        let d = tmp("hs-mode-packed");
+        {
+            let env = Env::open_packed_hs(&d, names).unwrap();
+            assert_eq!(env.hs_mode(), HsMode::Packed);
+            let w = env.write().unwrap();
+            w.put(T::HashedStorages, &key, b"slot").unwrap();
+            w.commit().unwrap();
+        }
+        let env = Env::open_with(&d, names, true).unwrap();
+        assert_eq!(env.hs_mode(), HsMode::Packed);
+        drop(env);
+        let ro = Env::open_read_only(&d).unwrap();
+        assert_eq!(ro.hs_mode(), HsMode::Packed);
+        assert!(ro.read().unwrap().hs_packed());
+        drop(ro);
+        let _ = fs::remove_dir_all(&d);
+
+        // unique-key rows of a datadir written before DUP_SORT: read-only keeps them as they are
+        let d = tmp("hs-mode-legacy");
+        legacy_hs(&d, &[(key, &b"slot"[..])], false);
+        let ro = Env::open_read_only(&d).unwrap();
+        assert_eq!(ro.hs_mode(), HsMode::LegacyUnique);
+        let r = ro.read().unwrap();
+        assert!(!r.hs_packed());
+        assert_eq!(
+            r.get(T::HashedStorages, &key).unwrap(),
+            Some(b"slot".to_vec())
+        );
+        drop(r);
+        drop(ro);
+        // the read-write open migrates it to DUP_SORT
+        let env = Env::open_with(&d, &["HashedStorages"], true).unwrap();
+        assert_eq!(env.hs_mode(), HsMode::DupSort);
+        drop(env);
+        let _ = fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]
@@ -3245,6 +4628,157 @@ mod page_size_tests {
         assert_eq!(inspect(&env, "Aux", b"", 1000).unwrap().len(), 350);
         let _ = fs::remove_dir_all(&d);
     }
+
+    #[cfg(target_os = "linux")]
+    fn status_kib(field: &str) -> u64 {
+        let text = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix(field) {
+                if let Some(num) = rest.split_whitespace().next() {
+                    if let Ok(v) = num.parse::<u64>() {
+                        return v;
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dir_bytes(path: &Path) -> u64 {
+        let mut total = 0u64;
+        let Ok(rd) = fs::read_dir(path) else {
+            return fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                total = total.saturating_add(dir_bytes(&p));
+            } else {
+                total = total.saturating_add(e.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+        }
+        total
+    }
+
+    /// Compaction of a few-hundred-MiB database must not raise this process's VmHWM by the
+    /// size of the mapped source and destination. The child is a fresh process so the
+    /// high-water mark starts from this test alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compact_keeps_peak_rss_bounded() {
+        const CHILD: &str = "XONE_COMPACT_RSS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            compact_rss_child();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "mdbx::page_size_tests::compact_keeps_peak_rss_bounded",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        eprintln!("{stdout}{stderr}");
+        assert!(
+            out.status.success(),
+            "compaction RSS child failed: {stdout}{stderr}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn compact_rss_child() {
+        let d = tmp("compact-rss");
+        let src = d.join("src");
+        let dst = d.join("dst");
+        fs::create_dir_all(&d).unwrap();
+        let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+        // 384 MiB of 4 KiB values.
+        let rows = 98_304u32;
+        let payload = vec![0x5Au8; 4096];
+        {
+            let env = Env::open(&src, &names).unwrap();
+            let mut i = 0u32;
+            while i < rows {
+                let tx = env.write().unwrap();
+                let end = (i + 2048).min(rows);
+                for n in i..end {
+                    let mut key = [0u8; 32];
+                    key[..4].copy_from_slice(&n.to_be_bytes());
+                    let mut val = payload.clone();
+                    val[..4].copy_from_slice(&n.to_be_bytes());
+                    tx.put(T::Bytecodes, &key, &val).unwrap();
+                }
+                tx.commit().unwrap();
+                i = end;
+            }
+            env.sync().unwrap();
+        }
+        let src_bytes = dir_bytes(&src);
+        // Drop the build's resident pages, then reset the lifetime high-water mark.
+        let _ = release_mdbx_pages(&src);
+        let _ = fs::write("/proc/self/clear_refs", b"5");
+        let hwm_before = status_kib("VmHWM:");
+        let rss_before = status_kib("VmRSS:");
+
+        let peak_disk = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(dir_bytes(&d)));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sampler = {
+            let peak_disk = peak_disk.clone();
+            let stop = stop.clone();
+            let d = d.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let n = dir_bytes(&d);
+                    peak_disk.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let n = dir_bytes(&d);
+                peak_disk.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+            })
+        };
+        let written = compact(&src, &dst).unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        sampler.join().unwrap();
+        let hwm_after = status_kib("VmHWM:");
+        let rss_after = status_kib("VmRSS:");
+        let dst_bytes = dir_bytes(&dst);
+        let peak = peak_disk.load(std::sync::atomic::Ordering::Relaxed);
+        let delta_kib = hwm_after.saturating_sub(hwm_before);
+        eprintln!(
+            "compact rss: rows={written} src={} MiB dst={} MiB peak_dir={} MiB VmHWM {hwm_before} -> {hwm_after} KiB (delta {delta_kib} KiB) VmRSS {rss_before} -> {rss_after} KiB",
+            src_bytes >> 20,
+            dst_bytes >> 20,
+            peak >> 20,
+        );
+        assert_eq!(written, u64::from(rows));
+        {
+            let env = Env::open_read_only(&dst).unwrap();
+            let rd = env.read().unwrap();
+            for n in [0u32, 1, 4096, rows / 2, rows - 1] {
+                let mut key = [0u8; 32];
+                key[..4].copy_from_slice(&n.to_be_bytes());
+                let v = rd.get(T::Bytecodes, &key).unwrap().unwrap();
+                assert_eq!(v.len(), 4096);
+                assert_eq!(&v[..4], &n.to_be_bytes());
+                assert_eq!(v[4], 0x5A);
+            }
+        }
+        // The mapped copy must stay well below the database size. A scan that faults the
+        // whole source and destination raises VmHWM by hundreds of MiB.
+        let db_kib = src_bytes / 1024;
+        assert!(
+            delta_kib < db_kib / 2,
+            "compaction raised VmHWM by {delta_kib} KiB, half the {db_kib} KiB source is the bound"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]
@@ -3288,4 +4822,494 @@ mod readahead_tests {
         }
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[cfg(target_os = "linux")]
+    fn proc_status_kib(field: &str) -> u64 {
+        let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix(field) {
+                if let Some(num) = rest.split_whitespace().next() {
+                    if let Ok(v) = num.parse::<u64>() {
+                        return v;
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    /// Writing 64 MiB into a WriteMap environment faults file pages into `RssFile`; calling
+    /// `Env::release_pages` drops resident file pages without losing any committed data.
+    #[test]
+    fn release_pages_drops_resident_mmap_and_preserves_data() {
+        let names = ["Bytecodes"];
+        let d = tmp();
+        let env = Env::open_with(&d, &names, false).unwrap();
+        // 16,384 rows x 4 KiB value = 64 MiB of payload across 8 commits.
+        let rows = 16_384u32;
+        let payload = vec![0xA5u8; 4096];
+        for chunk in 0..8u32 {
+            let tx = env.write().unwrap();
+            for i in (chunk * 2048)..((chunk + 1) * 2048) {
+                let mut key = [0u8; 32];
+                key[..4].copy_from_slice(&i.to_be_bytes());
+                let mut val = payload.clone();
+                val[..4].copy_from_slice(&i.to_be_bytes());
+                tx.put(T::Bytecodes, &key, &val).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        // Fault all pages in with a read pass.
+        {
+            let rd = env.read().unwrap();
+            for i in 0..rows {
+                let mut key = [0u8; 32];
+                key[..4].copy_from_slice(&i.to_be_bytes());
+                let v = rd.get(T::Bytecodes, &key).unwrap().unwrap();
+                assert_eq!(&v[..4], &i.to_be_bytes());
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        let rss_file_before = proc_status_kib("RssFile:");
+        #[cfg(target_os = "linux")]
+        let vm_rss_before = proc_status_kib("VmRSS:");
+
+        let advised = env.release_pages().unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            let rss_file_after = proc_status_kib("RssFile:");
+            let vm_rss_after = proc_status_kib("VmRSS:");
+            eprintln!(
+                "mdbx release_pages test: advised={} MiB, RssFile {} -> {} KiB (drop {} KiB), VmRSS {} -> {} KiB",
+                advised >> 20,
+                rss_file_before,
+                rss_file_after,
+                rss_file_before.saturating_sub(rss_file_after),
+                vm_rss_before,
+                vm_rss_after,
+            );
+            assert!(
+                advised >= (64 << 20),
+                "expected >= 64 MiB advised, got {advised}"
+            );
+            assert!(
+                rss_file_before.saturating_sub(rss_file_after) >= 32 * 1024,
+                "expected RssFile drop >= 32 MiB, got {rss_file_before} -> {rss_file_after} KiB"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = advised;
+
+        // Verify zero data loss on the live mapping right after release_pages().
+        {
+            let rd = env.read().unwrap();
+            for i in [0u32, 1, 1024, 8192, rows - 1] {
+                let mut key = [0u8; 32];
+                key[..4].copy_from_slice(&i.to_be_bytes());
+                let v = rd.get(T::Bytecodes, &key).unwrap().unwrap();
+                assert_eq!(v.len(), 4096);
+                assert_eq!(&v[..4], &i.to_be_bytes());
+                assert_eq!(v[4], 0xA5);
+            }
+        }
+        drop(env);
+        // Reopen and verify full durability after release_pages().
+        {
+            let reopened = Env::open_with(&d, &names, true).unwrap();
+            let rd = reopened.read().unwrap();
+            for i in [0u32, 1, 1024, 8192, rows - 1] {
+                let mut key = [0u8; 32];
+                key[..4].copy_from_slice(&i.to_be_bytes());
+                let v = rd.get(T::Bytecodes, &key).unwrap().unwrap();
+                assert_eq!(v.len(), 4096);
+                assert_eq!(&v[..4], &i.to_be_bytes());
+                assert_eq!(v[4], 0xA5);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn maybe_release_pages_triggers_at_threshold() {
+        let names = ["Meta"];
+        let d = tmp();
+        let env = Env::open_with(&d, &names, false).unwrap();
+        let tx = env.write().unwrap();
+        tx.put(T::Meta, b"k", b"v").unwrap();
+        tx.commit().unwrap();
+        // Below threshold: does not release yet.
+        assert_eq!(env.maybe_release_pages(1024, 64 << 20).unwrap(), 0);
+        // Reaching threshold triggers release and resets accumulator.
+        let r = env.maybe_release_pages(64 << 20, 64 << 20).unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(r > 0);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(r, 0);
+        assert_eq!(env.maybe_release_pages(1024, 64 << 20).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A read scan faults file pages in and writes nothing, so no write-driven release runs.
+    /// The snap page-release thread drops those pages while `RssFile` is above its cap, and the
+    /// rows read the same afterwards.
+    #[test]
+    fn scan_page_watch_drops_pages_a_read_scan_faulted_in() {
+        let names = ["Bytecodes"];
+        let d = tmp();
+        let env = Arc::new(Env::open_with(&d, &names, false).unwrap());
+        let rows = 16_384u32;
+        let payload = vec![0x5Au8; 4096];
+        for chunk in 0..8u32 {
+            let tx = env.write().unwrap();
+            for i in (chunk * 2048)..((chunk + 1) * 2048) {
+                let mut key = [0u8; 32];
+                key[..4].copy_from_slice(&i.to_be_bytes());
+                tx.put(T::Bytecodes, &key, &payload).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let scan = |env: &Env| {
+            let rd = env.read().unwrap();
+            let mut n = 0u32;
+            rd.scan_pages(T::Bytecodes, &[], None, 1024, |_, v| {
+                assert_eq!(v.len(), 4096);
+                n += 1;
+                Ok(())
+            })
+            .unwrap();
+            n
+        };
+        let _ = env.release_pages().unwrap();
+        assert_eq!(scan(&env), rows);
+        #[cfg(target_os = "linux")]
+        let before = proc_status_kib("RssFile:");
+        // a cap of 0: every check releases
+        env.watch_scan_pages_with(0, Duration::from_millis(20));
+        env.watch_scan_pages_with(0, Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(300));
+        env.stop_scan_page_watch();
+        #[cfg(target_os = "linux")]
+        {
+            let after = proc_status_kib("RssFile:");
+            eprintln!("scan page watch test: RssFile {before} -> {after} KiB");
+            assert!(
+                before.saturating_sub(after) >= 32 * 1024,
+                "expected RssFile drop >= 32 MiB, got {before} -> {after} KiB"
+            );
+        }
+        assert_eq!(scan(&env), rows);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// One thread commits `WriteMap` + `SafeNoSync` transactions while another calls
+    /// [`Env::release_pages`], as the `snap-page-release` thread and `snap-slot-writer` do during
+    /// snap heal. A forced environment sync inside `release_pages` races those commits and aborts
+    /// in `dxb_sync_locked` (`legal4overwrite`). Every row committed before the threads stop must
+    /// read back the same after the environment is closed and opened again.
+    #[test]
+    fn release_pages_beside_commits_keeps_committed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_path_buf();
+        let names = ["Bytecodes"];
+        let env = Arc::new(Env::open_with(&d, &names, false).unwrap());
+        let writer = {
+            let env = Arc::clone(&env);
+            std::thread::spawn(move || {
+                let payload = vec![7u8; 1024];
+                let start = Instant::now();
+                let mut i = 0u64;
+                while start.elapsed() < Duration::from_secs(2) {
+                    let tx = env.write().unwrap();
+                    for j in 0..64u64 {
+                        let n = (i * 64 + j) % 20_000;
+                        let mut val = payload.clone();
+                        val[..8].copy_from_slice(&i.to_be_bytes());
+                        tx.put(T::Bytecodes, &n.to_be_bytes(), &val).unwrap();
+                    }
+                    if i.is_multiple_of(7) {
+                        for j in 0..16u64 {
+                            let n = (i * 13 + j) % 20_000;
+                            let _ = tx.del(T::Bytecodes, &n.to_be_bytes());
+                        }
+                    }
+                    tx.commit().unwrap();
+                    i += 1;
+                }
+                i
+            })
+        };
+        let releaser = {
+            let env = Arc::clone(&env);
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                let mut n = 0u64;
+                while start.elapsed() < Duration::from_secs(2) {
+                    env.release_pages().unwrap();
+                    n += 1;
+                }
+                n
+            })
+        };
+        let commits = writer.join().expect("writer thread");
+        let releases = releaser.join().expect("release thread");
+        assert!(commits > 0, "writer committed nothing");
+        assert!(releases > 0, "release_pages ran nothing");
+
+        let mut before = Vec::new();
+        {
+            let rd = env.read().unwrap();
+            for n in 0..20_000u64 {
+                before.push(rd.get(T::Bytecodes, &n.to_be_bytes()).unwrap());
+            }
+        }
+        let present = before.iter().filter(|v| v.is_some()).count();
+        assert!(present > 0, "no committed rows left to check");
+        env.sync().unwrap();
+        drop(env);
+
+        let reopened = Env::open_with(&d, &names, false).unwrap();
+        let rd = reopened.read().unwrap();
+        for n in 0..20_000u64 {
+            let got = rd.get(T::Bytecodes, &n.to_be_bytes()).unwrap();
+            assert_eq!(got, before[n as usize], "row {n} changed across reopen");
+        }
+    }
+
+    /// One thread commits WriteMap + SafeNoSync transactions while other threads call
+    /// [`Env::size`], [`Env::page_size`], [`Env::readers`] and [`Env::freelist_bytes`], as the
+    /// metrics snapshot and the disk-guard thread do during snap download. A call to
+    /// `mdbx_env_stat_ex` there borrows the writer's transaction under `MDBX_NOTLS` and aborts in
+    /// `page_get_inline` or crashes. The page size read at open is the one the database was
+    /// created with (16 KiB here), and the used bytes stay a multiple of it.
+    #[test]
+    fn size_and_readers_beside_commits_keep_committed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_path_buf();
+        let names = ["Bytecodes"];
+        let page = 16_384usize;
+        let env = Arc::new(
+            Env::open_geometry(
+                &d,
+                &names,
+                false,
+                Geometry {
+                    page_size: Some(page),
+                    ..Geometry::default()
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(env.page_size().unwrap(), page);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let env = Arc::clone(&env);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let payload = vec![7u8; 1024];
+                let mut i = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let tx = env.write().unwrap();
+                    for j in 0..64u64 {
+                        let n = (i * 64 + j) % 20_000;
+                        let mut val = payload.clone();
+                        val[..8].copy_from_slice(&i.to_be_bytes());
+                        tx.put(T::Bytecodes, &n.to_be_bytes(), &val).unwrap();
+                    }
+                    if i.is_multiple_of(7) {
+                        for j in 0..16u64 {
+                            let n = (i * 13 + j) % 20_000;
+                            let _ = tx.del(T::Bytecodes, &n.to_be_bytes());
+                        }
+                    }
+                    tx.commit().unwrap();
+                    i += 1;
+                }
+                i
+            })
+        };
+        let observers: Vec<_> = (0..3)
+            .map(|_| {
+                let env = Arc::clone(&env);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let start = Instant::now();
+                    let mut n = 0u64;
+                    while start.elapsed() < Duration::from_secs(3) {
+                        assert_eq!(env.page_size().unwrap(), page);
+                        let (map, used) = env.size().unwrap();
+                        assert!(map >= used, "map {map} below used {used}");
+                        assert_eq!(used % page as u64, 0, "used {used} is not whole pages");
+                        let r = env.readers();
+                        assert_eq!(r.used_bytes % page as u64, 0);
+                        let _ = env.freelist_bytes().unwrap();
+                        n += 1;
+                    }
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    n
+                })
+            })
+            .collect();
+        let mut reads = 0;
+        for o in observers {
+            reads += o.join().expect("observer thread");
+        }
+        let commits = writer.join().expect("writer thread");
+        assert!(commits > 0, "writer committed nothing");
+        assert!(reads > 0, "no size or reader call ran");
+
+        let mut before = Vec::new();
+        {
+            let rd = env.read().unwrap();
+            for n in 0..20_000u64 {
+                before.push(rd.get(T::Bytecodes, &n.to_be_bytes()).unwrap());
+            }
+        }
+        assert!(
+            before.iter().any(|v| v.is_some()),
+            "no committed rows left to check"
+        );
+        env.sync().unwrap();
+        drop(env);
+
+        let reopened = Env::open_with(&d, &names, false).unwrap();
+        assert_eq!(reopened.page_size().unwrap(), page);
+        let rd = reopened.read().unwrap();
+        for n in 0..20_000u64 {
+            let got = rd.get(T::Bytecodes, &n.to_be_bytes()).unwrap();
+            assert_eq!(got, before[n as usize], "row {n} changed across reopen");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_makedev(maj: u64, min: u64) -> u64 {
+    ((maj & 0xffff_f000) << 32)
+        | ((maj & 0x0fff) << 8)
+        | ((min & 0xffff_ff00) << 12)
+        | (min & 0x00ff)
+}
+
+/// Resident file-backed memory of this process in bytes (`RssFile`); `0` where unknown.
+fn rss_file_bytes() -> u64 {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("RssFile:"))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(0, |kib| kib.saturating_mul(1024))
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // Only the flag: the thread may hold the last reference and drop it itself, and a join
+        // from there would wait for itself.
+        self.scan_watch_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Unmaps clean resident pages of the existing `mdbx.dat` mappings. Does not open the file and
+/// does not discard the OS page cache.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub(super) fn unmap_mdbx_mapping(env_dir: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let dat = env_dir.join("mdbx.dat");
+    let Ok(meta) = fs::metadata(&dat) else {
+        return 0;
+    };
+    let want_dev = meta.dev();
+    let want_ino = meta.ino();
+    let Ok(maps) = fs::read_to_string("/proc/self/maps") else {
+        return 0;
+    };
+    let mut advised = 0u64;
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(range), Some(perms), Some(_off), Some(dev_str), Some(ino_str)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        // Only touch MAP_SHARED file-backed mappings (never MAP_PRIVATE or anonymous memory).
+        if perms.as_bytes().get(3) != Some(&b's') {
+            continue;
+        }
+        let Ok(ino) = ino_str.parse::<u64>() else {
+            continue;
+        };
+        if ino != want_ino {
+            continue;
+        }
+        let Some((maj_s, min_s)) = dev_str.split_once(':') else {
+            continue;
+        };
+        let (Ok(maj), Ok(min)) = (
+            u64::from_str_radix(maj_s, 16),
+            u64::from_str_radix(min_s, 16),
+        ) else {
+            continue;
+        };
+        if linux_makedev(maj, min) != want_dev {
+            continue;
+        }
+        let Some((start_s, end_s)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(start_s, 16),
+            usize::from_str_radix(end_s, 16),
+        ) else {
+            continue;
+        };
+        if start == 0 || end <= start {
+            continue;
+        }
+        let len = end - start;
+        // SAFETY: `start..end` is a verified `MAP_SHARED` file-backed VMA of `mdbx.dat` from
+        // `/proc/self/maps`. On Linux, `MADV_DONTNEED` on a shared file mapping only unmaps PTEs
+        // of clean pages and does not discard dirty pages; future reads/writes fault the file
+        // pages back in transparently without discarding data.
+        if unsafe {
+            rustix::mm::madvise(
+                start as *mut std::ffi::c_void,
+                len,
+                rustix::mm::Advice::LinuxDontNeed,
+            )
+        }
+        .is_ok()
+        {
+            advised = advised.saturating_add(wide(len));
+        }
+    }
+    advised
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn unmap_mdbx_mapping(_env_dir: &Path) -> u64 {
+    0
+}
+
+#[cfg(target_os = "linux")]
+fn release_mdbx_pages(env_dir: &Path) -> u64 {
+    let advised = unmap_mdbx_mapping(env_dir);
+    let dat = env_dir.join("mdbx.dat");
+    if let Ok(file) = fs::File::open(&dat) {
+        let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed);
+    }
+    advised
+}
+
+#[cfg(not(target_os = "linux"))]
+fn release_mdbx_pages(_env_dir: &Path) -> u64 {
+    0
 }

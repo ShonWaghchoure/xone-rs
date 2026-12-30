@@ -1,0 +1,36 @@
+# STARK epoch proof prototype for leanSig 0x0017 (WP v0.6 sections 5.8 and 5.9): one epoch's seal and
+# QC signatures folded with leanMultisig, the KoalaBear aggregator that leanEthereum built for exactly
+# this leanSig instance (SIGAbortingTargetSumLifetime32Dim46Base8). Its own workspace and lockfile, like
+# labs/pq/leanvm: nothing in the xOneRS workspace depends on it, and no node or release build links it.
+# Everything is behind `pq-devnet`; without it the crate builds to a stub that says so.
+# Run (from this directory): export_epoch.py RPC_URL SIDECAR_DIR EPOCH EPOCH_LENGTH epoch.json, then
+#   cargo run --release --features pq-devnet -- epoch.json [LOG_INV_RATE]   and   cargo test --release --features pq-devnet
+[package]
+name = "pq-lab-stark-epoch"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+# rlib for the CLI and tests; cdylib and staticlib for the C ABI (include/leansig_epoch_verifier.h).
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[features]
+pq-devnet = ["dep:lean-multisig", "dep:leansig_wrapper", "dep:zk-alloc", "dep:serde_json", "dep:sha3"]
+
+[dependencies]
+# leanMultisig (leanEthereum/leanMultisig, now named leanVM) at e2592df4, 8 June 2026: a line, not on leanVM
+# main, that aggregates leanSig devnet4 over KoalaBear with WHIR. leanVM main moved to a 192-bit field and
+# leanXMSS, so the pin must not follow main. Apache-2.0. Cargo.lock starts from that commit's own lockfile
+# (its Plonky3 and leanSig git dependencies carry no rev; a fresh resolve does not build).
+lean-multisig = { git = "https://github.com/leanEthereum/leanMultisig", rev = "e2592df4e30fdddbbf8ae26a333116c68cec7026", optional = true }
+leansig_wrapper = { git = "https://github.com/leanEthereum/leanMultisig", rev = "e2592df4e30fdddbbf8ae26a333116c68cec7026", optional = true }
+zk-alloc = { git = "https://github.com/leanEthereum/leanMultisig", rev = "e2592df4e30fdddbbf8ae26a333116c68cec7026", optional = true }
+serde_json = { version = "1.0.145", optional = true }
+sha3 = { version = "=0.11.0", optional = true }
+
+[profile.release]
+lto = "thin"
+debug = false

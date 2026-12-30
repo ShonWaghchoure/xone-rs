@@ -119,17 +119,21 @@ pub struct PqVerifyPrecompile {
 
 /// ML-DSA-65 (0x0113) and SLH-DSA-SHA2-128s (0x0115) verify at the Bor addresses, devnet only
 /// (feature `pq-devnet`). Input `pk ++ sig ++ msg` with a message of any length, pure mode, empty
-/// context (FIPS 204 / FIPS 205). Output is 32 bytes, 1 for a
-/// valid signature and 0 for anything else, never a revert. Gas is a devnet placeholder until a
-/// benchmark on producer-class hardware: ML-DSA-65 `16,000 + 6 / word` (7 Dec 2026 decision,
-/// above the lab's ECRECOVER-rate estimate), SLH-DSA the lab's BEP-736 fixed 60,000 plus the same
-/// per-word charge.
+/// context (FIPS 204 / FIPS 205). Output is 32 bytes, 1 for a valid signature and 0 for anything
+/// else, never a revert. Before `pqMeasuredGasBlock`, gas is the pre-fork devnet schedule
+/// (ML-DSA-65 `16,000 + 6 / word`, SLH-DSA-SHA2-128s `60,000 + 6 / word`); from
+/// `pqMeasuredGasBlock`, gas switches to the measured WP v0.5 schedule (ML-DSA-65
+/// `20,000 + 6 / word`, SLH-DSA-SHA2-128s `105,000 + 6 / word`; `docs/pq/precompile-lab.md`
+/// sections 9 & 11).
 #[cfg(feature = "pq-devnet")]
 pub use pq_devnet::{
-    aggregate_gas as pq_devnet_aggregate_gas, scheme as pq_devnet_scheme,
-    verify as pq_devnet_verify, verify_aggregate as pq_devnet_verify_aggregate,
-    verify_gas as pq_devnet_verify_gas, AGGREGATE_BASE_GAS as PQ_AGGREGATE_BASE_GAS,
-    SCHEMES as PQ_DEVNET_SCHEMES,
+    aggregate_gas as pq_devnet_aggregate_gas, aggregate_gas_for as pq_devnet_aggregate_gas_for,
+    scheme as pq_devnet_scheme, verify as pq_devnet_verify,
+    verify_aggregate as pq_devnet_verify_aggregate,
+    verify_aggregate_for as pq_devnet_verify_aggregate_for, verify_gas as pq_devnet_verify_gas,
+    verify_gas_for as pq_devnet_verify_gas_for,
+    verify_gas_with_extended as pq_devnet_verify_gas_with_extended,
+    AGGREGATE_BASE_GAS as PQ_AGGREGATE_BASE_GAS, SCHEMES as PQ_DEVNET_SCHEMES,
 };
 
 #[cfg(feature = "pq-devnet")]
@@ -168,8 +172,10 @@ pub(crate) mod pq_devnet {
     pub const PQ_VERIFY_REJECT_GAS: u64 = 5_000;
     /// The message of both fixed layouts: exactly 32 bytes (a digest).
     pub const FIXED_MSG: usize = 32;
-    const BASE_GAS: u64 = base_gas(&ML_DSA_65, false);
-    const SLH_BASE_GAS: u64 = base_gas(&SLH_DSA_SHA2_128S, false);
+    const BASE_GAS: u64 = base_gas(&ML_DSA_65, false, false);
+    const BASE_GAS_MEASURED: u64 = base_gas(&ML_DSA_65, false, true);
+    const SLH_BASE_GAS: u64 = base_gas(&SLH_DSA_SHA2_128S, false, false);
+    const SLH_BASE_GAS_MEASURED: u64 = base_gas(&SLH_DSA_SHA2_128S, false, true);
     /// Charge of one aggregate verify on top of the verify gas of its entries: the commitment
     /// hashes and the decode.
     pub const AGGREGATE_BASE_GAS: u64 = 3_000;
@@ -180,37 +186,83 @@ pub(crate) mod pq_devnet {
         pub address: Address,
         pub info: &'static PqSchemeInfo,
         pub(super) run: revm::precompile::PrecompileFn,
+        pub(super) run_measured: Option<revm::precompile::PrecompileFn>,
     }
 
     impl Verifier {
-        pub(super) fn listed(&self) -> super::PqVerifyPrecompile {
+        pub(super) fn run_at(&self, measured: bool) -> revm::precompile::PrecompileFn {
+            if measured {
+                self.run_measured.unwrap_or(self.run)
+            } else {
+                self.run
+            }
+        }
+
+        pub(super) fn listed(&self, fixed: bool, measured: bool) -> super::PqVerifyPrecompile {
             super::PqVerifyPrecompile {
                 name: self.name,
                 address: self.address,
                 scheme_id: self.info.id,
                 public_key: self.info.public_key,
                 signature: self.info.signature,
-                base_gas: base_gas(self.info, false),
+                base_gas: base_gas(self.info, fixed, measured),
                 word_gas: VERIFY_WORD_GAS,
-                gas_is_placeholder: true,
+                gas_is_placeholder: self.info.is_gas_placeholder(fixed, measured),
                 input: "publicKey || signature || message",
             }
         }
     }
 
-    /// Every verify precompile, in address order. `build` registers these rows and nothing else.
+    /// Every verify precompile, in address order. `run_at(row.pq_measured_gas)` selects the
+    /// placeholder runner before `pqMeasuredGasBlock` and the measured WP v0.5 runner from it.
     pub static VERIFIERS: [Verifier; 2] = [
         Verifier {
             name: "VERIFY_MLDSA65",
             address: MLDSA65_ADDRESS,
             info: &ML_DSA_65,
             run: mldsa65,
+            run_measured: Some(mldsa65_measured),
         },
         Verifier {
             name: "VERIFY_SLHDSA_SHA2_128S",
             address: SLHDSA_ADDRESS,
             info: &SLH_DSA_SHA2_128S,
             run: slhdsa_sha2_128s,
+            run_measured: Some(slhdsa_sha2_128s_measured),
+        },
+    ];
+
+    /// SLH-DSA-SHA2-192s (NIST category 3) verify at 0x0116, from `slhDsaCat3Block`.
+    pub const SLHDSA_192S_ADDRESS: Address = u64_to_address(0x0116);
+    /// SLH-DSA-SHA2-256s (NIST category 5) verify at 0x0117, from `slhDsaCat3Block`.
+    pub const SLHDSA_256S_ADDRESS: Address = u64_to_address(0x0117);
+
+    /// The base gas of a category 3+ verifier: the measured `pqExtendedMeasuredGasBlock` price of
+    /// its set (154,000 for SLH-DSA-SHA2-192s, 213,000 for SLH-DSA-SHA2-256s). The row is new, so
+    /// it has no placeholder period.
+    pub const fn cat3_base_gas(s: &PqSchemeInfo) -> u64 {
+        match s.base_gas_with_extended(false, false, true) {
+            Some(g) => g,
+            None => 0,
+        }
+    }
+
+    /// The category 3+ SLH-DSA verifiers of `slhDsaCat3Block`, in address order. Input
+    /// `pk ++ sig ++ msg`, pure mode, empty context, as 0x0115.
+    pub static CAT3_VERIFIERS: [Verifier; 2] = [
+        Verifier {
+            name: "VERIFY_SLHDSA_SHA2_192S",
+            address: SLHDSA_192S_ADDRESS,
+            info: &SLH_DSA_SHA2_192S,
+            run: slhdsa_sha2_192s,
+            run_measured: None,
+        },
+        Verifier {
+            name: "VERIFY_SLHDSA_SHA2_256S",
+            address: SLHDSA_256S_ADDRESS,
+            info: &SLH_DSA_SHA2_256S,
+            run: slhdsa_sha2_256s,
+            run_measured: None,
         },
     ];
 
@@ -223,18 +275,21 @@ pub(crate) mod pq_devnet {
             address: MLDSA87_ADDRESS,
             info: &ML_DSA_87,
             run: mldsa87,
+            run_measured: None,
         },
         Verifier {
             name: "MLDSA44VERIFY",
             address: MLDSA44_ADDRESS,
             info: &ML_DSA_44,
             run: mldsa44,
+            run_measured: None,
         },
     ];
 
-    /// The base gas of a verify of `s`; `fixed` is the measured price of `pqFixedVerifyBlock`.
-    pub(super) const fn base_gas(s: &PqSchemeInfo, fixed: bool) -> u64 {
-        match s.base_gas_at(fixed) {
+    /// The base gas of a verify of `s` under `fixed` (`pqFixedVerifyBlock`) and `measured`
+    /// (`pqMeasuredGasBlock`).
+    pub(super) const fn base_gas(s: &PqSchemeInfo, fixed: bool, measured: bool) -> u64 {
+        match s.base_gas_for(fixed, measured) {
             Some(g) => g,
             None => 0,
         }
@@ -456,9 +511,16 @@ pub(crate) mod pq_devnet {
         use super::Check;
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-        /// Label values of `precompile`: 0x0113, 0x0115, 0x0026, 0x0114 and 0x0101.
-        pub const PRECOMPILES: [&str; 5] =
-            ["mldsa65", "slhdsa", "mldsa87", "mldsa44", "pq_verify_0101"];
+        /// Label values of `precompile`: 0x0113, 0x0115, 0x0026, 0x0114, 0x0101, 0x0116 and 0x0117.
+        pub const PRECOMPILES: [&str; 7] = [
+            "mldsa65",
+            "slhdsa",
+            "mldsa87",
+            "mldsa44",
+            "pq_verify_0101",
+            "slhdsa_sha2_192s",
+            "slhdsa_sha2_256s",
+        ];
         /// Label values of `outcome`.
         pub const OUTCOMES: [&str; 4] = crate::precompiles::PQ_VERIFY_OUTCOMES;
         const OOG: usize = 3;
@@ -531,7 +593,7 @@ pub(crate) mod pq_devnet {
     pub fn mldsa87(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
         charge(
             input,
-            base_gas(&ML_DSA_87, true),
+            base_gas(&ML_DSA_87, true, false),
             (gas_limit, reservoir),
             (2, eip8051_check),
         )
@@ -541,37 +603,106 @@ pub(crate) mod pq_devnet {
     pub fn mldsa44(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
         charge(
             input,
-            base_gas(&ML_DSA_44, true),
+            base_gas(&ML_DSA_44, true, false),
             (gas_limit, reservoir),
             (3, bep736_check),
         )
     }
 
     /// Base accept gas for schemes supported by generic `PQ_VERIFY` at 0x0101.
-    /// Unknown schemes return `None` and reject at 5,000 gas. leanXMSS (`0x0006`) costs the
-    /// 25,000 devnet placeholder of the v0.5 params spec (section 1.3), until a measured row.
-    fn pq_verify_base_gas(id: u16, extended: bool) -> Option<u64> {
+    /// Unknown schemes return `None` and reject at 5,000 gas. Before `pqMeasuredGasBlock`
+    /// (`measured == false`), `0x0002` (16k), `0x0004` (60k) and leanXMSS `0x0006` (25k) keep
+    /// their pre-fork gas; from `pqMeasuredGasBlock` (`measured == true`), they charge the
+    /// benchmarked WP v0.5 schedule (20k, 105k, and 5k).
+    fn pq_verify_base_gas(
+        id: u16,
+        extended: bool,
+        measured: bool,
+        extended_measured: bool,
+        leansig: u8,
+    ) -> Option<u64> {
+        if extended_measured && extended {
+            if let Some(g) = xone_primitives::pq_scheme::extended_measured_gas(id) {
+                return Some(g);
+            }
+        }
         match id {
-            0x0002 => Some(base_gas(&ML_DSA_65, true)),
-            0x0003 => Some(base_gas(&ML_DSA_87, true)),
-            0x0004 => Some(base_gas(&SLH_DSA_SHA2_128S, true)),
-            LEANXMSS_SCHEME_ID => Some(LEANXMSS_BASE_GAS),
-            0x0008 => Some(base_gas(&ML_DSA_44, true)),
-            0x0009..=0x0015 if extended => scheme(id).map(|s| base_gas(s.info(), true)),
+            0x0002 => Some(base_gas(&ML_DSA_65, true, measured)),
+            0x0003 => Some(base_gas(&ML_DSA_87, true, measured)),
+            0x0004 => Some(base_gas(&SLH_DSA_SHA2_128S, true, measured)),
+            LEANXMSS_SCHEME_ID => Some(if measured {
+                LEANXMSS_BASE_GAS_MEASURED
+            } else {
+                LEANXMSS_BASE_GAS_PLACEHOLDER
+            }),
+            0x0008 => Some(base_gas(&ML_DSA_44, true, measured)),
+            0x0009..=0x0015 if extended => scheme(id).map(|s| base_gas(s.info(), true, measured)),
             LEANXMSS_160_SCHEME_ID if extended => Some(LEANXMSS_160_BASE_GAS),
+            LEANSIG_SCHEME_ID if extended && leansig >= 1 => Some(LEANSIG_BASE_GAS_PLACEHOLDER),
+            LEANSIG_P2_SCHEME_ID if extended && leansig >= 2 => Some(LEANSIG_BASE_GAS_PLACEHOLDER),
             _ => None,
         }
     }
 
+    /// Whether any scheme enabled by `0x0101` (`PQ_VERIFY`) at `(fixed, extended, measured)` still
+    /// charges a devnet placeholder base gas.
+    ///
+    /// Core `0x0101` schemes (`0x0002`, `0x0003`, `0x0004`, `0x0006`, `0x0008`) are all measured
+    /// once `pq_measured_gas` is active (`0x0006` leanXMSS switches from 25,000 to 5,000 at
+    /// `pqMeasuredGasBlock`). When `extended` (`pqVerifyExtendedBlock`) is also active, `0x0101`
+    /// additionally checks `0x0009..=0x0015` against each scheme's `is_gas_placeholder` (while
+    /// `0x0016` leanXMSS-160 is already measured at 5,000).
+    pub(super) fn pq_verify_0101_is_gas_placeholder(
+        fixed: bool,
+        extended: bool,
+        measured: bool,
+        extended_measured: bool,
+    ) -> bool {
+        // 0x0006 leanXMSS uses its 25,000 placeholder until pqMeasuredGasBlock.
+        if !measured {
+            return true;
+        }
+        let core_placeholder = [&ML_DSA_65, &ML_DSA_87, &SLH_DSA_SHA2_128S, &ML_DSA_44]
+            .iter()
+            .any(|s| s.is_gas_placeholder(fixed, measured));
+        if core_placeholder {
+            return true;
+        }
+        if !extended {
+            return false;
+        }
+        (0x0009u16..=0x0015u16).any(|id| {
+            scheme(id).is_some_and(|s| {
+                s.info()
+                    .is_gas_placeholder_with_extended(fixed, measured, extended_measured)
+            })
+        })
+    }
+
     /// leanXMSS-Keccak256-2L16, the hot `candidate_pq` devnet profile.
     const LEANXMSS_SCHEME_ID: u16 = 0x0006;
-    /// Base accept gas of `0x0006` at 0x0101: the 25,000 devnet placeholder (preserved pre-fork).
-    const LEANXMSS_BASE_GAS: u64 = 25_000;
+    /// Pre-`pqMeasuredGasBlock` devnet placeholder base gas of `0x0006` (v0.5 params spec 1.3).
+    const LEANXMSS_BASE_GAS_PLACEHOLDER: u64 = 25_000;
+    /// Measured 0x0101 base accept gas of `0x0006` from `pqMeasuredGasBlock`: 15.2 us/verify vs
+    /// 39.1 us ECRECOVER (1,169 gas), floored at `PQ_VERIFY_REJECT_GAS` (5,000) so accept is never
+    /// cheaper than reject.
+    const LEANXMSS_BASE_GAS_MEASURED: u64 = 5_000;
     /// leanXMSS-Keccak256-160 (`leanEthereum/leanVM#1182`), signable hot validator profile.
     const LEANXMSS_160_SCHEME_ID: u16 = 0x0016;
     /// Measured 0x0101 base accept gas of `0x0016`: 7.6 us/verify vs 36.8 us ECRECOVER (623 gas),
     /// floored at `PQ_VERIFY_REJECT_GAS` (5,000) so accept is never cheaper than reject.
     const LEANXMSS_160_BASE_GAS: u64 = 5_000;
+
+    /// leanSig (`0x0017`, WP v0.6, leanSig `c08a3bae`, unaudited), from `pqLeanSigV06Block` only.
+    const LEANSIG_SCHEME_ID: u16 = crate::pq_leansig::SCHEME_ID;
+    /// Placeholder 0x0101 base accept gas of `0x0017`. A loaded build host measured 515-730 us per
+    /// verify against 47-123 us for ECRECOVER (18,000-44,000 by the `3,000 x t / t_ecrecover`
+    /// rule); this placeholder sits above that range until a quiet-host measurement replaces it,
+    /// before any chain gives `pqLeanSigV06Block` a height.
+    const LEANSIG_BASE_GAS_PLACEHOLDER: u64 = 50_000;
+    /// leanSig as WP v0.6 writes it (`0x0018`, Poseidon2, leanSig `f4773484`, unaudited), from
+    /// `pqLeanSigP2Block` only. Same placeholder gas as `0x0017` until it is measured.
+    const LEANSIG_P2_SCHEME_ID: u16 = crate::pq_leansig_p2::SCHEME_ID;
 
     /// Whether `scheme_id` verifies `pk`, `msg` and `sig` at 0x0101. leanXMSS (`0x0006`) has its
     /// own verify-only path here and stays out of the devnet scheme table, so the type `0x50` verify and the
@@ -582,6 +713,14 @@ pub(crate) mod pq_devnet {
         }
         if scheme_id == LEANXMSS_160_SCHEME_ID {
             return crate::pq_leanxmss_160::verify(pk, msg, sig);
+        }
+        // reached only when `pq_verify_base_gas` priced the id, so from `pqLeanSigV06Block`
+        if scheme_id == LEANSIG_SCHEME_ID {
+            return crate::pq_leansig::verify(pk, msg, sig);
+        }
+        // likewise from `pqLeanSigP2Block`
+        if scheme_id == LEANSIG_P2_SCHEME_ID {
+            return crate::pq_leansig_p2::verify(pk, msg, sig);
         }
         verify(scheme_id, pk, msg, sig)
     }
@@ -655,6 +794,9 @@ pub(crate) mod pq_devnet {
         gas_limit: u64,
         reservoir: u64,
         extended: bool,
+        measured: bool,
+        extended_measured: bool,
+        leansig: u8,
     ) -> PrecompileResult {
         const P: usize = 4;
         let max_input = if extended {
@@ -680,7 +822,9 @@ pub(crate) mod pq_devnet {
                 reservoir,
             ));
         };
-        let Some(base) = pq_verify_base_gas(scheme_id, extended) else {
+        let Some(base) =
+            pq_verify_base_gas(scheme_id, extended, measured, extended_measured, leansig)
+        else {
             counters::ran(P, Check::Malformed, PQ_VERIFY_REJECT_GAS);
             return Ok(PrecompileOutput::new(
                 PQ_VERIFY_REJECT_GAS,
@@ -700,7 +844,17 @@ pub(crate) mod pq_devnet {
     }
 
     pub fn pq_verify_0101(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
-        run_pq_verify_0101(input, gas_limit, reservoir, false)
+        run_pq_verify_0101(input, gas_limit, reservoir, false, false, false, 0)
+    }
+
+    /// `0x0101` `PQ_VERIFY` from `pqMeasuredGasBlock`: measured WP v0.5 gas for `0x0002`,
+    /// `0x0004`, and `0x0006` (leanXMSS).
+    pub fn pq_verify_0101_measured(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, false, true, false, 0)
     }
 
     /// Extended `0x0101` `PQ_VERIFY` from `pqVerifyExtendedBlock`: 64 KiB cap + `0x0009..=0x0015`.
@@ -709,13 +863,150 @@ pub(crate) mod pq_devnet {
         gas_limit: u64,
         reservoir: u64,
     ) -> PrecompileResult {
-        run_pq_verify_0101(input, gas_limit, reservoir, true)
+        run_pq_verify_0101(input, gas_limit, reservoir, true, false, false, 0)
+    }
+
+    /// Extended `0x0101` `PQ_VERIFY` with `pqMeasuredGasBlock` active.
+    pub fn pq_verify_0101_extended_measured(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, true, true, false, 0)
+    }
+
+    /// `0x0101` `PQ_VERIFY` as [`pq_verify_0101`], from `pqExtendedMeasuredGasBlock`:
+    /// the seven measured SLH-DSA sets (`0x000b..=0x000f`, `0x0011`, `0x0013`) charge their
+    /// measured base gas. Falcon-512 and Falcon-1024 keep their placeholders.
+    pub fn pq_verify_0101_slh_measured(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, false, false, true, 0)
+    }
+
+    /// `0x0101` `PQ_VERIFY` as [`pq_verify_0101_measured`], from `pqExtendedMeasuredGasBlock`:
+    /// the seven measured SLH-DSA sets (`0x000b..=0x000f`, `0x0011`, `0x0013`) charge their
+    /// measured base gas. Falcon-512 and Falcon-1024 keep their placeholders.
+    pub fn pq_verify_0101_measured_slh_measured(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, false, true, true, 0)
+    }
+
+    /// `0x0101` `PQ_VERIFY` as [`pq_verify_0101_extended`], from `pqExtendedMeasuredGasBlock`:
+    /// the seven measured SLH-DSA sets (`0x000b..=0x000f`, `0x0011`, `0x0013`) charge their
+    /// measured base gas. Falcon-512 and Falcon-1024 keep their placeholders.
+    pub fn pq_verify_0101_extended_slh_measured(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, true, false, true, 0)
+    }
+
+    /// `0x0101` `PQ_VERIFY` as [`pq_verify_0101_extended_measured`], from `pqExtendedMeasuredGasBlock`:
+    /// the seven measured SLH-DSA sets (`0x000b..=0x000f`, `0x0011`, `0x0013`) charge their
+    /// measured base gas. Falcon-512 and Falcon-1024 keep their placeholders.
+    pub fn pq_verify_0101_extended_measured_slh_measured(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, true, true, true, 0)
+    }
+
+    /// [`pq_verify_0101_extended`] with leanSig `0x0017` from `pqLeanSigV06Block`.
+    pub fn pq_verify_0101_extended_leansig(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, true, false, false, 1)
+    }
+
+    /// [`pq_verify_0101_extended_measured`] with leanSig `0x0017` from `pqLeanSigV06Block`.
+    pub fn pq_verify_0101_extended_measured_leansig(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, true, true, false, 1)
+    }
+
+    /// [`pq_verify_0101_extended_slh_measured`] with leanSig `0x0017` from `pqLeanSigV06Block`.
+    pub fn pq_verify_0101_extended_slh_measured_leansig(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, true, false, true, 1)
+    }
+
+    /// [`pq_verify_0101_extended_measured_slh_measured`] with leanSig `0x0017` from `pqLeanSigV06Block`.
+    pub fn pq_verify_0101_extended_measured_slh_measured_leansig(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, true, true, true, 1)
+    }
+
+    /// [`pq_verify_0101_extended_leansig`] with leanSig `0x0018` as well, from `pqLeanSigP2Block`.
+    pub fn pq_verify_0101_extended_leansig_p2(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, true, false, false, 2)
+    }
+
+    /// [`pq_verify_0101_extended_measured_leansig`] with leanSig `0x0018` as well, from `pqLeanSigP2Block`.
+    pub fn pq_verify_0101_extended_measured_leansig_p2(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, true, true, false, 2)
+    }
+
+    /// [`pq_verify_0101_extended_slh_measured_leansig`] with leanSig `0x0018` as well, from `pqLeanSigP2Block`.
+    pub fn pq_verify_0101_extended_slh_measured_leansig_p2(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, true, false, true, 2)
+    }
+
+    /// [`pq_verify_0101_extended_measured_slh_measured_leansig`] with leanSig `0x0018` as well, from `pqLeanSigP2Block`.
+    pub fn pq_verify_0101_extended_measured_slh_measured_leansig_p2(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run_pq_verify_0101(input, gas_limit, reservoir, true, true, true, 2)
     }
 
     pub fn mldsa65(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
         run(
             input,
             (BASE_GAS, ML_DSA_65.public_key + ML_DSA_65.signature),
+            (gas_limit, reservoir),
+            (0, check),
+        )
+    }
+
+    pub fn mldsa65_measured(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
+        run(
+            input,
+            (
+                BASE_GAS_MEASURED,
+                ML_DSA_65.public_key + ML_DSA_65.signature,
+            ),
             (gas_limit, reservoir),
             (0, check),
         )
@@ -732,8 +1023,29 @@ pub(crate) mod pq_devnet {
     /// gas. `fixed` is `XdcRules::pq_fixed_verify`: the measured base of ML-DSA-87 and ML-DSA-44
     /// from `pqFixedVerifyBlock`, the placeholder before it. 0 for an id [`verify`] refuses.
     pub fn verify_gas(alg: u16, msg_len: usize, fixed: bool) -> u64 {
+        verify_gas_for(alg, msg_len, fixed, false)
+    }
+
+    /// As [`verify_gas`], with `measured` (`XdcRules::pq_measured_gas`) activating the measured
+    /// WP v0.5 schedule for ML-DSA-65 (20,000) and SLH-DSA-SHA2-128s (105,000).
+    pub fn verify_gas_for(alg: u16, msg_len: usize, fixed: bool, measured: bool) -> u64 {
+        verify_gas_with_extended(alg, msg_len, fixed, measured, false)
+    }
+
+    /// As [`verify_gas_for`], with `extended_measured` (`pqExtendedMeasuredGasBlock`) pricing
+    /// the seven SLH-DSA sets that were still placeholders.
+    pub fn verify_gas_with_extended(
+        alg: u16,
+        msg_len: usize,
+        fixed: bool,
+        measured: bool,
+        extended_measured: bool,
+    ) -> u64 {
         scheme(alg)
-            .and_then(|s| s.info().verify_gas_at(msg_len, fixed))
+            .and_then(|s| {
+                s.info()
+                    .verify_gas_with_extended(msg_len, fixed, measured, extended_measured)
+            })
             .unwrap_or(0)
     }
 
@@ -744,13 +1056,23 @@ pub(crate) mod pq_devnet {
     /// 128 verifies. `fixed` is `XdcRules::pq_fixed_verify` of the block: an ML-DSA-87 or ML-DSA-44
     /// entry costs the measured base from `pqFixedVerifyBlock` and the placeholder before it.
     pub fn aggregate_gas(input: &[u8], fixed: bool) -> u64 {
-        price(input, PqAggregate::decode(input).ok().as_ref(), fixed)
+        aggregate_gas_for(input, fixed, false)
     }
 
-    fn price(input: &[u8], agg: Option<&PqAggregate>, fixed: bool) -> u64 {
+    /// As [`aggregate_gas`], with `measured` (`XdcRules::pq_measured_gas`).
+    pub fn aggregate_gas_for(input: &[u8], fixed: bool, measured: bool) -> u64 {
+        price(
+            input,
+            PqAggregate::decode(input).ok().as_ref(),
+            fixed,
+            measured,
+        )
+    }
+
+    fn price(input: &[u8], agg: Option<&PqAggregate>, fixed: bool, measured: bool) -> u64 {
         let words = u64::try_from(input.len().div_ceil(32)).unwrap_or(u64::MAX);
         let base = AGGREGATE_BASE_GAS.saturating_add(6u64.saturating_mul(words));
-        agg.and_then(|agg| agg.verify_gas(fixed))
+        agg.and_then(|agg| agg.verify_gas_for(fixed, measured))
             .map_or(base, |entries| base.saturating_add(entries))
     }
 
@@ -760,11 +1082,50 @@ pub(crate) mod pq_devnet {
     /// a caller with a gas limit must charge [`aggregate_gas`] first and call this only when the
     /// gas is paid. Not at a precompile address: one needs an address and an activation row.
     pub fn verify_aggregate(input: &[u8], fixed: bool) -> (u64, bool) {
+        verify_aggregate_for(input, fixed, false)
+    }
+
+    /// As [`verify_aggregate`], with `measured` (`XdcRules::pq_measured_gas`).
+    pub fn verify_aggregate_for(input: &[u8], fixed: bool, measured: bool) -> (u64, bool) {
         let agg = PqAggregate::decode(input).ok();
-        let gas = price(input, agg.as_ref(), fixed);
+        let gas = price(input, agg.as_ref(), fixed, measured);
         let ok = agg
             .is_some_and(|agg| check_aggregate(&agg, &scheme, &|id| scheme(id).is_some()).is_ok());
         (gas, ok)
+    }
+
+    fn slh_192s_check(input: &[u8]) -> Check {
+        split(input, &SLH_DSA_SHA2_192S, slh_set!(slh_dsa_sha2_192s))
+    }
+
+    fn slh_256s_check(input: &[u8]) -> Check {
+        split(input, &SLH_DSA_SHA2_256S, slh_set!(slh_dsa_sha2_256s))
+    }
+
+    /// SLH-DSA-SHA2-192s verify at 0x0116 (`slhDsaCat3Block`).
+    pub fn slhdsa_sha2_192s(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
+        run(
+            input,
+            (
+                cat3_base_gas(&SLH_DSA_SHA2_192S),
+                SLH_DSA_SHA2_192S.public_key + SLH_DSA_SHA2_192S.signature,
+            ),
+            (gas_limit, reservoir),
+            (5, slh_192s_check),
+        )
+    }
+
+    /// SLH-DSA-SHA2-256s verify at 0x0117 (`slhDsaCat3Block`).
+    pub fn slhdsa_sha2_256s(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
+        run(
+            input,
+            (
+                cat3_base_gas(&SLH_DSA_SHA2_256S),
+                SLH_DSA_SHA2_256S.public_key + SLH_DSA_SHA2_256S.signature,
+            ),
+            (gas_limit, reservoir),
+            (6, slh_256s_check),
+        )
     }
 
     pub fn slhdsa_sha2_128s(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
@@ -772,6 +1133,22 @@ pub(crate) mod pq_devnet {
             input,
             (
                 SLH_BASE_GAS,
+                SLH_DSA_SHA2_128S.public_key + SLH_DSA_SHA2_128S.signature,
+            ),
+            (gas_limit, reservoir),
+            (1, slh_check),
+        )
+    }
+
+    pub fn slhdsa_sha2_128s_measured(
+        input: &[u8],
+        gas_limit: u64,
+        reservoir: u64,
+    ) -> PrecompileResult {
+        run(
+            input,
+            (
+                SLH_BASE_GAS_MEASURED,
                 SLH_DSA_SHA2_128S.public_key + SLH_DSA_SHA2_128S.signature,
             ),
             (gas_limit, reservoir),
@@ -802,6 +1179,14 @@ fn xdcx_price(_: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
 }
 
 /// geth `core/vm/contracts_xdc.go:53-58`: costs the point evaluation gas and always fails.
+/// 0x06, 0x07 and 0x08 from the BN254 deprecation row: always halts, burning the call's gas.
+fn bn254_deprecated(_: &[u8], _: u64, reservoir: u64) -> PrecompileResult {
+    Ok(PrecompileOutput::halt(
+        PrecompileHalt::Other("bn254 precompiles are disabled from bn254DeprecationBlock".into()),
+        reservoir,
+    ))
+}
+
 fn kzg_unsupported(_: &[u8], _: u64, reservoir: u64) -> PrecompileResult {
     Ok(PrecompileOutput::halt(
         PrecompileHalt::Other("kzg point evaluation is not supported on XDC".into()),
@@ -1078,11 +1463,32 @@ pub struct PrecompileRow {
     /// without the row, QNet (chain 5051) included, never has these. Decision record:
     /// `docs/pq/precompile-devnet.md` ("Fixed-layout verifiers").
     pub pq_fixed_verify: bool,
+    /// Devnet only (feature `pq-devnet`): measured WP v0.5 gas schedule from `pqMeasuredGasBlock`
+    /// for `0x0113`, `0x0115`, and `0x0101` (`0x0002`, `0x0004`, `0x0006`).
+    pub pq_measured_gas: bool,
+    /// Devnet only (feature `pq-devnet`): measured gas of the seven extended SLH-DSA sets from
+    /// `pqExtendedMeasuredGasBlock`.
+    pub pq_extended_measured_gas: bool,
     /// Devnet only (feature `pq-devnet`): generic `PQ_VERIFY(schemeId, pk, msg, sig) -> bool`
     /// at 0x0101 (`XdcRules::pq_verify`, genesis key `pqVerifyBlock`). Never active on named networks.
     pub pq_verify: bool,
     /// Extended `0x0101` `PQ_VERIFY` (`0x0009..=0x0015` and 64 KiB cap) from `pqVerifyExtendedBlock`.
     pub pq_verify_extended: bool,
+    /// leanSig `0x0017` on extended `0x0101`, from `pqLeanSigV06Block` (only with
+    /// [`Self::pq_verify_extended`]).
+    pub pq_leansig_v06: bool,
+    /// leanSig `0x0018` on extended `0x0101` as well, from `pqLeanSigP2Block` (only with
+    /// [`Self::pq_leansig_v06`]).
+    pub pq_leansig_p2: bool,
+    /// The optional BN254 deprecation row (`ChainSpec::bn254_deprecation`, under XDC rules only):
+    /// every call to 0x06, 0x07 and 0x08 halts and burns its gas. The addresses stay in the
+    /// executing and warm sets, so a caller never gets an empty success from them.
+    pub bn254_deprecated: bool,
+    /// The NIST category 3 and 5 SLH-DSA verifiers 0x0116 (SLH-DSA-SHA2-192s) and 0x0117
+    /// (SLH-DSA-SHA2-256s), from the row `ChainSpec::slh_dsa_cat3` under XDC rules. Input and
+    /// output as 0x0115; gas is the measured base of the set plus 6 per message word. Only a
+    /// `pq-devnet` build registers them (xone-chainspec refuses the row in any other build).
+    pub slh_dsa_cat3: bool,
 }
 
 /// geth `activePrecompiledContracts`, per rows of the chain spec.
@@ -1113,8 +1519,14 @@ pub fn row(spec: &ChainSpec, rules: &XdcRules, n: u64) -> PrecompileRow {
         eip8151_base_2800: rules.bogota && rules.eip8151_base_2800,
         pq_devnet: spec.pq_block.is_active(n),
         pq_fixed_verify: spec.pq_block.is_active(n) && rules.pq_fixed_verify,
+        pq_measured_gas: rules.pq_measured_gas,
+        pq_extended_measured_gas: rules.pq_extended_measured_gas,
         pq_verify: rules.pq_verify,
         pq_verify_extended: rules.pq_verify_extended,
+        pq_leansig_v06: rules.pq_leansig_v06,
+        pq_leansig_p2: rules.pq_leansig_v06 && rules.pq_leansig_p2,
+        bn254_deprecated: !spec.ethereum_rules && spec.bn254_deprecation.is_active(n),
+        slh_dsa_cat3: !spec.ethereum_rules && spec.slh_dsa_cat3.is_active(n),
     }
 }
 
@@ -1178,6 +1590,25 @@ impl PrecompileRow {
                 blake2::FUN,
             ]);
         }
+        if self.bn254_deprecated && self.byzantium {
+            p.extend([
+                custom(
+                    "BN254_ADD_DEPRECATED",
+                    bn254::add::ADDRESS,
+                    bn254_deprecated,
+                ),
+                custom(
+                    "BN254_MUL_DEPRECATED",
+                    bn254::mul::ADDRESS,
+                    bn254_deprecated,
+                ),
+                custom(
+                    "BN254_PAIRING_DEPRECATED",
+                    bn254::pair::ADDRESS,
+                    bn254_deprecated,
+                ),
+            ]);
+        }
         if self.ethereum_kzg {
             p.extend([kzg_point_evaluation::POINT_EVALUATION]);
         } else if self.prague {
@@ -1215,10 +1646,11 @@ impl PrecompileRow {
         }
         #[cfg(feature = "pq-devnet")]
         if self.pq_devnet {
+            let measured = self.pq_measured_gas;
             p.extend(
                 pq_devnet::VERIFIERS
                     .iter()
-                    .map(|v| custom(v.name, v.address, v.run)),
+                    .map(|v| custom(v.name, v.address, v.run_at(measured))),
             );
         }
         #[cfg(feature = "pq-devnet")]
@@ -1231,12 +1663,50 @@ impl PrecompileRow {
         }
         #[cfg(feature = "pq-devnet")]
         if self.pq_verify {
-            let f = if self.pq_verify_extended {
-                pq_devnet::pq_verify_0101_extended
-            } else {
-                pq_devnet::pq_verify_0101
+            let f = match (
+                self.pq_verify_extended && self.pq_leansig_v06,
+                self.pq_verify_extended,
+                self.pq_measured_gas,
+                self.pq_extended_measured_gas,
+            ) {
+                (true, _, false, false) if self.pq_leansig_p2 => {
+                    pq_devnet::pq_verify_0101_extended_leansig_p2
+                }
+                (true, _, true, false) if self.pq_leansig_p2 => {
+                    pq_devnet::pq_verify_0101_extended_measured_leansig_p2
+                }
+                (true, _, false, true) if self.pq_leansig_p2 => {
+                    pq_devnet::pq_verify_0101_extended_slh_measured_leansig_p2
+                }
+                (true, _, true, true) if self.pq_leansig_p2 => {
+                    pq_devnet::pq_verify_0101_extended_measured_slh_measured_leansig_p2
+                }
+                (true, _, false, false) => pq_devnet::pq_verify_0101_extended_leansig,
+                (true, _, true, false) => pq_devnet::pq_verify_0101_extended_measured_leansig,
+                (true, _, false, true) => pq_devnet::pq_verify_0101_extended_slh_measured_leansig,
+                (true, _, true, true) => {
+                    pq_devnet::pq_verify_0101_extended_measured_slh_measured_leansig
+                }
+                (false, extended, measured, slh) => match (extended, measured, slh) {
+                    (false, false, false) => pq_devnet::pq_verify_0101,
+                    (false, true, false) => pq_devnet::pq_verify_0101_measured,
+                    (true, false, false) => pq_devnet::pq_verify_0101_extended,
+                    (true, true, false) => pq_devnet::pq_verify_0101_extended_measured,
+                    (false, false, true) => pq_devnet::pq_verify_0101_slh_measured,
+                    (false, true, true) => pq_devnet::pq_verify_0101_measured_slh_measured,
+                    (true, false, true) => pq_devnet::pq_verify_0101_extended_slh_measured,
+                    (true, true, true) => pq_devnet::pq_verify_0101_extended_measured_slh_measured,
+                },
             };
             p.extend([custom("PQ_VERIFY", pq_devnet::PQ_VERIFY_ADDRESS, f)]);
+        }
+        #[cfg(feature = "pq-devnet")]
+        if self.slh_dsa_cat3 {
+            p.extend(
+                pq_devnet::CAT3_VERIFIERS
+                    .iter()
+                    .map(|v| custom(v.name, v.address, v.run)),
+            );
         }
         p
     }
@@ -1256,8 +1726,7 @@ impl PrecompileRow {
             // the fixed-layout verifiers 0x0026 and 0x0114: fixed gas, no per-word charge
             if self.pq_fixed_verify {
                 for v in pq_devnet::FIXED_VERIFIERS.iter() {
-                    let mut e = v.listed();
-                    e.base_gas = pq_devnet::base_gas(v.info, true);
+                    let mut e = v.listed(true, self.pq_measured_gas);
                     e.word_gas = 0;
                     e.input = if v.address == pq_devnet::MLDSA87_ADDRESS {
                         "message(32) || signature || publicKey"
@@ -1271,6 +1740,9 @@ impl PrecompileRow {
             // scheme id (5,000 flat on a malformed or unknown-scheme input), so the entry
             // states no single base gas
             if self.pq_verify {
+                // Derive 0x0101's placeholder flag from the schemes actually enabled at this block
+                // rather than hardcoding extended => true, so once every enabled scheme carries a
+                // measured gas schedule the flag flips to false automatically.
                 out.push(PqVerifyPrecompile {
                     name: "PQ_VERIFY",
                     address: pq_devnet::PQ_VERIFY_ADDRESS,
@@ -1279,12 +1751,31 @@ impl PrecompileRow {
                     signature: 0,
                     base_gas: 0,
                     word_gas: 6,
-                    gas_is_placeholder: true,
+                    gas_is_placeholder: pq_devnet::pq_verify_0101_is_gas_placeholder(
+                        self.pq_fixed_verify,
+                        self.pq_verify_extended,
+                        self.pq_measured_gas,
+                        self.pq_extended_measured_gas,
+                    ) || (self.pq_verify_extended && self.pq_leansig_v06),
                     input: "abi.encode(uint256 schemeId, bytes publicKey, bytes message, bytes signature)",
                 });
             }
             if self.pq_devnet {
-                out.extend(pq_devnet::VERIFIERS.iter().map(pq_devnet::Verifier::listed));
+                let fixed = self.pq_fixed_verify;
+                let measured = self.pq_measured_gas;
+                out.extend(
+                    pq_devnet::VERIFIERS
+                        .iter()
+                        .map(|v| v.listed(fixed, measured)),
+                );
+            }
+            if self.slh_dsa_cat3 {
+                out.extend(pq_devnet::CAT3_VERIFIERS.iter().map(|v| {
+                    let mut e = v.listed(false, false);
+                    e.base_gas = pq_devnet::cat3_base_gas(v.info);
+                    e.gas_is_placeholder = false;
+                    e
+                }));
             }
             out.sort_by_key(|e| e.address);
             out
@@ -1641,8 +2132,8 @@ pub(crate) fn eip8151_vouch_key(input: &[u8]) -> alloy_primitives::B256 {
 /// account plus 100 for reading its code, and warms it. The account is not loaded when that price
 /// does not fit, so an out-of-gas call leaves no access behind. The output is empty when the account holds code that is not an
 /// EIP-7702 delegation designation.
-fn eip8151_restrict<CTX: ContextTr>(
-    context: &mut CTX,
+fn eip8151_restrict<DB: revm::context_interface::Database + crate::journal::StorageProbe>(
+    context: &mut crate::handler::XdcCtx<DB>,
     out: &mut PrecompileOutput,
     gas_limit: u64,
     cold: u64,
@@ -1683,6 +2174,11 @@ fn eip8151_restrict<CTX: ContextTr>(
         // EIP-8151: code running as the account may have vouched for this signature in its own
         // transient storage; reading it is free
         let vouched = match vouch {
+            Some(input) if context.journaled_state.vouches.is_some() => context
+                .journaled_state
+                .vouches
+                .as_ref()
+                .is_some_and(|v| v.get(recovered, crate::vouch::key(input))),
             Some(input) => !context
                 .journal_mut()
                 .tload(recovered, eip8151_vouch_key(input).into())
@@ -1696,16 +2192,18 @@ fn eip8151_restrict<CTX: ContextTr>(
     Ok(())
 }
 
-impl<CTX: ContextTr> PrecompileProvider<CTX> for XdcPrecompiles {
+impl<DB: revm::context_interface::Database + crate::journal::StorageProbe>
+    PrecompileProvider<crate::handler::XdcCtx<DB>> for XdcPrecompiles
+{
     type Output = InterpreterResult;
 
-    fn set_spec(&mut self, _: <CTX::Cfg as Cfg>::Spec) -> bool {
+    fn set_spec(&mut self, _: <revm::context::CfgEnv as Cfg>::Spec) -> bool {
         false
     }
 
     fn run(
         &mut self,
-        context: &mut CTX,
+        context: &mut crate::handler::XdcCtx<DB>,
         inputs: &CallInputs,
     ) -> Result<Option<InterpreterResult>, String> {
         // EIP-8141: the callee consumes the forwarded gas, the value transfer is rolled back and
@@ -1812,8 +2310,14 @@ mod kzg_set_tests {
             eip8151_base_2800: false,
             pq_devnet: false,
             pq_fixed_verify: false,
+            pq_measured_gas: false,
+            pq_extended_measured_gas: false,
             pq_verify: false,
             pq_verify_extended: false,
+            pq_leansig_v06: false,
+            pq_leansig_p2: false,
+            bn254_deprecated: false,
+            slh_dsa_cat3: false,
         }
     }
 
@@ -2156,8 +2660,14 @@ mod shared_set_tests {
             eip8151_base_2800: false,
             pq_devnet: false,
             pq_fixed_verify: false,
+            pq_measured_gas: false,
+            pq_extended_measured_gas: false,
             pq_verify: false,
             pq_verify_extended: false,
+            pq_leansig_v06: false,
+            pq_leansig_p2: false,
+            bn254_deprecated: false,
+            slh_dsa_cat3: false,
         }
     }
 
@@ -2204,8 +2714,14 @@ mod result_cache_tests {
             eip8151_base_2800: false,
             pq_devnet: false,
             pq_fixed_verify: false,
+            pq_measured_gas: false,
+            pq_extended_measured_gas: false,
             pq_verify: false,
             pq_verify_extended: false,
+            pq_leansig_v06: false,
+            pq_leansig_p2: false,
+            bn254_deprecated: false,
+            slh_dsa_cat3: false,
         }
     }
 

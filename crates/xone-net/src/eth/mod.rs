@@ -89,7 +89,12 @@ pub fn with_sender_announce(mut versions: Vec<u64>) -> Vec<u64> {
 
 /// Whether a session at `version` carries the PQ consensus messages 0xe5..=0xe8.
 pub fn carries_pq_wire(version: u64) -> bool {
-    version == codes::PQ_WIRE_VERSION
+    version == codes::PQ_WIRE_VERSION || carries_pq_af_wire(version)
+}
+
+/// Whether a session at `version` carries the announce-and-fetch codes 0xe9..=0xec.
+pub fn carries_pq_af_wire(version: u64) -> bool {
+    version == codes::PQ_AF_WIRE_VERSION
 }
 
 /// `versions` with the PQ devnet version ([`codes::PQ_WIRE_VERSION`]) offered first, above the XDC
@@ -97,6 +102,9 @@ pub fn carries_pq_wire(version: u64) -> bool {
 pub fn with_pq_wire(mut versions: Vec<u64>) -> Vec<u64> {
     if !versions.contains(&codes::PQ_WIRE_VERSION) {
         versions.insert(0, codes::PQ_WIRE_VERSION);
+    }
+    if !versions.contains(&codes::PQ_AF_WIRE_VERSION) {
+        versions.insert(0, codes::PQ_AF_WIRE_VERSION);
     }
     versions
 }
@@ -219,12 +227,16 @@ pub struct BlockAnnounce {
 
 /// `BlockBody` (`eth/protocols/eth/protocol.go:325-329`): withdrawals are `rlp:"optional"`, present
 /// from the fork that adds `withdrawalsHash` to the header.
+/// Maximum byte length of `proof_bytes` inside a WP v0.6 block-body epoch proof (512 KiB).
+const MAX_BODY_EPOCH_PROOF_BYTES: usize = 512 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, RlpEncodable)]
 #[rlp(trailing)]
 pub struct BlockBody {
     pub transactions: Vec<Raw>,
     pub uncles: Vec<Header>,
     pub withdrawals: Option<Vec<Raw>>,
+    pub epoch_proof: Option<Raw>,
 }
 
 /// The payload of the list at the front of `buf`, which is advanced past it.
@@ -240,32 +252,76 @@ fn list_payload<'a>(buf: &mut &'a [u8]) -> alloy_rlp::Result<&'a [u8]> {
     Ok(payload)
 }
 
-/// The optional trailing withdrawals: absent, or a list. An empty string is not "absent" here (the
-/// derived `Option` decoder takes it for that, which breaks canonical re-encoding; geth's
-/// `rlp:"optional"` field rejects it, found by the `net_chain` fuzz target).
-fn trailing_withdrawals(p: &mut &[u8], budget: &mut usize) -> alloy_rlp::Result<Option<Vec<Raw>>> {
+/// Decode one trailing WP v0.6 `epoch_proof` item `rlp([epoch, proof_bytes])` strictly.
+fn decode_epoch_proof_raw(p: &mut &[u8]) -> alloy_rlp::Result<Raw> {
+    let start = *p;
+    let h = alloy_rlp::Header::decode(p)?;
+    if !h.list {
+        return Err(alloy_rlp::Error::UnexpectedString);
+    }
+    let (mut inner, rest) = p
+        .split_at_checked(h.payload_length)
+        .ok_or(alloy_rlp::Error::InputTooShort)?;
+    let _epoch = u64::decode(&mut inner)?;
+    let proof_bytes = Bytes::decode(&mut inner)?;
+    if !inner.is_empty() || proof_bytes.is_empty() || proof_bytes.len() > MAX_BODY_EPOCH_PROOF_BYTES
+    {
+        return Err(alloy_rlp::Error::Custom("invalid v0.6 block epoch proof"));
+    }
+    if !rest.is_empty() {
+        return Err(alloy_rlp::Error::ListLengthMismatch {
+            expected: 0,
+            got: rest.len(),
+        });
+    }
+    let item_len = start.len().saturating_sub(rest.len());
+    *p = rest;
+    Ok(Raw(Bytes::copy_from_slice(&start[..item_len])))
+}
+
+/// The optional trailing withdrawals and (from `pqV06SidecarBlock`) optional trailing `epoch_proof`.
+/// Pre-fork (`v06_allowed == false`), `0x80` placeholders and any 4th item are rejected, preserving
+/// byte-identical pre-fork canonical decoding. Post-fork, `0x80` for absent withdrawals is accepted
+/// ONLY when followed by a valid `epoch_proof` item.
+fn trailing_body_fields(
+    p: &mut &[u8],
+    budget: &mut usize,
+    v06_allowed: bool,
+) -> alloy_rlp::Result<(Option<Vec<Raw>>, Option<Raw>)> {
     if p.is_empty() {
-        return Ok(None);
+        return Ok((None, None));
+    }
+    if v06_allowed && p.first() == Some(&alloy_rlp::EMPTY_STRING_CODE) {
+        *p = &p[1..];
+        if p.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedString);
+        }
+        let ep = decode_epoch_proof_raw(p)?;
+        return Ok((None, Some(ep)));
     }
     let w = raw_list_capped(p, budget)?;
     if p.is_empty() {
-        Ok(Some(w))
-    } else {
-        Err(alloy_rlp::Error::ListLengthMismatch {
+        return Ok((Some(w), None));
+    }
+    if !v06_allowed {
+        return Err(alloy_rlp::Error::ListLengthMismatch {
             expected: 0,
             got: p.len(),
-        })
+        });
     }
+    let ep = decode_epoch_proof_raw(p)?;
+    Ok((Some(w), Some(ep)))
 }
 
 impl Decodable for BlockBody {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let mut budget = MAX_RAW_ITEMS;
-        decode_body_spec(buf, false, &mut budget)
+        decode_body_spec(buf, false, false, &mut budget)
     }
 }
 
-/// `extblock` (`core/types/block.go:278-283`), the same optional withdrawals.
+/// `extblock` (`core/types/block.go:278-283`), the same optional withdrawals and optional trailing
+/// WP v0.6 `epoch_proof` from `pqV06SidecarBlock`.
 #[derive(Debug, Clone, PartialEq, Eq, RlpEncodable)]
 #[rlp(trailing)]
 pub struct Block {
@@ -273,13 +329,14 @@ pub struct Block {
     pub transactions: Vec<Raw>,
     pub uncles: Vec<Header>,
     pub withdrawals: Option<Vec<Raw>>,
+    pub epoch_proof: Option<Raw>,
 }
 
 impl Decodable for Block {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let mut p = list_payload(buf)?;
         let header = Header::decode(&mut p)?;
-        decode_block_rest(&mut p, header, false)
+        decode_block_rest(&mut p, header, false, false)
     }
 }
 
@@ -538,9 +595,17 @@ pub fn exact<T: Decodable>(body: &[u8]) -> Result<T, WireError> {
     }
 }
 
-fn exact_headers(body: &[u8], subnet: bool) -> Result<Vec<Header>, WireError> {
+fn exact_headers(
+    body: &[u8],
+    subnet: bool,
+    v06_from: Option<u64>,
+) -> Result<Vec<Header>, WireError> {
     let mut b = body;
-    let v = Header::decode_list_spec(&mut b, subnet)?;
+    let v = if subnet || v06_from.is_none() {
+        Header::decode_list_spec(&mut b, subnet)?
+    } else {
+        Header::decode_list_pq_v06(&mut b, v06_from)?
+    };
     if b.is_empty() {
         Ok(v)
     } else {
@@ -583,6 +648,7 @@ fn raw_list_capped(buf: &mut &[u8], budget: &mut usize) -> alloy_rlp::Result<Vec
 fn decode_body_spec(
     buf: &mut &[u8],
     subnet: bool,
+    v06_allowed: bool,
     budget: &mut usize,
 ) -> alloy_rlp::Result<BlockBody> {
     *budget = budget
@@ -591,15 +657,16 @@ fn decode_body_spec(
     let mut p = list_payload(buf)?;
     let transactions = raw_list_capped(&mut p, budget)?;
     let uncles = Header::decode_list_spec(&mut p, subnet)?;
-    let withdrawals = trailing_withdrawals(&mut p, budget)?;
+    let (withdrawals, epoch_proof) = trailing_body_fields(&mut p, budget, v06_allowed)?;
     Ok(BlockBody {
         transactions,
         uncles,
         withdrawals,
+        epoch_proof,
     })
 }
 
-fn exact_bodies(body: &[u8], subnet: bool) -> Result<Vec<BlockBody>, WireError> {
+fn exact_bodies(body: &[u8], subnet: bool, v06_allowed: bool) -> Result<Vec<BlockBody>, WireError> {
     let mut b = body;
     let h = alloy_rlp::Header::decode(&mut b)?;
     if !h.list {
@@ -614,33 +681,57 @@ fn exact_bodies(body: &[u8], subnet: bool) -> Result<Vec<BlockBody>, WireError> 
     let mut out = Vec::new();
     let mut budget = MAX_RAW_ITEMS;
     while !payload.is_empty() {
-        out.push(decode_body_spec(&mut payload, subnet, &mut budget)?);
+        out.push(decode_body_spec(
+            &mut payload,
+            subnet,
+            v06_allowed,
+            &mut budget,
+        )?);
     }
     Ok(out)
 }
 
-fn decode_block_spec(buf: &mut &[u8], subnet: bool) -> alloy_rlp::Result<Block> {
+fn decode_block_spec(
+    buf: &mut &[u8],
+    subnet: bool,
+    v06_from: Option<u64>,
+) -> alloy_rlp::Result<Block> {
     let mut p = list_payload(buf)?;
-    let header = Header::decode_spec(&mut p, subnet)?;
-    decode_block_rest(&mut p, header, subnet)
+    let header = if subnet || v06_from.is_none() {
+        Header::decode_spec(&mut p, subnet)?
+    } else {
+        Header::decode_pq_v06(&mut p, v06_from)?
+    };
+    let v06_allowed = !subnet && v06_from.is_some_and(|f| header.number >= f);
+    decode_block_rest(&mut p, header, subnet, v06_allowed)
 }
 
 /// The fields of a block after its header, the raw lists bounded by [`MAX_RAW_ITEMS`].
-fn decode_block_rest(p: &mut &[u8], header: Header, subnet: bool) -> alloy_rlp::Result<Block> {
+fn decode_block_rest(
+    p: &mut &[u8],
+    header: Header,
+    subnet: bool,
+    v06_allowed: bool,
+) -> alloy_rlp::Result<Block> {
     let mut budget = MAX_RAW_ITEMS;
     let transactions = raw_list_capped(p, &mut budget)?;
     let uncles = Header::decode_list_spec(p, subnet)?;
-    let withdrawals = trailing_withdrawals(p, &mut budget)?;
+    let (withdrawals, epoch_proof) = trailing_body_fields(p, &mut budget, v06_allowed)?;
     Ok(Block {
         header,
         transactions,
         uncles,
         withdrawals,
+        epoch_proof,
     })
 }
 
-fn exact_new_block(body: &[u8], subnet: bool) -> Result<NewBlock, WireError> {
-    if !subnet {
+fn exact_new_block(
+    body: &[u8],
+    subnet: bool,
+    v06_from: Option<u64>,
+) -> Result<NewBlock, WireError> {
+    if !subnet && v06_from.is_none() {
         return exact(body);
     }
     let mut b = body;
@@ -648,7 +739,7 @@ fn exact_new_block(body: &[u8], subnet: bool) -> Result<NewBlock, WireError> {
     if !b.is_empty() {
         return Err(WireError::Trailing);
     }
-    let block = decode_block_spec(&mut p, true)?;
+    let block = decode_block_spec(&mut p, subnet, v06_from)?;
     let td = U256::decode(&mut p)?;
     if !p.is_empty() {
         return Err(WireError::Trailing);
@@ -795,6 +886,22 @@ pub fn decode_for_layout(
     body: &[u8],
     subnet: bool,
 ) -> Result<Message, WireError> {
+    decode_for_layout_pq_v06(f, version, code, body, subnet, None)
+}
+
+/// [`decode_for_layout`] with the chain's WP v0.6 sidecar row: `v06_from` is `Some(fork)` when
+/// `pqV06SidecarBlock` is scheduled and `None` when it is never or unscheduled. Header decoding
+/// then follows [`Header::decode_pq_v06`]: slot 9 (`epoch_proof_hash`) and the Extra v3 layout
+/// choice are accepted only for headers at or after the fork. `None` decodes exactly as
+/// [`decode_for_layout`]. Subnet headers never carry slot 9.
+pub fn decode_for_layout_pq_v06(
+    f: Framing,
+    version: u64,
+    code: u64,
+    body: &[u8],
+    subnet: bool,
+    v06_from: Option<u64>,
+) -> Result<Message, WireError> {
     use codes::*;
     Ok(match code {
         STATUS => Message::Status(exact(body)?),
@@ -811,7 +918,7 @@ pub fn decode_for_layout(
             let (id, rest) = unframe(f, body)?;
             Message::BlockHeaders {
                 id,
-                headers: exact_headers(rest, subnet)?,
+                headers: exact_headers(rest, subnet, v06_from)?,
             }
         }
         GET_BLOCK_BODIES => {
@@ -825,10 +932,10 @@ pub fn decode_for_layout(
             let (id, rest) = unframe(f, body)?;
             Message::BlockBodies {
                 id,
-                bodies: exact_bodies(rest, subnet)?,
+                bodies: exact_bodies(rest, subnet, !subnet && v06_from.is_some())?,
             }
         }
-        NEW_BLOCK => Message::NewBlock(Box::new(exact_new_block(body, subnet)?)),
+        NEW_BLOCK => Message::NewBlock(Box::new(exact_new_block(body, subnet, v06_from)?)),
         GET_RECEIPTS => {
             let (id, mut rest) = unframe(f, body)?;
             let first_index = if id.is_some() && receipts_v70(version) {
@@ -946,8 +1053,10 @@ pub fn decode_for_layout(
         }
         // PQ consensus messages: carried as one raw RLP item, decoded by the PQ gossip handler.
         // Only the PQ devnet version has them; every other version refuses them as unknown.
-        c if carries_pq_wire(version) && PQ_WIRE_RESERVED.contains(&c) => {
-            let max = codes::max_size_for(version, c);
+        c if (carries_pq_wire(version) && PQ_WIRE_RESERVED.contains(&c))
+            || (carries_pq_af_wire(version) && codes::PQ_AF_CODES.contains(&c)) =>
+        {
+            let max = codes::max_size_af(version, c);
             if body.len() > max {
                 return Err(WireError::TooLarge {
                     code: c,
@@ -1124,8 +1233,15 @@ pub fn encode_for(f: Framing, version: u64, msg: &Message) -> Result<(u64, Vec<u
             frame(f, *id, &mid, per_block)?
         }
         Message::Bft(m) => m.encode_body(),
-        Message::Opaque { code, item } if codes::PQ_WIRE_RESERVED.contains(code) => {
-            if !carries_pq_wire(version) {
+        Message::Opaque { code, item }
+            if codes::PQ_WIRE_RESERVED.contains(code) || codes::PQ_AF_CODES.contains(code) =>
+        {
+            let carried = if codes::PQ_AF_CODES.contains(code) {
+                carries_pq_af_wire(version)
+            } else {
+                carries_pq_wire(version)
+            };
+            if !carried {
                 return Err(WireError::UnknownCode(*code));
             }
             item.0.to_vec()
@@ -1136,7 +1252,7 @@ pub fn encode_for(f: Framing, version: u64, msg: &Message) -> Result<(u64, Vec<u
         }
     };
     let code = msg.code();
-    let max = codes::max_size_for(version, code);
+    let max = codes::max_size_af(version, code);
     if body.len() > max {
         return Err(WireError::TooLarge {
             code,
@@ -1267,5 +1383,240 @@ mod body_item_tests {
         assert!(exact::<BlockBody>(&trailing).is_err());
         assert!(exact::<BlockBody>(&four).is_err());
         assert!(exact::<BlockBody>(&two).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod pq_v06_wire_tests {
+    use super::*;
+
+    const FORK: u64 = 900;
+
+    fn legacy_xdc_header(number: u64, trailing_slot: bool) -> Header {
+        Header {
+            number,
+            extra_data: Bytes::from_static(&[0xaa; 97]),
+            validator: Bytes::from_static(&[0xbb; 65]),
+            epoch_proof_hash: trailing_slot.then(|| B256::repeat_byte(0x99)),
+            ..Default::default()
+        }
+    }
+
+    fn block_body(h: &Header) -> Vec<u8> {
+        let mut block = Vec::new();
+        h.encode(&mut block);
+        // transactions, uncles
+        block.extend_from_slice(&[0xc0, 0xc0]);
+        let mut inner = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: block.len(),
+        }
+        .encode(&mut inner);
+        inner.extend_from_slice(&block);
+        inner.push(0x80); // td
+        let mut pkt = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: inner.len(),
+        }
+        .encode(&mut pkt);
+        pkt.extend_from_slice(&inner);
+        pkt
+    }
+
+    fn headers_body(h: &Header) -> Vec<u8> {
+        let mut enc = Vec::new();
+        h.encode(&mut enc);
+        let mut out = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: enc.len(),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&enc);
+        out
+    }
+
+    /// Wire decoding accepts a header with the v0.6 trailing slot 9 only when the chain's
+    /// `pqV06SidecarBlock` row is scheduled and the header is at or after the fork.
+    #[test]
+    fn v06_trailing_slot_headers_are_accepted_on_the_wire_only_from_the_fork() {
+        for number in [FORK - 1, FORK, FORK + 1] {
+            let plain = legacy_xdc_header(number, false);
+            let slotted = legacy_xdc_header(number, true);
+            for (code, body_plain, body_slotted) in [
+                (
+                    codes::BLOCK_HEADERS,
+                    headers_body(&plain),
+                    headers_body(&slotted),
+                ),
+                (codes::NEW_BLOCK, block_body(&plain), block_body(&slotted)),
+            ] {
+                // Plain headers decode the same way under every row.
+                for from in [None, Some(FORK)] {
+                    let a =
+                        decode_for_layout(Framing::Bare, 100, code, &body_plain, false).unwrap();
+                    let b = decode_for_layout_pq_v06(
+                        Framing::Bare,
+                        100,
+                        code,
+                        &body_plain,
+                        false,
+                        from,
+                    )
+                    .unwrap();
+                    assert_eq!(a, b, "{code} {number} {from:?}");
+                }
+                // Default decoder and a never row reject slot 9 at every height.
+                assert!(decode_for_layout(Framing::Bare, 100, code, &body_slotted, false).is_err());
+                assert!(decode_for_layout_pq_v06(
+                    Framing::Bare,
+                    100,
+                    code,
+                    &body_slotted,
+                    false,
+                    None
+                )
+                .is_err());
+                let got = decode_for_layout_pq_v06(
+                    Framing::Bare,
+                    100,
+                    code,
+                    &body_slotted,
+                    false,
+                    Some(FORK),
+                );
+                if number < FORK {
+                    assert!(got.is_err(), "{code} {number}");
+                } else {
+                    let msg = got.unwrap_or_else(|e| panic!("{code} {number}: {e}"));
+                    let h = match msg {
+                        Message::BlockHeaders { headers, .. } => headers[0].clone(),
+                        Message::NewBlock(b) => b.block.header.clone(),
+                        other => panic!("unexpected {other:?}"),
+                    };
+                    assert_eq!(h.epoch_proof_hash, Some(B256::repeat_byte(0x99)));
+                    // Placeholder `0x80` slots before slot 9 decode as `Some(0)` integers.
+                    assert_eq!(alloy_rlp::encode(&h), alloy_rlp::encode(&slotted));
+                    assert_eq!(h.hash(), slotted.hash());
+                }
+            }
+        }
+    }
+
+    fn sample_epoch_proof_raw(epoch: u64, payload: &[u8]) -> Raw {
+        let mut inner = Vec::new();
+        epoch.encode(&mut inner);
+        Bytes::copy_from_slice(payload).encode(&mut inner);
+        let mut out = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: inner.len(),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&inner);
+        Raw(Bytes::from(out))
+    }
+
+    #[test]
+    fn v06_block_body_and_new_block_epoch_proof_are_fork_gated_and_canonical() {
+        let ep = sample_epoch_proof_raw(7, b"epoch-7-proof-bytes");
+        let body = BlockBody {
+            transactions: vec![],
+            uncles: vec![],
+            withdrawals: None,
+            epoch_proof: Some(ep.clone()),
+        };
+        let (_, bodies_wire) = encode(
+            Framing::Bare,
+            &Message::BlockBodies {
+                id: None,
+                bodies: vec![body.clone()],
+            },
+        )
+        .unwrap();
+        // Default / never decoder rejects trailing epoch_proof on BlockBodies.
+        assert!(
+            decode_for_layout(Framing::Bare, 100, codes::BLOCK_BODIES, &bodies_wire, false)
+                .is_err()
+        );
+        assert!(decode_for_layout_pq_v06(
+            Framing::Bare,
+            100,
+            codes::BLOCK_BODIES,
+            &bodies_wire,
+            false,
+            None
+        )
+        .is_err());
+        // With v06 scheduled, BlockBodies decodes and re-encodes identically.
+        let got = decode_for_layout_pq_v06(
+            Framing::Bare,
+            100,
+            codes::BLOCK_BODIES,
+            &bodies_wire,
+            false,
+            Some(FORK),
+        )
+        .unwrap();
+        assert_eq!(encode(Framing::Bare, &got).unwrap().1, bodies_wire);
+        let Message::BlockBodies { bodies, .. } = got else {
+            panic!("expected BlockBodies");
+        };
+        assert_eq!(bodies[0], body);
+
+        // NewBlock is fork-gated per header number: rejected at FORK - 1, accepted at FORK.
+        for number in [FORK - 1, FORK] {
+            let mut h = legacy_xdc_header(number, number >= FORK);
+            if number >= FORK {
+                h.epoch_proof_hash = Some(alloy_primitives::keccak256(b"epoch-7-proof-bytes"));
+            }
+            let blk = Block {
+                header: h,
+                transactions: vec![],
+                uncles: vec![],
+                withdrawals: None,
+                epoch_proof: Some(ep.clone()),
+            };
+            let (_, nb_wire) = encode(
+                Framing::Bare,
+                &Message::NewBlock(Box::new(NewBlock {
+                    block: blk.clone(),
+                    td: U256::from(1),
+                })),
+            )
+            .unwrap();
+            let decoded = decode_for_layout_pq_v06(
+                Framing::Bare,
+                100,
+                codes::NEW_BLOCK,
+                &nb_wire,
+                false,
+                Some(FORK),
+            );
+            if number < FORK {
+                assert!(
+                    decoded.is_err(),
+                    "NewBlock before fork must reject epoch_proof"
+                );
+            } else {
+                let msg = decoded.unwrap();
+                assert_eq!(encode(Framing::Bare, &msg).unwrap().1, nb_wire);
+                let Message::NewBlock(nb) = msg else {
+                    panic!("expected NewBlock");
+                };
+                assert_eq!(nb.block.epoch_proof, Some(ep.clone()));
+            }
+        }
+
+        // Pre-fork empty body with epoch_proof: None is byte-identical ([0xc2, 0xc0, 0xc0]).
+        let plain = BlockBody {
+            transactions: vec![],
+            uncles: vec![],
+            withdrawals: None,
+            epoch_proof: None,
+        };
+        assert_eq!(alloy_rlp::encode(&plain), vec![0xc2, 0xc0, 0xc0]);
     }
 }

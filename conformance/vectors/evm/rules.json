@@ -7611,15 +7611,15 @@
       },
       {
        "case": "create-empty-",
-       "gas": 53000
+       "gas": 21000
       },
       {
        "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
-       "gas": 55240
+       "gas": 23240
       },
       {
        "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
-       "gas": 57352
+       "gas": 25352
       },
       {
        "case": "callv-empty-",
@@ -7635,7 +7635,7 @@
       },
       {
        "case": "createv-empty-",
-       "gas": 53000
+       "gas": 21000
       }
      ],
      "flags": {
@@ -7643,13 +7643,13 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
@@ -7703,13 +7703,13 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
@@ -7763,18 +7763,18 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
     {
-     "number": 59,
+     "number": 3,
      "executing": null,
      "intrinsic": [
       {
@@ -7823,18 +7823,18 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
     {
-     "number": 60,
+     "number": 4,
      "executing": null,
      "intrinsic": [
       {
@@ -7883,18 +7883,18 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
     {
-     "number": 61,
+     "number": 5,
      "executing": null,
      "intrinsic": [
       {
@@ -7943,13 +7943,193 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 99,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": false,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 100,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": false,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 101,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
@@ -8003,13 +8183,13 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
@@ -8063,13 +8243,13 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
@@ -8123,13 +8303,13 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
@@ -8183,13 +8363,13 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
@@ -8243,13 +8423,13 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
@@ -8303,13 +8483,13 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
@@ -8363,13 +8543,13 @@
       "eip1559": false,
       "eip2929": false,
       "eip3860": false,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
+      "istanbul": false,
+      "london": false,
+      "merge": false,
+      "petersburg": false,
       "prague": false,
       "preEip2028": true,
-      "shanghai": true,
+      "shanghai": false,
       "xdcxMinerDisable": false
      }
     },
@@ -8424,6 +8604,186 @@
       "eip2929": false,
       "eip3860": false,
       "istanbul": true,
+      "london": false,
+      "merge": false,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": false,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 401,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": false,
+      "merge": false,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": false,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 599,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": false,
+      "merge": false,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": false,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 600,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
       "london": true,
       "merge": true,
       "petersburg": true,
@@ -8434,7 +8794,7 @@
      }
     },
     {
-     "number": 401,
+     "number": 601,
      "executing": null,
      "intrinsic": [
       {
@@ -8674,7 +9034,7 @@
      }
     },
     {
-     "number": 999,
+     "number": 1349,
      "executing": null,
      "intrinsic": [
       {
@@ -8734,7 +9094,7 @@
      }
     },
     {
-     "number": 1000,
+     "number": 1350,
      "executing": null,
      "intrinsic": [
       {
@@ -8794,7 +9154,7 @@
      }
     },
     {
-     "number": 1001,
+     "number": 1351,
      "executing": null,
      "intrinsic": [
       {
@@ -8854,7 +9214,7 @@
      }
     },
     {
-     "number": 1099,
+     "number": 1799,
      "executing": null,
      "intrinsic": [
       {
@@ -8914,187 +9274,7 @@
      }
     },
     {
-     "number": 1100,
-     "executing": null,
-     "intrinsic": [
-      {
-       "case": "call-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "call-4nz-01010101",
-       "gas": 21272
-      },
-      {
-       "case": "call-10z-7nz-0000000000000000000001010101010101",
-       "gas": 21516
-      },
-      {
-       "case": "create-empty-",
-       "gas": 53000
-      },
-      {
-       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
-       "gas": 55244
-      },
-      {
-       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
-       "gas": 57356
-      },
-      {
-       "case": "callv-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "self-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "selfz-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "createv-empty-",
-       "gas": 53000
-      }
-     ],
-     "flags": {
-      "cancun": false,
-      "eip1559": true,
-      "eip2929": true,
-      "eip3860": true,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
-      "prague": false,
-      "preEip2028": true,
-      "shanghai": true,
-      "xdcxMinerDisable": true
-     }
-    },
-    {
-     "number": 1101,
-     "executing": null,
-     "intrinsic": [
-      {
-       "case": "call-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "call-4nz-01010101",
-       "gas": 21272
-      },
-      {
-       "case": "call-10z-7nz-0000000000000000000001010101010101",
-       "gas": 21516
-      },
-      {
-       "case": "create-empty-",
-       "gas": 53000
-      },
-      {
-       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
-       "gas": 55244
-      },
-      {
-       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
-       "gas": 57356
-      },
-      {
-       "case": "callv-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "self-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "selfz-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "createv-empty-",
-       "gas": 53000
-      }
-     ],
-     "flags": {
-      "cancun": false,
-      "eip1559": true,
-      "eip2929": true,
-      "eip3860": true,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
-      "prague": false,
-      "preEip2028": true,
-      "shanghai": true,
-      "xdcxMinerDisable": true
-     }
-    },
-    {
-     "number": 1199,
-     "executing": null,
-     "intrinsic": [
-      {
-       "case": "call-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "call-4nz-01010101",
-       "gas": 21272
-      },
-      {
-       "case": "call-10z-7nz-0000000000000000000001010101010101",
-       "gas": 21516
-      },
-      {
-       "case": "create-empty-",
-       "gas": 53000
-      },
-      {
-       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
-       "gas": 55244
-      },
-      {
-       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
-       "gas": 57356
-      },
-      {
-       "case": "callv-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "self-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "selfz-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "createv-empty-",
-       "gas": 53000
-      }
-     ],
-     "flags": {
-      "cancun": false,
-      "eip1559": true,
-      "eip2929": true,
-      "eip3860": true,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
-      "prague": false,
-      "preEip2028": true,
-      "shanghai": true,
-      "xdcxMinerDisable": true
-     }
-    },
-    {
-     "number": 1200,
+     "number": 1800,
      "executing": null,
      "intrinsic": [
       {
@@ -9154,7 +9334,7 @@
      }
     },
     {
-     "number": 1201,
+     "number": 1801,
      "executing": null,
      "intrinsic": [
       {
@@ -9214,7 +9394,7 @@
      }
     },
     {
-     "number": 1399,
+     "number": 2699,
      "executing": null,
      "intrinsic": [
       {
@@ -9274,187 +9454,7 @@
      }
     },
     {
-     "number": 1400,
-     "executing": null,
-     "intrinsic": [
-      {
-       "case": "call-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "call-4nz-01010101",
-       "gas": 21272
-      },
-      {
-       "case": "call-10z-7nz-0000000000000000000001010101010101",
-       "gas": 21516
-      },
-      {
-       "case": "create-empty-",
-       "gas": 53000
-      },
-      {
-       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
-       "gas": 55244
-      },
-      {
-       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
-       "gas": 57356
-      },
-      {
-       "case": "callv-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "self-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "selfz-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "createv-empty-",
-       "gas": 53000
-      }
-     ],
-     "flags": {
-      "cancun": true,
-      "eip1559": true,
-      "eip2929": true,
-      "eip3860": true,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
-      "prague": false,
-      "preEip2028": true,
-      "shanghai": true,
-      "xdcxMinerDisable": true
-     }
-    },
-    {
-     "number": 1401,
-     "executing": null,
-     "intrinsic": [
-      {
-       "case": "call-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "call-4nz-01010101",
-       "gas": 21272
-      },
-      {
-       "case": "call-10z-7nz-0000000000000000000001010101010101",
-       "gas": 21516
-      },
-      {
-       "case": "create-empty-",
-       "gas": 53000
-      },
-      {
-       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
-       "gas": 55244
-      },
-      {
-       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
-       "gas": 57356
-      },
-      {
-       "case": "callv-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "self-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "selfz-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "createv-empty-",
-       "gas": 53000
-      }
-     ],
-     "flags": {
-      "cancun": true,
-      "eip1559": true,
-      "eip2929": true,
-      "eip3860": true,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
-      "prague": false,
-      "preEip2028": true,
-      "shanghai": true,
-      "xdcxMinerDisable": true
-     }
-    },
-    {
-     "number": 1499,
-     "executing": null,
-     "intrinsic": [
-      {
-       "case": "call-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "call-4nz-01010101",
-       "gas": 21272
-      },
-      {
-       "case": "call-10z-7nz-0000000000000000000001010101010101",
-       "gas": 21516
-      },
-      {
-       "case": "create-empty-",
-       "gas": 53000
-      },
-      {
-       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
-       "gas": 55244
-      },
-      {
-       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
-       "gas": 57356
-      },
-      {
-       "case": "callv-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "self-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "selfz-empty-",
-       "gas": 21000
-      },
-      {
-       "case": "createv-empty-",
-       "gas": 53000
-      }
-     ],
-     "flags": {
-      "cancun": true,
-      "eip1559": true,
-      "eip2929": true,
-      "eip3860": true,
-      "istanbul": true,
-      "london": true,
-      "merge": true,
-      "petersburg": true,
-      "prague": false,
-      "preEip2028": true,
-      "shanghai": true,
-      "xdcxMinerDisable": true
-     }
-    },
-    {
-     "number": 1500,
+     "number": 2700,
      "executing": null,
      "intrinsic": [
       {
@@ -9514,7 +9514,7 @@
      }
     },
     {
-     "number": 1501,
+     "number": 2701,
      "executing": null,
      "intrinsic": [
       {
@@ -9574,7 +9574,7 @@
      }
     },
     {
-     "number": 1649,
+     "number": 3149,
      "executing": null,
      "intrinsic": [
       {
@@ -9634,7 +9634,7 @@
      }
     },
     {
-     "number": 1650,
+     "number": 3150,
      "executing": null,
      "intrinsic": [
       {
@@ -9694,7 +9694,7 @@
      }
     },
     {
-     "number": 1651,
+     "number": 3151,
      "executing": null,
      "intrinsic": [
       {
@@ -9754,7 +9754,7 @@
      }
     },
     {
-     "number": 1749,
+     "number": 3599,
      "executing": null,
      "intrinsic": [
       {
@@ -9814,7 +9814,187 @@
      }
     },
     {
-     "number": 1750,
+     "number": 3600,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 53632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 54028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 3601,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 53632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 54028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 4499,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 53632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 54028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 4500,
      "executing": null,
      "intrinsic": [
       {
@@ -9874,7 +10054,7 @@
      }
     },
     {
-     "number": 1751,
+     "number": 4501,
      "executing": null,
      "intrinsic": [
       {
@@ -9934,7 +10114,7 @@
      }
     },
     {
-     "number": 1899,
+     "number": 5399,
      "executing": null,
      "intrinsic": [
       {
@@ -9994,7 +10174,7 @@
      }
     },
     {
-     "number": 1900,
+     "number": 5400,
      "executing": null,
      "intrinsic": [
       {
@@ -10054,7 +10234,7 @@
      }
     },
     {
-     "number": 1901,
+     "number": 5401,
      "executing": null,
      "intrinsic": [
       {

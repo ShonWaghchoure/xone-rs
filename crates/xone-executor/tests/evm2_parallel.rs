@@ -73,6 +73,7 @@ fn the_parallel_path_speculates_on_evm2_and_the_block_equals_serial_revm() {
         transactions: txs,
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     let author = Address::repeat_byte(0x55);
 

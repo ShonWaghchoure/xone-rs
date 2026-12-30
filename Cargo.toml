@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/xone-primitives", "crates/xone-keccak", "crates/xone-chainspec", "crates/xone-db", "crates/xone-state", "crates/xone-consensus", "crates/xone-signer", "crates/xone-node", "sim", "bin/xone", "labs/pq", "crates/xone-evm", "crates/xone-xdcx-precompiles", "conformance/sweep", "conformance/harness", "conformance/negative-gen", "crates/xone-net", "crates/xone-executor", "crates/xone-sync", "crates/xone-builder", "crates/xone-rpc", "crates/xone-rpc-client", "crates/xone-tls", "conformance/rpc-parity", "crates/xone-snap", "conformance/snap", "tests/fault", "fuzz", "crates/xone-pq-profile"]
+members = ["crates/xone-primitives", "crates/xone-keccak", "crates/xone-chainspec", "crates/xone-db", "crates/xone-state", "crates/xone-consensus", "crates/xone-signer", "crates/xone-node", "sim", "bin/xone", "labs/pq", "crates/xone-evm", "crates/xone-xdcx-precompiles", "conformance/sweep", "conformance/harness", "conformance/negative-gen", "crates/xone-net", "crates/xone-executor", "crates/xone-sync", "crates/xone-builder", "crates/xone-rpc", "crates/xone-rpc-client", "crates/xone-tls", "conformance/rpc-parity", "crates/xone-snap", "conformance/snap", "tests/fault", "fuzz", "crates/xone-pq-profile", "crates/leansig-signer", "crates/xone-monad-adapter", "crates/xone-monad-triedb"]
 # The PQ lab stays out of the default build. Run it with `cargo test -p pq-lab`, or everything with `--workspace`.
 default-members = ["crates/xone-primitives", "crates/xone-keccak", "crates/xone-chainspec", "crates/xone-db", "crates/xone-state", "crates/xone-consensus", "crates/xone-signer", "crates/xone-node", "sim", "bin/xone", "crates/xone-evm", "crates/xone-xdcx-precompiles", "conformance/sweep", "conformance/harness", "conformance/negative-gen", "crates/xone-net", "crates/xone-executor", "crates/xone-sync", "crates/xone-builder", "crates/xone-rpc", "crates/xone-rpc-client", "crates/xone-tls", "conformance/rpc-parity", "crates/xone-snap", "conformance/snap", "tests/fault"]
 
@@ -9,7 +9,7 @@ default-members = ["crates/xone-primitives", "crates/xone-keccak", "crates/xone-
 exclude = ["labs/pq/eip8483-reg"]
 
 [workspace.package]
-version = "0.2.21"
+version = "0.2.25"
 edition = "2021"
 rust-version = "1.100"
 license = "AGPL-3.0-or-later"
@@ -93,6 +93,20 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 [profile.dev.package.hmac]
+opt-level = 3
+# The leanSig (0x0017) key builds and vector checks of the pq-devnet tests: Poseidon1 over KoalaBear.
+[profile.dev.package.leansig]
+opt-level = 3
+[profile.dev.package.p3-koala-bear]
+opt-level = 3
+[profile.dev.package.p3-monty-31]
+opt-level = 3
+[profile.dev.package.p3-poseidon1]
+opt-level = 3
+# and leanSig 0x0018 (leanSig f4773484): Poseidon2 over KoalaBear, Plonky3 d421e32
+[profile.dev.package.p3-poseidon2]
+opt-level = 3
+[profile.dev.package.p3-field]
 opt-level = 3
 
 # The conformance replays run thousands of blocks through revm and the trie in test builds.

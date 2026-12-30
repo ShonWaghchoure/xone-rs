@@ -623,7 +623,7 @@ fn a_held_next_root_does_not_grow_the_flushes() {
         let mut p = StateProvider::from_head_with(MemFlat::default(), (0, h(0)), vec![], 64, trie);
         let mut flushes = Vec::new();
         for i in 1..=12u8 {
-            let (root, f) = p.trie_rows(&diff(i));
+            let (root, f) = p.trie_rows(&diff(i)).unwrap();
             rows.apply(&f);
             flushes.push((root, f.put));
             if overlap {
@@ -696,7 +696,7 @@ fn a_held_next_root_is_not_read_back_at_finish() {
         let mut out = Vec::new();
         let mut finish_reads = 0;
         for i in 1..=10u8 {
-            let (root, f) = p.trie_rows(&diff(i));
+            let (root, f) = p.trie_rows(&diff(i)).unwrap();
             rows.0.apply(&f);
             if overlap {
                 let d = diff(i);
@@ -798,7 +798,7 @@ proptest! {
             let mut reads = 0;
             for (i, d) in diffs.iter().enumerate() {
                 let n = i + 1;
-                let (root, f) = p.trie_rows(d);
+                let (root, f) = p.trie_rows(d).unwrap();
                 rows.0.apply(&f);
                 if let Some(next) = diffs.get(n).filter(|_| overlap) {
                     let v = p.at(h(n - 1)).unwrap().child(d);

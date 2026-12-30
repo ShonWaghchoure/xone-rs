@@ -6,7 +6,7 @@
 
 1. A coinbase with fewer than `minimum` blocks is penalised, and so is a masternode of the epoch that mined none. `minimum` is 1 before `TIPUpgradePenalty` and the config's `minimumMinerBlockPerEpoch` from it.
 2. **Before `TIPUpgradePenalty`**, when `number > (LimitPenaltyEpochV2 + 1) * epoch + V2.SwitchBlock` (`LimitPenaltyEpochV2` is 0): the nodes in the `Penalties` of the previous switch that are candidates now are *comeback candidates*. A comeback candidate that sent a sign transaction in the last 150 blocks (`RangeReturnSigner`, fewer if the epoch is shorter) is released; the others are added to the list (once).
-3. **From `TIPUpgradePenalty`**, `limit` is the config's `limitPenaltyEpoch`, or 1 when that is 0 (`resolvePostUpgradeLimitPenaltyEpoch`). When `number > limit * epoch + V2.SwitchBlock`: count for each node in how many of the last `limit` switch headers it is listed. A node listed in the newest one is released only if it was listed in all `limit` of them **and** has at least `minimumSigningTx` qualifying sign transactions in the epoch (the last `epoch` blocks); otherwise it is penalised again, **also when it is penalised already for this epoch, so the list can hold an address twice**. With `ParoleDedup` each (signer, signed hash) pair counts once.
+3. **From `TIPUpgradePenalty`**, `limit` is the config's `limitPenaltyEpoch`, or 1 when that is 0 (`resolvePostUpgradeLimitPenaltyEpoch`). When `number > limit * epoch + V2.SwitchBlock`: count for each node in how many of the last `limit` switch headers it is listed. A node listed in the newest one is released only if it was listed in all `limit` of them **and** has at least `minimumSigningTx` qualifying sign transactions in the epoch (the last `epoch` blocks); otherwise it is penalised again, **also when it is penalised already for this epoch, so the list can hold an address twice**. With `ParoleDedup` each (signer, signed hash) pair counts once. Apothem counts each pair once from `TIPUpgradePenalty`, without that row (`ChainSpec::parole_counts_once`).
 
 A sign transaction **qualifies** when it signs a block whose number is a multiple of `MergeSignRange` (15) that the scan has reached already, the block holding the transaction included. The scan runs in ascending block order; run backwards it finds fewer. The scan stops reading bodies as soon as nothing is left to decide (before the first block, and after each one).
 
@@ -33,6 +33,8 @@ Apothem: `TIPUpgradePenalty` 83,600,000, `limitPenaltyEpoch` 5, `minimumMinerBlo
 `xone_consensus::penalty::{same_set, comeback::{scan, Release, Tally}, v2::{penalties, verify, post_upgrade_limit}, v1::{penalties, comeback_epoch}}`; readers `xone_consensus::chain::{BlockReader, PenaltyHistory}`.
 
 ## Deviations from geth
+
+Apothem runs XDPoSChain `v3.0.0-testnet-3` (`c320c211`), whose hook counts each (signer, signed hash) pair once from `TIPUpgradePenalty` with no other fork row (XDPoSChain #3158, `eth/hooks/engine_v2_hooks.go:229-270`). The pinned geth-XDC waits for `paroleDedupBlock`, which its Apothem table leaves unscheduled. xOneRS follows the live network on chain 51 with the Apothem genesis. Every other network keeps the pinned rule.
 
 A missing body is `Error::Missing`; geth treats it as no signatures (`engine_v2_hooks.go:424-427`, `:513-518`). That can only turn a silent wrong list into a refused block.
 

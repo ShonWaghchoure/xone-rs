@@ -1,5 +1,5 @@
 //! `xone db orphans`: a read-only report of storage rows without an account and, with
-//! `--code`, of bytecode rows the head state does not name.
+//! `--code`, of bytecode rows the head state does not name; `--prune` deletes them offline.
 
 use std::{
     collections::HashSet,
@@ -11,7 +11,8 @@ use std::{
 use alloy_primitives::{keccak256, B256};
 use alloy_rlp::Decodable;
 use clap::ArgMatches;
-use xone_db::mdbx::{Env, T};
+use serde_json::{json, Value};
+use xone_db::mdbx::{Env, MdbxError, Rd, T};
 use xone_state::Account;
 
 use super::{db::human, fail};
@@ -133,6 +134,174 @@ pub fn orphans_report(store: &Path, code: bool, sample: usize) -> Result<String,
     Ok(o)
 }
 
+/// Rows deleted per write transaction.
+const BATCH: usize = 20_000;
+
+/// Whether the row of `key` is an orphan.
+type Orphan<'a> = dyn Fn(&Rd<'_>, &[u8]) -> Result<bool, MdbxError> + 'a;
+/// The keys of one batch and the key to go on from.
+type Batch = (Vec<Vec<u8>>, Option<Vec<u8>>);
+
+/// The rows of `t` that `orphan` names, up to [`BATCH`] from `from`, and where to go on.
+fn next_batch(env: &Env, t: T, from: &[u8], orphan: &Orphan<'_>) -> Result<Batch, MdbxError> {
+    let rd = env.read()?;
+    let mut keys = Vec::new();
+    let mut at = from.to_vec();
+    loop {
+        let page = rd.range_limit(t, &at, None, PAGE)?;
+        for (k, _) in &page {
+            if orphan(&rd, k)? {
+                keys.push(k.clone());
+                if keys.len() == BATCH {
+                    return Ok((keys, Some([k.as_slice(), &[0]].concat())));
+                }
+            }
+        }
+        match page.last() {
+            Some((k, _)) if page.len() == PAGE => at = [k.as_slice(), &[0]].concat(),
+            _ => return Ok((keys, None)),
+        }
+    }
+}
+
+/// Deletes (or with `delete` false counts) the rows of `t` that `orphan` names.
+fn sweep(env: &Env, t: T, delete: bool, orphan: &Orphan<'_>) -> Result<u64, MdbxError> {
+    let (mut from, mut n) = (Vec::new(), 0);
+    loop {
+        let (keys, next) = next_batch(env, t, &from, orphan)?;
+        n += keys.len() as u64;
+        if delete && !keys.is_empty() {
+            let tx = env.write()?;
+            for k in &keys {
+                tx.del(t, k)?;
+            }
+            tx.commit()?;
+        }
+        match next {
+            Some(k) => from = k,
+            None => return Ok(n),
+        }
+    }
+}
+
+/// What a retained datadir holds that can still read a row the head state does not: the reasons to
+/// refuse a prune without `--force`.
+fn retained(rd: &Rd<'_>) -> Result<Vec<&'static str>, MdbxError> {
+    let mut v = Vec::new();
+    for (t, what) in [
+        (T::StorageChangeSets, "state history (storage changesets)"),
+        (T::AccountChangeSets, "state history (account changesets)"),
+        (T::StorageHistory, "archive storage history"),
+        (T::StorageHistIdx, "archive storage history index"),
+        (T::SideBlocks, "side branches"),
+    ] {
+        if !rd.is_empty(t)? {
+            v.push(what);
+        }
+    }
+    Ok(v)
+}
+
+/// `--prune`: deletes the storage rows without an account and, with `code`, the bytecode rows the
+/// head state does not name. Holds the datadir lock, so no node runs. `delete` false only counts.
+pub fn prune(store: &Path, code: bool, force: bool, delete: bool) -> Result<Value, String> {
+    let path = store.join("chain.mdbx");
+    if !path.exists() {
+        return Err(format!("{}: no chain database", path.display()));
+    }
+    let _lock = xone_db::segments::OsDir::open(store).map_err(|e| {
+        format!(
+            "{}: {e} (is the node running? orphans --prune needs the node stopped)",
+            store.display()
+        )
+    })?;
+    xone_db::mdbx::refuse_newer_schema(&path)?;
+    let e = |x: MdbxError| x.to_string();
+    let (kept, snap) = {
+        let env = Env::open_read_only(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let rd = env.read().map_err(e)?;
+        (
+            retained(&rd).map_err(e)?,
+            !rd.is_empty(T::SnapProgress).map_err(e)?,
+        )
+    };
+    if snap {
+        return Err("a snap download is in progress: its storage rows are not orphans".into());
+    }
+    if !kept.is_empty() && !force {
+        return Err(format!(
+            "the datadir keeps {}, which can still need rows the head state does not name; nothing was removed (--force prunes anyway)",
+            kept.join(", ")
+        ));
+    }
+    let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+    let env = Env::open(&path, &names).map_err(|e| format!("{}: {e}", path.display()))?;
+    let storage = sweep(
+        &env,
+        T::HashedStorages,
+        delete,
+        &|rd, k| match k.get(..32) {
+            Some(a) if k.len() == 64 => Ok(rd.get(T::HashedAccounts, a)?.is_none()),
+            _ => Ok(false),
+        },
+    )
+    .map_err(e)?;
+    let mut bytecodes = 0;
+    if code {
+        let mut named: HashSet<B256> = HashSet::new();
+        let mut bad = 0u64;
+        env.read()
+            .map_err(e)?
+            .scan_pages(T::HashedAccounts, &[], None, PAGE, |_, v| {
+                match Account::decode(&mut &v[..]) {
+                    Ok(a) => {
+                        named.insert(a.code_hash);
+                    }
+                    Err(_) => bad += 1,
+                }
+                Ok(())
+            })
+            .map_err(e)?;
+        if bad > 0 {
+            return Err(format!(
+                "{bad} account row(s) do not decode, so the named code is not known; no code was removed ({storage} storage row(s) were)"
+            ));
+        }
+        bytecodes = sweep(&env, T::Bytecodes, delete, &|_, k| {
+            Ok(k.len() == 32 && !named.contains(&B256::from_slice(k)))
+        })
+        .map_err(e)?;
+    }
+    Ok(json!({
+        "deleted": delete,
+        "storageRows": storage,
+        "bytecodeRows": bytecodes,
+        "retained": kept,
+    }))
+}
+
+fn prune_run(s: &ArgMatches, store: &Path) -> Result<(), String> {
+    let delete = s.get_flag("yes") && !s.get_flag("dry-run");
+    let v = prune(store, s.get_flag("code"), s.get_flag("force"), delete)?;
+    if s.get_flag("json") {
+        println!("{v}");
+    } else {
+        println!(
+            "{} {} orphan storage row(s) and {} unnamed bytecode row(s)",
+            if delete { "removed" } else { "would remove" },
+            v["storageRows"],
+            v["bytecodeRows"]
+        );
+        if delete {
+            println!("check the state with: xone db verify-state");
+        }
+    }
+    if !delete && !s.get_flag("dry-run") {
+        return Err("nothing was removed: pass --yes to prune".into());
+    }
+    Ok(())
+}
+
 pub fn run(s: &ArgMatches) -> ExitCode {
     let datadir = s
         .get_one::<String>("datadir")
@@ -141,7 +310,18 @@ pub fn run(s: &ArgMatches) -> ExitCode {
         .get_one::<String>("sample")
         .map_or(Ok(10), |v| v.parse::<usize>())
         .map_err(|_| "--sample: not a number".to_owned());
-    match sample.and_then(|n| orphans_report(&datadir.join("xone"), s.get_flag("code"), n)) {
+    let store = datadir.join("xone");
+    if s.get_flag("prune") {
+        return match prune_run(s, &store) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(format!("db orphans --prune: {e}")),
+        };
+    }
+    match sample.and_then(|n| orphans_report(&store, s.get_flag("code"), n)) {
+        Ok(r) if s.get_flag("json") => {
+            println!("{}", json!({"report": r.lines().collect::<Vec<_>>()}));
+            ExitCode::SUCCESS
+        }
         Ok(r) => {
             print!("{r}");
             ExitCode::SUCCESS

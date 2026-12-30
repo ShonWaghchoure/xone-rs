@@ -573,6 +573,11 @@ pub enum VaultOp {
     UploadKyc {
         kyc: String,
     },
+    Propose {
+        target: Address,
+        /// Stake sent with `vaultProposePQ`, in wei (at least 10,000,000 XDC).
+        value: U256,
+    },
 }
 
 impl VaultOp {
@@ -584,6 +589,7 @@ impl VaultOp {
             Self::Vote { .. } => "XDC-PQ-V05-VAULT-VOTE",
             Self::Unvote { .. } => "XDC-PQ-V05-VAULT-UNVOTE",
             Self::UploadKyc { .. } => "XDC-PQ-V05-VAULT-UPLOADKYC",
+            Self::Propose { .. } => "XDC-PQ-V05-VAULT-PROPOSE",
         }
     }
 
@@ -597,6 +603,7 @@ impl VaultOp {
             Self::Vote { .. } => "vaultVotePQ(uint16,bytes,address,bytes)",
             Self::Unvote { .. } => "vaultUnvotePQ(uint16,bytes,address,uint256,bytes)",
             Self::UploadKyc { .. } => "vaultUploadKYCPQ(uint16,bytes,string,bytes)",
+            Self::Propose { .. } => "vaultProposePQ(uint16,bytes,address,bytes)",
         }
     }
 }
@@ -641,8 +648,20 @@ fn vault_statement_args(op: &VaultOp, nonce: u64) -> Vec<u8> {
             out
         }
         VaultOp::UploadKyc { kyc } => {
+            // opArgs = abi.encode(kyc): offset 32, then the string
+            let mut op_args = word_u(32).to_vec();
+            op_args.extend_from_slice(&enc_bytes(kyc.as_bytes()));
             let mut out = pad_payload(&[word_u(nonce), word_u(96), [0u8; 32]]);
-            out.extend_from_slice(&enc_bytes(kyc.as_bytes()));
+            out.extend_from_slice(&enc_bytes(&op_args));
+            out
+        }
+        VaultOp::Propose { target, value } => {
+            let op_args = enc_bytes(&pad_payload(&[
+                target.into_word().0,
+                value.to_be_bytes::<32>(),
+            ]));
+            let mut out = pad_payload(&[word_u(nonce), word_u(96), [0u8; 32]]);
+            out.extend_from_slice(&op_args);
             out
         }
     }
@@ -680,11 +699,13 @@ pub fn vault_calldata(op: &VaultOp, scheme: u16, pk: &[u8], sig: &[u8]) -> Vec<u
             ],
             &[pk, sig],
         ),
-        VaultOp::Resign { target } | VaultOp::Vote { target } => abi_call(
-            op.sig(),
-            &[s, None, Some(target.into_word().0), None],
-            &[pk, sig],
-        ),
+        VaultOp::Resign { target } | VaultOp::Vote { target } | VaultOp::Propose { target, .. } => {
+            abi_call(
+                op.sig(),
+                &[s, None, Some(target.into_word().0), None],
+                &[pk, sig],
+            )
+        }
         VaultOp::Withdraw {
             withdraw_block,
             withdraw_index,
@@ -747,6 +768,13 @@ fn vault_op(name: &str, m: &ArgMatches) -> Result<VaultOp, String> {
                     .map_err(|e| format!("--kyc-file: {e}"))?,
             },
         },
+        "propose" => VaultOp::Propose {
+            target: target()?,
+            value: parse_u256(
+                "value",
+                arg(m, "value").unwrap_or(super::pq_frame::DEFAULT_PROPOSE_STAKE_WEI),
+            )?,
+        },
         other => return Err(format!("unknown vault operation {other}")),
     })
 }
@@ -754,7 +782,7 @@ fn vault_op(name: &str, m: &ArgMatches) -> Result<VaultOp, String> {
 fn vault_report(call: &Call<'_>, m: &ArgMatches) -> Result<String, String> {
     let Some((name, sub)) = m.subcommand() else {
         return Err(
-            "a vault operation is required: sweep, resign, withdraw, vote, unvote or upload-kyc"
+            "a vault operation is required: sweep, resign, withdraw, vote, unvote, upload-kyc or propose"
                 .into(),
         );
     };
@@ -787,7 +815,11 @@ fn vault_report(call: &Call<'_>, m: &ArgMatches) -> Result<String, String> {
             "digest": format!("{digest:#x}"),
             "deployed": deployed,
             "signed": sig.is_some(),
-            "value": if name == "vote" { arg(sub, "value").unwrap_or("0") } else { "0" },
+            "value": match name {
+                "vote" => arg(sub, "value").unwrap_or("0"),
+                "propose" => arg(sub, "value").unwrap_or(super::pq_frame::DEFAULT_PROPOSE_STAKE_WEI),
+                _ => "0",
+            },
             "data": format!("{}", Bytes::from(data)),
         });
         return Ok(format!("{v}\n"));
@@ -799,10 +831,15 @@ fn vault_report(call: &Call<'_>, m: &ArgMatches) -> Result<String, String> {
         s += "note: no code at the vault address\n";
     }
     s += &format!("digest to sign ({}): {digest:#x}\n", op.tag());
-    if name == "vote" {
+    if matches!(name, "vote" | "propose") {
+        let default_val = if name == "propose" {
+            super::pq_frame::DEFAULT_PROPOSE_STAKE_WEI
+        } else {
+            "0"
+        };
         s += &format!(
             "value to send with the call: {}\n",
-            arg(sub, "value").unwrap_or("0")
+            arg(sub, "value").unwrap_or(default_val)
         );
     }
     s += &format!(
@@ -944,6 +981,64 @@ mod tests {
             vault_digest(5051, vault, 3, &VaultOp::Sweep { sweep_to: t }),
             keccak256(&pre)
         );
+    }
+
+    /// `vaultUploadKYCPQ` signs `abi.encode(nonce, abi.encode(kyc), address(0))`
+    /// (`PQOwnerVault._opDigest`): the inner `abi.encode(kyc)` carries its own offset word.
+    #[test]
+    fn vault_upload_kyc_statement_wraps_abi_encoded_kyc() {
+        let vault = Address::repeat_byte(9);
+        let tag = b"XDC-PQ-V05-VAULT-UPLOADKYC";
+        let mut pre = vec![u8::try_from(tag.len()).unwrap()];
+        pre.extend_from_slice(tag);
+        pre.extend_from_slice(&5051u64.to_be_bytes());
+        pre.extend_from_slice(vault.as_slice());
+        pre.extend_from_slice(&word_u(7)); // vaultNonce
+        pre.extend_from_slice(&word_u(96)); // offset of opArgs
+        pre.extend_from_slice(&[0u8; 32]); // sweepTo
+        pre.extend_from_slice(&word_u(96)); // opArgs.length: offset + length + 1 word
+        pre.extend_from_slice(&word_u(32)); // abi.encode(kyc): offset
+        pre.extend_from_slice(&word_u(3)); // kyc length
+        let mut kyc = [0u8; 32];
+        kyc[..3].copy_from_slice(b"abc");
+        pre.extend_from_slice(&kyc);
+        let op = VaultOp::UploadKyc { kyc: "abc".into() };
+        assert_eq!(vault_digest(5051, vault, 7, &op), keccak256(&pre));
+    }
+
+    /// Golden vector: the owner PQ signature of the live QNet 5051 `vaultUploadKYCPQ` in tx
+    /// 0xed594026c73c015ad268457cd51631dc56658c8bb41aace33854e26f53e584ba (block 23,321, vault
+    /// 0xc65dba0135a837c74db6e570c2000b777702719a, vaultNonce 0, status 1) verifies over the
+    /// digest the CLI computes. The fixture is the calldata of that tx's SENDER frame.
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn vault_upload_kyc_digest_matches_live_5051_tx() {
+        let hex = include_str!("testdata/pq_5051_upload_kyc_block23321.hex");
+        let d = alloy_primitives::hex::decode(hex.trim()).unwrap();
+        assert_eq!(
+            alloy_primitives::hex::encode(&d[..4]),
+            sel("vaultUploadKYCPQ(uint16,bytes,string,bytes)")
+        );
+        let a = &d[4..];
+        let w = |i: usize| usize::try_from(U256::from_be_slice(&a[32 * i..32 * i + 32])).unwrap();
+        let dyn_at = |o: usize| &a[o + 32..o + 32 + w(o / 32)];
+        let scheme = u16::try_from(w(0)).unwrap();
+        let (pk, kyc, sig) = (dyn_at(w(1)), dyn_at(w(2)), dyn_at(w(3)));
+        assert_eq!(kyc, b"xone-v05-val-4-devnet-kyc");
+        let vault: Address = "0xc65dba0135a837c74db6e570c2000b777702719a"
+            .parse()
+            .unwrap();
+        let op = VaultOp::UploadKyc {
+            kyc: String::from_utf8(kyc.to_vec()).unwrap(),
+        };
+        let digest = vault_digest(5051, vault, 0, &op);
+        assert!(xone_evm::precompiles::pq_devnet_verify(
+            scheme,
+            pk,
+            digest.as_slice(),
+            sig
+        ));
+        assert_eq!(vault_calldata(&op, scheme, pk, sig), d);
     }
 
     #[test]

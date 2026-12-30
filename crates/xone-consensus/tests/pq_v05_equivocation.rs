@@ -18,6 +18,7 @@ use xone_consensus::v2::hybrid;
 use xone_consensus::v2::pq_equivocation::*;
 use xone_consensus::v2::pq_registry_a1::{
     key_hash, mapping_address_slot, mapping_bytes32_slot, read_candidate_record, struct_field_slot,
+    SLOT_CANDIDATE_BACKUP_KEY,
 };
 use xone_primitives::{BlockInfo, Domain, Vote};
 
@@ -506,4 +507,56 @@ fn hunt_h49_stage4_pq_only_vote_equivocation_is_provable() {
         Ok(a.who),
         "junk-half equivocation must be provable"
     );
+}
+
+#[test]
+fn backup_key_and_cross_key_equivocation_verify_and_retire_clears_slot_15() {
+    let s = spec();
+    let a = node(1);
+    let b = node(2);
+    // Construct a backup signer sharing candidate a's ECDSA identity but using b's PQ keypair.
+    let a_backup = Node {
+        who: a.who,
+        ec: a.ec.clone(),
+        pq: b.pq.clone(),
+        pk: b.pk.clone(),
+    };
+    let mut st = Store::new();
+    register(&mut st, &a);
+    let bak_base = mapping_address_slot(a.who, SLOT_CANDIDATE_BACKUP_KEY);
+    let bak_kh = key_hash(2, &a_backup.pk);
+    st.insert(bak_base, U256::from(2u64) | (U256::from(0u64) << 16));
+    st.insert(
+        struct_field_slot(bak_base, 1),
+        U256::from_be_bytes(bak_kh.0),
+    );
+    put_bytes(&mut st, struct_field_slot(bak_base, 2), &a_backup.pk);
+
+    // 1. Equivocation using backup key alone must verify.
+    let vb1 = vote(&s, &a_backup, 1, 7, 0, 1);
+    let vb2 = vote(&s, &a_backup, 2, 7, 0, 2);
+    let off_bak = verify_votes(&s, &vb1, &vb2, get(&st), &[]).expect("backup equivocation");
+    assert_eq!(off_bak.signer, a.who);
+
+    // 2. Cross-key equivocation (primary + backup) must verify.
+    let vp1 = vote(&s, &a, 3, 8, 0, 3);
+    let vb3 = vote(&s, &a_backup, 4, 8, 0, 4);
+    let off_cross =
+        verify_votes(&s, &vp1, &vb3, get(&st), &[]).expect("primary+backup equivocation");
+    assert_eq!(off_cross.signer, a.who);
+
+    // 3. retire_writes must retire BOTH primary and backup key hashes in slot 6 and clear slot 15.
+    let w = retire_writes(a.who, 10, get(&st));
+    assert!(!w.is_empty());
+    apply(&mut st, &w);
+    let rec = read_candidate_record(a.who, get(&st));
+    assert!(rec.retired);
+    assert!(rec.backup.is_none(), "slot 15 backup key must be cleared");
+    for kh in [key_hash(2, &a.pk), bak_kh] {
+        assert_eq!(
+            st.get(&mapping_bytes32_slot(kh, 6)).copied(),
+            Some(U256::from(1u64)),
+            "key hash must be retired in slot 6"
+        );
+    }
 }

@@ -116,9 +116,20 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         // the verification forms run on a temporary datadir and read no config
         Some(("import", s)) if s.get_flag("verify-only") => return cmd::import(s, &m),
         Some(("export", s)) if s.contains_id("input") => return cmd::export(s, &m),
-        Some(("snapshot", s)) => return cmd::snapshot(s),
+        Some(("snapshot", s)) => {
+            // snapshot reads no config file, but `snapshot import` creates a datadir: the
+            // N-1 schema opt-in from the command line or XONE_DB_COMPAT_SCHEMA applies here too
+            if let Err(code) = apply_compat_schema_early(&m) {
+                return code;
+            }
+            return cmd::snapshot(s);
+        }
         Some(("account", s)) => return cmd::account(s),
         Some(("db", s)) => return cmd::db(s),
+        Some(("rlp", s)) => return cmd::rlp(s),
+        Some(("check-db", s)) => return cmd::check_db::check_db_cmd(s),
+        Some(("dry-run", s)) => return cmd::dry_run(s),
+        Some(("stage", m)) => return cmd::stage(m),
         Some(("evm", s)) => return cmd::evm(s),
         Some(("p2p", s)) => return cmd::p2p(s),
         Some(("network", s)) => return cmd::network_cmd(s),
@@ -129,6 +140,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some(("upgrade", s)) => return cmd::upgrade_cmd(s),
         Some(("attach", s)) => return cmd::attach(s),
         Some(("rpcdaemon", s)) => return cmd::rpcdaemon(s),
+        Some(("fork", s)) => return cmd::fork(s),
         Some(("rpc", s)) => {
             if let Some(("check", c)) = s.subcommand() {
                 return cmd::rpc_check(c);
@@ -218,6 +230,14 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             }
         }
     }
+    // `--history` fills the retention settings before any command reads them
+    match cfg.apply_history_profile() {
+        Ok(c) => cfg = c,
+        Err(e) => {
+            errid::report(&e.to_string());
+            return ExitCode::from(2);
+        }
+    }
     match flags::ignored_warnings(&m, args) {
         Ok(warns) => {
             for w in warns {
@@ -302,6 +322,10 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         errid::report(&e.to_string());
         return ExitCode::from(2);
     }
+    // the N-1 schema opt-in: once, after the file, the environment and the flags are
+    // merged and before any subcommand opens a store, so import, init-state, the era imports
+    // and bench create a new datadir at the previous schema like a node start does
+    xone_sync::mdbx::set_compat_schema_previous(cfg.sync.db_compat_schema == "previous");
     // a subcommand records it here; a node start records it once `Config::check` passes
     if record_mode && m.subcommand_name().is_some() {
         if let Err(e) = cfg.record_state_mode() {
@@ -336,7 +360,10 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             }
         }
         Some(("checkconfig", _)) => checkconfig(&cfg),
-        Some(("import", s)) => cmd::import_datadir(s, &cfg),
+        Some(("import", s)) => {
+            set_prewarm(&cfg);
+            cmd::import_datadir(s, &cfg)
+        }
         Some(("export", s)) => cmd::export_datadir(s, &cfg),
         Some(("engine", s)) => cmd::engine(s, &cfg),
         Some(("import-era", s)) => cmd::import_era(s, &cfg),
@@ -379,12 +406,38 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     }
 }
 
+/// `snapshot` runs before any `Config` is built, so the merged-config application of
+/// `--db.compat-schema` does not reach it. Apply the command-line value, else
+/// `XONE_DB_COMPAT_SCHEMA`, with the same validation as `Config::set`.
+fn apply_compat_schema_early(m: &clap::ArgMatches) -> Result<(), ExitCode> {
+    let cli = (m.value_source("db.compat-schema") == Some(ValueSource::CommandLine))
+        .then(|| m.get_one::<String>("db.compat-schema").cloned())
+        .flatten();
+    let value = cli.or_else(|| {
+        std::env::var(flags::env_name("db.compat-schema"))
+            .ok()
+            .filter(|v| !v.is_empty())
+    });
+    let Some(v) = value else {
+        return Ok(());
+    };
+    let mut c = Config::default();
+    if let Err(e) = c.set("db.compat-schema", &v) {
+        errid::report(&e.to_string());
+        return Err(ExitCode::from(2));
+    }
+    xone_sync::mdbx::set_compat_schema_previous(c.sync.db_compat_schema == "previous");
+    Ok(())
+}
+
 /// Subcommands that run before any `Config` is built, so the top-level `--datadir`, `--config` and
 /// `XONE_DATADIR` do not reach them. `rpc` is early only for `rpc check`.
 const EARLY: &[&str] = &[
     "snapshot",
     "account",
     "db",
+    "dry-run",
+    "stage",
     "evm",
     "p2p",
     "network",
@@ -395,6 +448,7 @@ const EARLY: &[&str] = &[
     "upgrade",
     "attach",
     "rpcdaemon",
+    "fork",
     "setup",
     "sync-status",
     "verify",
@@ -495,6 +549,10 @@ fn checkconfig(cfg: &Config) -> ExitCode {
     if let Err(e) = cfg.check_values() {
         return fail(e);
     }
+    match cfg.method_filter_warnings() {
+        Ok(warnings) => warnings.iter().for_each(|w| eprintln!("WARN rpc: {w}")),
+        Err(e) => return fail(e),
+    }
     match datadir::check_chain(cfg) {
         Ok((m, existing)) => {
             // the snap pin rule a start applies
@@ -547,10 +605,21 @@ fn override_lines(changes: &[xone_chainspec::TimeChange]) -> Vec<String> {
         .collect()
 }
 
+/// `--engine.prewarm-workers` and `--engine.prewarm-reuse`, for the block executor.
+fn set_prewarm(cfg: &Config) {
+    xone_executor::set_prewarm_workers(match cfg.engine_prewarm_workers {
+        Some(n) => n,
+        // min(cores / 2, 4): none on one core
+        None => (xone_primitives::cpus::cpus() / 2).min(4),
+    });
+    xone_executor::set_prewarm_reuse(cfg.engine_prewarm_reuse);
+}
+
 /// Check the datadir marker, open the chain (a restart replays what is stored), then run net, chain,
 /// pool and rpc until SIGTERM or SIGINT.
 fn start(cfg: &Config, dev: Option<xone_node::dev::Started>, record_mode: bool) -> ExitCode {
     xone_executor::set_parallel_execution(cfg.exec_parallel);
+    set_prewarm(cfg);
     let engine = match cfg
         .exec_engine()
         .and_then(|e| xone_executor::set_exec_backend(e).map(|()| e))
@@ -727,12 +796,15 @@ fn validate_epoch_prover(cfg: &Config) -> Result<(), String> {
 }
 
 fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>, record_mode: bool) -> ExitCode {
+    // `--db.compat-schema previous`: before snap sync or the node opens a store
+    xone_sync::mdbx::set_compat_schema_previous(cfg.sync.db_compat_schema == "previous");
     if let Err(e) = cfg.check() {
         errid::report(&e.to_string());
         return ExitCode::from(2);
     }
     // `--pq.epoch-prover`: refused before anything opens on a validator/masternode signer, and while
-    // `--pq.epoch-prover.backend` is `none` or unregistered `external`. Off by default.
+    // `--pq.epoch-prover.backend` is `none` or unregistered `external`. Off by default; its backend
+    // is option-b unless set.
     if let Err(e) = validate_epoch_prover(cfg) {
         return fail(e);
     }
@@ -814,6 +886,10 @@ fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>, record_mode: boo
             snap_guards.push(g);
         }
     }
+    // snap sync runs before the services, and the service watchdog starts with them: under a
+    // unit with WatchdogSec= a cold snap sync would be killed after the watchdog interval.
+    // The cover pings until the follower's watchdog runs, or until it is dropped below.
+    let early_watchdog = services::watchdog::cover_before_services();
     let snap = services::snap_sync(cfg, &spec, &genesis, stamp(), &shutdown);
     let disk_full = {
         let mut full = false;
@@ -827,6 +903,16 @@ fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>, record_mode: boo
         eprintln!("xone: {}", xone_node::NodeError::DiskFull);
         return ExitCode::from(xone_node::NodeError::DiskFull.exit_code());
     }
+    // snap_sync records when it begins real snap work. A start where it did not (full mode, a
+    // datadir that already holds a chain, or a pending fallback to full sync) drops the cover
+    // before services::build, so a build that hangs is still caught by the unit's watchdog.
+    // Without a watchdog the cover is not running and nothing is checked.
+    let early_watchdog = if !early_watchdog.is_running() || services::watchdog::snap_work_began() {
+        Some(early_watchdog)
+    } else {
+        drop(early_watchdog);
+        None
+    };
     // --snap.fallback-full-after: the waits without a usable snap/1 pivot reached the flag before
     // any state was downloaded; the start goes on in full sync on the same (empty) datadir
     let full_after_snap;
@@ -871,6 +957,9 @@ fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>, record_mode: boo
         Some(d) => services::build_dev(cfg, &marker, spec, &genesis, stamp(), d.key),
         None => services::build(cfg, &marker, spec, &genesis, stamp()),
     };
+    // the services are built: the follower's watchdog runs, or the build failed and nothing
+    // should keep pinging
+    drop(early_watchdog);
     let mut node = match built {
         Ok(b) => b.node,
         Err(e) => return fail(e),
@@ -904,6 +993,15 @@ fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>, record_mode: boo
         }
         Ok(()) => {
             note(cfg, "stopped");
+            // the services have stopped: close the store, then reclaim what a snap sync left
+            drop(node);
+            if let Some(msg) = xone_node::autocompact::maybe_at_stop(
+                &cfg.datadir.join("xone"),
+                cfg.db_autocompact,
+                cfg.db_autocompact_interval,
+            ) {
+                eprintln!("db: {msg}");
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -913,7 +1011,7 @@ fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>, record_mode: boo
     }
 }
 
-#[cfg(all(feature = "dhat-heap", feature = "jemalloc"))]
+#[cfg(all(feature = "dhat-heap", xone_jemalloc))]
 compile_error!(
     "dhat-heap and jemalloc each set the global allocator; build dhat-heap with --no-default-features"
 );
@@ -925,25 +1023,25 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 
 /// jemalloc: ethrex measured the inline purge at about 12 % of block execution CPU before
 /// it moved purging to a background thread, as here.
-#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[cfg(xone_jemalloc)]
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 /// Starts jemalloc's background purge threads; `false` when the allocator refused (the node runs,
 /// with inline purging).
-#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[cfg(xone_jemalloc)]
 fn allocator_background() -> bool {
     tikv_jemalloc_ctl::background_thread::write(true).is_ok()
         && tikv_jemalloc_ctl::background_thread::read().unwrap_or(false)
 }
 
-#[cfg(not(all(feature = "jemalloc", not(target_env = "msvc"))))]
+#[cfg(not(xone_jemalloc))]
 fn allocator_background() -> bool {
     false
 }
 
 /// jemalloc counters for `/metrics` and `debug_memStats`, after an epoch advance.
-#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[cfg(xone_jemalloc)]
 fn jemalloc_stats() -> Option<xone_rpc::memstats::AllocStats> {
     use tikv_jemalloc_ctl::{epoch, stats};
     epoch::advance().ok()?;
@@ -961,14 +1059,14 @@ fn jemalloc_stats() -> Option<xone_rpc::memstats::AllocStats> {
 /// jemalloc's heap sampler behind `--pprof`. A `profiling` build compiles the sampler in;
 /// jemalloc reads its options only at start, and this crate forbids the `unsafe` export of
 /// `malloc_conf`, so the process is started with [`HEAP_CONF`] in `_RJEM_MALLOC_CONF`.
-#[cfg(all(feature = "jemalloc", feature = "profiling", not(target_env = "msvc")))]
+#[cfg(all(xone_jemalloc, feature = "profiling"))]
 const HEAP_CONF: &str =
     "heap sampling is off: start xone with _RJEM_MALLOC_CONF=prof:true,prof_active:false,lg_prof_sample:19";
 
-#[cfg(all(feature = "jemalloc", feature = "profiling", not(target_env = "msvc")))]
+#[cfg(all(xone_jemalloc, feature = "profiling"))]
 struct JemallocHeap;
 
-#[cfg(all(feature = "jemalloc", feature = "profiling", not(target_env = "msvc")))]
+#[cfg(all(xone_jemalloc, feature = "profiling"))]
 impl xone_node::observe::pprof::HeapProfiler for JemallocHeap {
     fn active(&self) -> bool {
         jemalloc_pprof::PROF_CTL
@@ -986,11 +1084,11 @@ impl xone_node::observe::pprof::HeapProfiler for JemallocHeap {
 }
 
 fn install_allocator_hooks() {
-    #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+    #[cfg(xone_jemalloc)]
     xone_rpc::memstats::set_allocator(xone_rpc::memstats::AllocHooks {
         stats: jemalloc_stats,
     });
-    #[cfg(all(feature = "jemalloc", feature = "profiling", not(target_env = "msvc")))]
+    #[cfg(all(xone_jemalloc, feature = "profiling"))]
     xone_node::observe::pprof::set_heap_profiler(Box::new(JemallocHeap));
 }
 
@@ -1092,7 +1190,7 @@ mod tests {
         assert!(u.is_empty(), "{u:?}");
     }
 
-    #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+    #[cfg(xone_jemalloc)]
     #[test]
     fn jemalloc_hooks_report_counters() {
         let a = jemalloc_stats().expect("jemalloc stats");
@@ -1100,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+    #[cfg(xone_jemalloc)]
     fn jemalloc_is_the_allocator_with_a_background_purge_thread() {
         assert!(allocator_background());
         // the epoch advances only under jemalloc
@@ -2474,7 +2572,7 @@ mod tests {
         assert_eq!(c.pq_epoch_prover.threads, 1);
         assert_eq!(
             c.pq_epoch_prover.backend,
-            xone_node::services::pq_epoch_prover::EpochProverBackendKind::None
+            xone_node::services::pq_epoch_prover::EpochProverBackendKind::OptionB
         );
         assert!(validate_epoch_prover(&c).is_ok());
         let c = config_from_cli(&[
@@ -2493,10 +2591,18 @@ mod tests {
         );
         assert!(validate_epoch_prover(&c).is_ok());
         let mut cfg = config_from_cli(&["xone"]);
-        for bad in ["0", "5"] {
+        let over_cap = (xone_node::services::pq_epoch_prover::max_prover_threads() + 1).to_string();
+        for bad in ["0", over_cap.as_str()] {
             assert!(cfg.set("pq.epoch-prover.threads", bad).is_err(), "{bad}");
         }
         assert!(cfg.set("pq.epoch-prover.backend", "stub").is_err());
+        assert_eq!(cfg.pq_sidecar_disk_entries, 65_536);
+        assert_eq!(cfg.pq_sidecar_disk_bytes, 4 << 30);
+        cfg.set("pq.sidecar.disk-entries", "262144").unwrap();
+        cfg.set("pq.sidecar.disk-bytes", "17179869184").unwrap();
+        assert_eq!(cfg.pq_sidecar_disk_entries, 262_144);
+        assert_eq!(cfg.pq_sidecar_disk_bytes, 16 << 30);
+        assert!(cfg.set("pq.sidecar.disk-entries", "0").is_err());
     }
 
     #[test]
@@ -2512,7 +2618,16 @@ mod tests {
             let cfg = Box::new(config_from_cli(args));
             assert!(validate_epoch_prover(&cfg).is_ok());
         }
-        check_err(&["xone", "--pq.epoch-prover"], "backend=none");
+        check_ok(&["xone", "--pq.epoch-prover"]);
+        check_err(
+            &[
+                "xone",
+                "--pq.epoch-prover",
+                "--pq.epoch-prover.backend",
+                "none",
+            ],
+            "backend=none",
+        );
         check_ok(&[
             "xone",
             "--pq.epoch-prover",

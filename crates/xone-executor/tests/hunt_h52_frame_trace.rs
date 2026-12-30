@@ -216,6 +216,7 @@ fn hunt_h52_traced_block_with_a_frame_tx_keeps_one_trace_per_tx() {
         ],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     // the block itself runs: three receipts, the middle one a type-6 frame tx
     let out = execute_unsealed(&spec, &w, &header, AUTHOR, &body, &parent, &w).expect("block runs");

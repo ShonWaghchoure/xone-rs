@@ -22,7 +22,7 @@ use xone_chainspec::{
     RosterCheck, SwitchCommittee, TimeoutForm,
 };
 use xone_consensus::{
-    unit::{Authorized, Backend, Fenced, SafetyUnit, Sealer, UnitError},
+    unit::{Authorized, Backend, Fenced, SafetyUnit, Sealer, SigningMode, UnitError},
     v2::{
         bft::{
             drive::drive, Bft, Chain, Config as BftConfig, Effect, EpochFacts, Event, HeaderFacts,
@@ -285,6 +285,7 @@ fn vote_gap(u: &mut Unit, round: u64, gap: u64) -> Result<Signature, UnitError> 
         &Typed::Vote { info: i, gap },
         &payload,
         None,
+        SigningMode::HybridPrimary,
     )
 }
 
@@ -295,6 +296,7 @@ fn timeout(u: &mut Unit, round: u64, gap: u64) -> Result<Signature, UnitError> {
         &Typed::Timeout { round, gap },
         &payload,
         None,
+        SigningMode::HybridPrimary,
     )
 }
 
@@ -385,7 +387,7 @@ fn vote_timeout_seal_roundtrip_both_pairs() {
 
             let (h, extra) = header(ORIGIN);
             let spec = &*net.spec;
-            let seal_gap = profile::seal_gap(spec, &h, &extra, 0).unwrap();
+            let seal_gap = xone_consensus::v2::epoch_switch::seal_gap(spec, &h, 0).unwrap();
             let hash = spec.v2_sig_hash(&h);
             let s = u
                 .sign_typed(
@@ -397,6 +399,7 @@ fn vote_timeout_seal_roundtrip_both_pairs() {
                     },
                     hash.as_slice(),
                     None,
+                    SigningMode::HybridPrimary,
                 )
                 .unwrap();
             assert_eq!(s.bytes.len(), item_len(&net));
@@ -534,6 +537,7 @@ fn crash_between_record_and_signature_never_resigns() {
                 },
                 &payload,
                 None,
+                SigningMode::HybridPrimary,
             )
             .unwrap_err();
         assert!(
@@ -714,7 +718,7 @@ fn leaf_log_refusal_withholds_and_nothing_classical_is_emitted() {
         let payload = cert::vote_payload(&info(ORIGIN + 1), GAP);
         for r in [
             u.sign(i),
-            u.sign_payload(i, &payload, None),
+            u.sign_payload(i, &payload, None, SigningMode::HybridPrimary),
             u.sign_joined(
                 i,
                 &xone_consensus::v2::safety::SafetyRecord::new(net.who[0]),
@@ -735,6 +739,7 @@ fn leaf_log_refusal_withholds_and_nothing_classical_is_emitted() {
                 },
                 &payload,
                 None,
+                SigningMode::HybridPrimary,
             )
             .unwrap_err();
         assert!(matches!(
@@ -843,7 +848,7 @@ fn drive_signs_the_machines_vote_and_timeout_through_the_profile() {
                 gap: GAP,
             }),
         ];
-        let d = drive(&bft, &mut u, fx).unwrap();
+        let d = drive(&bft, &mut u, fx, |_| SigningMode::HybridPrimary).unwrap();
         assert_eq!(d.votes.len(), 1);
         assert_eq!(d.timeouts.len(), 1);
         assert_eq!(
@@ -862,6 +867,7 @@ fn drive_signs_the_machines_vote_and_timeout_through_the_profile() {
                 Effect::Sign(SafetyIntent::vote(ORIGIN, vote_digest(&i, GAP), 0, true)),
                 Effect::Send(Outbound::Vote { info: i, gap: GAP }),
             ],
+            |_| SigningMode::HybridPrimary,
         );
         // after the timeout the classical record releases no vote of that round: a refusal, never a new item
         assert!(d2.is_err(), "{pair:?}");

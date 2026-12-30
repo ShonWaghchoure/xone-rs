@@ -187,6 +187,50 @@ fn an_mldsa87_chain_counts_only_mldsa87_vote_keys() {
     assert!(!readiness::registered_for(0x0002, &k, &addr(2)));
 }
 
+/// A primary key followed by a backup key of the same scheme is one registered
+/// candidate. An empty entry, three keys, a truncated pair and an unknown PQ id are not.
+#[test]
+fn a_backup_key_keeps_the_candidate_registered() {
+    let entry = |len: usize| BTreeMap::from([(addr(1), Bytes::from(vec![1; len]))]);
+    for (id, pk) in [(0x0002, ML_DSA_65_PK), (0x0003, 2_592)] {
+        for (len, want) in [
+            (0, false),
+            (pk, true),
+            (2 * pk, true),
+            (2 * pk - 1, false),
+            (3 * pk, false),
+        ] {
+            assert_eq!(
+                readiness::registered_for(id, &entry(len), &addr(1)),
+                want,
+                "id {id:#06x}, {len} bytes"
+            );
+        }
+    }
+    assert!(!readiness::registered_for(
+        0xffff,
+        &entry(ML_DSA_65_PK),
+        &addr(1)
+    ));
+}
+
+/// The gate opens and keeps every seat when candidates hold a backup key.
+#[test]
+fn the_gate_counts_candidates_with_a_backup_key() {
+    let (mut s, base) = spec(4);
+    let q = query(&s, base, 4);
+    let mut k = keys(&[1, 2, 3, 4]);
+    for n in 1..=3 {
+        k.insert(addr(n), Bytes::from(vec![n; 2 * ML_DSA_65_PK]));
+    }
+    s.pq_readiness = Some(option_a(base));
+    // addr(5) has no key: were the gate deferred, it would stay in the pool
+    let mut p = vec![addr(5)];
+    p.extend(pool(4));
+    let e = lists(&s, &q, &p, Some(&k), &[]).unwrap();
+    assert_eq!(e.validators, pool(4));
+}
+
 /// At an epoch switch of an `ecdsa+mldsa87` chain the gate counts only ML-DSA-87 vote keys: with
 /// four ML-DSA-87 and two ML-DSA-65 keys the four form the set; with three of each the switch is
 /// below the minimum of four and defers. On an `ecdsa+mldsa65` chain the same first map has two

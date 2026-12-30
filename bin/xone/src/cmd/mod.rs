@@ -10,10 +10,15 @@
 mod account;
 mod attach;
 mod bench;
+pub(crate) mod check_db;
 mod code_cache;
 mod configdiff;
-mod db;
+pub(crate) mod db;
 mod db_backup;
+pub(crate) mod db_check;
+mod db_inspect;
+mod db_tui;
+mod dry_run;
 mod engine;
 mod era;
 mod evm;
@@ -25,6 +30,8 @@ mod network;
 mod orphans;
 mod p2p;
 mod pq;
+mod pq_frame;
+mod pq_onboarding;
 #[cfg(feature = "pq-profiles-lab")]
 mod pq_profile_audit;
 #[cfg(feature = "pq-profiles-lab")]
@@ -33,11 +40,13 @@ mod pq_profile_keygen;
 mod pq_profile_restore;
 mod pq_v05;
 mod profile;
+mod rlp;
 mod rpccheck;
 mod rpcdaemon;
 mod setup;
 mod signer;
 mod snapshot;
+mod stage;
 mod syncstatus;
 mod tasks;
 mod upgrade;
@@ -61,6 +70,7 @@ pub use attach::attach;
 pub use bench::bench;
 pub use configdiff::config_diff;
 pub use db::db;
+pub use dry_run::dry_run;
 pub use engine::engine;
 pub use era::{
     download_era, download_erae, export_era, export_erae, import_era, import_era_cl, import_erae,
@@ -75,11 +85,13 @@ pub use network::{dumpgenesis, network as network_cmd};
 pub use p2p::p2p;
 pub use pq::pq;
 pub use profile::profile;
+pub use rlp::rlp;
 pub use rpccheck::rpc_check;
-pub use rpcdaemon::rpcdaemon;
+pub use rpcdaemon::{fork, rpcdaemon};
 pub use setup::setup;
 pub use signer::signer_cmd;
 pub use snapshot::snapshot;
+pub use stage::stage;
 pub use syncstatus::sync_status;
 pub use tasks::tasks;
 pub use upgrade::upgrade_cmd;
@@ -195,6 +207,7 @@ fn open_datadir(
             receipt_history: cfg.sync.receipt_history,
             log_history: cfg.sync.log_history,
             tx_history: cfg.sync.tx_history,
+            segment_modes: cfg.segment_modes(),
             pre_merge_drop: cfg.sync.pre_merge_drop,
             archive: cfg.sync.gcmode == "archive",
             ..xone_node::services::core::Opts::default()

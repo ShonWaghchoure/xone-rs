@@ -14,7 +14,7 @@
 
 use alloy_primitives::{hex, keccak256, B256};
 use ctr::cipher::{KeyIvInit, StreamCipher};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeroize::Zeroizing;
 
@@ -24,6 +24,19 @@ use crate::secret::Password;
 
 /// The `version` field of a PQ keystore file the writer makes.
 pub const PQ_KEYSTORE_VERSION: &str = "xone-pq-2";
+
+/// Stateful keystore metadata specification tag (EIP-8310).
+pub const EIP_8310_STATEFUL_SPEC: &str = "eip-8310";
+
+/// Public EIP-8310 stateful metadata attached to an encrypted XMSS keystore file.
+/// Does not weaken or bypass the `xone-pq-2` MAC or pairwise key check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatefulMeta {
+    pub spec: String,
+    pub leaf_range: [u32; 2],
+    pub pop_leaf: u32,
+    pub key_hash: String,
+}
 
 /// The first format (AES-128-CTR, a 32 B scrypt key), as GP5 geth writes it. Read, never written.
 pub const PQ_KEYSTORE_V1: &str = "xone-pq-1";
@@ -54,6 +67,21 @@ pub const LEAN_XMSS_160_ID: u16 = 0x0016;
 const LEAN_XMSS_160_NAME: &str = "leanXMSS-Keccak256-160";
 /// Stored secret length of leanXMSS-160 (`0x0016`): 32-byte seed + 4-byte first leaf + 4-byte last leaf.
 pub const LEAN_XMSS_160_SECRET: usize = 40;
+
+/// leanSig (`0x0017`, WP v0.6: Poseidon1 over KoalaBear, base 8, dimension 46, leanSig `c08a3bae`), the
+/// scheme table's id. UNAUDITED upstream code, devnet only. The stored secret has the leanXMSS-160 layout:
+/// the 32-byte seed (`xone_evm::pq_leansig::SigningKey::from_seed`, ChaCha20), then the first and last
+/// leaf as big-endian `u32`. The public key is the 52-byte leanSig SSZ key.
+pub const LEAN_SIG_V06_ID: u16 = 0x0017;
+const LEAN_SIG_V06_NAME: &str = "leanSig-Poseidon1-KoalaBear-B8D46";
+/// Stored secret length of leanSig (`0x0017`): 32-byte seed + 4-byte first leaf + 4-byte last leaf.
+pub const LEAN_SIG_V06_SECRET: usize = 40;
+
+/// leanSig as WP v0.6 writes it (`0x0018`: Poseidon2 over KoalaBear, leanSig `f4773484`), the scheme
+/// table's id. UNAUDITED upstream code, devnet only. Same stored layout as `0x0017` (the seed is
+/// expanded by `xone_evm::pq_leansig_p2::SigningKey::from_seed`).
+pub const LEAN_SIG_P2_ID: u16 = 0x0018;
+const LEAN_SIG_P2_NAME: &str = "leanSig-Poseidon2-KoalaBear-B8D46";
 
 /// Falcon-512 (round 3), the scheme table's id. Only a `pq-profiles-lab` build stores it (the profile row's
 /// `ecdsa+falcon512` pair): `algorithm_name` and `sizes` do not know it. The stored secret is the 32-byte
@@ -122,6 +150,8 @@ pub fn algorithm_name(id: u16) -> Option<&'static str> {
         0x0014 => "SLH-DSA-SHAKE-256s",
         0x0015 => "SLH-DSA-SHAKE-256f",
         LEAN_XMSS_160_ID => LEAN_XMSS_160_NAME,
+        LEAN_SIG_V06_ID => LEAN_SIG_V06_NAME,
+        LEAN_SIG_P2_ID => LEAN_SIG_P2_NAME,
         _ => return None,
     })
 }
@@ -139,15 +169,16 @@ pub fn sizes(id: u16) -> Option<(usize, usize)> {
         0x0002 | 0x0003 | 0x0008 => 32,
         0x0004 | 0x000b..=0x0015 => 2 * public_key,
         LEAN_XMSS_160_ID => LEAN_XMSS_160_SECRET,
+        LEAN_SIG_V06_ID | LEAN_SIG_P2_ID => LEAN_SIG_V06_SECRET,
         _ => return None,
     };
     Some((secret, public_key))
 }
 
 /// Every id [`sizes`] stores, in order.
-pub const STORABLE: [u16; 16] = [
+pub const STORABLE: [u16; 18] = [
     0x0002, 0x0003, 0x0004, 0x0008, 0x000b, 0x000c, 0x000d, 0x000e, 0x000f, 0x0010, 0x0011, 0x0012,
-    0x0013, 0x0014, 0x0015, 0x0016,
+    0x0013, 0x0014, 0x0015, 0x0016, 0x0017, 0x0018,
 ];
 
 /// Derives the public key of a stored secret. The shipping tree has no PQ crate yet, so the caller
@@ -242,6 +273,13 @@ pub struct PqSecret {
     pub secret: Zeroizing<Vec<u8>>,
 }
 
+/// Reads the optional EIP-8310 stateful metadata block of a PQ keystore file without decrypting.
+pub fn stored_stateful_meta(json: &[u8]) -> Result<Option<StatefulMeta>, KeystoreError> {
+    let f: PqFile =
+        serde_json::from_slice(json).map_err(|_| KeystoreError::Malformed("PQ keystore JSON"))?;
+    Ok(f.stateful)
+}
+
 #[derive(Deserialize)]
 struct PqFile {
     version: String,
@@ -249,6 +287,8 @@ struct PqFile {
     algorithm_name: String,
     public_key: String,
     crypto: Crypto,
+    #[serde(default)]
+    stateful: Option<StatefulMeta>,
 }
 
 #[derive(Deserialize)]
@@ -354,6 +394,49 @@ pub fn encrypt(
         "algorithm": algorithm,
         "algorithm_name": name,
         "public_key": hex::encode(public_key),
+        "crypto": {
+            "cipher": CIPHER,
+            "ciphertext": hex::encode(&ct),
+            "cipherparams": {"iv": hex::encode(iv)},
+            "kdf": "scrypt",
+            "kdfparams": {"dklen": DKLEN, "n": 1u64 << log_n, "p": p, "r": r, "salt": hex::encode(salt)},
+            "mac": hex::encode(mac),
+        },
+        "id": uuid_v4()?,
+    })
+    .to_string())
+}
+
+/// Encrypts a stateful PQ secret (such as `LEAN_XMSS_160_ID`) as an `xone-pq-2` keystore carrying
+/// EIP-8310 `stateful` metadata (`leaf_range`, `pop_leaf`, `key_hash`).
+pub fn encrypt_stateful(
+    algorithm: u16,
+    secret: &[u8],
+    public_key: &[u8],
+    password: &Password,
+    kdf: Kdf,
+    meta: &StatefulMeta,
+) -> Result<String, KeystoreError> {
+    if meta.leaf_range[0] > meta.leaf_range[1] {
+        return Err(KeystoreError::Malformed("stateful leaf_range first > last"));
+    }
+    let name = stored_name(algorithm).ok_or(KeystoreError::Malformed("not a PQ algorithm id"))?;
+    if stored_sizes(algorithm) != Some((secret.len(), public_key.len())) {
+        return Err(KeystoreError::Malformed("PQ secret or public key length"));
+    }
+    let (log_n, r, p) = kdf.params();
+    let salt: [u8; 32] = random()?;
+    let iv: [u8; 16] = random()?;
+    let dk = derive(password, &salt, log_n, r, p, DKLEN)?;
+    let mut ct = secret.to_vec();
+    ctr(dk.as_slice(), &iv, &mut ct)?;
+    let mac = mac(&dk, &iv, &ct, algorithm, public_key);
+    Ok(json!({
+        "version": PQ_KEYSTORE_VERSION,
+        "algorithm": algorithm,
+        "algorithm_name": name,
+        "public_key": hex::encode(public_key),
+        "stateful": meta,
         "crypto": {
             "cipher": CIPHER,
             "ciphertext": hex::encode(&ct),
@@ -473,6 +556,69 @@ mod tests {
 
     fn file() -> String {
         encrypt(0x0002, &[0x5a; 32], &[0xc3; 1_952], &pw(), Kdf::Light).unwrap()
+    }
+
+    #[test]
+    fn stateful_eip8310_keystore_round_trips_and_rejects_bad_range() {
+        let secret = [0x11u8; LEAN_XMSS_160_SECRET];
+        let pk = [0x22u8; 40];
+        let meta = StatefulMeta {
+            spec: EIP_8310_STATEFUL_SPEC.to_string(),
+            leaf_range: [0, 63],
+            pop_leaf: 0,
+            key_hash: format!("{:#x}", B256::repeat_byte(0xab)),
+        };
+        let encoded =
+            encrypt_stateful(LEAN_XMSS_160_ID, &secret, &pk, &pw(), Kdf::Light, &meta).unwrap();
+        let got_meta = stored_stateful_meta(encoded.as_bytes()).unwrap();
+        assert_eq!(got_meta, Some(meta));
+        let dec = decrypt(encoded.as_bytes(), &pw()).unwrap();
+        assert_eq!(dec.algorithm, LEAN_XMSS_160_ID);
+        assert_eq!(dec.public_key, pk);
+        assert_eq!(dec.secret.as_slice(), &secret);
+
+        let bad_meta = StatefulMeta {
+            spec: EIP_8310_STATEFUL_SPEC.to_string(),
+            leaf_range: [10, 5],
+            pop_leaf: 0,
+            key_hash: format!("{:#x}", B256::ZERO),
+        };
+        assert!(
+            encrypt_stateful(LEAN_XMSS_160_ID, &secret, &pk, &pw(), Kdf::Light, &bad_meta).is_err()
+        );
+    }
+
+    /// A leanSig `0x0017` key stores as an EIP-8310 stateful file: seed and leaf range (40 bytes)
+    /// beside the 52-byte public key; a 40-byte (leanXMSS-160) key is refused under this id.
+    #[test]
+    fn a_leansig_0017_stateful_keystore_round_trips() {
+        let secret = [0x17u8; LEAN_SIG_V06_SECRET];
+        let pk = [0x52u8; 52];
+        let meta = StatefulMeta {
+            spec: EIP_8310_STATEFUL_SPEC.to_string(),
+            leaf_range: [0, 131_071],
+            pop_leaf: 0,
+            key_hash: format!("{:#x}", B256::repeat_byte(0xcd)),
+        };
+        let encoded =
+            encrypt_stateful(LEAN_SIG_V06_ID, &secret, &pk, &pw(), Kdf::Light, &meta).unwrap();
+        assert_eq!(
+            stored_stateful_meta(encoded.as_bytes()).unwrap(),
+            Some(meta.clone())
+        );
+        let dec = decrypt(encoded.as_bytes(), &pw()).unwrap();
+        assert_eq!(dec.algorithm, LEAN_SIG_V06_ID);
+        assert_eq!(dec.public_key, pk);
+        assert_eq!(dec.secret.as_slice(), &secret);
+        assert!(encrypt_stateful(
+            LEAN_SIG_V06_ID,
+            &secret,
+            &[0x52; 40],
+            &pw(),
+            Kdf::Light,
+            &meta
+        )
+        .is_err());
     }
 
     #[test]
@@ -786,6 +932,7 @@ mod tests {
             0x000c | 0x000d | 0x0012 | 0x0013 => Some((96, 48)),
             0x000e | 0x000f | 0x0014 | 0x0015 => Some((128, 64)),
             0x0016 => Some((40, 40)),
+            0x0017 | 0x0018 => Some((40, 52)),
             _ => None,
         }
     }

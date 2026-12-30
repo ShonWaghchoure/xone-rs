@@ -43,6 +43,8 @@ const ETH_TIME_KEYS: &[&str] = &[
     "ubtTime",
     // devnet row (`crate::EIP8151_BASE_2800_TIME_KEY`): a gas change, so peers that differ split
     "eip8151Base2800Time",
+    // devnet row (`crate::HEGOTA_DEVNET1_TIME_KEY`): frame profile rule & gas change
+    "hegotaDevnet1Time",
     // devnet row (EIP-8131, `crate::EIP8131_TIME_KEY`): a rule change, so peers that differ split
     "eip8131Time",
     // devnet row (EIP-3298, `crate::EIP3298_TIME_KEY`): a rule change, so peers that differ split

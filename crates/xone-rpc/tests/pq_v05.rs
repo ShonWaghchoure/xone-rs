@@ -368,3 +368,96 @@ fn epoch_proof_returns_null_when_unpopulated_and_validates_epoch_arg() {
         -32602
     );
 }
+
+fn readiness_state(register_c_too: bool) -> MemState {
+    use xone_state::system_contracts;
+    let base = state();
+    let v88 = xone_state::system_contracts::validator_0x88::ADDRESS;
+    let reg = a1::PQ_REGISTRY_A1_ADDRESS;
+    let b = Address::repeat_byte(0x43);
+    let c = Address::repeat_byte(0x44);
+    let mut slots: Vec<((Address, B256), U256)> = Vec::new();
+    let arr = U256::from(8u64);
+    slots.push(((v88, B256::from(arr.to_be_bytes::<32>())), U256::from(3u64)));
+    for (i, who) in [A, b, c].iter().enumerate() {
+        let slot = system_contracts::dyn_array_slot(arr, u64::try_from(i).unwrap(), 1);
+        slots.push((
+            (v88, B256::from(slot.to_be_bytes::<32>())),
+            U256::from_be_slice(who.as_slice()),
+        ));
+    }
+    for (who, cap) in [(A, 90u64), (b, 9), (c, 1)] {
+        let slot = system_contracts::mapping_slot(who.into_word(), 1).wrapping_add(U256::from(1));
+        slots.push(((v88, B256::from(slot.to_be_bytes::<32>())), U256::from(cap)));
+    }
+    // A's active key (scheme 2) from epoch 0.
+    slots.push((
+        (reg, a1::mapping_address_slot(A, a1::SLOT_CANDIDATE_RECORD)),
+        U256::from(2u64),
+    ));
+    if register_c_too {
+        let rec = a1::mapping_address_slot(c, a1::SLOT_CANDIDATE_RECORD);
+        slots.push(((reg, rec), U256::from(2u64)));
+        slots.push(((reg, a1::struct_field_slot(rec, 1)), U256::from(0x3333u64)));
+        let mut w = [0u8; 32];
+        w[..31].copy_from_slice(&[0xc3; 31]);
+        w[31] = 31 * 2;
+        slots.push(((reg, a1::struct_field_slot(rec, 4)), U256::from_be_bytes(w)));
+    }
+    let mut m = MemState::slots(slots);
+    for (k, v) in base.slots {
+        m.slots.entry(k).or_insert(v);
+    }
+    // A's pending rotation from epoch 5 in `state()` must not hide the epoch-0 key.
+    m.slots.insert(
+        (reg, a1::mapping_address_slot(A, a1::SLOT_CANDIDATE_RECORD)),
+        U256::from(2u64),
+    );
+    m
+}
+
+#[test]
+fn registration_readiness_is_stake_weighted_against_the_90_percent_gate() {
+    // A holds 90 of 100 stake and is registered: exactly 9000 bps meets the gate.
+    let r = rpc(spec_staged(), readiness_state(false));
+    let v = get(&r, "eth_getPqRegistrationReadiness", json!([]))["result"].clone();
+    assert_eq!(v["block"], "0x64", "{v}");
+    assert_eq!(v["totalCandidates"], "0x3", "{v}");
+    assert_eq!(v["registeredCandidates"], "0x1", "{v}");
+    assert_eq!(v["registeredStake"], "0x5a", "{v}");
+    assert_eq!(v["totalStake"], "0x64", "{v}");
+    assert_eq!(v["registeredStakeBps"], "0x2328", "{v}");
+    assert_eq!(v["thresholdBps"], "0x2328", "{v}");
+    assert_eq!(v["meets90PctThreshold"], true, "{v}");
+
+    // Registering C (1 more stake) gives 9100 bps.
+    let r = rpc(spec_staged(), readiness_state(true));
+    let v = get(&r, "eth_getPqRegistrationReadiness", json!(["latest"]))["result"].clone();
+    assert_eq!(v["registeredCandidates"], "0x2", "{v}");
+    assert_eq!(v["registeredStakeBps"], "0x238c", "{v}");
+
+    // No candidates at all: zero stake never meets the gate.
+    let e = rpc(spec_staged(), MemState::default());
+    let v = get(&e, "eth_getPqRegistrationReadiness", json!([]))["result"].clone();
+    assert_eq!(v["totalCandidates"], "0x0", "{v}");
+    assert_eq!(v["registeredStakeBps"], "0x0", "{v}");
+    assert_eq!(v["meets90PctThreshold"], false, "{v}");
+
+    // Stale candidateRegisteredOwner (slot 14 != 0x88 owner) excludes A from readiness and
+    // clears effective keys in eth_getPqV05Account.
+    let mut stale_state = readiness_state(false);
+    stale_state.slots.insert(
+        (
+            a1::PQ_REGISTRY_A1_ADDRESS,
+            a1::mapping_address_slot(A, a1::SLOT_CANDIDATE_REGISTERED_OWNER),
+        ),
+        U256::from_be_bytes(Address::repeat_byte(0xFE).into_word().0),
+    );
+    let sr = rpc(spec_staged(), stale_state);
+    let rv = get(&sr, "eth_getPqRegistrationReadiness", json!([]))["result"].clone();
+    assert_eq!(rv["registeredCandidates"], "0x0", "{rv}");
+    assert_eq!(rv["meets90PctThreshold"], false, "{rv}");
+    let av = get(&sr, "eth_getPqV05Account", json!([format!("{A:#x}"), 2]))["result"].clone();
+    assert_eq!(av["candidate"]["effective"], Value::Null, "{av}");
+    assert_eq!(av["candidate"]["effectiveKeys"], json!([]), "{av}");
+}

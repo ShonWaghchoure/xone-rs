@@ -49,6 +49,12 @@ impl Cost {
     }
 }
 
+fn for_operator(method: &str) -> bool {
+    ["admin_", "xone_", "engine_"]
+        .iter()
+        .any(|p| method.starts_with(p))
+}
+
 /// Methods the consensus client and sync probes use. They must not wait behind a long `eth_*`
 /// or import job on the shared `spawn_blocking` pool.
 pub(crate) fn is_live_method(method: &str) -> bool {
@@ -61,6 +67,43 @@ pub(crate) fn is_live_method(method: &str) -> bool {
                 | "web3_clientVersion"
                 | "eth_chainId"
         )
+}
+
+/// Log and fee-history scans: long reads over many blocks, on their own lane.
+pub(crate) fn is_scan_method(method: &str) -> bool {
+    matches!(
+        method,
+        "eth_getLogs"
+            | "eth_getLogsWithProof"
+            | "eth_getFilterLogs"
+            | "eth_feeHistory"
+            | "overlay_getLogs"
+            | "erigon_getLogs"
+            | "erigon_getLogsByHash"
+            | "erigon_getLatestLogs"
+    )
+}
+
+/// Trace, proof and range reads that walk old state, on their own lane.
+pub(crate) fn is_archive_method(method: &str) -> bool {
+    method.starts_with("trace_")
+        || method.starts_with("debug_trace")
+        || matches!(
+            method,
+            "eth_getProof"
+                | "eth_getMultiProof"
+                | "debug_storageRangeAt"
+                | "debug_accountRange"
+                | "ots_traceTransaction"
+        )
+}
+
+/// Lane rule for one request or one batch. `engine_*` and all-live messages keep their lanes.
+/// A batch goes to the scan lane only when every member is a scan, and to the archive lane only
+/// when every member is an archive read. A mixed batch stays on the default lane, so a public
+/// read batched with a scan or a trace is not queued behind that lane.
+fn all_of(methods: &[&str], class: fn(&str) -> bool) -> bool {
+    !methods.is_empty() && methods.iter().all(|m| class(m))
 }
 
 fn all_live(methods: &[&str]) -> bool {
@@ -308,6 +351,10 @@ pub struct Limits {
     pub txforward_local: bool,
     /// `--rpc.validator`: every transaction-submission method is refused on this listener.
     pub deny_submission: bool,
+    /// `--rpc.method-concurrency`: most calls of one method that run at once; over it is -32005.
+    pub method_concurrency: std::collections::BTreeMap<String, usize>,
+    /// `--rpc.method-timeout`: the time budget of one method, in place of its class deadline.
+    pub method_timeout: std::collections::BTreeMap<String, Duration>,
     /// Concurrency per class C0..C3 (C0 is bounded by the transport's own in-flight limit).
     pub class_concurrency: [usize; 4],
     pub deadline: [Duration; 4],
@@ -414,6 +461,8 @@ impl Default for Limits {
             txforward: crate::txforward::TxForward(None, Default::default()),
             txforward_local: true,
             deny_submission: false,
+            method_concurrency: Default::default(),
+            method_timeout: Default::default(),
             class_concurrency: [usize::MAX >> 4, 32, 8, 2],
             deadline: [
                 Duration::from_secs(2),
@@ -736,6 +785,20 @@ pub fn current_client() -> Option<IpAddr> {
     current_scope().and_then(|s| s.client)
 }
 
+/// One running call of a method with a concurrency cap; dropping it frees the slot.
+struct MethodSlot<'a> {
+    rpc: &'a Rpc,
+    method: String,
+}
+
+impl Drop for MethodSlot<'_> {
+    fn drop(&mut self) {
+        if let Some(n) = lock(&self.rpc.method_inflight).get_mut(&self.method) {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
 pub struct Rpc {
     pub be: Backend,
     pub reg: Registry,
@@ -752,14 +815,20 @@ pub struct Rpc {
     pub receipt_cache: Arc<Mutex<crate::receipt_cache::ReceiptCache>>,
     pub fee_cache: Arc<Mutex<crate::fee_cache::FeeCache>>,
     class_sem: [Arc<Semaphore>; 4],
+    /// Calls now running of the methods in `limits.method_concurrency`.
+    method_inflight: Mutex<std::collections::HashMap<String, usize>>,
     /// `engine_*` lane, apart from the public probes.
     engine_pool: Option<LiveRpcPool>,
     /// Public live probes (`eth_syncing`, `eth_blockNumber`, ...).
     live_pool: Option<LiveRpcPool>,
+    /// Log and fee-history scans, apart from public reads and calls.
+    scan_pool: Option<LiveRpcPool>,
+    /// Trace, proof and range reads, apart from public reads and scans.
+    archive_pool: Option<LiveRpcPool>,
     pub(crate) global_bucket: Mutex<Bucket>,
     clients: Mutex<Clients>,
-    /// Set by the node's watchdog: C2 and C3 answer `-32005 "node busy"` (ADR-007 section 3, rule 6).
-    pub shed: AtomicBool,
+    /// Set while the node's producer is late: C2 and C3 answer `-32005 "node busy"` (ADR-007 section 3, rule 6).
+    pub shed: Arc<AtomicBool>,
     /// `--rpc.record`: every dispatched request, minus the denied methods.
     pub recorder: Option<Arc<crate::record::Recorder>>,
     /// `--debug.engine-record`: each `engine_*` call with its response. Set on the Engine API
@@ -825,6 +894,12 @@ impl Rpc {
         crate::xdc_ext::register(&mut reg);
         crate::pq_json::register_eth(&mut reg);
         crate::pq_json::register_xdpos(&mut reg);
+        // the Monad method surface is for Monad chains only: a `monad` build serves XDC unchanged
+        #[cfg(feature = "monad")]
+        if crate::monad::is_monad_chain(be.chain.spec().chain_id) {
+            crate::monad::register(&mut reg);
+            crate::monad_compat::register(&mut reg);
+        }
         crate::policy::register_modules(
             &mut reg,
             &["eth", "net", "web3", "txpool", "admin", "debug", "xdpos"].map(String::from),
@@ -839,8 +914,11 @@ impl Rpc {
             be,
             reg,
             class_sem: [sem(0), sem(1), sem(2), sem(3)],
+            method_inflight: Mutex::new(Default::default()),
             engine_pool: start_named_pool("xone-engine-rpc", 4, LANE_QUEUE),
             live_pool: start_named_pool("xone-live-rpc", 4, LANE_QUEUE),
+            scan_pool: start_named_pool("xone-scan-rpc", 2, LANE_QUEUE),
+            archive_pool: start_named_pool("xone-archive-rpc", 2, LANE_QUEUE),
             global_bucket: Mutex::new(match limits.bucket_scope {
                 BucketScope::Client => {
                     Bucket::new(limits.global_bucket_burst, limits.global_bucket_per_sec, 0)
@@ -857,7 +935,7 @@ impl Rpc {
             tip_cache: Default::default(),
             receipt_cache: Arc::default(),
             fee_cache: Arc::default(),
-            shed: AtomicBool::new(false),
+            shed: Arc::default(),
             recorder: None,
             engine_recorder: None,
             engine_skip: None,
@@ -980,7 +1058,9 @@ impl Rpc {
     /// short deadline only answered "request timed out" for work that then completed, and the
     /// consensus client saw an error where the specification allows it 8 s.
     fn deadline_of(&self, method: &str, cost: Cost) -> Duration {
-        if method.starts_with("engine_") {
+        if let Some(d) = self.limits.method_timeout.get(method) {
+            *d
+        } else if method.starts_with("engine_") {
             self.limits.deadline[cost.index()].max(ENGINE_DEADLINE)
         } else if method == "eth_call" && !self.limits.evm_timeout.is_zero() {
             self.limits.evm_timeout
@@ -990,6 +1070,26 @@ impl Rpc {
         } else {
             self.limits.deadline[cost.index()]
         }
+    }
+
+    /// A slot of `--rpc.method-concurrency` for `method`, held until the call ends; -32005 when
+    /// the method already has its cap running.
+    fn method_slot(&self, method: &str) -> Result<Option<MethodSlot<'_>>, RpcError> {
+        let Some(cap) = self.limits.method_concurrency.get(method) else {
+            return Ok(None);
+        };
+        let mut m = lock(&self.method_inflight);
+        let n = m.entry(method.to_owned()).or_insert(0);
+        if *n >= *cap {
+            return Err(RpcError::limit(json!(format!(
+                "method {method} is at its concurrency limit"
+            ))));
+        }
+        *n += 1;
+        Ok(Some(MethodSlot {
+            rpc: self,
+            method: method.to_owned(),
+        }))
     }
 
     fn cost_of(&self, method: &str) -> Cost {
@@ -1144,7 +1244,17 @@ impl Rpc {
                     None,
                 );
             }
-            return (Err(RpcError::method_not_found(method)), None);
+            let err = RpcError::method_not_found(method);
+            #[cfg(feature = "monad")]
+            let err = match crate::monad_compat::remap(self, method, params, Err(err)) {
+                Err(e) => e,
+                Ok(_) => RpcError::method_not_found(method),
+            };
+            return (Err(err), None);
+        };
+        let _slot = match self.method_slot(method) {
+            Ok(g) => g,
+            Err(e) => return (Err(e), None),
         };
         // a registered engine call inside the skip budget answers SYNCING without running
         if self.engine_skip.as_ref().is_some_and(|s| s.take(method)) {
@@ -1181,6 +1291,7 @@ impl Rpc {
             }
         }
         r = self.limits.txforward.after_local(method, params, r);
+        r = r.map_err(|e| self.be.chain.map_error(e));
         let outcome = match &r {
             Ok(_) => crate::method_stats::Outcome::Ok,
             Err(e) if e.code == -32005 => crate::method_stats::Outcome::Limited,
@@ -1220,6 +1331,8 @@ impl Rpc {
                 ),
             };
         }
+        #[cfg(feature = "monad")]
+        let r = crate::monad_compat::remap(self, method, params, r);
         (r, bytes)
     }
 
@@ -1232,7 +1345,7 @@ impl Rpc {
         cancel: &AtomicBool,
         raw_result: &Mutex<Option<Vec<u8>>>,
     ) -> R {
-        if cost >= Cost::C2 && self.shed.load(Ordering::Relaxed) {
+        if cost >= Cost::C2 && !for_operator(method) && self.shed.load(Ordering::Relaxed) {
             return Err(RpcError::limit(json!("node busy")));
         }
         let empty = Vec::new();
@@ -1514,6 +1627,10 @@ impl Rpc {
             self.engine_pool.as_ref()
         } else if all_live(&methods) {
             self.live_pool.as_ref()
+        } else if all_of(&methods, is_scan_method) {
+            self.scan_pool.as_ref()
+        } else if all_of(&methods, is_archive_method) {
+            self.archive_pool.as_ref()
         } else {
             None
         };
@@ -2022,5 +2139,46 @@ mod engine_skip_tests {
         assert!(s.take("engine_newPayloadV4"));
         assert!(!s.take("engine_newPayloadV4"));
         assert!(!EngineSkip::default().take("engine_newPayloadV4"));
+    }
+}
+
+#[cfg(test)]
+mod lane_rule_tests {
+    use super::*;
+
+    #[test]
+    fn ots_trace_transaction_is_an_archive_read() {
+        assert!(is_archive_method("ots_traceTransaction"));
+        assert!(!is_scan_method("ots_traceTransaction"));
+    }
+
+    /// A scan or archive lane takes a batch only when every member is of that class.
+    #[test]
+    fn only_a_homogeneous_batch_takes_a_scan_or_archive_lane() {
+        assert!(all_of(&["eth_getLogs"], is_scan_method));
+        assert!(all_of(&["eth_getLogs", "eth_feeHistory"], is_scan_method));
+        assert!(all_of(
+            &["debug_traceTransaction", "ots_traceTransaction"],
+            is_archive_method
+        ));
+        // mixed batches stay on the default lane
+        assert!(!all_of(&["eth_getLogs", "eth_getBalance"], is_scan_method));
+        assert!(!all_of(
+            &["eth_getLogs", "eth_getBalance"],
+            is_archive_method
+        ));
+        assert!(!all_of(
+            &["ots_traceTransaction", "eth_getBalance"],
+            is_archive_method
+        ));
+        assert!(!all_of(
+            &["eth_getLogs", "debug_traceTransaction"],
+            is_scan_method
+        ));
+        assert!(!all_of(
+            &["eth_getLogs", "debug_traceTransaction"],
+            is_archive_method
+        ));
+        assert!(!all_of(&[], is_scan_method));
     }
 }

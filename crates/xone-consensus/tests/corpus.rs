@@ -66,6 +66,7 @@ fn run_body(v: &Vector) -> Result<(), BodyError> {
         transactions: v.body.transactions.clone(),
         uncles: v.body.uncles.iter().map(header_of).collect(),
         withdrawals: v.body.withdrawals.clone(),
+        epoch_proof: None,
     };
     BodyVerifier::new(&spec).verify(&header_of(&v.header), &body, &v.receipts)
 }
@@ -209,7 +210,7 @@ const FORBIDDEN_CHECK_SWITCHES: [&str; 17] = [
 /// Hits reviewed by hand: (file path ending, text on the line, why it turns no check off). A hit is
 /// accepted only if the forbidden word is gone once that text is taken out of the line, so any other
 /// switch on the same line still fails the test.
-const REVIEWED: [(&str, &str, &str); 18] = [
+const REVIEWED: [(&str, &str, &str); 20] = [
     (
         "xone-consensus/src/",
         "feature = \"pq-profiles-lab\"",
@@ -256,6 +257,11 @@ const REVIEWED: [(&str, &str, &str); 18] = [
         "selects the EVM backend (`api::Engine::Evm2`); both backends run the same checks, compared by the revm vs evm2 harness",
     ),
     (
+        "xone-evm/src/",
+        "feature = \"monad\"",
+        "compiles the Monad MIP-24 / MIP-27 post-quantum precompiles (`monad_pq`), off by default; changes nothing on XDC chains and removes no check",
+    ),
+    (
         "xone-evm/src/precompiles.rs",
         "G1Affine::new_unchecked(w[0], w[1])",
         "`is_on_curve` is checked on the next lines; G1 has cofactor 1",
@@ -300,11 +306,22 @@ const REVIEWED: [(&str, &str, &str); 18] = [
         "#[cfg(feature = \"pq-devnet\")]",
         "compiles the devnet-only `system_call_with_caller` used by the Stage 3 Exit Path 2 dispatch; it removes no check",
     ),
+    (
+        "xone-consensus/src/lib.rs",
+        "#[cfg(feature = \"monad\")]",
+        "compiles the Monad finality verifier (`monad_bft`); it only adds verification code behind the off-by-default `monad` feature and removes no check",
+    ),
 ];
 
-/// Feature names a crate manifest may declare: `evm2-backend` and `pq-devnet` are in [`REVIEWED`]; `testkit` only adds
-/// the shared test fakes (`xone_consensus::testkit`) for dev-dependencies and gates no check.
-const REVIEWED_FEATURES: [&str; 4] = ["evm2-backend", "pq-devnet", "pq-profiles-lab", "testkit"];
+/// Feature names a crate manifest may declare: `evm2-backend` and `pq-devnet` are in [`REVIEWED`];
+/// `testkit` only adds the shared test fakes (`xone_consensus::testkit`) for dev-dependencies and gates no check.
+const REVIEWED_FEATURES: [&str; 5] = [
+    "evm2-backend",
+    "monad",
+    "pq-devnet",
+    "pq-profiles-lab",
+    "testkit",
+];
 
 fn reviewed(path: &str, word: &str, line: &str) -> bool {
     REVIEWED.iter().any(|(file, text, _)| {

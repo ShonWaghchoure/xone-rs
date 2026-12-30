@@ -31,3 +31,5 @@ xone-state = { path = ".", features = ["testkit"] }
 [features]
 # The shared in-memory StateRead of the tests (testkit::MemState). Not for a release artifact.
 testkit = []
+# MIP-8 page-encoded state root (monad_pages). Off by default.
+monad = []

@@ -17,7 +17,7 @@ use crate::{
     mpt::{Flush, StateTrie, Undo},
     Account,
 };
-use alloy_primitives::{keccak256, Address, B256, U256};
+use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
@@ -41,6 +41,10 @@ pub enum Missing {
     /// read may be a default (absent account, zero slot), not the stored value.
     #[error("a read of the state store failed")]
     ReadFailed,
+    #[error(
+        "the state trie row {key} is missing or does not match its hash: the state tables are damaged"
+    )]
+    TrieNode { key: Bytes },
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -78,12 +82,6 @@ pub trait StateRead {
         self.root_with(diff)
     }
 
-    /// A bounded root worker on this view's immutable parent rows.
-    /// Default is none: only the head view of a provider has a persisted trie.
-    fn root_task(&self) -> Option<crate::RootTask> {
-        None
-    }
-
     /// warm the parent rows of `keys` (an account, and a slot of it when `Some`) before
     /// execution reads them. Never changes a read result; the default does nothing.
     fn warm(&self, _keys: &[(Address, Option<B256>)]) {}
@@ -93,6 +91,17 @@ pub trait StateRead {
     fn read_ahead(&self) -> bool {
         true
     }
+
+    fn read_failed(&self) -> bool {
+        false
+    }
+
+    /// A simulation arena at this state, for a request that computes the roots of several
+    /// successive diffs (`eth_simulateV1`). `None` when this view cannot open one: the caller
+    /// then uses [`Self::root_with`].
+    fn simulation_arena(&self) -> Option<Box<dyn crate::SimulationArena>> {
+        None
+    }
 }
 
 /// The head's incremental trie, and the diffs whose root was asked for but that are not committed,
@@ -101,10 +110,39 @@ pub trait StateRead {
 /// parent is committed.
 struct Head {
     trie: StateTrie,
+    base: B256,
+    staged: Option<B256>,
     pending: Vec<(StateDiff, B256, Undo, KeyHashes)>,
 }
 
 impl Head {
+    fn new(mut trie: StateTrie) -> Self {
+        Self {
+            base: match trie.is_persisted() {
+                true => trie.root(),
+                false => B256::ZERO,
+            },
+            staged: None,
+            trie,
+            pending: Vec::new(),
+        }
+    }
+
+    fn sound(&mut self) -> Result<(), Missing> {
+        let Some(fault) = self.trie.fault().cloned() else {
+            return Ok(());
+        };
+        if let Some(t) = self.trie.reopened(self.base) {
+            self.pending.clear();
+            self.trie = t;
+        }
+        Err(fault.into())
+    }
+
+    fn reopen_failed(&mut self) {
+        let _ = self.sound();
+    }
+
     /// The trie of the committed head.
     fn settle(&mut self) {
         while let Some((_, _, undo, _)) = self.pending.pop() {
@@ -132,44 +170,76 @@ impl Head {
         root
     }
 
-    fn root_with(&mut self, diff: &StateDiff) -> B256 {
-        if let [(d, root, _, _)] = self.pending.as_slice() {
-            if d == diff {
-                return *root;
-            }
-        }
-        self.settle();
-        self.apply(diff)
+    fn root_with(&mut self, diff: &StateDiff) -> Result<B256, Missing> {
+        self.root_with_keys(diff, || diff.key_hashes())
     }
 
-    fn root_with_keys(&mut self, diff: &StateDiff, keys: &KeyHashes) -> B256 {
+    fn root_with_keys(
+        &mut self,
+        diff: &StateDiff,
+        keys: impl FnOnce() -> KeyHashes,
+    ) -> Result<B256, Missing> {
+        self.reopen_failed();
         if let [(d, root, _, _)] = self.pending.as_slice() {
             if d == diff {
-                return *root;
+                return Ok(*root);
             }
         }
         self.settle();
-        self.apply_keys(diff, keys.clone())
+        let root = self.apply_keys(diff, keys());
+        self.sound().map(|()| root)
     }
 
     /// the root after `parent` then `diff` on top of the head, `parent` being the diff of a block
     /// not committed yet. Each is applied on its own, in the order commits apply them, and `parent`
     /// stays held for its own commit.
-    fn root_over(&mut self, parent: &StateDiff, diff: &StateDiff) -> B256 {
+    fn root_over(&mut self, parent: &StateDiff, diff: &StateDiff) -> Result<B256, Missing> {
+        self.reopen_failed();
         match self.pending.as_slice() {
-            [(p, _, _, _), (d, root, _, _)] if p == parent && d == diff => return *root,
-            [(p, _, _, _)] if p == parent => return self.apply(diff),
+            [(p, _, _, _), (d, root, _, _)] if p == parent && d == diff => return Ok(*root),
+            [(p, _, _, _)] if p == parent => {}
             [(p, _, _, _), _] if p == parent => {
                 if let Some((_, _, undo, _)) = self.pending.pop() {
                     self.trie.undo(undo);
                 }
-                return self.apply(diff);
             }
-            _ => {}
+            _ => {
+                self.settle();
+                self.apply(parent);
+            }
         }
-        self.settle();
-        self.apply(parent);
-        self.apply(diff)
+        let root = self.apply(diff);
+        self.sound().map(|()| root)
+    }
+
+    /// The root after `parent` then `diff` on top of the head, as [`Self::root_over`], computed on a
+    /// scratch copy of the trie: the head trie and its held diffs stay as they are, so the commit of
+    /// the block in flight finds only its own diff held and neither undoes nor applies again the
+    /// diff of the block rooted here. The copy starts from the trie as it is, and the held diffs
+    /// that are not below `parent` are undone on the copy only, newest first: every held diff when
+    /// `parent` is not the oldest held one (the copy is then the committed head), or the diffs held
+    /// above `parent` when it is. `parent` is then applied on the copy unless it is the oldest held
+    /// diff (then the copy already holds it).
+    fn root_detached_over(
+        &mut self,
+        parent: &StateDiff,
+        diff: &StateDiff,
+    ) -> Result<B256, Missing> {
+        self.reopen_failed();
+        let held_parent = self.pending.first().is_some_and(|(d, _, _, _)| d == parent);
+        let mut t = self.trie.scratch();
+        let above = if held_parent { 1 } else { 0 };
+        for (_, _, undo, _) in self.pending.iter().skip(above).rev() {
+            t.undo_kept(undo);
+        }
+        if !held_parent {
+            let hp = parent.hashed();
+            t.root_after(&hp.accounts, &hp.storage, &hp.wiped);
+        }
+        let hd = diff.hashed();
+        let root = t.root_after(&hd.accounts, &hd.storage, &hd.wiped);
+        drop(t);
+        self.sound().map(|()| root)
     }
 
     fn pending_keys(&self, diff: &StateDiff) -> Option<KeyHashes> {
@@ -523,8 +593,37 @@ impl<F> StateProvider<F> {
         self.head.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn root_with(&self, diff: &StateDiff) -> B256 {
+    fn root_with(&self, diff: &StateDiff) -> Result<B256, Missing> {
         self.head_trie().root_with(diff)
+    }
+
+    /// A scratch copy of the head trie placed at canonical block `number`, as
+    /// [`Self::root_with_at`] places it before it applies `diff`: the committed head with the
+    /// prior values of the keys changed above `number`. The copy shares the head's nodes and is
+    /// never committed.
+    pub fn scratch_at(
+        &self,
+        number: u64,
+        cold: Option<Arc<ChangeSet>>,
+    ) -> Result<StateTrie, Missing> {
+        let head_n = self.head().0;
+        if number < self.base.0 || number > head_n {
+            return Err(Missing::Number(number));
+        }
+        let priors =
+            (number != head_n).then(|| merged_priors(self.hot_above(number), cold.as_deref()));
+        let mut h = self.head_trie();
+        h.reopen_failed();
+        h.settle();
+        let mut t = h.trie.scratch();
+        drop(h);
+        if let Some((accounts, storage)) = priors {
+            t.root_after(&accounts, &storage, &std::collections::BTreeSet::new());
+        }
+        match t.fault().cloned() {
+            Some(f) => Err(f.into()),
+            None => Ok(t),
+        }
     }
 
     /// The key hashes from a state-root that already applied `diff` on the head trie.
@@ -544,7 +643,7 @@ impl<F> StateProvider<F> {
     ) -> Result<B256, Missing> {
         let head_n = self.head().0;
         if number == head_n {
-            return Ok(self.root_with(diff));
+            return self.root_with(diff);
         }
         if number < self.base.0 || number > head_n {
             return Err(Missing::Number(number));
@@ -555,6 +654,7 @@ impl<F> StateProvider<F> {
         let (accounts, storage) = merged_priors(self.hot_above(number), cold.as_deref());
         let hashed = diff.hashed();
         let mut h = self.head_trie();
+        h.reopen_failed();
         h.settle();
         // a copy that shares the head's nodes: the applies copy only the paths they change and
         // nothing is undone or hashed again in the head. It is used under the lock: a head
@@ -564,8 +664,9 @@ impl<F> StateProvider<F> {
         let root = t.root_after(&hashed.accounts, &hashed.storage, &hashed.wiped);
         drop(h);
         // its own nodes are freed outside the lock
+        let fault = t.fault().cloned();
         drop(t);
-        Ok(root)
+        fault.map_or(Ok(root), |f| Err(f.into()))
     }
 
     /// The `eth_getProof` of each target at canonical block `hash` (state root `root`), from the
@@ -630,6 +731,7 @@ impl<F> StateProvider<F> {
         let mut h = self.head_trie();
         // ponytail: drops an uncommitted pending root, so the block being imported recomputes it
         // once; re-applying it here would cost the same.
+        h.reopen_failed();
         h.settle();
         let (_, undo) = h.trie.apply(&accounts, &storage);
         // the head is restored even if a proof panics, so import never continues on the undone trie
@@ -637,12 +739,15 @@ impl<F> StateProvider<F> {
             trie: &mut h.trie,
             undo: Some(undo),
         };
-        targets
+        let proofs = targets
             .iter()
             .map(|(a, slots)| r.trie.proof(root, *a, slots).map(|p| (*a, p)))
             .collect::<Result<_, _>>()
             .map(Some)
-            .map_err(|e| format!("state trie: {e}"))
+            .map_err(|e| format!("state trie: {e}"));
+        drop(r);
+        h.sound().map_err(|e| e.to_string())?;
+        proofs
     }
 }
 
@@ -709,10 +814,7 @@ impl<F: FlatWrite> StateProvider<F> {
         let trie = StateTrie::from_flat_pruned(&flat, opaque);
         Self {
             flat,
-            head: Mutex::new(Head {
-                trie,
-                pending: Vec::new(),
-            }),
+            head: Mutex::new(Head::new(trie)),
             retention,
             base: (number, hash),
             chain: BTreeMap::new(),
@@ -748,6 +850,7 @@ impl<F: FlatWrite> StateProvider<F> {
     /// The state root of the head, from the incremental trie.
     pub fn root(&self) -> B256 {
         let mut h = self.head_trie();
+        h.reopen_failed();
         h.settle();
         h.trie.root()
     }
@@ -779,10 +882,7 @@ impl<F: FlatWrite> StateProvider<F> {
             .collect();
         Self {
             flat,
-            head: Mutex::new(Head {
-                trie,
-                pending: Vec::new(),
-            }),
+            head: Mutex::new(Head::new(trie)),
             retention,
             base,
             chain: chain
@@ -798,20 +898,35 @@ impl<F: FlatWrite> StateProvider<F> {
 
     /// The state root after `diff` on top of the head, and the trie rows that go with it (a
     /// persisted trie): what the store writes in the block's transaction. Changes no row.
-    pub fn trie_rows(&mut self, diff: &StateDiff) -> (B256, Flush) {
+    pub fn trie_rows(&mut self, diff: &StateDiff) -> Result<(B256, Flush), Missing> {
         self.trie_rows_keys(diff, &diff.key_hashes())
     }
 
     /// [`Self::trie_rows`] using already-computed key hashes, so the trie does not hash again.
-    pub fn trie_rows_keys(&mut self, diff: &StateDiff, keys: &KeyHashes) -> (B256, Flush) {
+    pub fn trie_rows_keys(
+        &mut self,
+        diff: &StateDiff,
+        keys: &KeyHashes,
+    ) -> Result<(B256, Flush), Missing> {
         let h = self.head.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let root = h.root_with_keys(diff, keys);
-        (root, h.trie.collect())
+        h.staged = None;
+        let root = h.root_with_keys(diff, || keys.clone())?;
+        h.staged = Some(root);
+        Ok((root, h.trie.collect()))
+    }
+
+    /// [`Head::root_detached_over`] on the head trie.
+    pub fn root_detached_over(
+        &self,
+        parent: &StateDiff,
+        diff: &StateDiff,
+    ) -> Result<B256, Missing> {
+        self.head_trie().root_detached_over(parent, diff)
     }
 
     /// the storage roots in the head trie's leaves of the accounts whose slots `keys.diff`
     /// changes. The diff carries the root the executor read, the one before the block.
-    pub fn storage_roots(&mut self, keys: &KeyHashes) -> BTreeMap<B256, B256> {
+    pub fn storage_roots(&mut self, keys: &KeyHashes) -> Result<BTreeMap<B256, B256>, Missing> {
         let h = self.head.get_mut().unwrap_or_else(PoisonError::into_inner);
         let d = &keys.diff;
         let mut out = BTreeMap::new();
@@ -825,7 +940,7 @@ impl<F: FlatWrite> StateProvider<F> {
                 out.insert(ha, r);
             }
         }
-        out
+        h.sound().map(|()| out)
     }
 
     /// The head's root and the trie rows of the trie as it is now (after an unwind).
@@ -875,6 +990,7 @@ impl<F: FlatWrite> StateProvider<F> {
         for (d, k) in held.into_iter().rev() {
             h.reapply_keys(&d, k);
         }
+        h.reopen_failed();
     }
 
     /// The kept-trie cache of the head trie.
@@ -899,6 +1015,7 @@ impl<F: FlatWrite> StateProvider<F> {
                 n += 1;
             }
         }
+        head.reopen_failed();
         n
     }
 
@@ -956,12 +1073,15 @@ impl<F: FlatWrite> StateProvider<F> {
         let h = self.head.get_mut().unwrap_or_else(PoisonError::into_inner);
         if h.pending.first().is_some_and(|(d, _, _, _)| d == diff) {
             // the oldest held diff is this block's: it stays applied, and a diff held over it stays valid
-            let _ = h.pending.remove(0);
+            h.base = h.pending.remove(0).1;
         } else {
+            h.reopen_failed();
             h.settle();
             let hd = diff.hashed();
-            h.trie.apply_with(&hd.accounts, &hd.storage, &hd.wiped);
+            let (root, _) = h.trie.apply_with(&hd.accounts, &hd.storage, &hd.wiped);
+            h.base = h.staged.unwrap_or(root);
         }
+        h.staged = None;
         self.chain.insert(number + 1, (hash, Some(Arc::new(cs))));
         self.by_hash.insert(hash, number + 1);
         if self.source.is_some() {
@@ -989,7 +1109,16 @@ impl<F: FlatWrite> StateProvider<F> {
         // every changeset to undo in memory first: a missing row fails before anything changes
         self.hydrate_above(number)?;
         let h = self.head.get_mut().unwrap_or_else(PoisonError::into_inner);
+        h.reopen_failed();
         h.settle();
+        let mut root = h.base;
+        for (_, (_, cs)) in self.chain.range(number.saturating_add(1)..).rev() {
+            if let Some(cs) = cs {
+                (root, _) = h.trie.apply(&cs.accounts, &cs.storage);
+            }
+        }
+        h.sound()?;
+        h.base = root;
         while let Some((n, (hash, cs))) = self.chain.pop_last() {
             if n <= number {
                 self.chain.insert(n, (hash, cs));
@@ -997,7 +1126,6 @@ impl<F: FlatWrite> StateProvider<F> {
             }
             if let Some(cs) = cs {
                 cs.revert(&mut self.flat);
-                h.trie.apply(&cs.accounts, &cs.storage);
             }
             self.by_hash.remove(&hash);
         }
@@ -1362,6 +1490,21 @@ impl<'a, F> StateView<'a, F> {
 }
 
 impl<F: FlatRead> StateRead for StateView<'_, F> {
+    fn simulation_arena(&self) -> Option<Box<dyn crate::SimulationArena>> {
+        // a view with side overlays roots through `root_with_side`; keep that path
+        if !self.overlays.is_empty() {
+            return None;
+        }
+        let cold = self.merged().ok()?;
+        self.provider.scratch_at(self.number, cold).ok().map(|t| {
+            let arena: Box<dyn crate::SimulationArena> = Box::new(crate::TrieArena::new(t));
+            arena
+        })
+    }
+
+    fn read_failed(&self) -> bool {
+        StateView::read_failed(self)
+    }
     fn as_sync(&self) -> Option<&(dyn StateRead + Sync)> {
         Some(self)
     }
@@ -1386,7 +1529,7 @@ impl<F: FlatRead> StateRead for StateView<'_, F> {
         // a block over the head's child that is not committed yet: the parent's diff stays in the trie
         if let [parent] = self.overlays.as_slice() {
             if self.number == self.provider.head().0 {
-                return Ok(self.provider.head_trie().root_over(parent, diff));
+                return self.provider.head_trie().root_over(parent, diff);
             }
         }
         // overlays are newest first: compose oldest first, then the block's own diff
@@ -1398,14 +1541,6 @@ impl<F: FlatRead> StateRead for StateView<'_, F> {
             .then(diff);
         self.provider
             .root_with_at(self.number, self.merged()?, &combined)
-    }
-
-    fn root_task(&self) -> Option<crate::RootTask> {
-        if !self.overlays.is_empty() || self.number != self.provider.head().0 {
-            return None;
-        }
-        let rows = self.provider.head_trie().trie.rows()?;
-        Some(crate::RootTask::spawn(rows))
     }
 
     fn warm(&self, keys: &[(Address, Option<B256>)]) {
@@ -1553,6 +1688,9 @@ impl<G> OwnedView<G> {
 }
 
 impl<G: FlatRead + Sync> StateRead for OwnedView<G> {
+    fn read_failed(&self) -> bool {
+        OwnedView::read_failed(self)
+    }
     fn as_sync(&self) -> Option<&(dyn StateRead + Sync)> {
         Some(self)
     }
@@ -1588,6 +1726,9 @@ pub struct OverlayRead<B> {
 }
 
 impl<B: StateRead> StateRead for OverlayRead<B> {
+    fn read_failed(&self) -> bool {
+        self.base.read_failed()
+    }
     fn account(&self, address: alloy_primitives::Address) -> Option<crate::Account> {
         for d in self.diffs.iter().rev() {
             if let Some(a) = d.accounts.get(&address) {
@@ -1629,16 +1770,12 @@ impl<B: StateRead> StateRead for OverlayRead<B> {
     fn warm(&self, keys: &[(Address, Option<B256>)]) {
         self.base.warm(keys);
     }
-
-    fn root_task(&self) -> Option<crate::RootTask> {
-        if self.diffs.is_empty() {
-            return self.base.root_task();
-        }
-        None
-    }
 }
 
 impl<T: StateRead + ?Sized> StateRead for &T {
+    fn read_failed(&self) -> bool {
+        (**self).read_failed()
+    }
     fn as_sync(&self) -> Option<&(dyn StateRead + Sync)> {
         (**self).as_sync()
     }
@@ -1651,18 +1788,21 @@ impl<T: StateRead + ?Sized> StateRead for &T {
     fn root_with(&self, diff: &StateDiff) -> Result<B256, Missing> {
         (**self).root_with(diff)
     }
-    fn root_task(&self) -> Option<crate::RootTask> {
-        (**self).root_task()
-    }
     fn warm(&self, keys: &[(Address, Option<B256>)]) {
         (**self).warm(keys);
     }
     fn read_ahead(&self) -> bool {
         (**self).read_ahead()
     }
+    fn simulation_arena(&self) -> Option<Box<dyn crate::SimulationArena>> {
+        (**self).simulation_arena()
+    }
 }
 
 impl StateRead for Box<dyn StateRead + Send> {
+    fn read_failed(&self) -> bool {
+        (**self).read_failed()
+    }
     fn as_sync(&self) -> Option<&(dyn StateRead + Sync)> {
         (**self).as_sync()
     }
@@ -1682,11 +1822,11 @@ impl StateRead for Box<dyn StateRead + Send> {
     fn warm(&self, keys: &[(Address, Option<B256>)]) {
         (**self).warm(keys);
     }
-    fn root_task(&self) -> Option<crate::RootTask> {
-        (**self).root_task()
-    }
     fn read_ahead(&self) -> bool {
         (**self).read_ahead()
+    }
+    fn simulation_arena(&self) -> Option<Box<dyn crate::SimulationArena>> {
+        (**self).simulation_arena()
     }
 }
 
@@ -1696,6 +1836,9 @@ impl StateRead for Box<dyn StateRead + Send> {
 pub struct SideRoots<'a>(pub &'a dyn StateRead);
 
 impl StateRead for SideRoots<'_> {
+    fn read_failed(&self) -> bool {
+        self.0.read_failed()
+    }
     fn as_sync(&self) -> Option<&(dyn StateRead + Sync)> {
         self.0.as_sync()
     }
@@ -1710,9 +1853,6 @@ impl StateRead for SideRoots<'_> {
     }
     fn root_with_side(&self, diff: &StateDiff) -> Result<B256, Missing> {
         self.0.root_with_side(diff)
-    }
-    fn root_task(&self) -> Option<crate::RootTask> {
-        self.0.root_task()
     }
     fn warm(&self, keys: &[(Address, Option<B256>)]) {
         self.0.warm(keys)

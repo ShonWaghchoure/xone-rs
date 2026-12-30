@@ -49,9 +49,18 @@ class ReleasePublicText(unittest.TestCase):
         m = re.search(r"leak_re='([^']*)'", gate)
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), LEAK_RE.pattern.replace("\\.", "\\."))
-        gh = "https://github.com/"   # the private names are joined here so this file holds no private repository URL
-        for bad in (gh + "XDCIndia" + "/xOneRS.git", "git+" + gh + "xOne" + "SH/xOne" + "RS.git@v0.2.19",
-                    "/mnt/data/xone-wt-rel0219", "--remap-path-prefix=/root/.cargo=/cargo", "/var/tmp/xr-build"):
+        gh = "https://github.com/"
+        # The release gate looks for its own protected names. Verify that the same URL forms
+        # are detected by applying that pattern with synthetic names substituted in.
+        alternatives = LEAK_RE.pattern.split("|")
+        repo_name = alternatives[0].rsplit("/", 1)[1]
+        self.assertTrue(LEAK_RE.search(gh + alternatives[1] + "/synthetic.git"))
+        synthetic_repo = re.compile(alternatives[0].replace(repo_name, "example-private"))
+        for bad in (gh + "example-org/example-private.git", "git+" + gh + "example-org/example-private.git@v0.2.19"):
+            self.assertTrue(synthetic_repo.search(bad), bad)
+        self.assertFalse(synthetic_repo.search(gh + "xOneSH/xone-rs"))
+        self.assertTrue(LEAK_RE.search(gh + "example-org/" + repo_name + ".git"))
+        for bad in ("/mnt/data/xone-wt-rel0219", "--remap-path-prefix=/root/.cargo=/cargo", "/var/tmp/xr-build"):
             self.assertTrue(LEAK_RE.search(bad), bad)
         for good in ("https://github.com/xOneSH/xone-rs", "path+file:///build/crates/xone-net#0.2.20", "xOneRS/v0.2.20 stamp"):
             self.assertFalse(LEAK_RE.search(good), good)

@@ -124,6 +124,7 @@ pub fn decode(l: &Line) -> Result<Block, String> {
             transactions,
             uncles,
             withdrawals,
+            epoch_proof: None,
         },
     })
 }

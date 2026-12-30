@@ -1181,8 +1181,8 @@ impl xone_consensus::chain::BlockReader for Sim {
 }
 
 impl xone_executor::Env for Sim {
-    fn hash_of(&self, _: u64) -> Option<B256> {
-        None
+    fn hash_of(&self, _: u64) -> Result<Option<B256>, xone_executor::ReadError> {
+        Ok(None)
     }
     fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
         None
@@ -1190,8 +1190,8 @@ impl xone_executor::Env for Sim {
     fn wide_balances(&self) -> Vec<(Address, xone_primitives::WideBalance)> {
         vec![]
     }
-    fn code(&self, h: B256) -> Option<Bytes> {
-        self.codes.get(&h).cloned()
+    fn code(&self, h: B256) -> Result<Option<Bytes>, xone_executor::ReadError> {
+        Ok(self.codes.get(&h).cloned())
     }
     fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
         None
@@ -1282,12 +1282,11 @@ fn real_verifier_obeys_the_trace_rules() {
     assert_eq!(run("valid", key_word(key(2))).unwrap_err(), VERIFY_FAILED);
 }
 
-/// Step 3: the native proof and the account's VERIFY frame fit the pool's `MAX_VERIFY_GAS` (100,000,
-/// proof frames included). The valid prefix is admitted at the cap and refused one gas above it by its
-/// size alone. (The EVM verifier of part 1 needs about 137,000 gas for one warm call, above the cap even
-/// before it is wrapped; it cannot be a proof frame's verifier, see the file header.)
+/// The pool counts the PROOF and VERIFY frame limits together. Check the documented
+/// ceiling with a valid native proof at the limit and one gas above it.
 #[test]
 fn pool_admits_the_native_prefix_within_the_cap() {
+    assert_eq!(MAX_VERIFY_GAS, 300_000);
     let code = account_code(LEANSPHINCS_VERIFIER, Variant::default());
     let k = key(1);
     let new = || pool(Sim::new(bogota_spec(1), &[&code]));
@@ -1298,7 +1297,6 @@ fn pool_admits_the_native_prefix_within_the_cap() {
     let over = signed(k, tx(k, 1, 1000, MAX_VERIFY_GAS - PROOF_GAS + 1));
     let e = admit(&mut new(), &st, &over).unwrap_err();
     assert!(e.contains("validation gas above the mempool limit"), "{e}");
-    const { assert!(FORGE_WARM_GAS > MAX_VERIFY_GAS) };
 }
 
 /// Step 3 with a stand-in contract verifier that accepts every proof and costs almost nothing: this tests

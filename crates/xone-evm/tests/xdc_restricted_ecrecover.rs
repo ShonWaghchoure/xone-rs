@@ -306,7 +306,7 @@ fn before_the_row_ecrecover_is_unrestricted() {
 }
 
 /// The rules flag and the precompile row follow the chain spec row; the precompile set itself
-/// does not change. No built-in network has the row, so ECRECOVER there is plain.
+/// does not change. Only a pq-devnet build schedules the row on reset QNet.
 #[test]
 fn the_row_sets_the_rules_flag_and_the_precompile_row() {
     let s = spec();
@@ -328,10 +328,13 @@ fn the_row_sets_the_rules_flag_and_the_precompile_row() {
     }
     for net in Network::ALL {
         let s = net.spec();
-        for n in [0, 1, 50_000_000, u64::MAX / 2] {
+        for n in [0, 1, 7_199, 7_200, 7_201, 50_000_000, u64::MAX / 2] {
+            let on = cfg!(feature = "pq-devnet") && net == Network::Qnet && n >= 7_200;
             let rules = spec::rules(&s, n).unwrap();
-            assert!(!rules.restricted_ecrecover, "{net:?} block {n}");
-            assert_eq!(precompiles::row(&s, &rules, n).eip8151_cold(), None);
+            let row = precompiles::row(&s, &rules, n);
+            assert_eq!(rules.restricted_ecrecover, on, "{net:?} block {n}");
+            assert_eq!(row.restricted_ecrecover, on, "{net:?} block {n}");
+            assert_eq!(row.eip8151_cold(), on.then_some(2_600), "{net:?} block {n}");
         }
     }
 }

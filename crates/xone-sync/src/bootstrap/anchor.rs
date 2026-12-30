@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, Bytes, B256};
 use alloy_rlp::{Decodable, RlpDecodable, RlpEncodable};
 use xone_chainspec::{ChainSpec, V2};
 use xone_consensus::v1::checkpoint::{addresses, masternodes_of};
@@ -23,7 +23,7 @@ use xone_consensus::v2::{
     masternodes::{calc, max_masternodes},
     Error as V2Error,
 };
-use xone_primitives::{BlockInfo, Header};
+use xone_primitives::{BlockInfo, ExtraFieldsV2, ExtraFieldsV3, Header, QuorumCert};
 
 /// The manifest format version. A reader refuses any other (ADR-005 section 12 states the rule for
 /// the datadir; this is the same rule for the snapshot).
@@ -70,6 +70,25 @@ pub struct Context<'a> {
     pub max_age_cap: u64,
 }
 
+/// Consensus sidecar signature material for one WP v0.6 `ExtraFieldsV3` header, verified against
+/// the header's `signer_bitmap`, `sigs_root`, and `validator` commitment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorSidecar {
+    pub qc_sigs: Vec<Bytes>,
+    pub seal_sig: Bytes,
+    pub ecdsa_qc_sigs: Option<Vec<[u8; xone_primitives::EXTRA_SEAL]>>,
+    pub ecdsa_seal_sig: Option<[u8; xone_primitives::EXTRA_SEAL]>,
+}
+
+/// Post-quantum verification inputs for [`verify_anchor_pq`]: epoch vote keys proven from the gap
+/// block's post-state and, for WP v0.6 `ExtraFieldsV3` headers, the consensus sidecars carrying
+/// the detached QC and seal signatures.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PqAnchorContext<'a> {
+    pub vote_keys: Option<&'a BTreeMap<Address, Bytes>>,
+    pub sidecars: Option<&'a BTreeMap<B256, AnchorSidecar>>,
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AnchorError {
     #[error("manifest format version {found} is not supported (this build reads {supported})")]
@@ -113,6 +132,21 @@ pub enum AnchorError {
         number: u64,
         source: xone_primitives::ExtraV2Error,
     },
+    #[error("header {number} (V3): {source}")]
+    ExtraV3 {
+        number: u64,
+        source: xone_primitives::ExtraV3Error,
+    },
+    #[error("post-quantum vote keys of gap block {0} are not loaded")]
+    MissingPqKeys(u64),
+    #[error("consensus sidecar of block {number} ({hash}) is missing")]
+    MissingSidecar { number: u64, hash: B256 },
+    #[error("consensus sidecar of block {number}: {why}")]
+    SidecarMismatch { number: u64, why: &'static str },
+    #[error("signer bitmap slot {slot} of block {number} is out of range for the masternode set")]
+    UnknownSignerSlot { number: u64, slot: usize },
+    #[error("post-quantum anchor verification requires a build with the pq-devnet feature")]
+    PqDevnetOff,
     #[error("the QC of block {0} does not certify its parent")]
     QcBlockMismatch(u64),
     #[error("block {number} has round {round}, not above its parent's round {parent}")]
@@ -190,6 +224,17 @@ impl Anchor {
 /// Order: format, chain, genesis, freshness, pin, then the binding of the headers to the manifest
 /// fields, then the certificates (V2) or seals (V1). The cheap refusals come first.
 pub fn verify_anchor(spec: &ChainSpec, a: &Anchor, ctx: &Context<'_>) -> Result<(), AnchorError> {
+    verify_anchor_pq(spec, a, ctx, PqAnchorContext::default())
+}
+
+/// Like [`verify_anchor`], with post-quantum epoch vote keys and WP v0.6 consensus sidecars for
+/// hybrid-QC and Extra v3 chains.
+pub fn verify_anchor_pq(
+    spec: &ChainSpec,
+    a: &Anchor,
+    ctx: &Context<'_>,
+    pq: PqAnchorContext<'_>,
+) -> Result<(), AnchorError> {
     if a.version != FORMAT_VERSION {
         return Err(AnchorError::UnsupportedFormat {
             found: a.version,
@@ -230,7 +275,7 @@ pub fn verify_anchor(spec: &ChainSpec, a: &Anchor, ctx: &Context<'_>) -> Result<
 
     let at = bind(a)?;
     match spec.xdpos.v2.as_ref().filter(|v| a.number > v.switch_block) {
-        Some(v2) => v2_proof(spec, v2, a, at),
+        Some(v2) => v2_proof(spec, v2, a, at, pq),
         None => v1_proof(spec, a, at),
     }
 }
@@ -273,17 +318,215 @@ fn bind(a: &Anchor) -> Result<usize, AnchorError> {
     Ok(at)
 }
 
-/// The round of a V2 header; the V2 switch block is round 0 and has no V2 extra fields.
-fn round_of(v2: &V2, h: &Header) -> Result<u64, AnchorError> {
-    if h.number == v2.switch_block {
-        return Ok(0);
+enum HeaderExtra {
+    V2(ExtraFieldsV2),
+    V3(ExtraFieldsV3),
+}
+
+fn decode_header_extra(spec: &ChainSpec, h: &Header) -> Result<HeaderExtra, AnchorError> {
+    if spec.pq_v06_sidecar_block.is_active(h.number) {
+        match h.extra_fields_v3() {
+            Ok(e3) => return Ok(HeaderExtra::V3(e3)),
+            Err(source) if h.extra_data.first() == Some(&xone_primitives::EXTRA_V3_VERSION) => {
+                return Err(AnchorError::ExtraV3 {
+                    number: h.number,
+                    source,
+                });
+            }
+            Err(_) => {}
+        }
     }
     h.extra_fields_v2()
-        .map(|f| f.round)
+        .map(HeaderExtra::V2)
         .map_err(|source| AnchorError::Extra {
             number: h.number,
             source,
         })
+}
+
+/// The round of a V2 or WP v0.6 V3 header; the V2 switch block is round 0 and has no V2 extra fields.
+fn round_of(spec: &ChainSpec, v2: &V2, h: &Header) -> Result<u64, AnchorError> {
+    if h.number == v2.switch_block {
+        return Ok(0);
+    }
+    match decode_header_extra(spec, h)? {
+        HeaderExtra::V2(f) => Ok(f.round),
+        HeaderExtra::V3(f) => Ok(f.round),
+    }
+}
+
+fn map_qc_err(e: V2Error) -> AnchorError {
+    match e {
+        V2Error::BelowThreshold {
+            unique,
+            required,
+            masternodes,
+        } => AnchorError::UnderThreshold {
+            unique,
+            required,
+            masternodes,
+        },
+        other => AnchorError::ForgedCertificate(other),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_v2_or_hybrid_qc(
+    spec: &ChainSpec,
+    sw_number: u64,
+    gap: u64,
+    qc: &QuorumCert,
+    set: &[Address],
+    threshold: f64,
+    vote_keys: Option<&BTreeMap<Address, Bytes>>,
+) -> Result<(), AnchorError> {
+    #[cfg(feature = "pq-devnet")]
+    {
+        if xone_consensus::v2::hybrid::keys_required(spec, gap) {
+            let Some(keys) = vote_keys else {
+                return Err(AnchorError::MissingPqKeys(gap));
+            };
+            let index = xone_primitives::pq_registry::epoch_index(sw_number, spec.xdpos.epoch);
+            let family = xone_consensus::v2::hybrid::Family::of_epoch(spec, index);
+            return xone_consensus::v2::hybrid::verify_qc(spec, family, keys, qc, set, threshold)
+                .map_err(map_qc_err);
+        }
+    }
+    #[cfg(not(feature = "pq-devnet"))]
+    {
+        let _ = (sw_number, vote_keys);
+        if spec
+            .xdpos
+            .v2
+            .as_ref()
+            .is_some_and(|v| gap > v.switch_block && spec.is_pq_consensus_gap(gap))
+        {
+            return Err(AnchorError::PqDevnetOff);
+        }
+    }
+    verify_qc(qc, set, threshold).map_err(map_qc_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_v3_sidecar_qc(
+    spec: &ChainSpec,
+    h: &Header,
+    e3: &ExtraFieldsV3,
+    want: &BlockInfo,
+    gap: u64,
+    set: &[Address],
+    threshold: f64,
+    pq: PqAnchorContext<'_>,
+) -> Result<(), AnchorError> {
+    if e3.quorum_cert.proposed_block_info != *want {
+        return Err(AnchorError::QcBlockMismatch(h.number));
+    }
+    if e3.quorum_cert.gap_number != gap {
+        return Err(AnchorError::GapNumber {
+            want: gap,
+            got: e3.quorum_cert.gap_number,
+        });
+    }
+    e3.quorum_cert
+        .validate_bitmap()
+        .map_err(|source| AnchorError::ExtraV3 {
+            number: h.number,
+            source,
+        })?;
+    #[cfg(not(feature = "pq-devnet"))]
+    {
+        let _ = (spec, set, threshold, pq);
+        Err(AnchorError::PqDevnetOff)
+    }
+    #[cfg(feature = "pq-devnet")]
+    {
+        let hash = h.hash();
+        let Some(sidecar) = pq.sidecars.and_then(|m| m.get(&hash)) else {
+            return Err(AnchorError::MissingSidecar {
+                number: h.number,
+                hash,
+            });
+        };
+        let bitmap = &e3.quorum_cert.signer_bitmap;
+        let slots: Vec<usize> = (0..xone_primitives::MAX_SIGNER_SLOTS)
+            .filter(|&i| (bitmap[i / 8] >> (i % 8)) & 1 == 1)
+            .collect();
+        if sidecar.qc_sigs.len() != slots.len() {
+            return Err(AnchorError::SidecarMismatch {
+                number: h.number,
+                why: "qc signature count does not match signer bitmap",
+            });
+        }
+        if xone_primitives::compute_sigs_root(&sidecar.qc_sigs, &sidecar.seal_sig)
+            != e3.quorum_cert.sigs_root
+        {
+            return Err(AnchorError::SidecarMismatch {
+                number: h.number,
+                why: "sigs_root does not match header commitment",
+            });
+        }
+        if h.validator.len() != 32
+            || alloy_primitives::keccak256(&sidecar.seal_sig).as_slice() != h.validator.as_ref()
+        {
+            return Err(AnchorError::SidecarMismatch {
+                number: h.number,
+                why: "seal signature does not match header validator hash",
+            });
+        }
+        if let Some(ref ec_qc) = sidecar.ecdsa_qc_sigs {
+            if ec_qc.len() != sidecar.qc_sigs.len() {
+                return Err(AnchorError::SidecarMismatch {
+                    number: h.number,
+                    why: "ecdsa qc signature count does not match qc_sigs",
+                });
+            }
+        }
+        if xone_consensus::v2::hybrid::keys_required(spec, gap) && pq.vote_keys.is_none() {
+            return Err(AnchorError::MissingPqKeys(gap));
+        }
+        #[allow(clippy::as_conversions)]
+        let required = ((set.len() as f64) * threshold).ceil().max(1.0) as usize;
+        let mut seen = BTreeSet::new();
+        for (i, (&slot, sig)) in slots.iter().zip(&sidecar.qc_sigs).enumerate() {
+            let addr = set
+                .get(slot)
+                .copied()
+                .ok_or(AnchorError::UnknownSignerSlot {
+                    number: h.number,
+                    slot,
+                })?;
+            if !seen.insert(addr) {
+                return Err(AnchorError::SidecarMismatch {
+                    number: h.number,
+                    why: "duplicate signer address",
+                });
+            }
+            let ec = sidecar
+                .ecdsa_qc_sigs
+                .as_ref()
+                .and_then(|v| v.get(i))
+                .map(|s| s.as_slice());
+            if !xone_consensus::v2::hybrid::sidecar_qc_signer_ok(
+                spec,
+                pq.vote_keys,
+                want,
+                gap,
+                addr,
+                sig,
+                ec,
+            ) {
+                return Err(AnchorError::ForgedCertificate(V2Error::PqSignature(addr)));
+            }
+        }
+        if seen.len() < required {
+            return Err(AnchorError::UnderThreshold {
+                unique: seen.len(),
+                required,
+                masternodes: set.len(),
+            });
+        }
+        Ok(())
+    }
 }
 
 struct Run(Vec<Link>);
@@ -294,7 +537,13 @@ impl Headers for Run {
     }
 }
 
-fn v2_proof(spec: &ChainSpec, v2: &V2, a: &Anchor, at: usize) -> Result<(), AnchorError> {
+fn v2_proof(
+    spec: &ChainSpec,
+    v2: &V2,
+    a: &Anchor,
+    at: usize,
+    pq: PqAnchorContext<'_>,
+) -> Result<(), AnchorError> {
     let (e, g) = (spec.xdpos.epoch, spec.xdpos.gap);
     let sw = &a.headers[0];
     if !of_header(v2, e, sw).map_err(AnchorError::Consensus)?.0 {
@@ -328,52 +577,41 @@ fn v2_proof(spec: &ChainSpec, v2: &V2, a: &Anchor, at: usize) -> Result<(), Anch
     for (i, h) in a.headers[..=end].iter().enumerate() {
         links.push(Link {
             number: h.number,
-            round: round_of(v2, h)?,
+            round: round_of(spec, v2, h)?,
             hash: h.hash(),
             parent: h.parent_hash,
         });
         if i <= at {
             continue;
         }
-        let qc = h
-            .extra_fields_v2()
-            .map_err(|source| AnchorError::Extra {
-                number: h.number,
-                source,
-            })?
-            .quorum_cert;
         let prev = &links[i - 1];
         let want = BlockInfo {
             hash: prev.hash,
             round: prev.round,
             number: prev.number,
         };
-        if qc.proposed_block_info != want {
-            return Err(AnchorError::QcBlockMismatch(h.number));
-        }
-        if qc.gap_number != gap {
-            return Err(AnchorError::GapNumber {
-                want: gap,
-                got: qc.gap_number,
-            });
-        }
-        let round = qc.proposed_block_info.round;
         let threshold = v2
-            .config_at_round(round)
-            .ok_or(AnchorError::NoConfig(round))?
+            .config_at_round(want.round)
+            .ok_or(AnchorError::NoConfig(want.round))?
             .cert_threshold;
-        verify_qc(&qc, &set, threshold).map_err(|e| match e {
-            V2Error::BelowThreshold {
-                unique,
-                required,
-                masternodes,
-            } => AnchorError::UnderThreshold {
-                unique,
-                required,
-                masternodes,
-            },
-            other => AnchorError::ForgedCertificate(other),
-        })?;
+        match decode_header_extra(spec, h)? {
+            HeaderExtra::V2(e2) => {
+                let qc = &e2.quorum_cert;
+                if qc.proposed_block_info != want {
+                    return Err(AnchorError::QcBlockMismatch(h.number));
+                }
+                if qc.gap_number != gap {
+                    return Err(AnchorError::GapNumber {
+                        want: gap,
+                        got: qc.gap_number,
+                    });
+                }
+                verify_v2_or_hybrid_qc(spec, sw.number, gap, qc, &set, threshold, pq.vote_keys)?;
+            }
+            HeaderExtra::V3(e3) => {
+                verify_v3_sidecar_qc(spec, h, &e3, &want, gap, &set, threshold, pq)?;
+            }
+        }
     }
     // The QC in the last header certifies the block two above the checkpoint: that commits it.
     let proposed = links[end - 1];
@@ -504,7 +742,7 @@ impl<'a> PinChain<'a> {
             v2,
             last: Link {
                 number: h.number,
-                round: round_of(v2, h)?,
+                round: round_of(spec, v2, h)?,
                 hash: pin.1,
                 parent: h.parent_hash,
             },
@@ -541,7 +779,7 @@ impl<'a> PinChain<'a> {
         }
         let link = Link {
             number: h.number,
-            round: round_of(self.v2, h)?,
+            round: round_of(self.spec, self.v2, h)?,
             hash: h.hash(),
             parent: h.parent_hash,
         };

@@ -1,11 +1,13 @@
 # Release
 
-GitHub Actions is on a billing hold, so every step runs locally with `ci/release.sh`; the commands and
+Every step runs locally with `ci/release.sh`; the commands and
 their output are recorded in `docs/ops/release-rehearsal.md`. A CI job later runs the same script.
 
 ## Cut a release
 
 1. `main` is green, the gate the release claims is recorded, the workspace version and `CHANGELOG.md` are bumped by PR, merged.
+   - Describe each change in the changelog without private issue or pull request numbers. Run
+     `python3 -I ci/check-public-ids.py` before submitting the version bump.
    - If the release changes the version of a consensus verify library (`ml-dsa`, `fips205`, `secp256k1` and its `secp256k1-sys`, `k256`), check that the change followed the [verdict-freeze rule](../pq/implementations.md#7b-verdict-freeze-rule-for-consensus-verify-libraries): identical verdicts on the full vector sets, and a verdict change only behind a fork row. `ci/check-verdict-freeze.sh` (in `make premerge`) must pass on the release commit.
 2. The owner tags `vX.Y.Z` on the merge commit. The tag must equal `v<[workspace.package] version>`.
 3. On a clean checkout of the tag: `XONE_MINISIGN_SECRET=<caller temp dir>/<secret key of the release key id> ci/release.sh` (or `make release`). Output in `dist/`:
@@ -18,8 +20,8 @@ their output are recorded in `docs/ops/release-rehearsal.md`. A CI job later run
 | `xone-<v>.provenance.json` | in-toto Statement v1, SLSA provenance v1 shape: builder id, commit, tag, toolchain, start and finish time, `SOURCE_DATE_EPOCH`, RUSTFLAGS, hashes of `Cargo.lock`, `rust-toolchain.toml` and `ci/release.sh`, subject digests, warnings |
 | `SHA256SUMS` | over every file above |
 | `xone-rs-v<v>-linux-<amd64,arm64>` | raw static binary for the installer, the same file as in the tarball |
-| `xone-rs-v<v>-linux-<amd64,arm64>-pq` | raw static binary built with `--features pq-devnet,rlpx-pq` (in `target/pq`), the only build that runs XDC QNet (`--network qnet`, chain 5051); same static and stamp checks, and its own size budget `XONE_PQ_SIZE_BUDGET` (default 62925551 bytes, the 59929096-byte x86_64 musl -pq dry-run build plus 5 percent; the default artifacts keep `XONE_SIZE_BUDGET`); no tarball, package or image |
-| `SHA256SUMS.minisig` | minisign signature of `SHA256SUMS` by the pinned release key (`XONE_PUBLISH_KEY_ID`, default `0284F88EE0FDBA19`), verified by the script with the pinned public key of that id |
+| `xone-rs-v<v>-linux-<amd64,arm64>-pq` | raw static binary built with `--features pq-devnet,rlpx-pq` (in `target/pq`), the only build that runs XDC QNet (`--network qnet`, chain 5051); same static and stamp checks, and its own size budget `XONE_PQ_SIZE_BUDGET` (default 75000000 bytes; the default artifacts keep `XONE_SIZE_BUDGET`); no tarball, package or image |
+| `SHA256SUMS.minisig` | minisign signature of `SHA256SUMS` by a pinned release key (`0284F88EE0FDBA19` or `E5AFAF5A3CE3E869` by default; `XONE_PUBLISH_KEY_ID` narrows it to one id), verified by the script with the pinned public key of that id |
 
 Binaries are static (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`): no libc on the host is
 needed, so they start on Ubuntu 20.04 and later and Debian 11 and later. The script builds with
@@ -29,7 +31,7 @@ needed, so they start on Ubuntu 20.04 and later and Debian 11 and later. The scr
 `PATH` (`exec python3 -m ziglang "$@"`). For aarch64, use cargo-zigbuild 0.23.0 or later so it filters
 the `--fix-cortex-a53-843419` linker argument from rustc before invoking Zig. The script also refuses a
 binary that is not static, has any `GLIBC` symbol (`objdump -T`), or is larger than the size budget
-(`ci/release.sh` `XONE_SIZE_BUDGET`, default 60937733 bytes: the audited (`cargo auditable zigbuild`) x86_64 musl build at main of 7 Dec 2026, 58035936 bytes, plus 5 percent; `ci/check-release-tree.sh` keeps its own glibc budget of 52570056 bytes, the measured default-features glibc release of v0.2.7, 47790960 bytes, plus 10 percent. Before that it was 41101392, the 34251160-byte release after `profiling` moved off the default feature set, plus 20 percent. Between v0.2.0 and v0.2.7 the `.text` section grew from 28.9 MiB to 34.4 MiB (`cargo bloat --crates`), mostly in xone_executor (+1.2 MiB), xone_node (+1.2 MiB), revm (+1.1 MiB over handler, interpreter and context) and std (+0.8 MiB); `run_block` is built 14 times and the revm handler 26 times (generic copies), which is the next place to cut; `ci/check-release-tree.sh` builds `cargo build --locked --release -p xone` and checks the same number). The default release binary includes jemalloc (the system allocator kept freed memory, 5-7 GB RSS in a full sync) but not pprof; operators who want pprof build with `--features profiling`. Record the
+(`ci/release.sh` `XONE_SIZE_BUDGET`, default 75000000 bytes since 29 Dec 2026; previously 60937733 bytes: the audited (`cargo auditable zigbuild`) x86_64 musl build at main of 7 Dec 2026, 58035936 bytes, plus 5 percent; `ci/check-release-tree.sh` uses the same budget of 75000000 bytes since 29 Dec 2026; previously its glibc budget was 52570056 bytes, the measured default-features glibc release of v0.2.7, 47790960 bytes, plus 10 percent. Before that it was 41101392, the 34251160-byte release after `profiling` moved off the default feature set, plus 20 percent. Between v0.2.0 and v0.2.7 the `.text` section grew from 28.9 MiB to 34.4 MiB (`cargo bloat --crates`), mostly in xone_executor (+1.2 MiB), xone_node (+1.2 MiB), revm (+1.1 MiB over handler, interpreter and context) and std (+0.8 MiB); `run_block` is built 14 times and the revm handler 26 times (generic copies), which is the next place to cut; `ci/check-release-tree.sh` builds `cargo build --locked --release -p xone` and checks the same number). The default release binary includes jemalloc (the system allocator kept freed memory, 5-7 GB RSS in a full sync) but not pprof; operators who want pprof build with `--features profiling`. Record the
 stripped sizes (printed as `release: sizes ...` and stored under `xone:binarySizes` in the provenance file) in the release notes.
 
 Run record, 7 Dec 2026 (dry run on a shared build host under load; `XONE_DRY_RUN=1 XONE_UNSIGNED=1 XONE_BUILD_IMAGE=0`, default `XONE_TARGETS`, scratch `XONE_DIST`, local tag `v0.2.13` that was never pushed; nothing signed, released or published). Head: main as built on 7 Dec 2026. rustc 1.100.1 (20ddd0171 2026-11-25), cargo-zigbuild 0.24.1, zig 0.17.1 (`pip install ziglang`). Both targets passed the static, no-`GLIBC` and size checks, and the stamp check for x86_64.
@@ -62,7 +64,7 @@ Local arm64 build (not a release): `make arm64` (`ci/build-arm64.sh`) builds `aa
 
 ## Publish without Actions
 
-GitHub Actions is on a billing hold, so the first public download channel and the
+The first public download channel and the
 Docker Hub image are published from a clean checkout of a tag, after `ci/release.sh`
 has written `dist/`:
 
@@ -73,11 +75,12 @@ ci/publish.sh vX.Y.Z
 `ci/release.sh` writes the final `SHA256SUMS` (tarballs, packages, the raw installer binaries
 `xone-rs-vX.Y.Z-linux-amd64` and `-linux-arm64`, SBOM, CBOM and provenance) and signs it; `ci/publish.sh`
 writes nothing into `dist/` (or `XONE_DIST`). It first checks `sha256sum -c SHA256SUMS` (every name a
-plain file name) and `minisign -V` of `SHA256SUMS.minisig` with one pinned release key, chosen by key id: `XONE_PUBLISH_KEY_ID`, which defaults to `0284F88EE0FDBA19`. v0.2.20 is
-signed with `0284F88EE0FDBA19`. The key is the pinned public key under `keys/` whose own key id is that value (read from
-the key itself, not from its file name); the signature file must carry the same id. The backup key (`FBDFDB52E30E8421`)
-is never accepted and no second signature (`SHA256SUMS.v2.minisig`) is. For v0.2.20 `XONE_PUBLISH_KEY_ID` stays unset, so the `0284F88EE0FDBA19` default applies. A later release that is signed by another
-pinned key sets `XONE_PUBLISH_KEY_ID` on purpose. `XONE_MINISIGN_PUBKEY`, when set, must equal the pinned key. The
+plain file name) and `minisign -V` of `SHA256SUMS.minisig` with a pinned release key, chosen by key id: by default the signature must be
+by `0284F88EE0FDBA19` or by `E5AFAF5A3CE3E869`, and `XONE_PUBLISH_KEY_ID`, when set, narrows the check to that one key id. v0.2.20 is
+signed with `0284F88EE0FDBA19`, and v0.2.22-2 with `E5AFAF5A3CE3E869`. The key is the pinned public key under `keys/` whose own key id is the id of the signature (read from
+the key itself, not from its file name). The backup key (`FBDFDB52E30E8421`)
+is never accepted and no second signature (`SHA256SUMS.v2.minisig`) is. `XONE_PUBLISH_KEY_ID` stays unset unless the check should accept only one key.
+`XONE_MINISIGN_PUBKEY`, when set, must equal one of the keys that the run accepts. The
 signed trusted comment of `SHA256SUMS.minisig` must name the same 40-hex commit as the provenance. Before any upload
 or image push (not in `--dry-run`), it reads the public repository with `git ls-remote` (read-only, never a push) and
 stops unless that commit is a branch tip or tag there; a network error, an empty answer or a missing commit stops the
@@ -114,7 +117,7 @@ Credentials are read from the environment, never from this repository:
 | `DOCKERHUB_USERNAME` | Docker Hub user that can push `xonesh/xone` |
 | `DOCKERHUB_TOKEN` | Docker Hub access token (`docker login`) |
 | `CLOUDFLARE_API_TOKEN` | optional; only if you switch the upload to `wrangler r2 object put` |
-| `XONE_PUBLISH_KEY_ID` | the key id that `SHA256SUMS.minisig` must be by; leave unset for v0.2.20 (default `0284F88EE0FDBA19`). The pinned public key is the file under `keys/` that has that id |
+| `XONE_PUBLISH_KEY_ID` | when set, the one key id that `SHA256SUMS.minisig` must be by; unset, `0284F88EE0FDBA19` and `E5AFAF5A3CE3E869` are both accepted. The pinned public key is the file under `keys/` that has that id |
 | `XONE_MINISIGN_PUBKEY` | optional; when set it must equal the pinned public key of that id (a public value, not a credential) |
 
 `ci/publish.sh --probe-r2` uploads one object under `xone/_dryrun-<id>/ping.txt` and
@@ -133,7 +136,7 @@ The xone.sh installer follow-up (a later change in the xone.sh site repository) 
 `_redirects` `/bin/*` at `https://dl.xone.sh/xone/:splat` and adds a `linux-arm64`
 case to `install.sh`.
 
-When Actions billing is restored, `.github/workflows/docker.yml` also logs in to
+When the workflow is enabled, `.github/workflows/docker.yml` also logs in to
 Docker Hub with `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` and copies the GHCR index
 to `docker.io/xonesh/xone`, and runs `ci/publish.sh --skip-docker` with the `R2_*`
 secrets so the raw binaries and `latest.json` land on the same release. For that, the GitHub release
@@ -172,12 +175,14 @@ Workflow actions are pinned by commit hash with minimal permissions, and `ci/che
 
 ## Key rotation (December 2026)
 
-Two release keys are pinned in the tree and in every build from v0.2.14 on:
+Four release keys are pinned in the tree. The primary and the first key are pinned in every build from v0.2.14 on; the 2026 v2 and v3 keys are pinned beside them:
 
 | File | Key id | Signs |
 |---|---|---|
 | `keys/xone-release.minisign.pub` | `B0E836A61C935FB1` (`RWSxX5McpjbosBVDqOjM9zU7uC1KVLs0K0QAZVGYrysa+EcgGOkVrg70`) | the primary key: pinned in every build from v0.2.14; no published release is signed with it yet |
 | `keys/xone-release-2026-v1.minisign.pub` | `0284F88EE0FDBA19` (`RWQZuv3gjviEAqM/VzzO90gjXb9JxvMhb8hY90AuJb700OOIsfZEhZ2b`) | the first key: signed v0.2.11 to v0.2.13. It stays trusted, so those releases keep verifying, and it can sign a release alone |
+| `keys/xone-release-2026-v2.minisign.pub` | `9B4444AC58D1E48A` (`RWSK5NFYrEREmwL95WNrS4KIW4qQyTJma4fzrQ4PQoEhAopJv9cxsf5C`) | the 2026 v2 key: pinned beside the primary and the first key. Both earlier keys stay trusted |
+| `keys/xone-release-2026-v3.minisign.pub` | `E5AFAF5A3CE3E869` (`RWRp6OM8Wq+v5c44KCm1Nu3l0Xf4+nRcAlQukxFbESdvM7I2gejekzAc`) | the 2026 v3 key: signed v0.2.22-2. Pinned beside the earlier keys, which stay trusted |
 
 `keys/xone-release.minisign.backup.pub` (`FBDFDB52E30E8421`) is the backup key: pinned for rotation only, it never signs, and
 neither `xone upgrade` nor the installer trusts it.
@@ -185,8 +190,8 @@ neither `xone upgrade` nor the installer trusts it.
 `xone upgrade prepare` accepts a `SHA256SUMS.minisig` by either key (`--pubkey <file>` replaces both).
 A build up to v0.2.13 trusts only the first key and cannot be told otherwise except with `--pubkey`.
 **A release signed by the first key (`0284F88EE0FDBA19`) alone:** its `SHA256SUMS.minisig` is by that key and
-there is no second signature file, so a v0.2.13 node accepts it by default. `ci/publish.sh` checks exactly that key by
-default (`XONE_PUBLISH_KEY_ID`, see Publishing). `ci/release.sh` can build such a release as an unsigned stage
+there is no second signature file, so a v0.2.13 node accepts it by default. `ci/publish.sh` accepts that key or the 2026 v3 key (`E5AFAF5A3CE3E869`) by
+default (`XONE_PUBLISH_KEY_ID`, when set, narrows the check to one key id; see Publishing). `ci/release.sh` can build such a release as an unsigned stage
 (`XONE_UNSIGNED=1`, no `XONE_DRY_RUN`): it writes the real artifacts and `SHA256SUMS`, no `SHA256SUMS.minisig` and no
 dry-run marker, and prints an `UNSIGNED STAGE` line. The owner then signs `SHA256SUMS` with the first key on the build box
 and `ci/publish.sh` verifies the signature. A bridge release with two signatures is no longer accepted by `ci/publish.sh`;
@@ -264,7 +269,7 @@ matters: the binary is static.
 
 ## Not covered here
 
-CI on a tag (`.github/workflows/release.yml`, blocked by the billing hold); a run of the aarch64 binary (it is built and stamp-checked from its strings; no arm host or qemu here); the
+CI on a tag (`.github/workflows/release.yml`, not run on a tag yet); a run of the aarch64 binary (it is built and stamp-checked from its strings; no arm host or qemu here); the
 the 15-minute timed install by a second person; the public installer (`one.sh`)
 decision; the release key; image signing; SBOM and provenance signing beyond the
 `SHA256SUMS` signature. Image push to Docker Hub and the R2 upload are in the section above.

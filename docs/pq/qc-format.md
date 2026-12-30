@@ -1,6 +1,8 @@
 # Hybrid vote and QC byte format, and the lab QC verifier
 
-Active on QNet (chain 5051, devnet) from block 2700, for ML-DSA-65 only: hybrid votes, timeouts, seals and QCs apply in each epoch whose switch block is at or after `pqConsensusBlock` 2700 (the epoch is 900 blocks, so the first one is block 2700). Not active on any other network. Not active on any network, including QNet: ML-DSA-87, SLH-DSA-SHA2-128s and `leanXMSS-Keccak256-2L16` in a vote. In a build without the `pq-devnet` feature the shipping rule `never_active` refuses every PQ id, so a hybrid vote counts for nothing there (lab test `hybrid_qc_rules`). The verifier below lives in the non-shipping lab (`labs/pq/src/qc.rs`) behind the PQ verifier interface issue `PqVerifier` interface. Rules come from [proposals/validators-qc-tc.md](proposals/validators-qc-tc.md); activation is [apothem-activation.md](apothem-activation.md) section 4.
+Under the [QNet schedule](README.md#qnet-schedule), the hybrid vote and QC rules apply to epochs whose switch block is at or after `pqConsensusBlock`. The initial format pairs ECDSA with ML-DSA-65. From `pqV06SidecarBlock`, [version 3 headers](../../spec/consensus/pq-v06-block-format.md) carry a seal hash and the signatures travel in a sidecar.
+
+The [lab verifier](../../labs/pq/src/qc.rs) uses the `PqVerifier` interface. With `never_active` it rejects every PQ id (see `hybrid_qc_rules`). See the [validator proposal](proposals/validators-qc-tc.md) and section 4 of the [activation plan](apothem-activation.md).
 
 ## 1. Signed bytes (explicit domains)
 

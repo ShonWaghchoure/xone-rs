@@ -13,11 +13,24 @@ use xone_node::services::core::Core;
 /// The flag is process-wide: the tests take turns.
 static FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn import_1800(tag: &str) -> (Core, alloy_primitives::B256) {
-    let blocks = vectors(1800);
+/// Opens a store for one import of 1800 blocks. Group commit: a store that syncs every block to the
+/// device waits on the disk for minutes per import on a busy host (the six imports of this file ran
+/// past 17 minutes); the rows are read back in the same process, so no test here needs each block
+/// on the device.
+fn open(tag: &str, archive: bool) -> Core {
     let dir = scratch(tag);
     let net = Network::Apothem;
-    let core = Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap();
+    let o = xone_node::services::core::Opts {
+        archive,
+        group_commit: true,
+        ..Default::default()
+    };
+    Core::open_opts(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0, o).unwrap()
+}
+
+fn import_1800(tag: &str) -> (Core, alloy_primitives::B256) {
+    let blocks = vectors(1800);
+    let core = open(tag, false);
     for b in &blocks[1..] {
         let (h, body) = parts(b);
         core.import(h, body, xone_node::services::core::now())
@@ -55,14 +68,7 @@ fn a_paying_block_stores_its_record_only_with_the_flag() {
 }
 
 fn import_archive(tag: &str) -> Core {
-    let dir = scratch(tag);
-    let net = Network::Apothem;
-    let o = xone_node::services::core::Opts {
-        archive: true,
-        ..Default::default()
-    };
-    let core =
-        Core::open_opts(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0, o).unwrap();
+    let core = open(tag, true);
     for b in &vectors(1800)[1..] {
         let (h, body) = parts(b);
         core.import(h, body, xone_node::services::core::now())

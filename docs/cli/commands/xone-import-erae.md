@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Import pre- and post-merge history from EraE noproofs files (.ere / .erae) in a directory into the datadir of an Ethereum network (--chain). With --remote-url, missing epoch files are downloaded from that https mirror (or http on a loopback host) first, checked against --checksums or the mirror's checksums_sha256.txt, and an interrupted download resumes on the next run. Every file is verified (layout, chain links, total difficulty and accumulator when present, and sha256 against --checksums or the directory's checksums_sha256.txt when that file exists), then each block goes through the node's block validation and durable commit. Proof-profile files are refused.
+Import pre- and post-merge history from EraE noproofs files (.ere / .erae) in a directory into the datadir of an Ethereum network (--chain) or an XDC network. With --remote-url, missing epoch files are downloaded from that https mirror (or http on a loopback host) first, checked against --checksums or the mirror's checksums_sha256.txt, and an interrupted download resumes on the next run. Every file is verified (layout, chain links, total difficulty and accumulator when present, and sha256 against --checksums or the directory's checksums_sha256.txt when that file exists), then each block goes through the node's block validation and durable commit. On an XDC network every file is also checked against the chain's genesis, held blocks and required blocks before the first block is written. Proof-profile files are refused.
 
 Usage: xone import-erae [OPTIONS] <dir>
 

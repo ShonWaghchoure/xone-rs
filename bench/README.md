@@ -74,6 +74,10 @@ records, labelled SYNTHETIC; they are not measurements.
 
 `bench/rpc/gen.py` makes a fixed request set from a block window and `bench/rpc/compare.py` runs it against two endpoints: result check, p50/p95/p99 per method at each rate, the highest sustainable rate, and a p95 regression rule against an earlier run. See `bench/rpc/README.md`. Check: `python3 -I bench/rpc/test_compare.py`.
 
+## Mainnet cold-sync comparison
+
+`ops/bench/cold-sync-compare.sh` runs interleaved baseline and candidate cold snap syncs on one host with a fixed snap peer set. See `docs/ops/cold-sync-compare.md`. Check: `python3 -I ci/tests/test_ops_cold_sync_compare.py`.
+
 ## Engine API replay (box-local)
 
 `bench/engine-replay/` generates five Prague 60M-gas fixtures and replays them

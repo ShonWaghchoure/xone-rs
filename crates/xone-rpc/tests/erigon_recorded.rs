@@ -61,6 +61,7 @@ fn header_of(v: &Value) -> Header {
         requests_hash: h(v, "requestsHash"),
         block_access_list_hash: h(v, "blockAccessListHash"),
         slot_number: qty(v, "slotNumber"),
+        epoch_proof_hash: None,
     }
 }
 

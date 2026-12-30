@@ -23,6 +23,15 @@ alert. A restart that leaves no observable change between scrapes can still hide
 | Failed handshakes exceed 10% of all `xone_p2p_rlpx_handshakes_total` over a five-minute rate window for 15 minutes | `XonePqRlpxHandshakeFailureRatio` |
 | `xone_tls_refusals_total` rises on an endpoint labeled `pq_tls_expected="true"` | `XonePqTlsRefusals` |
 | `xone_evm_pq_verify_total` rises for `malformed` or `out_of_gas` | `XonePqVerifyErrors` |
+| `xone_pq_epoch_prover_circuit_open` is 1 for 1 minute | `XonePqEpochProverCircuitOpen` |
+| `xone_pq_sidecar_unproven_epochs` stays above 10, the sidecar retention window K, for 10 minutes | `XonePqSidecarBacklog` |
+
+An open circuit breaker stops new proof work on that node until it restarts. The backlog alert can
+also fire on a node that runs no prover, because it counts epochs whose proof has not reached the
+node. An archive node keeps every sidecar across a restart but rebuilds proof commits only from
+recent blocks, so its count may then include old proven epochs. If `XonePqSidecarBacklog` fires on a
+restarted archive node, first confirm on another node that those epochs have proofs on chain. Then
+silence it for that instance only, with an end time.
 
 Set `pq_expected: "true"` on each scrape target that should run strict RLPx. Keep the `p2p` metrics
 category enabled on those nodes. For a TLS listener that should be quiet, use metric relabeling to
@@ -64,9 +73,38 @@ Refusals can rise during a planned rollout as peers and clients change policy.
 
 `xone_p2p_pq_hybrid_enabled` (every build) is 1 when the build may negotiate the hybrid RLPx handshake.
 
+## Epoch proofs and P0 registration
+
+Build `xone-node` with `pq-devnet` and include `chain` if filtering with
+`--metrics.categories`. The prover counters start at zero. Sidecar and registration
+gauges appear after their first samples. A missing gauge means the value is unknown.
+
+| Metric | How to read it |
+|---|---|
+| `xone_pq_epoch_prover_jobs_total` | Counter by `result` (`queued`, `completed`, `failed`, `panicked`, `cancelled`). The queued count is cumulative. Use changes over time to compare submissions and completions. |
+| `xone_pq_epoch_prover_circuit_open` | A value of 1 means repeated backend failures opened the circuit breaker. Check the prover logs. |
+| `xone_pq_epoch_prover_last_prove_ms`, `xone_pq_epoch_prover_last_proof_bytes` | Duration in milliseconds and payload size in bytes of the last completed proof. Check for a completion before interpreting the initial zeros. |
+| `xone_pq_sidecar_entries`, `xone_pq_sidecar_bytes` | Number of epoch and block pairs in the in-memory window (32 MiB) and their payload bytes. |
+| `xone_pq_sidecar_disk_entries`, `xone_pq_sidecar_disk_bytes` | Sidecar files a full node holds in `<datadir>/xone/pq-sidecars` and their bytes, at most 4 GiB and 65,536 files plus the ones that mirror the in-memory window. An archive node has no limit there and reports 0. |
+| `xone_pq_sidecar_unproven_epochs` | Distinct stored epochs with no locally pooled proof and no known on-chain commitment. If this grows across epoch boundaries, check prover completions and the circuit breaker. |
+| `xone_pq_sidecar_peer_bytes` | Store bytes charged to peers: chunks of sidecars not yet settled against their header. Settled sidecars release this charge. A value that stays near the 4 MiB per-peer cap times the peer count means peers send sidecars that never settle. |
+| `xone_pq_sidecar_evictions_total` | Counter by `reason`: `cap` (memory or disk budget full, sidecar dropped before its retention ended, full nodes only), `retention` (window passed after the epoch proof commit), `proved` (epoch proof committed). A sidecar that leaves memory and stays on disk is not counted. A steady `cap` rate means peers can no longer fetch the oldest unproven blocks here: look for `sidecar disk budget is full` or `cannot write a sidecar to disk` in the log, then check the prover and the free disk space. |
+| `xone_pq_sidecar_fetch_timeouts_total`, `xone_pq_sidecar_fetch_retries_total` | `0xec` sidecar requests that timed out, and requests sent to another peer after the first one. Each retry waits twice as long as the request before it. |
+| `xone_pq_sidecar_withheld_total`, `xone_pq_sidecar_parked_blocks` | Blocks whose sidecar was still missing at the 16 s availability timeout, and blocks kept but not imported while they wait for their sidecar. A parked block is not invalid: it imports when a matching sidecar arrives. |
+| `xone_pq_sidecar_withhold_penalties_total` | Withholding points given to peers that sent a block and then let the request for its sidecar time out. A peer at 4 points is disconnected. Points decay by 1 every 64 s and a late valid answer refunds one. |
+| `xone_pq_p0_registered_candidates`, `xone_pq_p0_total_candidates` | Candidates with an effective registry key and all candidates at the sampled head. These counts give each candidate equal weight. |
+| `xone_pq_p0_registered_stake_bps`, `xone_pq_p0_meets_90pct` | Registered share of candidate stake rounded down to basis points. The flag changes from 0 to 1 at 9,000 bps. Zero total stake gives 0 for both. |
+| `xone_pq_registered_stake_ratio`, `xone_pq_p0_registered_stake_ratio` | Two names for the same fraction from 0 to 1. Use either one. Summing them double-counts stake. |
+
+For a rollout decision, query [`eth_getPqRegistrationReadiness`](../rpc/pq.md#eth_getpqregistrationreadiness)
+at the intended block. The gauge samples the head and can move past a gap block
+between scrapes. Compare the RPC's `registeredStakeBps` with `0x2328` (9,000).
+For example, three of four candidates can meet the threshold if their combined
+`0x88` caps represent 90% of total stake. The flag alone does not activate P1.
+
 ## Ethstats `pq-transport` event
 
-A `pq-devnet` build with `--ethstats` and `--rlpx.pq` other than `off` sends one extra ethstats event, `pq-transport`, right after `stats` in every report (on connect, then every 15 s). A node with `--rlpx.pq off`, and every build without `pq-devnet`, sends none, so the frames of a release build are the geth set, byte for byte. The fields are the metrics above, read at the same moment:
+A `pq-devnet` build with `--ethstats` and `--rlpx.pq` other than `off` sends one extra ethstats event, `pq-transport`, right after `stats` in every report (on connect, then every 15 s). A node with `--rlpx.pq off`, and every build without `pq-devnet`, sends none, so the frames of a release build are the geth set, byte for byte. The event reports transport metrics only. It omits P0 registration and prover data.
 
 ```json
 {"emit":["pq-transport",{"id":"<node name>","at":1796789000,
@@ -83,7 +121,8 @@ A `pq-devnet` build with `--ethstats` and `--rlpx.pq` other than `off` sends one
 
 - `rlpx-pq` on `xone-net`, `xone-node` and `bin/xone`: the BEP-708 RLPx v5 handshake ([docs/pq/hybrid-kem.md](../pq/hybrid-kem.md)).
 - `pq-devnet` on `xone-evm`: the precompile families appear whenever the binary links `xone-evm` with this feature (`cargo build -p xone --features rlpx-pq,xone-evm/pq-devnet`). The precompiles run only on a custom devnet genesis with `"pqDevnet": true` in its `config`; every built-in network has it false ([docs/pq/precompile-devnet.md](../pq/precompile-devnet.md)).
-- `pq-devnet` or `pq-profiles-lab` on `xone-consensus`: the `xone_pq_*` series appear in a build that links the feature. A default or release build has none of them and its scrape does not change. Two planned series are not exposed: `xone_pq_masternodes_registered` and `xone_pq_accounts_registered_total`. Both need a read of the PQ registry state at an epoch, which the consensus crate does not do today; adding that read is an open owner decision.
+- Enable `pq-devnet` or `pq-profiles-lab` on `xone-node` for the consensus series. The epoch prover, sidecar and P0 registration series require `pq-devnet`. Neither feature is enabled in the default build.
+- Candidate counts do not measure registered masternodes or accounts. The node does not export the planned `xone_pq_masternodes_registered` and `xone_pq_accounts_registered_total` series.
 
 The counters only count. They change no handshake, no session, no precompile output and no gas.
 

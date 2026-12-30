@@ -54,6 +54,12 @@ fn setselfdelegate(cx: _) -> Result {
         Ok(c) => c.original_byte_slice().to_vec(),
         Err(e) => return Err(cx.state.fail(e)),
     };
+    // hegota-devnet-1 initcode (no code yet) deposits the indicator; the transaction runs on revm
+    let ext = cx.state.host().ext();
+    if raw.is_empty() && ext.claim_only == Some(crate::frame::Profile::Hegota1) {
+        ext.handover.set(Some(crate::evm2_engine::VERIFIER_CALL));
+        return Err(InstrStop::InvalidFEOpcode);
+    }
     if delegate_of(&raw).is_none() || delegate.is_zero() {
         return Err(InstrStop::InvalidFEOpcode);
     }
@@ -98,6 +104,22 @@ pub(crate) fn write_pending(
     Ok(())
 }
 
+/// hegota-devnet-1: revm runs no code for a delegation to a system account, so a CALL that
+/// follows one to an account holding `code` marks the transaction for revm.
+fn hand_over_system(
+    state: &mut ::evm2::interpreter::InterpreterState<'_, '_, XdcTypes>,
+    delegate: Address,
+    code: &Bytecode,
+) -> ::evm2::interpreter::Result {
+    let ext = state.host().ext();
+    if ext.devnet1_system.contains(&delegate) && !code.original_byte_slice().is_empty() {
+        ext.handover
+            .set(Some(crate::evm2_engine::SYSTEM_DELEGATION));
+        return Err(InstrStop::InvalidFEOpcode);
+    }
+    Ok(())
+}
+
 /// A CALL opcode resolving an `0xef0101` callee: the stock charge left the callee's own code in
 /// the message; take back the forwarded gas, charge the delegate as evm2 charges an `0xef0100`
 /// one (100, plus the cold surcharge), and forward 63/64 of what is left, at most the stock
@@ -115,13 +137,21 @@ fn call_resolving(
         state,
         kind,
         |gas, state, m| {
+            // an `0xef0100` delegation, which evm2 has followed
+            if m.code_address != m.call_target {
+                hand_over_system(state, m.code_address, &m.code)?;
+            }
             // EIP-8141: a claim-only protocol verifier has no evm2 form; the transaction runs on
             // revm (`XdcExt::verifier_call`, read by `evm2_engine` after the run)
             if let Some(profile) = state.host().ext().claim_only {
                 if crate::frame_claim::is_protocol_verifier_on(profile, m.call_target)
                     || crate::frame_claim::is_protocol_verifier_on(profile, m.code_address)
                 {
-                    state.host().ext().verifier_call.set(true);
+                    state
+                        .host()
+                        .ext()
+                        .handover
+                        .set(Some(crate::evm2_engine::VERIFIER_CALL));
                     return Err(InstrStop::InvalidFEOpcode);
                 }
             }
@@ -157,6 +187,7 @@ fn call_resolving(
                 .call_stipend_reduction(gas.remaining())
                 .min(forwarded);
             gas.spend(limit)?;
+            hand_over_system(state, delegate, &d.code)?;
             m.gas_limit = limit + stipend;
             m.reservoir = gas.reservoir();
             m.code = d.code;

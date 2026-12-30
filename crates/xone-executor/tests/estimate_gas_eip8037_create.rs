@@ -135,6 +135,7 @@ fn exec_single(spec: &ChainSpec, w: &World, tx: Bytes) -> Result<BlockOutcome, E
         transactions: vec![tx],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     execute_unsealed(spec, w, &header, Address::ZERO, &body, &parent, w)
 }

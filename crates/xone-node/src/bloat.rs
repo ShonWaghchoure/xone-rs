@@ -287,6 +287,7 @@ pub fn cold_sload(datadir: &Path, blocks: u64) -> Result<ColdReport, String> {
                     transactions: txs,
                     uncles: vec![],
                     withdrawals: spec.amsterdam.is_active(header.number).then(Vec::new),
+                    epoch_proof: None,
                 };
                 let mut hd = header.clone();
                 let mut cb = [0xbeu8; 20];

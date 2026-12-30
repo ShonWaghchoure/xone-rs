@@ -52,6 +52,41 @@ fn keccak_lanes_on() -> bool {
     KECCAK_LANES.load(Ordering::Relaxed)
 }
 
+/// The Keccak-256 of each proof node, in order. With [`--state.keccak-lanes`](set_multilane_keccak)
+/// on, the nodes are hashed as one batch by the four-lane Keccak the commit path uses (AVX2 when
+/// the CPU has it); otherwise one at a time. Both give the same hashes.
+pub fn hash_proof_nodes(nodes: &[&[u8]]) -> Vec<B256> {
+    if keccak_lanes_on() {
+        xone_keccak::keccak256_many(nodes)
+    } else {
+        nodes.iter().copied().map(keccak256).collect()
+    }
+}
+
+/// The rows at `keys`, in the caller's order, read in ascending key order: ascending order is the
+/// page order of the store, so a batch walks its pages once. A key asked twice is read once.
+/// `read` sees exactly the keys it would see in caller order, so the rows and their errors are
+/// the same.
+pub fn sorted_batch<T>(keys: &[Vec<u8>], mut read: impl FnMut(&[u8]) -> T) -> Vec<T>
+where
+    T: Clone,
+{
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+    let mut out: Vec<Option<T>> = vec![None; keys.len()];
+    let mut i = 0;
+    while i < order.len() {
+        let v = read(&keys[order[i]]);
+        let mut j = i;
+        while j < order.len() && keys[order[j]] == keys[order[i]] {
+            out[order[j]] = Some(v.clone());
+            j += 1;
+        }
+        i = j;
+    }
+    out.into_iter().map(Option::unwrap).collect()
+}
+
 /// Nodes at this depth (nibbles from the root) or below, and clean, become stubs after a flush.
 pub const PRUNE_DEPTH: usize = 5;
 
@@ -59,16 +94,36 @@ pub const PRUNE_DEPTH: usize = 5;
 pub const ACCOUNT_PREFIX: u8 = 0;
 pub const STORAGE_PREFIX: u8 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a read of the trie node rows failed")]
+pub struct RowReadFailed;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrieFault {
+    Read,
+    Row { key: Vec<u8> },
+}
+
+impl From<TrieFault> for crate::Missing {
+    fn from(f: TrieFault) -> Self {
+        match f {
+            TrieFault::Read => Self::ReadFailed,
+            TrieFault::Row { key } => Self::TrieNode { key: key.into() },
+        }
+    }
+}
+
 /// Where a persisted trie reads its nodes from.
 pub trait NodeRows: Send + Sync {
-    /// The row at `key`. A failed read answers `None` (the trie then reports [`Trie::failed`]).
+    /// The row at `key`. A failed read answers `None`: a caller that must tell the two apart uses
+    /// [`NodeRows::node_with`].
     fn node(&self, key: &[u8]) -> Option<Vec<u8>>;
 
-    /// Runs `f` on the row at `key` and answers whether the row exists. A store that can lend the
-    /// bytes of its page overrides this, so the row is decoded in place with no owned copy; the
-    /// default copies through [`NodeRows::node`].
-    fn node_with(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> bool {
-        self.node(key).map(|v| f(&v)).is_some()
+    /// Runs `f` on the row at `key` and answers whether the row exists; `Err` when the read failed.
+    /// A store whose reads can fail overrides this, and one that can lend the bytes of its page
+    /// decodes the row in place with no owned copy; the default copies through [`NodeRows::node`].
+    fn node_with(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<bool, RowReadFailed> {
+        Ok(self.node(key).map(|v| f(&v)).is_some())
     }
 
     /// The node whose keccak is `hash`, for rows keyed by hash instead of by position (a
@@ -95,6 +150,12 @@ pub trait NodeRows: Send + Sync {
     /// Drop every warmed row: the rows below changed (a flush was committed). The default does
     /// nothing.
     fn clear_warm(&self) {}
+
+    fn note_fault(&self) {}
+
+    fn may_have_fault(&self) -> bool {
+        true
+    }
 }
 
 /// The rows worth warming before a root update: the given row keys sorted, without
@@ -181,7 +242,7 @@ impl<T: NodeRows + ?Sized> NodeRows for Arc<T> {
     fn node(&self, key: &[u8]) -> Option<Vec<u8>> {
         (**self).node(key)
     }
-    fn node_with(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> bool {
+    fn node_with(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<bool, RowReadFailed> {
         (**self).node_with(key, f)
     }
     fn node_by_hash(&self, hash: B256) -> Option<Vec<u8>> {
@@ -196,6 +257,12 @@ impl<T: NodeRows + ?Sized> NodeRows for Arc<T> {
     fn clear_warm(&self) {
         (**self).clear_warm()
     }
+    fn note_fault(&self) {
+        (**self).note_fault()
+    }
+    fn may_have_fault(&self) -> bool {
+        (**self).may_have_fault()
+    }
 }
 
 /// A warming layer over a [`NodeRows`]: rows asked for up front, in one batch, are served
@@ -207,6 +274,7 @@ impl<T: NodeRows + ?Sized> NodeRows for Arc<T> {
 pub struct Prefetched<R> {
     inner: R,
     rows: std::sync::RwLock<std::collections::HashMap<Vec<u8>, Vec<u8>>>,
+    fault: std::sync::atomic::AtomicBool,
 }
 
 impl<R: NodeRows> Prefetched<R> {
@@ -214,6 +282,7 @@ impl<R: NodeRows> Prefetched<R> {
         Self {
             inner,
             rows: Default::default(),
+            fault: Default::default(),
         }
     }
 
@@ -262,10 +331,10 @@ impl<R: NodeRows> NodeRows for Prefetched<R> {
         self.inner.node(key)
     }
 
-    fn node_with(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> bool {
+    fn node_with(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<bool, RowReadFailed> {
         if let Some(v) = self.rows.read().unwrap_or_else(|e| e.into_inner()).get(key) {
             f(v);
-            return true;
+            return Ok(true);
         }
         self.inner.node_with(key, f)
     }
@@ -284,6 +353,14 @@ impl<R: NodeRows> NodeRows for Prefetched<R> {
 
     fn clear_warm(&self) {
         self.clear();
+    }
+
+    fn note_fault(&self) {
+        self.fault.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn may_have_fault(&self) -> bool {
+        self.fault.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -415,6 +492,142 @@ impl Gens {
     }
 }
 
+/// Decoded upper trie nodes kept across flushes, by row key (owner prefix and packed position).
+///
+/// With [`--state.disk`] a flush turns the nodes at [`PRUNE_DEPTH`] or deeper into stubs, and drops
+/// the storage tries it does not keep, so the next walk of a dropped storage trie, or of a trie
+/// reopened at another root, reads its upper nodes from their rows again. This cache keeps the
+/// decoded form of nodes above `depth`, within a byte bound. An entry is used only when the
+/// reference in its parent is the hash the entry was filed under, so after a commit, an unwind or
+/// a reorg a stale entry is dropped instead of served. Entries leave oldest first when the bound
+/// is passed.
+pub struct UpperTrieCache {
+    depth: usize,
+    cap: usize,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+    inner: std::sync::Mutex<UpperInner>,
+}
+
+#[derive(Default)]
+struct UpperInner {
+    map: HashMap<Vec<u8>, UpperEntry>,
+    order: std::collections::VecDeque<Vec<u8>>,
+    bytes: usize,
+}
+
+struct UpperEntry {
+    hash: B256,
+    node: Node,
+    bytes: usize,
+}
+
+/// [`StateTrie::upper_cache_stats`]: entries and bytes held now, and hits and misses (all time).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpperCacheStats {
+    pub entries: usize,
+    pub bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl UpperTrieCache {
+    /// A cache of nodes above `depth` holding at most about `bytes`.
+    pub fn new(bytes: usize, depth: usize) -> Self {
+        Self {
+            depth,
+            cap: bytes,
+            hits: Default::default(),
+            misses: Default::default(),
+            inner: Default::default(),
+        }
+    }
+
+    /// Nodes at this depth (nibbles) or deeper are not cached.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// The decoded node at `key`, if it was filed under `want`, the reference in its parent.
+    /// An entry filed under another hash is stale: it is dropped.
+    fn get(&self, key: &[u8], want: &B256) -> Option<Node> {
+        let mut g = self.inner.lock().ok()?;
+        let hit = match g.map.get(key) {
+            Some(e) if e.hash == *want => Some(e.node.clone()),
+            Some(_) => {
+                g.remove(key);
+                None
+            }
+            None => None,
+        };
+        let c = if hit.is_some() {
+            &self.hits
+        } else {
+            &self.misses
+        };
+        c.fetch_add(1, Ordering::Relaxed);
+        hit
+    }
+
+    fn put(&self, key: Vec<u8>, hash: B256, n: &Node) {
+        let bytes = key.len() + node_count(n) * NODE_BYTES;
+        if bytes > self.cap || matches!(n.kind, Kind::Stub) {
+            return;
+        }
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        if g.map.get(&key).is_some_and(|e| e.hash == hash) {
+            return;
+        }
+        g.remove(&key);
+        while g.bytes + bytes > self.cap {
+            let Some(old) = g.order.pop_front() else {
+                break;
+            };
+            if let Some(e) = g.map.remove(&old) {
+                g.bytes -= e.bytes;
+            }
+        }
+        g.bytes += bytes;
+        g.order.push_back(key.clone());
+        g.map.insert(
+            key,
+            UpperEntry {
+                hash,
+                node: n.clone(),
+                bytes,
+            },
+        );
+    }
+
+    /// Bytes held now.
+    pub fn bytes(&self) -> usize {
+        self.inner.lock().map_or(0, |g| g.bytes)
+    }
+
+    pub fn stats(&self) -> UpperCacheStats {
+        let g = self.inner.lock().ok();
+        UpperCacheStats {
+            entries: g.as_ref().map_or(0, |g| g.map.len()),
+            bytes: g.as_ref().map_or(0, |g| g.bytes),
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl UpperInner {
+    fn remove(&mut self, key: &[u8]) {
+        if let Some(e) = self.map.remove(key) {
+            self.bytes -= e.bytes;
+            if let Some(i) = self.order.iter().position(|k| k == key) {
+                self.order.remove(i);
+            }
+        }
+    }
+}
+
 /// What a trie needs besides its nodes to be persisted.
 #[derive(Default)]
 struct Walk {
@@ -424,9 +637,11 @@ struct Walk {
     /// Positions of the nodes a change walked through or absorbed, before the change: their rows
     /// are deleted at the flush unless a node is at that position again.
     touched: BTreeSet<Vec<u8>>,
-    failed: bool,
+    fault: Option<TrieFault>,
     /// Decoded nodes kept across flushes, shared by every trie of a [`StateTrie`].
     cache: Option<Arc<NodeCache>>,
+    /// Decoded upper nodes by position, shared by every trie of a [`StateTrie`].
+    upper: Option<Arc<UpperTrieCache>>,
     /// Rows loaded, and nodes those loads put in memory, since the last [`Trie::finish_with`].
     loads: usize,
     loaded_nodes: usize,
@@ -505,7 +720,7 @@ fn decode_node(b: &[u8], rlp: Option<RlpNode>) -> Option<Arc<Node>> {
 /// Loads every stub under `n`, root first, so the trie sits in memory. Stops when a row is missing,
 /// the node budget is passed, or the deadline has passed.
 fn materialize(n: &mut Node, pos: &Nibbles, w: &mut Walk) {
-    if w.failed || w.stopped {
+    if w.fault.is_some() || w.stopped {
         return;
     }
     if w.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -513,7 +728,7 @@ fn materialize(n: &mut Node, pos: &Nibbles, w: &mut Walk) {
         return;
     }
     load(n, pos, w);
-    if w.failed {
+    if w.fault.is_some() {
         return;
     }
     w.visited += 1;
@@ -528,7 +743,7 @@ fn materialize(n: &mut Node, pos: &Nibbles, w: &mut Walk) {
         }
         Kind::Branch(cs) => {
             for (i, slot) in cs.iter_mut().enumerate() {
-                if w.failed || w.stopped {
+                if w.fault.is_some() || w.stopped {
                     return;
                 }
                 if let Some(c) = slot {
@@ -541,13 +756,28 @@ fn materialize(n: &mut Node, pos: &Nibbles, w: &mut Walk) {
     }
 }
 
-/// Replaces a stub by the node of its row. A row that is missing, or does not hash to the stub's
-/// reference, sets `failed` and leaves a leaf that makes the root wrong (the header check refuses).
+/// Replaces a stub by the node of its row. A row that cannot be read, is missing, or does not hash to
+/// the stub's reference sets `fault` and leaves an empty leaf: every root from there on is wrong, so
+/// the owner of the trie asks [`StateTrie::fault`] before it uses one.
 fn load(n: &mut Node, pos: &Nibbles, w: &mut Walk) {
     if !matches!(n.kind, Kind::Stub) {
         return;
     }
     let want = n.rlp.as_ref().and_then(RlpNode::as_hash);
+    let upper = w
+        .upper
+        .as_ref()
+        .filter(|u| pos.len() < u.depth())
+        .zip(want)
+        .map(|(u, h)| (u, h, w.key(pos)));
+    if let Some((u, h, k)) = &upper {
+        if let Some(mut l) = u.get(k, h) {
+            l.rlp = n.rlp.clone();
+            w.loaded_nodes += node_count(&l);
+            *n = l;
+            return;
+        }
+    }
     if let (Some(h), Some(c)) = (want, w.cache.as_ref()) {
         if let Some(mut l) = c.get(&h) {
             l.rlp = n.rlp.clone();
@@ -558,6 +788,7 @@ fn load(n: &mut Node, pos: &Nibbles, w: &mut Walk) {
         }
     }
     let mut loaded = None;
+    let mut read = Ok(false);
     if let Some(r) = w.rows.as_ref() {
         // The first row found is the one that is checked: it must hash to the stub's reference.
         let mut check = |b: &[u8]| {
@@ -567,8 +798,11 @@ fn load(n: &mut Node, pos: &Nibbles, w: &mut Walk) {
         };
         if let Some(b) = want.and_then(|h| r.node_by_hash(h)) {
             check(&b);
-        } else if !r.node_with(&w.key(pos), &mut check) {
-            r.node_with(&w.legacy_key(pos), &mut check);
+        } else {
+            read = r.node_with(&w.key(pos), &mut check);
+            if read == Ok(false) {
+                read = r.node_with(&w.legacy_key(pos), &mut check);
+            }
         }
     }
     match loaded {
@@ -576,12 +810,23 @@ fn load(n: &mut Node, pos: &Nibbles, w: &mut Walk) {
             if let (Some(h), Some(c)) = (want, w.cache.as_ref()) {
                 c.put(h, &l);
             }
+            if let Some((u, h, k)) = upper {
+                u.put(k, h, &l);
+            }
             w.loads += 1;
             w.loaded_nodes += node_count(&l);
             *n = Arc::unwrap_or_clone(l);
         }
         None => {
-            w.failed = true;
+            if let Some(r) = &w.rows {
+                r.note_fault();
+            }
+            w.fault.get_or_insert_with(|| match read {
+                Err(RowReadFailed) => TrieFault::Read,
+                Ok(_) => TrieFault::Row {
+                    key: crate::pathpack::pack_key(&w.prefix, pos),
+                },
+            });
             n.kind = Kind::Leaf(Nibbles::default(), Vec::new());
         }
     }
@@ -621,11 +866,11 @@ fn insert(
     let Some(n) = n else {
         return node(Kind::Leaf(key, v));
     };
-    // copy on write: a node another trie shares (a scratch copy) is copied, not changed;
-    // its reference and row go below, so the copy leaves them out
+    // copy on write: a node another trie shares (a scratch copy) is copied, not changed.
+    // The copy keeps the reference: `load` finds and checks a stub's row by it. The row is left out.
     let mut n = Arc::try_unwrap(n).unwrap_or_else(|n| Node {
         kind: n.kind.clone(),
-        rlp: None,
+        rlp: n.rlp.clone(),
         row: None,
         dirty: true,
     });
@@ -946,8 +1191,9 @@ impl Trie {
                 rows: self.w.rows.clone(),
                 prefix: self.w.prefix.clone(),
                 touched: BTreeSet::new(),
-                failed: self.w.failed,
+                fault: self.w.fault.clone(),
                 cache: self.w.cache.clone(),
+                upper: self.w.upper.clone(),
                 loads: 0,
                 loaded_nodes: 0,
                 node_budget: usize::MAX,
@@ -957,6 +1203,11 @@ impl Trie {
             },
             sets: self.sets,
         }
+    }
+
+    fn with_upper_cache(mut self, c: Option<Arc<UpperTrieCache>>) -> Self {
+        self.w.upper = c;
+        self
     }
 
     fn with_node_cache(mut self, c: Option<Arc<NodeCache>>) -> Self {
@@ -970,7 +1221,11 @@ impl Trie {
 
     /// A row was missing or did not match its hash while a walk loaded a node: the root is wrong.
     pub fn failed(&self) -> bool {
-        self.w.failed
+        self.w.fault.is_some()
+    }
+
+    pub fn fault(&self) -> Option<&TrieFault> {
+        self.w.fault.as_ref()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1073,7 +1328,7 @@ impl Trie {
         self.w.stopped = false;
         let pos = Nibbles::default();
         materialize(Arc::make_mut(root), &pos, &mut self.w);
-        !self.w.failed && !self.w.stopped
+        self.w.fault.is_none() && !self.w.stopped
     }
 
     /// The root hash; only the nodes changed since the last call are encoded again.
@@ -1242,6 +1497,18 @@ fn node_count(n: &Node) -> usize {
     }
 }
 
+/// Nodes of `n` that no other trie shares (`Arc` count 1): the nodes a scratch copy made for itself.
+fn owned_count(n: &Arc<Node>) -> usize {
+    if Arc::strong_count(n) != 1 {
+        return 0;
+    }
+    1 + match &n.kind {
+        Kind::Ext(_, c) => owned_count(c),
+        Kind::Branch(c) => c.iter().flatten().map(owned_count).sum(),
+        Kind::Leaf(..) | Kind::Stub => 0,
+    }
+}
+
 fn collect_node(
     n: &mut Node,
     pos: &mut Nibbles,
@@ -1362,6 +1629,8 @@ pub struct StateTrie {
     hot_cap: usize,
     /// Decoded nodes kept across flushes; `None` reads every node from its row.
     nodes: Option<Arc<NodeCache>>,
+    /// Decoded upper nodes by position; `None` reads them from their rows.
+    upper: Option<Arc<UpperTrieCache>>,
     /// Bytes and walked bytes of the kept tries a diff took back since the last flush.
     taken: HashMap<B256, (usize, usize)>,
     /// Storage-trie nodes the last [`Self::finish`] visited.
@@ -1442,7 +1711,16 @@ impl StateTrie {
         // decoded nodes of every trie: an eighth of the bound, on top of it
         self.nodes = (bytes >= 8 * NODE_BYTES).then(|| Arc::new(NodeCache::new(bytes / 8)));
         self.accounts.w.cache.clone_from(&self.nodes);
+        // upper nodes by position: another eighth of the bound, on top of it
+        self.upper = (bytes >= 8 * NODE_BYTES)
+            .then(|| Arc::new(UpperTrieCache::new(bytes / 8, self.prune_depth)));
+        self.accounts.w.upper.clone_from(&self.upper);
         self
+    }
+
+    /// The upper-node cache, when [`Self::with_trie_cache`] gave one.
+    pub fn upper_cache_stats(&self) -> Option<UpperCacheStats> {
+        self.upper.as_ref().map(|u| u.stats())
     }
 
     /// The kept-trie byte cap, leaving the decoded-node cache from [`Self::with_trie_cache`] as it is.
@@ -1499,7 +1777,8 @@ impl StateTrie {
             [&[STORAGE_PREFIX][..], ha.as_slice()].concat(),
             storage_root,
         )
-        .with_node_cache(self.nodes.clone());
+        .with_node_cache(self.nodes.clone())
+        .with_upper_cache(self.upper.clone());
         // Room left, not the whole cap: a trie that fits the cap alone can still overflow what
         // is already held, and the walk stops before that trie is fully loaded.
         let budget = self.hot_cap.saturating_sub(self.hot_bytes) / NODE_BYTES;
@@ -1567,11 +1846,39 @@ impl StateTrie {
 
     /// A node row was missing or wrong while a walk loaded it: roots are not to be trusted.
     pub fn failed(&self) -> bool {
-        self.accounts.failed() || self.storage.values().any(Trie::failed)
+        self.fault().is_some()
     }
 
-    /// Sets a slot; returns its hashed key and the leaf it replaced. `base` is the storage root of
-    /// the account before this change (a persisted trie starts from it).
+    pub fn fault(&self) -> Option<&TrieFault> {
+        if self.rows.as_ref().is_some_and(|r| !r.may_have_fault()) {
+            return None;
+        }
+        self.accounts
+            .fault()
+            .or_else(|| self.storage.values().find_map(Trie::fault))
+    }
+
+    pub fn reopened(&self, root: B256) -> Option<Self> {
+        let rows = self.rows.clone()?;
+        rows.clear_warm();
+        let mut accounts = Trie::persisted(rows.clone(), vec![ACCOUNT_PREFIX], root);
+        accounts.w.cache.clone_from(&self.nodes);
+        accounts.w.upper.clone_from(&self.upper);
+        Some(Self {
+            accounts,
+            rows: Some(rows),
+            opaque: self.opaque.clone(),
+            prune_depth: self.prune_depth,
+            finishes: self.finishes,
+            hot_cap: self.hot_cap,
+            nodes: self.nodes.clone(),
+            upper: self.upper.clone(),
+            hot_hits: self.hot_hits,
+            hot_evictions: self.hot_evictions,
+            ..Self::default()
+        })
+    }
+
     /// A copy of this trie for roots that are not kept: it shares the nodes of the account trie
     /// and of every storage trie held, and a change copies only the nodes on its path. Applying a
     /// diff to it and dropping it leaves this trie as it was, with its hashes, and costs no undo
@@ -1597,6 +1904,7 @@ impl StateTrie {
             hot_bytes: self.hot_bytes,
             hot_cap: self.hot_cap,
             nodes: self.nodes.clone(),
+            upper: self.upper.clone(),
             taken: HashMap::new(),
             settled: 0,
             loads: 0,
@@ -1605,6 +1913,8 @@ impl StateTrie {
         }
     }
 
+    /// Sets a slot; returns its hashed key and the leaf it replaced. `base` is the storage root of
+    /// the account before this change (a persisted trie starts from it).
     fn set_slot(
         &mut self,
         ha: B256,
@@ -1633,6 +1943,7 @@ impl StateTrie {
                 Some(r) => {
                     Trie::persisted(r, [&[STORAGE_PREFIX][..], ha.as_slice()].concat(), base)
                         .with_node_cache(nodes)
+                        .with_upper_cache(self.upper.clone())
                 }
                 None => Trie::default(),
             })
@@ -1781,7 +2092,13 @@ impl StateTrie {
             let base = old_acc.as_ref().map_or(EMPTY, |a| a.storage_root);
             let recreate = listed && new.is_some() && wiped.contains(&ha);
             if (listed && new.is_none()) || recreate {
-                undo.tries.push((ha, self.storage.remove(&ha)));
+                let gone = self.storage.remove(&ha);
+                if let (Some(f), None) =
+                    (gone.as_ref().and_then(Trie::fault), self.accounts.fault())
+                {
+                    self.accounts.w.fault = Some(f.clone());
+                }
+                undo.tries.push((ha, gone));
                 self.hot_take(&ha);
                 if self.rows.is_some() && base != EMPTY && self.wiped.insert(ha) {
                     undo.wiped.push(ha);
@@ -1826,6 +2143,15 @@ impl StateTrie {
         self.accounts.root()
     }
 
+    /// Approximate bytes of the nodes only this trie holds: nodes it shares with the trie a
+    /// [`Self::scratch`] copy came from are not counted.
+    pub fn owned_bytes(&self) -> usize {
+        let own = |t: &Trie| t.root.as_ref().map_or(0, owned_count);
+        let storage: usize = self.storage.values().map(own).sum();
+        let hot: usize = self.hot.values().map(|(t, ..)| own(t)).sum();
+        (own(&self.accounts) + storage + hot) * NODE_BYTES
+    }
+
     /// The `eth_getProof` of `address` and its `slots` in this trie, whose root must be `root`:
     /// the nodes on each key's path, read from the trie itself (no state copy).
     pub fn proof(
@@ -1834,16 +2160,12 @@ impl StateTrie {
         address: Address,
         slots: &[B256],
     ) -> Result<crate::trie::AccountProof, crate::rowproof::RowProofError> {
-        use crate::rowproof::prove_from_rows;
+        use crate::rowproof::{prepare_account_proof, prove_many_from_rows};
         let ha = keccak256(address);
         let accounts = std::cell::RefCell::new(&mut self.accounts);
-        let (account_proof, leaf) =
-            prove_from_rows(root, ha, &|n| accounts.borrow_mut().node_at(n))?;
+        let prepared = prepare_account_proof(root, ha, &|n| accounts.borrow_mut().node_at(n))?;
         let bad = |_| crate::rowproof::RowProofError::Decode(64);
-        let account = leaf
-            .map(|v| alloy_rlp::decode_exact::<Account>(&v).map_err(bad))
-            .transpose()?;
-        let storage_root = account.as_ref().map_or(EMPTY, |a| a.storage_root);
+        let storage_root = prepared.storage_root;
         // a persisted trie holds in memory only the storage tries a diff touched
         let mut cold = match &self.rows {
             Some(r) => Trie::persisted(
@@ -1851,15 +2173,15 @@ impl StateTrie {
                 [&[STORAGE_PREFIX][..], ha.as_slice()].concat(),
                 storage_root,
             )
-            .with_node_cache(self.nodes.clone()),
+            .with_node_cache(self.nodes.clone())
+            .with_upper_cache(self.upper.clone()),
             None => Trie::default(),
         };
         let tr = std::cell::RefCell::new(self.storage.get_mut(&ha).unwrap_or(&mut cold));
+        let hashed: Vec<B256> = slots.iter().map(keccak256).collect();
+        let proven = prove_many_from_rows(storage_root, &hashed, &|n| tr.borrow_mut().node_at(n))?;
         let mut storage = Vec::with_capacity(slots.len());
-        for slot in slots {
-            let (proof, leaf) = prove_from_rows(storage_root, keccak256(slot), &|n| {
-                tr.borrow_mut().node_at(n)
-            })?;
+        for (slot, (proof, leaf)) in slots.iter().zip(proven) {
             // no leaf: an exclusion proof, the slot is zero
             let value = match leaf {
                 Some(v) => alloy_rlp::decode_exact::<U256>(&v).map_err(bad)?,
@@ -1868,8 +2190,8 @@ impl StateTrie {
             storage.push((*slot, value, proof));
         }
         Ok(crate::trie::AccountProof {
-            account,
-            account_proof,
+            account: prepared.account,
+            account_proof: prepared.proof,
             storage_root,
             storage,
         })
@@ -1910,6 +2232,37 @@ impl StateTrie {
         }
         for (ha, was) in u.leaves.into_iter().rev() {
             self.accounts.set(ha, was);
+        }
+        self.accounts.root()
+    }
+
+    /// [`Self::undo`] from a record that stays with its owner: the head trie keeps the undo of a
+    /// held diff while a [`Self::scratch`] copy puts that diff back.
+    pub fn undo_kept(&mut self, u: &Undo) -> B256 {
+        self.opaque.extend(u.opaque.iter().copied());
+        for ha in &u.wiped {
+            self.wiped.remove(ha);
+        }
+        // the same order as [`Self::undo`]: the slots first, then the storage tries put back
+        let persisted = self.rows.is_some();
+        for (ha, s, was) in u.slots.iter().rev() {
+            if persisted && !self.storage.contains_key(ha) {
+                continue; // a persisted trie stays in the map until the flush
+            }
+            let tr = self.storage.entry(*ha).or_default();
+            tr.set(*s, was.clone());
+            if tr.is_empty() && !persisted {
+                self.storage.remove(ha);
+            }
+        }
+        for (ha, t) in &u.tries {
+            match t {
+                Some(t) => self.storage.insert(*ha, t.scratch()),
+                None => self.storage.remove(ha),
+            };
+        }
+        for (ha, was) in u.leaves.iter().rev() {
+            self.accounts.set(*ha, was.clone());
         }
         self.accounts.root()
     }
@@ -2066,6 +2419,7 @@ mod lane_tests {
     #[test]
     fn multilane_roots_match_the_scalar_path() {
         let _off = LanesOff;
+        #[cfg(target_arch = "x86_64")]
         let before = xone_keccak::lane_batches();
         for n in [1u8, 2, 8, 16] {
             for len in [0usize, 8, 40, 200] {

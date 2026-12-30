@@ -154,8 +154,9 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          # the pinned release key is chosen by key id (XONE_PUBLISH_KEY_ID, default 0284F88EE0FDBA19) from keys/;
-          # this variable may only repeat that key
+          # ci/publish.sh accepts a SHA256SUMS.minisig by either pinned release key, 0284F88EE0FDBA19 or
+          # E5AFAF5A3CE3E869 (XONE_PUBLISH_KEY_ID, when set, narrows the check to that one key id) from keys/;
+          # this variable may only repeat one of the keys that check accepts
           XONE_MINISIGN_PUBKEY: ${{ vars.XONE_MINISIGN_PUBKEY }}
         run: |
           if [ -z "$R2_SECRET_ACCESS_KEY" ]; then

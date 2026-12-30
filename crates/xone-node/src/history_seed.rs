@@ -75,6 +75,13 @@ pub struct Chunk {
     pub last: u64,
     pub keccak: B256,
     pub bytes: u64,
+    /// The chunk is frozen (XSEG v2, zstd frames): the seed serves its `.seg.v2` file.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub frozen: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -82,6 +89,12 @@ pub struct Manifest {
     pub version: String,
     pub pin: PinRef,
     pub chunks: Vec<Chunk>,
+    /// Retired archive-history epoch files, oldest first. Absent from a seed that retired none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<HistoryFile>,
+    /// The `hist_retired` row of the seed, hex, when it offers history files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -172,7 +185,8 @@ pub fn parse_chunk_pins(text: &str) -> Result<Vec<ChunkPin>, SeedError> {
 
 /// The chunk lines that bind `m`, one per chunk, for a pins file (from a node you trust).
 pub fn chunk_pin_lines(m: &Manifest) -> String {
-    m.chunks
+    let mut s: String = m
+        .chunks
         .iter()
         .map(|c| {
             format!(
@@ -180,7 +194,14 @@ pub fn chunk_pin_lines(m: &Manifest) -> String {
                 c.segment, c.first, c.last, c.keccak, c.bytes
             )
         })
-        .collect()
+        .collect();
+    for h in &m.history {
+        s.push_str(&format!(
+            "history {} {} {} {}\n",
+            h.first, h.last, h.keccak, h.bytes
+        ));
+    }
+    s
 }
 
 impl From<String> for SeedError {
@@ -231,8 +252,9 @@ fn file_keccak(path: &Path) -> Result<(B256, u64), SeedError> {
     Ok((B256::from(h.finalize().0), n))
 }
 
-/// Closed chunks under `static_root` (`<datadir>/xone/static`): every `.seg`
-/// except the highest-numbered file of each segment (the active chunk).
+/// Closed chunks under `static_root` (`<datadir>/xone/static`): every `.seg`, or the `.seg.v2`
+/// of a chunk whose freeze removed its `.seg`, except the highest-numbered chunk of each segment
+/// (the active chunk).
 pub fn list_closed(static_root: &Path) -> Result<Vec<(Segment, u64, PathBuf)>, SeedError> {
     let mut out = Vec::new();
     for s in Segment::ALL {
@@ -240,26 +262,27 @@ pub fn list_closed(static_root: &Path) -> Result<Vec<(Segment, u64, PathBuf)>, S
         if !dir.exists() {
             continue;
         }
-        let mut files: Vec<(u64, PathBuf)> = Vec::new();
+        let mut files: std::collections::BTreeMap<u64, PathBuf> = Default::default();
         for e in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
             let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
             let name = e.file_name();
-            let name = name.to_string_lossy();
-            if !name.ends_with(".seg") || name.contains(".v2") {
-                continue;
+            let name = name.to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".seg.v2") {
+                let first: u64 = stem
+                    .parse()
+                    .map_err(|_| format!("{}: not a chunk name", e.path().display()))?;
+                files.entry(first).or_insert(e.path());
+            } else if let Some(stem) = name.strip_suffix(".seg") {
+                let first: u64 = stem
+                    .parse()
+                    .map_err(|_| format!("{}: not a chunk name", e.path().display()))?;
+                files.insert(first, e.path());
             }
-            let stem = name.trim_end_matches(".seg");
-            let first: u64 = stem
-                .parse()
-                .map_err(|_| format!("{}: not a chunk name", e.path().display()))?;
-            files.push((first, e.path()));
         }
-        files.sort_by_key(|(f, _)| *f);
-        // The highest first-block file is the active chunk and is never served.
-        if let Some((_, _)) = files.pop() {
-            for (first, path) in files {
-                out.push((s, first, path));
-            }
+        // The highest chunk is the active chunk and is never served.
+        files.pop_last();
+        for (first, path) in files {
+            out.push((s, first, path));
         }
     }
     Ok(out)
@@ -271,19 +294,39 @@ pub fn build_manifest(static_root: &Path, pin: PinRef) -> Result<Manifest, SeedE
     for (s, first, path) in list_closed(static_root)? {
         let (keccak, bytes) = file_keccak(&path)?;
         let last = last_block_of(&path, first)?;
+        let frozen = path.extension().is_some_and(|e| e == "v2");
         chunks.push(Chunk {
             segment: segment_name(s).into(),
             first,
             last,
             keccak,
             bytes,
+            frozen,
         });
     }
     chunks.sort_by(|a, b| a.segment.cmp(&b.segment).then(a.first.cmp(&b.first)));
+    let mut history = Vec::new();
+    let mut retired = None;
+    if let Some((row, files)) = published_history(static_root) {
+        let r = xone_db::segments::history::Retired::decode(&row)
+            .ok_or_else(|| SeedError::Msg("bad retirement row".into()))?;
+        for (first, path) in files {
+            let (keccak, bytes) = file_keccak(&path)?;
+            history.push(HistoryFile {
+                first,
+                last: first + r.width - 1,
+                keccak,
+                bytes,
+            });
+        }
+        retired = Some(alloy_primitives::hex::encode_prefixed(&row));
+    }
     Ok(Manifest {
         version: VERSION.into(),
         pin,
         chunks,
+        history,
+        retired,
     })
 }
 
@@ -424,7 +467,7 @@ impl Service for HistoryServe {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                match l.accept() {
+                match crate::endpoints::accept_blocking(&l) {
                     Ok((mut s, peer)) => {
                         if shared.live.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
                             shared.live.fetch_sub(1, Ordering::SeqCst);
@@ -525,7 +568,7 @@ fn serve_one(mut s: TcpStream, peer: SocketAddr, root: &Path, pin: &PinRef, shar
         let _ = s.write_all(&body);
         return;
     }
-    let Some(file) = resolve_chunk(root, path) else {
+    let Some(file) = resolve_chunk(root, path).or_else(|| resolve_history(root, path)) else {
         let _ = s
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
@@ -660,7 +703,11 @@ fn cached_manifest(
     pin: &PinRef,
     cache: &ManifestCache,
 ) -> Result<Arc<Vec<u8>>, SeedError> {
-    let key: ManifestKey = list_closed(root)?
+    let mut listed = list_closed(root)?;
+    if let Some((_, files)) = published_history(root) {
+        listed.extend(files.into_iter().map(|(f, p)| (Segment::Headers, f, p)));
+    }
+    let key: ManifestKey = listed
         .into_iter()
         .map(|(_, _, p)| {
             let m = fs::metadata(&p).ok();
@@ -742,6 +789,8 @@ pub fn fetch_from_seeds(
     for ch in &manifest.chunks {
         existing_chunk_ok(ch, dest)?;
     }
+    // chunks an earlier, interrupted seed stored as .seg.v2 are listed before more are fetched
+    record_seeded_frozen(&manifest, dest)?;
     let mut idx = 0usize;
     for (i, ch) in manifest.chunks.iter().enumerate() {
         let mut left = live.clone();
@@ -775,8 +824,87 @@ pub fn fetch_from_seeds(
                 first: ch.first,
             }));
         }
+        // list each frozen chunk as soon as it is stored, so a crash before the end of the seed
+        // leaves no stored .seg.v2 that frozen.seed does not name
+        record_seeded_frozen(&manifest, dest)?;
     }
+    record_seeded_frozen(&manifest, dest)?;
     Ok(manifest)
+}
+
+/// `frozen.seed` in the static root: one `<segment> <first>` line per frozen chunk a seed
+/// bootstrap stored as `<first>.seg.v2`. The store adds them to `frozen_xseg` when it opens
+/// and removes the file.
+pub const SEEDED_FROZEN_FILE: &str = "frozen.seed";
+
+/// Whether the XSEG file at `path` has a version 2 (frozen, zstd) header.
+fn file_is_v2(path: &Path) -> Result<bool, SeedError> {
+    let f = xone_db::segments::OsFile::open_read_only(path)
+        .map_err(|e| SeedError::Msg(format!("{}: {e}", path.display())))?;
+    // a file that is not an XSEG file is stored as it is, under the v1 name
+    Ok(xone_db::segments::freeze::read_head(&f).is_ok_and(|h| h.is_zstd()))
+}
+
+/// Lists every verified frozen chunk of `dest` in `frozen.seed`, merged with an earlier list,
+/// through a synced temporary file and rename.
+fn record_seeded_frozen(m: &Manifest, dest: &Path) -> Result<(), SeedError> {
+    let path = dest.join(SEEDED_FROZEN_FILE);
+    let mut rows: Vec<(String, u64)> = Vec::new();
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            // the same lines the store accepts when it adopts the list: a malformed line is refused
+            for (i, l) in text.lines().enumerate() {
+                let l = l.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                let mut it = l.split_whitespace();
+                let parsed = match (it.next(), it.next(), it.next()) {
+                    (Some(seg), Some(first), None) => {
+                        segment_of(seg).zip(first.parse::<u64>().ok())
+                    }
+                    _ => None,
+                };
+                let Some((s, first)) = parsed else {
+                    return Err(format!(
+                        "{}: line {}: expected <segment> <first>",
+                        path.display(),
+                        i + 1
+                    )
+                    .into());
+                };
+                rows.push((segment_name(s).to_owned(), first));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+    }
+    for ch in &m.chunks {
+        let Some(s) = segment_of(&ch.segment) else {
+            continue;
+        };
+        let v2 = dest
+            .join(segment_name(s))
+            .join(format!("{:010}.seg.v2", ch.first));
+        if fs::symlink_metadata(&v2).is_ok() {
+            rows.push((segment_name(s).to_owned(), ch.first));
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    rows.sort();
+    rows.dedup();
+    let body: String = rows.iter().map(|(s, f)| format!("{s} {f}\n")).collect();
+    let tmp = dest.join(format!("{SEEDED_FROZEN_FILE}.tmp"));
+    let write = || -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        File::open(dest)?.sync_all()
+    };
+    write().map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 fn is_drop(e: &SeedError) -> bool {
@@ -809,7 +937,6 @@ fn fetch_chunk(seed: &str, ch: &Chunk, dest: &Path) -> Result<(), SeedError> {
         ch.segment,
         name
     );
-    let final_path = dest.join(segment_name(s)).join(&name);
     if ch.bytes > MAX_CHUNK_BYTES {
         return Err(SeedError::ChunkTooLarge {
             segment: ch.segment.clone(),
@@ -839,6 +966,15 @@ fn fetch_chunk(seed: &str, ch: &Chunk, dest: &Path) -> Result<(), SeedError> {
             first: ch.first,
         });
     }
+    // a frozen chunk is XSEG v2: keep it under its .seg.v2 name, which is the name the frozen
+    // set (frozen_xseg) makes the reader open. The header decides, so a seed that does not set
+    // the manifest flag is handled the same way.
+    let final_name = if file_is_v2(&tmp)? {
+        format!("{name}.v2")
+    } else {
+        name.clone()
+    };
+    let final_path = dest.join(segment_name(s)).join(&final_name);
     // hard_link fails when the name exists, so a chunk that appeared meanwhile is not replaced
     let linked = fs::hard_link(&tmp, &final_path);
     let _ = fs::remove_file(&tmp);
@@ -858,14 +994,29 @@ fn fetch_chunk(seed: &str, ch: &Chunk, dest: &Path) -> Result<(), SeedError> {
 fn existing_chunk_ok(ch: &Chunk, dest: &Path) -> Result<bool, SeedError> {
     let s =
         segment_of(&ch.segment).ok_or_else(|| SeedError::Msg(format!("segment {}", ch.segment)))?;
-    let path = dest
-        .join(segment_name(s))
-        .join(format!("{:010}.seg", ch.first));
-    if fs::symlink_metadata(&path).is_err() {
+    let dir = dest.join(segment_name(s));
+    let v1 = dir.join(format!("{:010}.seg", ch.first));
+    let v2 = dir.join(format!("{:010}.seg.v2", ch.first));
+    let from_v1 = fs::symlink_metadata(&v1).is_ok();
+    let path = if from_v1 {
+        v1.clone()
+    } else if fs::symlink_metadata(&v2).is_ok() {
+        v2.clone()
+    } else {
         return Ok(false);
-    }
+    };
     match file_keccak(&path) {
-        Ok((k, _)) if k == ch.keccak => Ok(true),
+        Ok((k, _)) if k == ch.keccak => {
+            // an older seed stored a frozen chunk under the v1 name: move it to its .seg.v2 name,
+            // which the frozen set makes the reader open, so a reseed repairs that datadir
+            if from_v1 && fs::symlink_metadata(&v2).is_err() && file_is_v2(&v1)? {
+                fs::rename(&v1, &v2).map_err(|e| format!("{}: {e}", v2.display()))?;
+                File::open(&dir)
+                    .and_then(|d| d.sync_all())
+                    .map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            Ok(true)
+        }
         _ => Err(SeedError::ChunkConflict {
             segment: ch.segment.clone(),
             first: ch.first,
@@ -1338,6 +1489,8 @@ mod tests {
             version: VERSION.into(),
             pin: pin(),
             chunks: vec![],
+            history: vec![],
+            retired: None,
         };
         assert!(matches!(
             verify_manifest(&m, &[(1, B256::ZERO)], &[]),
@@ -1563,4 +1716,677 @@ mod tests {
             assert!(parse_chunk_pins(&bad).is_err(), "{bad}");
         }
     }
+
+    #[test]
+    fn frozen_chunks_are_listed_and_served_once_their_v1_file_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_chunks(root, 3, 7);
+        // chunks 0 and 100000 of headers are frozen: v1 removed, v2 in its place
+        let h = root.join("headers");
+        for first in [0u64, 100_000] {
+            let v1 = h.join(format!("{first:010}.seg"));
+            std::fs::rename(&v1, h.join(format!("{first:010}.seg.v2"))).unwrap();
+        }
+        let listed: Vec<(Segment, u64)> = list_closed(root)
+            .unwrap()
+            .into_iter()
+            .filter(|(s, ..)| *s == Segment::Headers)
+            .map(|(s, f, _)| (s, f))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                (Segment::Headers, 0),
+                (Segment::Headers, 100_000),
+                (Segment::Headers, 200_000)
+            ]
+        );
+        let m = build_manifest(root, pin()).unwrap();
+        assert!(m
+            .chunks
+            .iter()
+            .any(|c| c.segment == "headers" && c.first == 0));
+        assert!(resolve_chunk(root, "/chunk/headers/0000000000.seg").is_some());
+    }
+
+    #[test]
+    fn history_pins_parse_strictly_and_bind_the_retirement_row() {
+        use xone_db::segments::{history, OsDir, SegDir};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = OsDir::open(tmp.path()).unwrap();
+        let mut files = Vec::new();
+        for i in 0..2u64 {
+            let name = history::path(i * 10);
+            let mut w =
+                history::Writer::new(dir.create(&name).unwrap(), i * 10, i * 10 + 10).unwrap();
+            w.push(0, &[i as u8 + 1; 32], 3 + i * 10, &[1]).unwrap();
+            files.push(w.finish().unwrap());
+        }
+        let row = history::Retired {
+            width: 10,
+            end: 20,
+            files: files.clone(),
+        }
+        .encode();
+        let hist: Vec<HistoryFile> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| HistoryFile {
+                first: i as u64 * 10,
+                last: i as u64 * 10 + 9,
+                keccak: f.digest,
+                bytes: f.len,
+            })
+            .collect();
+        let m = Manifest {
+            version: VERSION.into(),
+            pin: pin(),
+            chunks: vec![],
+            history: hist.clone(),
+            retired: Some(alloy_primitives::hex::encode_prefixed(&row)),
+        };
+        let text = chunk_pin_lines(&m);
+        assert!(parse_chunk_pins(&text).unwrap().is_empty());
+        let pins = parse_history_pins(&text).unwrap();
+        assert_eq!(pins.len(), 2);
+        assert_eq!(verify_history(&m, &pins).unwrap(), Some(row.clone()));
+        // not pinned
+        assert!(verify_history(&m, &pins[..1]).is_err());
+        // a changed digest in the manifest
+        let mut bad = m.clone();
+        bad.history[1].keccak = B256::repeat_byte(9);
+        assert!(verify_history(&bad, &pins).is_err());
+        // a row that names other files
+        let mut bad = m.clone();
+        bad.retired = None;
+        assert!(verify_history(&bad, &pins).is_err());
+        assert!(parse_history_pins("history 0 9").is_err());
+        assert!(parse_history_pins("history 9 0 0x00").is_err());
+    }
+
+    #[test]
+    fn a_seed_serves_published_history_and_the_bootstrap_fetches_and_verifies_it() {
+        use xone_db::{
+            mdbx::{Env, T},
+            segments::{history, OsDir, SegDir},
+        };
+        let src = tempfile::tempdir().unwrap();
+        let store = src.path();
+        let dir = OsDir::open(store).unwrap();
+        write_chunks(&store.join("static"), 2, 3);
+        let mut files = Vec::new();
+        for i in 0..2u64 {
+            let name = history::path(i * 10);
+            let mut w =
+                history::Writer::new(dir.create(&name).unwrap(), i * 10, i * 10 + 10).unwrap();
+            w.push(1, &[i as u8 + 1; 64], 3 + i * 10, &[2; 32]).unwrap();
+            files.push(w.finish().unwrap());
+        }
+        // a file a stopped retirement left before publication is not served
+        std::fs::write(store.join("static/history/0000000020.hist"), b"unpublished").unwrap();
+        let row = history::Retired {
+            width: 10,
+            end: 20,
+            files,
+        }
+        .encode();
+        let env = Env::open(&store.join("chain.mdbx"), &["Meta"]).unwrap();
+        let tx = env.write().unwrap();
+        tx.put(T::Meta, b"hist_retired", &row).unwrap();
+        tx.commit().unwrap();
+        drop(env);
+        let root = store.join("static");
+        let m = build_manifest(&root, pin()).unwrap();
+        assert_eq!(m.history.len(), 2);
+        let text = chunk_pin_lines(&m);
+        let (_svc, url) = serve_dir(root.clone(), pin(), "127.0.0.1:0").unwrap();
+        let pins = parse_history_pins(&text).unwrap();
+        let row2 = verify_history(&m, &pins).unwrap().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let n =
+            fetch_history_from_seeds(std::slice::from_ref(&url), &m, &row2, dest.path()).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(
+            std::fs::read(dest.path().join("history/retired.row")).unwrap(),
+            row
+        );
+        for i in 0..2u64 {
+            let name = format!("history/{:010}.hist", i * 10);
+            assert_eq!(
+                std::fs::read(root.join(&name)).unwrap(),
+                std::fs::read(dest.path().join(&name)).unwrap()
+            );
+        }
+        assert!(!dest.path().join("history/0000000020.hist").exists());
+        // a changed file on the seed is refused and not left in the destination
+        let p = root.join("history/0000000010.hist");
+        let mut b = std::fs::read(&p).unwrap();
+        b[40] ^= 1;
+        std::fs::write(&p, b).unwrap();
+        let dest2 = tempfile::tempdir().unwrap();
+        assert!(fetch_history_from_seeds(&[url], &m, &row2, dest2.path()).is_err());
+        assert!(!dest2.path().join("history/0000000010.hist").exists());
+        assert!(!dest2.path().join("history/retired.row").exists());
+    }
+
+    /// A frozen chunk is seeded as <first>.seg.v2 and listed in frozen.seed; once the store opens
+    /// and records it in frozen_xseg, a freeze round skips it instead of failing with "already v2".
+    #[test]
+    fn a_seeded_frozen_chunk_is_stored_as_v2_and_a_freeze_round_skips_it() {
+        use xone_db::segments::{
+            chunk_path, frame,
+            freeze::{build_frozen, v2_path},
+            OsDir, Segs,
+        };
+        use xone_sync::mdbx::{Config, MdbxStore};
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("static");
+        let dir = OsDir::open(src.path()).unwrap();
+        let mut segs = Segs::new(dir.clone(), 100_000);
+        // headers chunks 0 and 100000 are closed, 200000 is active; chunk 0 is frozen
+        for s in Segment::ALL {
+            for c in [0u64, 100_000, 200_000] {
+                let mut frames = Vec::new();
+                for b in 0..3u64 {
+                    frames.extend_from_slice(&frame(c + b, &[s as u8, b as u8, 7]));
+                }
+                segs.write_chunk(s, c, &frames).unwrap();
+            }
+        }
+        let job = segs.freeze_job(Segment::Headers, 0).unwrap();
+        build_frozen(&dir, &job, &Default::default()).unwrap();
+        std::fs::remove_file(src.path().join(chunk_path(Segment::Headers, 0))).unwrap();
+        assert!(src.path().join(v2_path(Segment::Headers, 0)).exists());
+        let m = build_manifest(&root, pin()).unwrap();
+        let frozen: Vec<_> = m.chunks.iter().filter(|c| c.frozen).collect();
+        assert_eq!(frozen.len(), 1);
+        assert_eq!(
+            (frozen[0].segment.as_str(), frozen[0].first),
+            ("headers", 0)
+        );
+        let text = chunk_pin_lines(&m);
+        let cp = parse_chunk_pins(&text).unwrap();
+        let (_svc, url) = serve_dir(root.clone(), pin(), "127.0.0.1:0").unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        fetch_from_seeds(&[url], &pins(), &cp, dest.path()).unwrap();
+        let h = dest.path().join("headers");
+        assert!(h.join("0000000000.seg.v2").exists());
+        assert!(!h.join("0000000000.seg").exists());
+        assert!(h.join("0000100000.seg").exists());
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join(SEEDED_FROZEN_FILE)).unwrap(),
+            "headers 0\n"
+        );
+        // the seeded tree becomes the static tree of a fresh store
+        let store_dir = tempfile::tempdir().unwrap();
+        std::fs::rename(dest.path(), store_dir.path().join("static")).unwrap();
+        let open = || {
+            MdbxStore::open(
+                &store_dir.path().join("chain.mdbx"),
+                OsDir::open(store_dir.path()).unwrap(),
+                Config {
+                    retention: 8,
+                    per_file: 100_000,
+                    max_chunk_bytes: 0,
+                    preimages: Default::default(),
+                    readahead: Default::default(),
+                    group_commit: None,
+                    disk_state: false,
+                    cache_mb: 0,
+                    trie_cache_mb: 0,
+                    geometry: Default::default(),
+                },
+            )
+            .unwrap()
+        };
+        let mut store = open();
+        assert!(store.is_frozen(Segment::Headers, 0));
+        assert!(!store_dir
+            .path()
+            .join("static")
+            .join(SEEDED_FROZEN_FILE)
+            .exists());
+        // a freeze round finds no unfrozen closed chunk below the floor and fails nothing
+        let mut skip = Vec::new();
+        while let Some((job, _)) = store.freeze_next(200_000, &skip).unwrap() {
+            assert_ne!((job.segment, job.chunk), (Segment::Headers, 0));
+            skip.push((job.segment, job.chunk));
+        }
+        drop(store);
+        // the frozen set is durable
+        let store = open();
+        assert!(store.is_frozen(Segment::Headers, 0));
+    }
+
+    /// A datadir an older seed filled keeps its frozen chunk as <first>.seg: reseeding moves it to
+    /// <first>.seg.v2 and lists it in frozen.seed. An earlier frozen.seed with a malformed line is
+    /// refused, as the store refuses it.
+    #[test]
+    fn reseeding_moves_an_old_frozen_chunk_to_v2_and_a_malformed_list_is_refused() {
+        use xone_db::segments::{
+            chunk_path,
+            freeze::{build_frozen, v2_path},
+            OsDir, Segs,
+        };
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("static");
+        let dir = OsDir::open(src.path()).unwrap();
+        let mut segs = Segs::new(dir.clone(), 100_000);
+        for s in Segment::ALL {
+            for c in [0u64, 100_000, 200_000] {
+                let mut frames = Vec::new();
+                for b in 0..3u64 {
+                    frames.extend_from_slice(&xone_db::segments::frame(
+                        c + b,
+                        &[s as u8, b as u8, 7],
+                    ));
+                }
+                segs.write_chunk(s, c, &frames).unwrap();
+            }
+        }
+        let job = segs.freeze_job(Segment::Headers, 0).unwrap();
+        build_frozen(&dir, &job, &Default::default()).unwrap();
+        std::fs::remove_file(src.path().join(chunk_path(Segment::Headers, 0))).unwrap();
+        let m = build_manifest(&root, pin()).unwrap();
+        let cp = parse_chunk_pins(&chunk_pin_lines(&m)).unwrap();
+        let (_svc, url) = serve_dir(root.clone(), pin(), "127.0.0.1:0").unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        fetch_from_seeds(std::slice::from_ref(&url), &pins(), &cp, dest.path()).unwrap();
+        let h = dest.path().join("headers");
+        // the layout an older seed left: the frozen bytes under the v1 name, and no list
+        std::fs::rename(h.join("0000000000.seg.v2"), h.join("0000000000.seg")).unwrap();
+        std::fs::remove_file(dest.path().join(SEEDED_FROZEN_FILE)).unwrap();
+        assert!(src.path().join(v2_path(Segment::Headers, 0)).exists());
+        fetch_from_seeds(std::slice::from_ref(&url), &pins(), &cp, dest.path()).unwrap();
+        assert!(h.join("0000000000.seg.v2").exists());
+        assert!(!h.join("0000000000.seg").exists());
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join(SEEDED_FROZEN_FILE)).unwrap(),
+            "headers 0\n"
+        );
+        for bad in [
+            "headers 0\nheaders\n",
+            "state 0\n",
+            "headers 0 extra\n",
+            "headers x\n",
+        ] {
+            std::fs::write(dest.path().join(SEEDED_FROZEN_FILE), bad).unwrap();
+            let e = fetch_from_seeds(std::slice::from_ref(&url), &pins(), &cp, dest.path())
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("expected <segment> <first>"), "{bad:?}: {e}");
+        }
+    }
+}
+
+/// One retired archive-history epoch file (`static/history/<first>.hist`) a seed offers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryFile {
+    pub first: u64,
+    /// Last block of the epoch.
+    pub last: u64,
+    pub keccak: B256,
+    pub bytes: u64,
+}
+
+/// A `history <first> <last> <0x keccak> [bytes]` line of the pins file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPin {
+    pub first: u64,
+    pub last: u64,
+    pub keccak: B256,
+    pub bytes: Option<u64>,
+}
+
+/// The most bytes one retired history file may hold.
+pub const MAX_HISTORY_BYTES: u64 = 4 << 30;
+
+/// The `history` lines of a pins file; other lines are left to the other parsers.
+pub fn parse_history_pins(text: &str) -> Result<Vec<HistoryPin>, SeedError> {
+    let mut out: Vec<HistoryPin> = Vec::new();
+    for (i, l) in text.lines().enumerate() {
+        let l = l.split('#').next().map_or("", str::trim);
+        let mut it = l.split_whitespace();
+        if it.next() != Some("history") {
+            continue;
+        }
+        let bad = || {
+            SeedError::Msg(format!(
+                "pins line {}: expected history <first> <last> <0x keccak> [bytes]",
+                i + 1
+            ))
+        };
+        let (Some(first), Some(last), Some(k)) = (it.next(), it.next(), it.next()) else {
+            return Err(bad());
+        };
+        let bytes = it
+            .next()
+            .map(|b| b.parse::<u64>().map_err(|_| bad()))
+            .transpose()?;
+        if it.next().is_some() || bytes.is_some_and(|b| b > MAX_HISTORY_BYTES) {
+            return Err(bad());
+        }
+        let first: u64 = first.parse().map_err(|_| bad())?;
+        let last: u64 = last.parse().map_err(|_| bad())?;
+        let keccak: B256 = k.parse().map_err(|_| bad())?;
+        if last < first || out.iter().any(|p| p.first == first) {
+            return Err(bad());
+        }
+        out.push(HistoryPin {
+            first,
+            last,
+            keccak,
+            bytes,
+        });
+    }
+    Ok(out)
+}
+
+fn history_name(first: u64) -> String {
+    format!("{first:010}.hist")
+}
+
+/// The published retirement of the datadir whose segment tree is `static_root`, with the path of
+/// each published file. Only files the `hist_retired` row names are offered: a file a stopped
+/// retirement left before its publication is not. `None` when the datadir retired nothing or its
+/// `chain.mdbx` is not beside the tree.
+type PublishedHistory = (Vec<u8>, Vec<(u64, PathBuf)>);
+
+fn published_history(static_root: &Path) -> Option<PublishedHistory> {
+    let db = static_root.parent()?.join("chain.mdbx");
+    if !db.exists() {
+        return None;
+    }
+    let env = match xone_db::mdbx::Env::open_read_only(&db) {
+        Ok(env) => env,
+        Err(e) => {
+            tracing::warn!(
+                "seed: cannot open {} to offer retired history: {e}",
+                db.display()
+            );
+            return None;
+        }
+    };
+    let row = match env.read() {
+        Ok(rd) => match rd.get(xone_db::mdbx::T::Meta, b"hist_retired") {
+            Ok(row) => row?,
+            Err(e) => {
+                tracing::warn!(
+                    "seed: cannot read the retirement row of {}: {e}",
+                    db.display()
+                );
+                return None;
+            }
+        },
+        Err(e) => {
+            tracing::warn!("seed: cannot read {}: {e}", db.display());
+            return None;
+        }
+    };
+    let retired = xone_db::segments::history::Retired::decode(&row)?;
+    let files = (0..retired.files.len() as u64)
+        .map(|i| {
+            let first = i * retired.width;
+            (first, static_root.join("history").join(history_name(first)))
+        })
+        .collect();
+    Some((row, files))
+}
+
+/// Checks the retired history a manifest offers against the pins and its retirement row: every
+/// file is pinned with the same range, digest and size, the files are epochs `0..end` of one
+/// width, and the row names exactly these files.
+pub fn verify_history(m: &Manifest, pins: &[HistoryPin]) -> Result<Option<Vec<u8>>, SeedError> {
+    if m.history.is_empty() {
+        return Ok(None);
+    }
+    let row = m
+        .retired
+        .as_deref()
+        .and_then(|h| alloy_primitives::hex::decode(h.trim_start_matches("0x")).ok())
+        .ok_or_else(|| SeedError::Msg("manifest history without its retirement row".into()))?;
+    let retired = xone_db::segments::history::Retired::decode(&row)
+        .ok_or_else(|| SeedError::Msg("manifest retirement row does not decode".into()))?;
+    if retired.files.len() != m.history.len() {
+        return Err(SeedError::Msg(
+            "manifest retirement row names another number of files".into(),
+        ));
+    }
+    let mut next = 0u64;
+    for (h, info) in m.history.iter().zip(&retired.files) {
+        let segment = "history".to_string();
+        let first = h.first;
+        let Some(p) = pins.iter().find(|p| p.first == h.first) else {
+            return Err(SeedError::ChunkNotPinned { segment, first });
+        };
+        if h.bytes > MAX_HISTORY_BYTES {
+            return Err(SeedError::ChunkTooLarge { segment, first });
+        }
+        if p.bytes.is_some_and(|b| b != h.bytes) {
+            return Err(SeedError::ChunkSizeMismatch { segment, first });
+        }
+        if p.last != h.last || p.keccak != h.keccak || h.first != next {
+            return Err(SeedError::ChunkPinMismatch { segment, first });
+        }
+        if info.digest != h.keccak
+            || info.len != h.bytes
+            || h.last.checked_add(1) != Some(h.first + retired.width)
+        {
+            return Err(SeedError::Msg(format!(
+                "history file {first} differs from the retirement row"
+            )));
+        }
+        next = h.first + retired.width;
+    }
+    if next != retired.end {
+        return Err(SeedError::Msg(
+            "manifest retirement row ends elsewhere".into(),
+        ));
+    }
+    Ok(Some(row))
+}
+
+fn fetch_history(seed: &str, h: &HistoryFile, dest: &Path) -> Result<(), SeedError> {
+    let dir = dest.join("history");
+    let name = history_name(h.first);
+    let final_path = dir.join(&name);
+    let url = format!("{}/history/{name}", seed.trim_end_matches('/'));
+    let segment = "history".to_string();
+    if fs::symlink_metadata(&final_path).is_ok() {
+        return match file_keccak(&final_path) {
+            Ok((k, _)) if k == h.keccak => Ok(()),
+            _ => Err(SeedError::ChunkConflict {
+                segment,
+                first: h.first,
+            }),
+        };
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let tmp = dir.join(format!("{name}.part"));
+    let _ = fs::remove_file(&tmp);
+    if let Err(e) = http_get_to(&url, &tmp, h.bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let checked = (|| {
+        let (got, _) = file_keccak(&tmp)?;
+        if got != h.keccak {
+            return Err(SeedError::BadHash {
+                segment: segment.clone(),
+                first: h.first,
+            });
+        }
+        // the file reads as a history epoch of the range the manifest names
+        let f = xone_db::segments::OsFile::open_read_only(&tmp)
+            .map_err(|e| SeedError::Msg(format!("{}: {e}", tmp.display())))?;
+        let hf = xone_db::segments::history::HistFile::open(f)
+            .map_err(|e| SeedError::Msg(format!("history file {}: {e}", h.first)))?;
+        if (hf.first, hf.end) != (h.first, h.last + 1) {
+            return Err(SeedError::Msg(format!(
+                "history file {} covers {}..{}, not {}..{}",
+                h.first,
+                hf.first,
+                hf.end,
+                h.first,
+                h.last + 1
+            )));
+        }
+        Ok(())
+    })();
+    if let Err(e) = checked {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let linked = fs::hard_link(&tmp, &final_path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match file_keccak(&final_path) {
+            Ok((k, _)) if k == h.keccak => Ok(()),
+            _ => Err(SeedError::ChunkConflict {
+                segment,
+                first: h.first,
+            }),
+        },
+        Err(e) => Err(format!("{}: {e}", final_path.display()).into()),
+    }
+}
+
+/// Fetches the retired history files of a verified manifest, each from the seeds in turn, and
+/// writes the verified retirement row beside them (`static/history/retired.row`) so the datadir
+/// publishes it when it opens as an archive. Returns the number of files.
+pub fn fetch_history_from_seeds(
+    seeds: &[String],
+    m: &Manifest,
+    row: &[u8],
+    dest: &Path,
+) -> Result<usize, SeedError> {
+    for (i, h) in m.history.iter().enumerate() {
+        let mut last_err = None;
+        let mut ok = false;
+        let n = seeds.len().max(1);
+        for k in 0..seeds.len() {
+            let url = &seeds[(i + k) % n];
+            match fetch_history(url, h, dest) {
+                Ok(()) => {
+                    ok = true;
+                    break;
+                }
+                Err(e) => {
+                    if matches!(e, SeedError::ChunkConflict { .. }) {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        if !ok {
+            return Err(last_err.unwrap_or(SeedError::NoSeed {
+                segment: "history".into(),
+                first: h.first,
+            }));
+        }
+    }
+    let dir = dest.join("history");
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(RETIRED_ROW_FILE);
+    let tmp = dir.join(format!("{RETIRED_ROW_FILE}.tmp"));
+    let write = || -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(row)?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        File::open(&dir)?.sync_all()
+    };
+    write().map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(m.history.len())
+}
+
+/// The verified retirement row a seed bootstrap leaves under `static/history/`.
+pub const RETIRED_ROW_FILE: &str = "retired.row";
+
+/// Checks the header chain of the closed header chunks in `static_root`: every header decodes,
+/// carries its frame's block number, and names the hash of the header before it. Frozen (zstd)
+/// chunks are read as the node reads them. Returns the headers checked.
+pub fn check_header_chain(static_root: &Path) -> Result<u64, SeedError> {
+    use xone_db::segments::{freeze, OsFile, SegFile};
+    let dir = static_root.join("headers");
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut chunks: std::collections::BTreeMap<u64, PathBuf> = Default::default();
+    for e in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let (stem, frozen) = match name.strip_suffix(".seg.v2") {
+            Some(s) => (s.to_string(), true),
+            None => match name.strip_suffix(".seg") {
+                Some(s) => (s.to_string(), false),
+                None => continue,
+            },
+        };
+        let Ok(first) = stem.parse::<u64>() else {
+            continue;
+        };
+        // the v1 file is authoritative while it exists
+        if frozen && chunks.contains_key(&first) {
+            continue;
+        }
+        chunks.insert(first, e.path());
+    }
+    let mut prev: Option<(u64, B256)> = None;
+    let mut checked = 0u64;
+    for (_, path) in chunks {
+        let f = OsFile::open_read_only(&path)
+            .map_err(|e| SeedError::Msg(format!("{}: {e}", path.display())))?;
+        let head = freeze::read_head(&f)
+            .map_err(|e| SeedError::Msg(format!("{}: {e}", path.display())))?;
+        let size = f
+            .size()
+            .map_err(|e| SeedError::Msg(format!("{}: {e}", path.display())))?;
+        let frames = freeze::iter_raw_frames(&f, head.len, size)
+            .map_err(|e| SeedError::Msg(format!("{}: {e}", path.display())))?;
+        for fr in frames {
+            let payload = if head.is_zstd() {
+                freeze::unwrap_zstd(&fr.payload, &head.dict)
+                    .map_err(|e| SeedError::Msg(format!("{}: {e}", path.display())))?
+            } else {
+                fr.payload
+            };
+            let h = xone_sync::mdbx::codec::dec_header(&payload)
+                .ok_or_else(|| SeedError::Msg(format!("header {} does not decode", fr.block)))?;
+            if h.number != fr.block {
+                return Err(SeedError::Msg(format!(
+                    "header frame {} holds block {}",
+                    fr.block, h.number
+                )));
+            }
+            if let Some((n, hash)) = prev {
+                if h.number != n + 1 || h.parent_hash != hash {
+                    return Err(SeedError::Msg(format!(
+                        "header chain breaks at block {}: parent {} after block {n} {hash}",
+                        h.number, h.parent_hash
+                    )));
+                }
+            }
+            prev = Some((h.number, h.hash()));
+            checked += 1;
+        }
+    }
+    Ok(checked)
+}
+
+/// `/history/<first>.hist`: a published retired history file.
+fn resolve_history(root: &Path, path: &str) -> Option<PathBuf> {
+    let file = path.strip_prefix("/history/")?;
+    if !file.ends_with(".hist") || file.contains("..") || file.contains('/') {
+        return None;
+    }
+    let first: u64 = file.trim_end_matches(".hist").parse().ok()?;
+    published_history(root)?
+        .1
+        .into_iter()
+        .find(|(f, _)| *f == first)
+        .map(|(_, p)| p)
 }

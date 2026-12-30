@@ -3,6 +3,7 @@
 #   ops/tools/xone-rollback-restore.sh DATADIR BACKUPDIR
 # Run with the node stopped. The current datadir is moved to DATADIR.failed (kept); the backup is staged in
 # DATADIR.restore first, and the CURRENT safety record replaces the backup's one before anything is swapped.
+# The current leanSig attestation record (xone/pq-keys/leansig-attestation.json) is kept the same way.
 # Every failure stops the script before the swap, so the caller never reaches `systemctl start` with a lower or
 # missing record. It never starts a service, never deletes DATADIR or DATADIR.failed, and refuses a second run
 # while DATADIR.failed or DATADIR.restore exist. Set CP to override the copy command (tests).
@@ -36,6 +37,21 @@ if [ "$SIGNER" = 1 ]; then
   diff -r "$D/$S" "$R/$S" >/dev/null || die "staged safety record differs from the current one; nothing was swapped"
   rm -r "$R/$S.from-backup" 2>/dev/null || true
 fi
+# The leanSig attestation record is signer safety state too: the backup's copy is never restored.
+# The current record and its started marker replace it, or, when the current datadir has none, the
+# backup's copy is dropped, so the node never starts from an older attestation state.
+A=xone/pq-keys
+for n in leansig-attestation.json leansig-attestation.started leansig-attestation.tmp; do
+  if [ -e "$D/$A/$n" ] || [ -L "$D/$A/$n" ]; then
+    [ -r "$D/$A/$n" ] || die "current $A/$n is unreadable; nothing was swapped (staging in $R)"
+    mkdir -p "$R/$A"
+    rm -f "$R/$A/$n"
+    "$CP" -a "$D/$A/$n" "$R/$A/$n" || die "copy of the current $A/$n failed; nothing was swapped (staging in $R)"
+    diff "$D/$A/$n" "$R/$A/$n" >/dev/null || die "staged $A/$n differs from the current one; nothing was swapped"
+  else
+    rm -f "$R/$A/$n"
+  fi
+done
 mv "$D" "$F"
 mv "$R" "$D"
 echo "restored: $D from $B; failed data kept in $F; signer=$SIGNER. Start the node yourself after the stamp check."

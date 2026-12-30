@@ -53,6 +53,12 @@ pub enum Error {
     },
 }
 
+impl Error {
+    pub fn is_verdict(&self) -> bool {
+        matches!(self, Self::PenaltyMismatch { .. })
+    }
+}
+
 /// A transaction to 0x89 that is a sign transaction: exactly 68 bytes, the `sign(uint256,bytes32)`
 /// selector, the signed block hash in the last 32 (geth `isSigningTx`, `consensus/XDPoS/reward.go:51`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

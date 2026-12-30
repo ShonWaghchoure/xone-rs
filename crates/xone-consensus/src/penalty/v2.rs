@@ -145,7 +145,7 @@ pub fn penalties<R: BlockReader + PenaltyHistory>(
                     newest = list;
                 }
             }
-            let mut tally = Tally::new(spec.parole_dedup.is_active(number));
+            let mut tally = Tally::new(spec.parole_counts_once(number));
             let window = usize::try_from(epoch).map_err(|_| Error::Amount)?;
             scan(reader, last(window), &mut tally)?;
             for p in newest {

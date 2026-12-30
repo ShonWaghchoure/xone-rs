@@ -553,8 +553,8 @@ mod devnet {
 
     fn gas_floor(t: &PqTx) -> u64 {
         let bytes = u64::try_from(t.auth.len() + t.pq_public_key.len()).unwrap_or(u64::MAX);
-        // the placeholder base gas, the lower of the two prices of ML-DSA-87 and ML-DSA-44: the exact
-        // price of the next block comes from `basics_gas`
+        // the pre-fork base gas as a fast admission floor (lower than the post-fork measured
+        // prices): the exact price of the next block comes from `basics_gas`
         let verify = xone_evm::precompiles::pq_devnet_verify_gas(
             t.pq_alg,
             t.hybrid_preimage().len() + 20,
@@ -646,9 +646,9 @@ mod devnet {
         {
             // `List::add`'s own rule, on a list that holds only the old transaction
             let mut l = super::super::list::List::new(false);
-            let _ = l.add(old, 0);
+            let _ = l.add(old, 0, true);
             if matches!(
-                l.add(&Arc::new(tx.clone()), pool.cfg.price_bump),
+                l.add(&Arc::new(tx.clone()), pool.cfg.price_bump, true),
                 super::super::list::Add::Rejected
             ) {
                 return Err(Error::ReplaceUnderpriced);
@@ -709,6 +709,8 @@ mod devnet {
         buf.extend_from_slice(&rules.chain_id.to_be_bytes());
         buf.push(u8::from(rules.pq_tx));
         buf.push(u8::from(rules.pq_fixed_verify));
+        buf.push(u8::from(rules.pq_measured_gas));
+        buf.push(u8::from(rules.pq_extended_measured_gas));
         let mask = rules.pq_account_mask.unwrap_or(u64::MAX);
         buf.extend_from_slice(&mask.to_be_bytes());
         for (k, v) in words {

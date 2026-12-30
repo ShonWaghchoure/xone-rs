@@ -11,6 +11,7 @@ use crate::types::RpcError;
 pub fn arity(method: &str) -> Option<(usize, usize)> {
     Some(match method {
         "admin_listValidatorKeys" => (0, 0),
+        "admin_peerScores" => (0, 0),
         "admin_importValidatorKey" | "admin_rotateValidatorKey" => (2, 2),
         "admin_disableValidatorKey" => (1, 1),
         "admin_enableValidatorKey" => (1, 2),
@@ -57,11 +58,13 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         | "admin_stopNetwork"
         | "admin_dropNonReservedPeers"
         | "admin_acceptNonReservedPeers"
+        | "admin_beaconLightStatus"
         | "admin_chainStatus"
         | "admin_pauseBlockProcessing"
         | "admin_resumeBlockProcessing"
         | "admin_isBlockProcessingPaused"
         | "admin_prune"
+        | "admin_storageStats"
         | "xone_restartWindow"
         | "xdc_pqPolicy"
         | "xone_clearSigner" => (0, 0),
@@ -130,6 +133,7 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         "debug_executionWitness"
         | "debug_executionWitnessByBlockHash"
         | "debug_getStatelessInput" => (1, 1),
+        "debug_executionWitnesses" => (2, 2),
         "debug_accountRange" => (2, 6),
         "debug_storageRangeAt" => (5, 5),
         "debug_accountAt" => (3, 3),
@@ -163,6 +167,8 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         "ots_getTransactionBySenderAndNonce" => (2, 2),
         "overlay_callConstructor" => (2, 2),
         "overlay_getLogs" => (1, 2),
+        "logIndex_status" => (0, 0),
+        "logIndex_blockNumbers" => (1, 1),
         "eth_getTransactionBySenderAndNonce" => (2, 2),
         // geth `TransactionAPI`, Reth `eth_getAccount`, Erigon PoW stubs
         "eth_sign" | "eth_signTypedData" | "eth_getAccount" | "eth_submitHashrate" => (2, 2),

@@ -244,6 +244,7 @@ fn a_known_state_has_exact_counts_and_a_created_contract_adds_one_code() {
             receipts: vec![],
             diff,
             aux: Default::default(),
+            codes: Default::default(),
         },
         None,
     )

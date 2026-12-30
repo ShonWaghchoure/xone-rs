@@ -339,7 +339,9 @@ pub fn parse_pins(text: &str) -> Result<Vec<(u64, B256)>, PinsError> {
         }
         let bad = PinsError::Line { line: i + 1 };
         let mut it = l.split_whitespace();
-        if l.split_whitespace().next() == Some("chunk") {
+        // `history ...` lines pin retired history files and are read by
+        // `xone_node::history_seed::parse_history_pins`.
+        if matches!(l.split_whitespace().next(), Some("chunk" | "history")) {
             continue;
         }
         let (Some(n), Some(h), None) = (it.next(), it.next(), it.next()) else {

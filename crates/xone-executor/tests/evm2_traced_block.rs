@@ -141,6 +141,7 @@ fn a_traced_block_transaction_runs_on_evm2_with_the_trace_revm_gives() {
         transactions: vec![signed(contract, 0, spec.chain_id)],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     let kinds = [
         TraceKind::Call {

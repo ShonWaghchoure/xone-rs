@@ -284,6 +284,22 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"debug_executionWitnessByBlockHash","params":["<arg0>"]}'
 ```
 
+## `debug_executionWitnesses`
+
+- Class: C3 (100 units, 30 s)
+- Parameters: 2 required, at most 2 (positional)
+  - `arg0` (required)
+  - `arg1` (required)
+- Result: `{state, codes, keys, headers}` as geth and reth serve it. On an XDC chain the answer also has an `xdpos` object: `masternodes` and `standbys` (block number to address list or null), `burns` (block number to hex amount or null), `wide` (address to big-endian hex balance above 2^256), `headers` (block hash to `{number, parentHash, miner, epochSwitch}`) and the sign transactions of the reward window as `signs` (block hash to `[{sender, signed, ok}]`). Under Ethereum rules the object is absent and the answer is unchanged. `xone_executor::stateless` reads it.
+- Errors: the common set above; `-32000` when the block or state is outside the retained window
+
+Example:
+
+```sh
+curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"debug_executionWitnesses","params":["<arg0>", "<arg1>"]}'
+```
+
 ## `debug_freeOSMemory`
 
 - Class: C0 (1 units, 2 s)

@@ -40,6 +40,9 @@ pub struct Record {
     pub diff: StateDiff,
     /// The executor's own rows for this block, persisted with it ([`crate::executor::Execution::aux`]).
     pub aux: Bytes,
+    /// The contract code the block deployed, by hash: written with the block, so no head names code
+    /// the store does not hold.
+    pub codes: Vec<(B256, Bytes)>,
 }
 
 /// The stages of the sync pipeline, in order. A stage checkpoint is the last block the
@@ -199,6 +202,8 @@ pub enum StoreError {
     /// A stored record failed its check (CRC, digest, root or decode). Nothing is served from it.
     #[error("damaged datadir: {0}")]
     Damaged(String),
+    #[error("a read of the store failed: {0}")]
+    Read(String),
     /// `install_snapshot` on a datadir that already holds blocks.
     #[error("the datadir is not empty")]
     NotEmpty,
@@ -280,6 +285,17 @@ pub struct Scan {
     pub has_records: bool,
 }
 
+/// [`Store::log_index_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogIndexStatus {
+    /// 1: one row per (key, block). 2: bitmap shards.
+    pub version: u8,
+    /// Inclusive covered blocks; `None`: nothing covered.
+    pub coverage: Option<(u64, u64)>,
+    /// The first block whose receipts are retained: where the catch-up stops.
+    pub floor: u64,
+}
+
 pub trait Store {
     // ---- reads. Nothing above the published head is visible on the canonical index.
     fn head(&self) -> (u64, B256);
@@ -290,6 +306,12 @@ pub trait Store {
     fn canonical_hash(&self, number: u64) -> Option<B256>;
     /// Any stored header: canonical, side or stateless.
     fn header(&self, hash: B256) -> Option<Header>;
+    /// True when the header of canonical block `number` is on an evicted cold chunk whose volume
+    /// is not available, so [`Self::header`] cannot return it until the volume is back. A missing
+    /// cold file while the volume is present is not offline.
+    fn header_offline(&self, _number: u64) -> bool {
+        false
+    }
     /// A block executed and stored with its state diff (canonical or side).
     fn record(&self, hash: B256) -> Option<Record>;
     /// A block stored without state (parent state not available).
@@ -315,6 +337,21 @@ pub trait Store {
         _base: B256,
         _diff: &'a StateDiff,
     ) -> Option<Box<dyn StateRead + 'a>> {
+        None
+    }
+    /// The head state is read from the tables on disk (`--state.disk`), not held in memory.
+    fn state_on_disk(&self) -> bool {
+        false
+    }
+    /// The state root after `diff` on top of `parent`, the diff of the block in flight over the
+    /// published head `grand`: computed without holding `parent`'s or `diff`'s result on the head
+    /// trie. `None`: this store has no such root, and the caller roots through [`Self::state_with`].
+    fn root_detached_over(
+        &self,
+        _grand: B256,
+        _parent: &StateDiff,
+        _diff: &StateDiff,
+    ) -> Option<Result<B256, Missing>> {
         None
     }
     /// [`Self::commit_block`] through the lock that holds the store. The default holds the write
@@ -368,6 +405,15 @@ pub trait Store {
     fn state_read_failures(&self) -> u64 {
         0
     }
+
+    fn row_read_failures(&self) -> u64 {
+        0
+    }
+
+    fn failed_reads(&self) -> u64 {
+        self.state_read_failures()
+            .wrapping_add(self.row_read_failures())
+    }
     /// The MDBX read transactions this process holds; `None` for a store without MDBX.
     /// Reading it logs, once each, the readers open longer than `xone_db::mdbx::LONG_READER`.
     fn readers(&self) -> Option<xone_db::mdbx::ReaderStats> {
@@ -398,9 +444,10 @@ pub trait Store {
     fn seed_td(&mut self, _n: u64, _hash: B256, _td: U256) -> Result<(), StoreError> {
         Ok(())
     }
-    /// Queues per-transaction state diffs to be written with the next [`Self::commit_block`]
-    /// of block `number`. No-op when the feature is off or the store does not keep them.
-    fn queue_tx_state(&mut self, _number: u64, _diffs: Vec<StateDiff>) {}
+    /// Queues per-transaction state diffs to be written with the [`Self::commit_block`]
+    /// of block `number` (`hash`), and with no other block. No-op when the feature is off or
+    /// the store does not keep them.
+    fn queue_tx_state(&mut self, _number: u64, _hash: B256, _diffs: Vec<StateDiff>) {}
     /// Queues the raw block access list of block `number` (`hash`) to be written with the next
     /// [`Self::commit_block`] of that block. Only a store that keeps them acts on it.
     fn queue_bal(&mut self, _number: u64, _hash: B256, _raw: Bytes) {}
@@ -427,6 +474,15 @@ pub trait Store {
     fn prune_side(&mut self, below: u64) -> Result<usize, StoreError> {
         let _ = below;
         Ok(0)
+    }
+    fn sides(&self) -> Vec<(B256, &Header, bool)> {
+        Vec::new()
+    }
+    fn drop_sides(&mut self, _hashes: &[B256]) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn unwind_floor(&self) -> u64 {
+        0
     }
     /// Side blocks held, with or without state. Default: none.
     fn side_count(&self) -> usize {
@@ -632,6 +688,18 @@ pub trait Store {
         Ok(0)
     }
 
+    /// Indexes up to `max` retained blocks next to the log index coverage; the number done, 0 when
+    /// there is nothing to do.
+    fn backfill_log_index(&mut self, max: usize) -> Result<usize, StoreError> {
+        let _ = max;
+        Ok(0)
+    }
+
+    /// The layout and coverage of the log index; `None` for a store without one.
+    fn log_index_status(&self) -> Option<LogIndexStatus> {
+        None
+    }
+
     /// Rewrite closed chunks whose last block is below `floor` as zstd XSEG v2.
     fn freeze_below(&mut self, floor: u64) -> Result<usize, StoreError> {
         let _ = floor;
@@ -659,7 +727,8 @@ pub trait Store {
             alloy_primitives::Address,
             crate::bootstrap::retention::Window,
         )>,
-    ) {
+    ) -> Result<(), StoreError> {
+        Ok(())
     }
 
     /// Write verified history below the current manifest `first_block`.
@@ -738,6 +807,9 @@ pub struct SelectiveReceipt {
     pub tx_hash: alloy_primitives::B256,
     /// Logs in the receipts before this one in its block (the block-wide `logIndex` base).
     pub log_offset: u64,
+    /// The previous receipt's stored gas and the sum of the stored gas of all before this one;
+    /// `None` in a row written before these were kept.
+    pub gas_before: Option<(u64, u64)>,
     /// Consensus encoding of the receipt.
     pub receipt: alloy_primitives::Bytes,
 }

@@ -33,6 +33,8 @@ evm2-backend = ["xone-evm/evm2-backend"]
 # hybrid accounts, only when the rules flag `pq_tx` is set (by a devnet `pqTxBlock` row only). PQ verify is
 # xone-evm's devnet code. Off by default; bin/xone does not enable it (labs/pq/tests/no_ship.rs).
 pq-devnet = ["xone-evm/pq-devnet", "xone-consensus/pq-devnet"]
+# Monad asynchronous execution and parallel scheduler. Off by default; changes nothing on XDC.
+monad = ["xone-evm/monad"]
 # Per-block and per-transaction allocation samples. The `xone` binary also turns
 # this on and installs the dhat global allocator. Not a default feature.
 dhat-heap = ["dep:dhat"]
@@ -45,7 +47,7 @@ xone-state = { workspace = true, features = ["testkit"] }
 proptest.workspace = true
 k256.workspace = true
 # tests/pq_tx_exec.rs signs the ML-DSA-65 and ML-DSA-87 parts of type 0x50 transactions; dev-only, the pin xone-evm's tests use.
-fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
+fips204 = { version = "=0.5.2", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
 # The same file signs SLH-DSA transactions with the second implementation and builds a Falcon-1024 key for the SHAKE256
 # hash-to-point of a transaction; dev-only, the pins xone-evm uses.
 slh-dsa = "=0.2.0"

@@ -11,11 +11,13 @@
 
 **Who is the author.** The coinbase of the EVM is the block's creator (`engine.Author`): the recovered signer of the seal for V1 (the header's coinbase is zero), the recovered signer of the `validator` signature for V2. It is never `header.Coinbase` on V1 (xOneGo 39ea9b05, 7278ae91).
 
-**No burn.** After `TIPTRC21Fee` the owner receives `gasUsed * gasPrice` in full; the base fee is not subtracted (`core/state_transition.go:900-912`). Before it the base fee is subtracted when the header has one, and that part goes to no one. With no registered owner nothing is credited; the fee does not fall back to the author (`:909`). A special transaction credits nothing at any block (`:881`).
+**No burn without `tipBaseFeeBurnBlock`.** After `TIPTRC21Fee` the owner receives `gasUsed * gasPrice` in full; the base fee is not subtracted (`core/state_transition.go:900-912`). Before it the base fee is subtracted when the header has one, and that part goes to no one. With no registered owner nothing is credited; the fee does not fall back to the author (`:909`). A special transaction credits nothing at any block (`:881`).
+
+**Base-fee burn.** From `tipBaseFeeBurnBlock` (XDPoSChain `a9105b5eaf`, `core/state_transition.go:657-692`; Apothem 87,065,000, unscheduled on the other built-in networks) the owner receives `gasUsed * max(gasPrice - baseFee, 0)` when the header has a base fee. The first such block is `max(tipBaseFeeBurnBlock, TIPTRC21Fee + 1)`. The base-fee part is credited to no one; there is no burn address. A zero tip does not write the owner's balance, so an empty owner is not touched. A frame transaction under `xdcFrameFeeRule` `coinbase` follows the same rule. The epoch burn counter of `eth_getTokenStats` is separate and does not depend on this row.
 
 **Boundary.** The comparison is strict: block `TIPTRC21Fee` itself still pays the author, the next block pays the owner. Apothem 23,779,191, mainnet 38,383,838.
 
-**Rust.** `xone_evm::fees::{credit, block_author}` (the handler's `reward_beneficiary` calls `credit`), `XdcRules::fee_to_owner`, `XdcChain::fee_owner`. The owner is an input: the caller reads it with `xone_state::system_contracts::validator_0x88::candidate_owner(state, author)` on the state at the start of the block (`xone-evm` does not depend on `xone-state`).
+**Rust.** `xone_evm::fees::{credit, block_author}` (the handler's `reward_beneficiary` calls `credit`), `XdcRules::{fee_to_owner, owner_tip_only}`, `XdcChain::fee_owner`. The owner is an input: the caller reads it with `xone_state::system_contracts::validator_0x88::candidate_owner(state, author)` on the state at the start of the block (`xone-evm` does not depend on `xone-state`).
 
 **Vectors.** `conformance/vectors/special/fee_recipient.jsonl`: blocks with fee-paying transactions, the receipts' gas and effective price, and the balances of the author and of the owner before and after the block from the archive. The test sums `credit` over the transactions and compares with each balance change. Not used: blocks where the author or owner is a party to a transaction, checkpoints and V2 epoch switches (rewards). `conformance/sweep/tests/special_vectors.rs`.
 

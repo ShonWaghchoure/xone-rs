@@ -343,24 +343,30 @@ fn a_storage_request_past_the_last_slot_completes_the_account() {
 #[test]
 fn server_enforces_the_q15_bounds() {
     let (flat, codes) = flat_state(300);
+    let limits = Limits::default();
     let mut s = server(&flat, &codes);
     let p = |i: u8| B512::repeat_byte(i);
-    // 4 sessions in all, 1 per peer
-    for i in 1..=4 {
-        assert_eq!(s.admit(p(i), 0), Ok(()));
+    // 32 sessions in all, 8 per peer
+    let peers_needed = u8::try_from(limits.sessions / limits.per_peer).unwrap();
+    for i in 1..=peers_needed {
+        for _ in 0..limits.per_peer {
+            assert_eq!(s.admit(p(i), 0), Ok(()));
+        }
     }
-    assert_eq!(s.admit(p(5), 0), Err(Reject::Sessions));
+    assert_eq!(s.admit(p(peers_needed + 1), 0), Err(Reject::Sessions));
     assert_eq!(s.admit(p(1), 0), Err(Reject::PerPeer));
     s.release(p(1), 0);
     assert_eq!(s.admit(p(1), 0), Ok(()));
-    for i in 1..=4 {
-        s.release(p(i), 0);
+    for i in 1..=peers_needed {
+        for _ in 0..limits.per_peer {
+            s.release(p(i), 0);
+        }
     }
-    // 16 MiB/s: a response that uses the second's bytes closes the door until time passes
+    // 64 MiB/s: a response that uses the second's bytes closes the door until time passes
     assert_eq!(s.admit(p(1), 10), Ok(()));
-    s.release(p(1), 16 * 1024 * 1024);
+    s.release(p(1), usize::try_from(limits.bytes_per_sec).unwrap());
     assert_eq!(s.admit(p(1), 10), Err(Reject::Rate));
-    assert_eq!(s.admit(p(1), 110), Ok(())); // 100 ms refills 1.6 MiB
+    assert_eq!(s.admit(p(1), 110), Ok(())); // 100 ms refills 10 % of the rate bucket
     s.release(p(1), 0);
 
     // a rejected request is answered empty, with its id; a peer that goes on is disconnected
@@ -373,7 +379,9 @@ fn server_enforces_the_q15_bounds() {
         limit: B256::repeat_byte(0xff),
         bytes: 1024,
     });
-    assert!(s.admit(p(9), 0).is_ok()); // a session of that peer is open
+    for _ in 0..limits.per_peer {
+        assert!(s.admit(p(9), 0).is_ok()); // all per-peer sessions are open
+    }
     for _ in 0..3 {
         match s.handle(p(9), 0, &req) {
             Handled::RateExceeded {

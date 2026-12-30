@@ -10,8 +10,8 @@ use std::{
 use clap::ArgMatches;
 use xone_chainspec::Network;
 use xone_node::snapshot::{
-    export_datadir, import_datadir, list_datadir_paths, network_of, revert_created_paths, short,
-    verify_snapshot,
+    export_datadir, format_import_json, import_datadir_timed, list_datadir_paths, network_of,
+    revert_created_paths, short, verify_snapshot, BOOTSTRAP_MODE,
 };
 
 use super::{fail, now};
@@ -52,9 +52,103 @@ fn chain_cfg(m: &ArgMatches, datadir: &Path) -> Result<xone_node::Config, String
     Ok(cfg)
 }
 
+fn flag_used(s: &ArgMatches, id: &str) -> bool {
+    matches!(s.try_contains_id(id), Ok(true))
+}
+
+/// True when import asked for a piece-list download (`--pieces` or `--mirrors`).
+fn wants_pieces(s: &ArgMatches) -> bool {
+    flag_used(s, "pieces") || flag_used(s, "mirrors")
+}
+
+fn mirror_urls(primary: &str, s: &ArgMatches) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    if xone_node::fetch::is_url(primary) {
+        out.push(primary.to_owned());
+    }
+    if let Ok(Some(vals)) = s.try_get_many::<String>("mirrors") {
+        for v in vals {
+            for part in v.split(',') {
+                let u = part.trim();
+                if u.is_empty() {
+                    continue;
+                }
+                if !xone_node::fetch::is_url(u) {
+                    return Err(format!("--mirrors: {u} is not an http(s) URL"));
+                }
+                if !out.iter().any(|e| e == u) {
+                    out.push(u.to_owned());
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("--mirrors needs at least one snapshot URL (or --in as a URL)".into());
+    }
+    Ok(out)
+}
+
+fn download_pieces(
+    raw: &str,
+    s: &ArgMatches,
+    dest_dir: &Path,
+    sum: &xone_node::fetch::Checksum,
+) -> Result<PathBuf, String> {
+    let pieces = match s.try_get_one::<String>("pieces").ok().flatten() {
+        Some(p) if !p.is_empty() => p.as_str(),
+        _ => return Err("--mirrors requires --pieces and --pieces-checksum".into()),
+    };
+    let pin = match s.try_get_one::<String>("pieces-checksum").ok().flatten() {
+        Some(c) => xone_node::fetch::Checksum::parse(c)?,
+        None => return Err("--pieces requires --pieces-checksum sha256:<hex>".into()),
+    };
+    let man = xone_node::fetch::load_piece_manifest(pieces, &pin, dest_dir)?;
+    if man.sha256 != *sum {
+        return Err(format!(
+            "piece list file digest {} does not match --checksum {}",
+            man.sha256.hex(),
+            sum.hex()
+        ));
+    }
+    let concurrency = match s.try_get_one::<String>("concurrency").ok().flatten() {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| "--concurrency: not a number".to_owned())?,
+        None => xone_node::fetch::DEFAULT_CONCURRENCY,
+    };
+    if concurrency == 0 {
+        return Err("--concurrency: must be at least 1".into());
+    }
+    let rate_limit = match s.try_get_one::<String>("rate-limit").ok().flatten() {
+        Some(v) => Some(
+            xone_node::config::parse_size(v, 0)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    format!("--rate-limit {v}: a size such as 10M, or a number of bytes")
+                })?,
+        ),
+        None => None,
+    };
+    let dest = dest_dir.join("snapshot.fetch");
+    let max = super::era::download_max_size(s, xone_node::fetch::Kind::Snapshot)?;
+    let cfg = xone_node::fetch::ChunkFetch {
+        mirrors: mirror_urls(raw, s)?,
+        concurrency,
+        rate_limit,
+        max_bytes: max,
+    };
+    xone_node::fetch::download_chunks(&cfg, &man, &dest)?;
+    Ok(dest)
+}
+
 /// Local path, or a URL downloaded (with resume and checksum) into staging or the datadir.
 fn resolve_one(raw: &str, s: &ArgMatches, dest_dir: &Path) -> Result<PathBuf, String> {
     if !xone_node::fetch::is_url(raw) {
+        if wants_pieces(s) {
+            return Err(
+                "--pieces and --mirrors apply to a URL download, not a local --in file".into(),
+            );
+        }
         if s.contains_id("checksum") {
             // a local file may also be checked
             let sum = xone_node::fetch::Checksum::parse(arg(s, "checksum"))?;
@@ -73,6 +167,9 @@ fn resolve_one(raw: &str, s: &ArgMatches, dest_dir: &Path) -> Result<PathBuf, St
         Some(c) => xone_node::fetch::Checksum::parse(c)?,
         None => return Err("--in URL requires --checksum sha256:<hex>".into()),
     };
+    if wants_pieces(s) {
+        return download_pieces(raw, s, dest_dir, &sum);
+    }
     let dest = dest_dir.join("snapshot.fetch");
     let max = super::era::download_max_size(s, xone_node::fetch::Kind::Snapshot)?;
     xone_node::fetch::download_kind(raw, &dest, Some(&sum), max)?;
@@ -366,6 +463,21 @@ pub fn snapshot(m: &ArgMatches) -> ExitCode {
                         man.chunks.len(),
                         tree.display()
                     );
+                    // retired archive history: every file pinned, matching the retirement row
+                    let history_pins = xone_node::history_seed::parse_history_pins(&text)
+                        .map_err(|e| revert(format!("--pins: {e}")))?;
+                    if let Some(row) = xone_node::history_seed::verify_history(&man, &history_pins)
+                        .map_err(|e| revert(e.to_string()))?
+                    {
+                        let n = xone_node::history_seed::fetch_history_from_seeds(
+                            &seeds, &man, &row, &tree,
+                        )
+                        .map_err(|e| revert(e.to_string()))?;
+                        println!("seeded {n} retired history file(s) into {}", tree.display());
+                    }
+                    let headers = xone_node::history_seed::check_header_chain(&tree)
+                        .map_err(|e| revert(e.to_string()))?;
+                    println!("header chain checked: {headers} header(s)");
                     if s.get_one::<String>("in").is_none() {
                         return Ok(());
                     }
@@ -377,8 +489,10 @@ pub fn snapshot(m: &ArgMatches) -> ExitCode {
                 let fetch_dir = staging
                     .map(PathBuf::from)
                     .unwrap_or_else(|| datadir.join("xone"));
+                let t_download = Instant::now();
                 let input = resolve_input(s, &fetch_dir)?;
-                let d = import_datadir(
+                let download_secs = t_download.elapsed().as_secs_f64();
+                let report = import_datadir_timed(
                     &spec,
                     datadir,
                     &input,
@@ -395,23 +509,43 @@ pub fn snapshot(m: &ArgMatches) -> ExitCode {
                     }
                     e.to_string()
                 })?;
-                let st = &d.stats;
-                println!(
-                    "imported block {} {} root {}: {} accounts, {} slots, {} codes, {} headers, {} bodies, {} chunks, {} bytes in {:.1}s{}",
-                    d.anchor.number,
-                    short(d.anchor.hash),
-                    short(d.anchor.state_root),
-                    st.accounts,
-                    st.slots,
-                    st.codes,
-                    st.headers,
-                    st.bodies,
-                    st.chunks,
-                    st.bytes,
-                    t0.elapsed().as_secs_f64(),
-                    st.resumed_from
-                        .map_or(String::new(), |b| format!(" (resumed from byte {b})")),
-                );
+                let total_secs = t0.elapsed().as_secs_f64();
+                if s.get_flag("json") {
+                    println!(
+                        "{}",
+                        format_import_json(&report, pins, download_secs, total_secs)
+                    );
+                } else {
+                    let d = &report.imported;
+                    let st = &d.stats;
+                    let trust = if report.pinned_trust_root {
+                        "pinned-anchor"
+                    } else {
+                        "unpinned-local"
+                    };
+                    println!(
+                        "imported block {} {} root {}: {} accounts, {} slots, {} codes, {} headers, {} bodies, {} chunks, {} bytes in {:.1}s{} [mode={} trust={} (separate from cold snap sync); phases: download={:.2}s verify={:.2}s install={:.2}s total={:.2}s]",
+                        d.anchor.number,
+                        short(d.anchor.hash),
+                        short(d.anchor.state_root),
+                        st.accounts,
+                        st.slots,
+                        st.codes,
+                        st.headers,
+                        st.bodies,
+                        st.chunks,
+                        st.bytes,
+                        total_secs,
+                        st.resumed_from
+                            .map_or(String::new(), |b| format!(" (resumed from byte {b})")),
+                        BOOTSTRAP_MODE,
+                        trust,
+                        download_secs,
+                        report.timings.verify_secs,
+                        report.timings.install_secs,
+                        total_secs,
+                    );
+                }
             }
         }
         Ok(())

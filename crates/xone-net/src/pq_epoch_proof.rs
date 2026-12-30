@@ -28,6 +28,13 @@ pub const NEW_EPOCH_PROOF: u64 = 0xe6;
 pub const GET_EPOCH_PROOF: u64 = 0xe7;
 /// 0xe8: deliver an epoch proof.
 pub const EPOCH_PROOF: u64 = 0xe8;
+/// Wire `CircuitVersion` for WP v0.5 epoch proofs (6-item RLP list).
+pub const CIRCUIT_VERSION_V05: u16 = 1;
+/// Wire `CircuitVersion` for WP v0.6 epoch proofs (7-item RLP list with `public_inputs_hash`).
+pub const CIRCUIT_VERSION_V06: u16 = 2;
+/// Wire `CircuitVersion` for the v1 STARK epoch proof (same 7-item list as v0.6; the proof is a
+/// leanMultisig aggregate of the epoch attestation, scheme `0x0103`, from the `pqStarkEpochBlock` row).
+pub const CIRCUIT_VERSION_STARK: u16 = 3;
 /// Maximum proof bytes (`MaxEpochProofSize`, 512 KiB).
 pub const MAX_EPOCH_PROOF_SIZE: usize = MAX_EPOCH_PROOF_MESSAGE;
 /// Verified proofs kept in the pool, one per epoch, for at most this many epochs.
@@ -42,6 +49,7 @@ pub const PROOF_FETCH_TIMEOUT_TICKS: u64 = 8;
 pub const MAX_KNOWN_EPOCHS_PER_PEER: usize = 128;
 /// In-flight proof fetches across all peers; new fetches are not started while full.
 pub const MAX_INFLIGHT_FETCHES: usize = 64;
+pub const MAX_OFFERS_PER_PEER_PER_TICK: usize = 4;
 
 /// 0xe6 body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +74,8 @@ pub struct EpochProof {
     pub last_block_hash: B256,
     pub headers_root: B256,
     pub pq_keys_root: B256,
+    /// WP v0.6 section 5.3 public-inputs commitment; present iff `circuit_version` is `CIRCUIT_VERSION_V06` or `CIRCUIT_VERSION_STARK`.
+    pub public_inputs_hash: Option<B256>,
     pub proof: Bytes,
 }
 
@@ -139,24 +149,43 @@ fn finish(b: &[u8]) -> Result<(), EpochProofWireError> {
 }
 
 impl EpochProof {
+    /// The 7-item list (with `public_inputs_hash`) is used by circuit versions 2 and 3.
+    fn carries_public_inputs(circuit_version: u16) -> bool {
+        matches!(circuit_version, CIRCUIT_VERSION_V06 | CIRCUIT_VERSION_STARK)
+    }
+
     fn items(&self) -> Vec<Vec<u8>> {
-        vec![
+        let mut out = vec![
             enc(&self.epoch),
             enc(&self.circuit_version),
             enc(&self.last_block_hash),
             enc(&self.headers_root),
             enc(&self.pq_keys_root),
-            enc(&self.proof),
-        ]
+        ];
+        if Self::carries_public_inputs(self.circuit_version) {
+            let h = self.public_inputs_hash.unwrap_or(B256::ZERO);
+            out.push(enc(&h));
+        }
+        out.push(enc(&self.proof));
+        out
     }
 
     fn decode_item(item: &[u8]) -> Result<Self, EpochProofWireError> {
         let mut b = open_list(item)?;
         let epoch = field(&mut b)?;
-        let circuit_version = field(&mut b)?;
+        let circuit_version: u16 = field(&mut b)?;
         let last_block_hash = field(&mut b)?;
         let headers_root = field(&mut b)?;
         let pq_keys_root = field(&mut b)?;
+        let public_inputs_hash = if Self::carries_public_inputs(circuit_version) {
+            let h: B256 = field(&mut b)?;
+            if h.is_zero() {
+                return Err(EpochProofWireError::Malformed);
+            }
+            Some(h)
+        } else {
+            None
+        };
         let proof: Bytes = field(&mut b)?;
         finish(b)?;
         if proof.is_empty() || proof.len() > MAX_EPOCH_PROOF_SIZE {
@@ -168,8 +197,16 @@ impl EpochProof {
             last_block_hash,
             headers_root,
             pq_keys_root,
+            public_inputs_hash,
             proof,
         })
+    }
+
+    /// Check that this wire proof is a v0.6 proof bound to `expected_public_inputs_hash`.
+    pub fn verify_v06_public_inputs(&self, expected_public_inputs_hash: B256) -> bool {
+        Self::carries_public_inputs(self.circuit_version)
+            && !expected_public_inputs_hash.is_zero()
+            && self.public_inputs_hash == Some(expected_public_inputs_hash)
     }
 
     /// Hash that identifies this proof in announcements.
@@ -252,8 +289,9 @@ impl EpochProofMessage {
 
 /// What the relay checks need from the local chain.
 pub trait EpochChainView {
-    /// Circuit version this node accepts.
-    fn active_circuit_version(&self) -> u16;
+    /// Circuit version this node accepts for `epoch` (v0.5 before the v0.6 activation row, v0.6
+    /// from it on, so proofs of older epochs keep their version).
+    fn active_circuit_version(&self, epoch: u64) -> u16;
     /// Epoch `epoch` is committed locally.
     fn epoch_committed(&self, epoch: u64) -> bool;
     /// A proof for `epoch` is already included on chain.
@@ -431,10 +469,55 @@ impl EpochProofRelay {
         self.announcements(&proof, peers, None)
     }
 
+    pub fn offer_pooled(&mut self, peers: &[u64]) -> Vec<Outbound> {
+        let mut out = Vec::new();
+        for &peer in peers {
+            let known = self.known_by.get(&peer);
+            let due: Vec<(u64, Vec<u8>)> = self
+                .pool
+                .iter()
+                .filter(|(e, _)| !known.is_some_and(|k| k.contains(e)))
+                .take(MAX_OFFERS_PER_PEER_PER_TICK)
+                .map(|(e, p)| (*e, announce_body(p)))
+                .collect();
+            for (epoch, body) in due {
+                self.note_known(peer, epoch);
+                out.push(Outbound {
+                    peer,
+                    code: NEW_EPOCH_PROOF,
+                    body,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn forget_offers(&mut self) {
+        self.known_by.clear();
+    }
+
     /// A proof for `epoch` was committed on chain: drop it from the pool.
     pub fn on_chain(&mut self, epoch: u64) {
         self.pool.remove(&epoch);
         self.fetches.remove(&epoch);
+        for known in self.known_by.values_mut() {
+            known.remove(&epoch);
+        }
+    }
+
+    /// Chain reorg affecting `from_epoch` and later epochs: drop pooled proofs, in-flight
+    /// fetches, and peer-known markers for every `epoch >= from_epoch`, so a proof cached for an
+    /// orphaned branch never blocks fetching, accepting, or announcing the canonical branch's
+    /// `EpochProof(E)`. Epochs before `from_epoch` are untouched. Returns the pooled proofs
+    /// dropped.
+    pub fn invalidate_from_epoch(&mut self, from_epoch: u64) -> usize {
+        let dropped_pool = self.pool.split_off(&from_epoch);
+        let _ = self.fetches.split_off(&from_epoch);
+        for known in self.known_by.values_mut() {
+            let _ = known.split_off(&from_epoch);
+        }
+        self.known_by.retain(|_, known| !known.is_empty());
+        dropped_pool.len()
     }
 
     pub fn remove_peer(&mut self, peer: u64, tick: u64) -> Vec<Outbound> {
@@ -468,7 +551,7 @@ impl EpochProofRelay {
         // 1. size and circuit version
         if body_len > MAX_EPOCH_PROOF_MESSAGE
             || proof.proof.len() > MAX_EPOCH_PROOF_SIZE
-            || proof.circuit_version != chain.active_circuit_version()
+            || proof.circuit_version != chain.active_circuit_version(proof.epoch)
         {
             return Err(RelayCheck::SizeOrCircuit);
         }
@@ -677,7 +760,7 @@ mod tests {
     }
 
     impl EpochChainView for Chain {
-        fn active_circuit_version(&self) -> u16 {
+        fn active_circuit_version(&self, _epoch: u64) -> u16 {
             1
         }
         fn epoch_committed(&self, _e: u64) -> bool {
@@ -721,6 +804,7 @@ mod tests {
             last_block_hash: roots().0,
             headers_root: roots().1,
             pq_keys_root: roots().2,
+            public_inputs_hash: None,
             proof: Bytes::from(vec![7; 300]),
         }
     }
@@ -1161,5 +1245,219 @@ mod tests {
         }
         assert!(r.known_len(7) <= MAX_KNOWN_EPOCHS_PER_PEER);
         assert!(r.inflight_len() <= MAX_INFLIGHT_FETCHES);
+    }
+
+    #[test]
+    fn v06_circuit_version_carries_public_inputs_hash_and_keeps_v05_unchanged() {
+        let v05 = proof(7);
+        let raw_v05 = EpochProofMessage::Proof(EpochProofMsg {
+            request_id: 1,
+            proof: Some(v05.clone()),
+        })
+        .encode();
+        assert_eq!(
+            EpochProofMessage::decode(EPOCH_PROOF, &raw_v05),
+            Ok(EpochProofMessage::Proof(EpochProofMsg {
+                request_id: 1,
+                proof: Some(v05.clone()),
+            }))
+        );
+        assert!(!v05.verify_v06_public_inputs(B256::repeat_byte(0x55)));
+
+        let expected = B256::repeat_byte(0x55);
+        let v06 = EpochProof {
+            epoch: 8,
+            circuit_version: CIRCUIT_VERSION_V06,
+            last_block_hash: B256::repeat_byte(0x01),
+            headers_root: B256::repeat_byte(0x02),
+            pq_keys_root: B256::repeat_byte(0x03),
+            public_inputs_hash: Some(expected),
+            proof: Bytes::from_static(b"v06-proof-bytes"),
+        };
+        let raw_v06 = EpochProofMessage::Proof(EpochProofMsg {
+            request_id: 2,
+            proof: Some(v06.clone()),
+        })
+        .encode();
+        assert_eq!(
+            EpochProofMessage::decode(EPOCH_PROOF, &raw_v06),
+            Ok(EpochProofMessage::Proof(EpochProofMsg {
+                request_id: 2,
+                proof: Some(v06.clone()),
+            }))
+        );
+        assert!(v06.verify_v06_public_inputs(expected));
+        assert!(!v06.verify_v06_public_inputs(B256::repeat_byte(0x66)));
+
+        // Zero public_inputs_hash on CIRCUIT_VERSION_V06 must fail closed on decode.
+        let bad_v06 = EpochProof {
+            public_inputs_hash: Some(B256::ZERO),
+            ..v06
+        };
+        let raw_bad = EpochProofMessage::Proof(EpochProofMsg {
+            request_id: 3,
+            proof: Some(bad_v06),
+        })
+        .encode();
+        assert_eq!(
+            EpochProofMessage::decode(EPOCH_PROOF, &raw_bad),
+            Err(EpochProofWireError::Malformed)
+        );
+    }
+
+    #[test]
+    fn stark_circuit_version_3_uses_the_seven_item_list() {
+        let h = B256::repeat_byte(0x55);
+        let p = EpochProof {
+            epoch: 9,
+            circuit_version: CIRCUIT_VERSION_STARK,
+            last_block_hash: B256::repeat_byte(0x01),
+            headers_root: B256::repeat_byte(0x02),
+            pq_keys_root: B256::repeat_byte(0x03),
+            public_inputs_hash: Some(h),
+            proof: Bytes::from_static(b"stark-proof-bytes"),
+        };
+        let msg = EpochProofMessage::Proof(EpochProofMsg {
+            request_id: 4,
+            proof: Some(p.clone()),
+        });
+        assert_eq!(
+            EpochProofMessage::decode(EPOCH_PROOF, &msg.encode()),
+            Ok(msg)
+        );
+        assert!(p.verify_v06_public_inputs(h));
+        // A zero commitment fails closed, as for version 2.
+        let bad = EpochProofMessage::Proof(EpochProofMsg {
+            request_id: 5,
+            proof: Some(EpochProof {
+                public_inputs_hash: Some(B256::ZERO),
+                ..p
+            }),
+        });
+        assert_eq!(
+            EpochProofMessage::decode(EPOCH_PROOF, &bad.encode()),
+            Err(EpochProofWireError::Malformed)
+        );
+    }
+
+    #[test]
+    fn reorg_invalidation_lets_the_canonical_branch_proof_replace_an_orphaned_one() {
+        let mut r = EpochProofRelay::new();
+        let peers = [1, 2, 3];
+        // Branch A: proofs for epochs 3 and 5 are pooled and announced to peers.
+        assert_eq!(r.insert_local(proof(3), &peers).len(), 3);
+        assert_eq!(r.insert_local(proof(5), &peers).len(), 3);
+        // An announcement for epoch 6 starts a fetch.
+        let o = r.on_message(
+            1,
+            NEW_EPOCH_PROOF,
+            &announce(6, 300),
+            0,
+            &good_chain(),
+            &Verifier(true),
+            &peers,
+        );
+        assert_eq!(o.send.len(), 1);
+        assert_eq!(r.inflight_len(), 1);
+
+        // Negative: while the orphaned branch A proof is pooled, branch B's epoch 5 is not needed.
+        let o = r.on_message(
+            2,
+            NEW_EPOCH_PROOF,
+            &announce(5, 300),
+            1,
+            &good_chain(),
+            &Verifier(true),
+            &peers,
+        );
+        assert_eq!(o.rejected, Some(RelayCheck::NotNeeded));
+        assert!(o.send.is_empty());
+
+        // Reorg from epoch 5: epoch 3 stays, epochs 5 and 6 are cleared.
+        assert_eq!(r.invalidate_from_epoch(5), 1);
+        assert!(r.pooled(3).is_some());
+        assert!(r.pooled(5).is_none());
+        assert_eq!(r.inflight_len(), 0);
+        assert_eq!(r.pool_len(), 1);
+
+        // Branch B announces epoch 5: fetched again.
+        let o = r.on_message(
+            2,
+            NEW_EPOCH_PROOF,
+            &announce(5, 300),
+            2,
+            &good_chain(),
+            &Verifier(true),
+            &peers,
+        );
+        assert_eq!(o.rejected, None);
+        assert_eq!(o.send.len(), 1);
+        assert_eq!((o.send[0].peer, o.send[0].code), (2, GET_EPOCH_PROOF));
+        let req = r.request_id(5).unwrap();
+        let mut branch_b = proof(5);
+        branch_b.proof = Bytes::from(vec![8; 300]);
+        let body = EpochProofMessage::Proof(EpochProofMsg {
+            request_id: req,
+            proof: Some(branch_b.clone()),
+        })
+        .encode();
+        let o = r.on_message(
+            2,
+            EPOCH_PROOF,
+            &body,
+            3,
+            &good_chain(),
+            &Verifier(true),
+            &peers,
+        );
+        assert_eq!(o.accepted, Some(5));
+        assert_eq!(r.pooled(5), Some(&branch_b));
+        // Peer-known markers for epoch >= 5 were cleared, so every other peer is announced.
+        let announced: Vec<u64> = o
+            .send
+            .iter()
+            .filter(|m| m.code == NEW_EPOCH_PROOF)
+            .map(|m| m.peer)
+            .collect();
+        assert_eq!(announced, vec![1, 3]);
+        // Served to peers on request.
+        let get = EpochProofMessage::Get(GetEpochProof {
+            request_id: 77,
+            epoch: 5,
+        })
+        .encode();
+        let o = r.on_message(
+            3,
+            GET_EPOCH_PROOF,
+            &get,
+            4,
+            &good_chain(),
+            &Verifier(true),
+            &peers,
+        );
+        let served = EpochProofMessage::decode(EPOCH_PROOF, &o.send[0].body).unwrap();
+        assert_eq!(
+            served,
+            EpochProofMessage::Proof(EpochProofMsg {
+                request_id: 77,
+                proof: Some(branch_b),
+            })
+        );
+        // Epoch 3 kept its markers: nothing to drop below the reorg epoch.
+        assert_eq!(r.invalidate_from_epoch(9), 0);
+    }
+
+    #[test]
+    fn a_proof_taken_off_the_chain_is_announced_again() {
+        let mut r = EpochProofRelay::default();
+        for e in [3, 5] {
+            assert_eq!(r.insert_local(proof(e), &[1, 2]).len(), 2);
+        }
+        assert!(r.insert_local(proof(3), &[1, 2]).is_empty());
+        r.on_chain(3);
+        let again = r.insert_local(proof(3), &[1, 2]);
+        assert_eq!(again.iter().map(|o| o.peer).collect::<Vec<_>>(), [1, 2]);
+        assert!(r.announce_targets(3, &[1, 2], None).is_empty());
+        assert!(r.announce_targets(5, &[1, 2], None).is_empty());
     }
 }

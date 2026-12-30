@@ -542,15 +542,15 @@ mod tests {
     /// a scheme refuses to start instead of refusing that scheme's transactions later.
     #[test]
     fn an_id_missing_from_the_build_table_refuses_the_row_and_names_it() {
-        let e = err(with(&["accounts", "schemes"], json!([2, 0x17])));
+        let e = err(with(&["accounts", "schemes"], json!([2, 0x19])));
         assert_eq!(
             e,
             PolicyError::UnknownScheme {
                 field: "accounts.schemes",
-                id: 0x17
+                id: 0x19
             }
         );
-        assert!(e.to_string().contains("0x0017"), "{e}");
+        assert!(e.to_string().contains("0x0019"), "{e}");
         assert_eq!(
             err(with(&["accounts", "schemes"], json!([1]))),
             PolicyError::UnknownScheme {

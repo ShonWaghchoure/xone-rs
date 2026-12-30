@@ -13,7 +13,7 @@ use std::{
     process::ExitCode,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -21,6 +21,7 @@ use std::{
 use alloy_primitives::{Address, B256};
 use clap::ArgMatches;
 use serde_json::{json, Value};
+use xone_node::services::rpc_ro;
 use xone_rpc::statesvc::{Client, Request, Response};
 
 use super::fail;
@@ -32,13 +33,73 @@ pub fn rpcdaemon(m: &ArgMatches) -> ExitCode {
     }
 }
 
+/// `xone fork`: the direct daemon with state branches over one block.
+pub fn fork(m: &ArgMatches) -> ExitCode {
+    let r = (|| {
+        let addr = m
+            .get_one::<String>("http.addr")
+            .map_or("127.0.0.1", String::as_str);
+        let port = m
+            .get_one::<String>("http.port")
+            .map_or("8545", String::as_str);
+        let bind = format!("{addr}:{port}")
+            .parse()
+            .map_err(|e| format!("{addr}:{port}: {e}"))?;
+        let at = m
+            .get_one::<String>("fork-block")
+            .map(|n| n.parse::<u64>())
+            .transpose()
+            .map_err(|e| format!("--fork-block: {e}"))?;
+        direct(m, bind, Some(at))
+    })();
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(format!("fork: {e}")),
+    }
+}
+
+/// `--datadir` without `--rpc.state-url`.
+fn direct(
+    m: &ArgMatches,
+    bind: std::net::SocketAddr,
+    fork: Option<Option<u64>>,
+) -> Result<(), String> {
+    let mut cfg = xone_node::Config {
+        datadir: PathBuf::from(m.get_one::<String>("datadir").ok_or("--datadir")?),
+        ..xone_node::Config::default()
+    };
+    super::db::datadir_chain(m, &mut cfg)?;
+    let apis = m
+        .try_get_one::<String>("http.api")
+        .ok()
+        .flatten()
+        .map_or_else(
+            || rpc_ro::DEFAULT_APIS.map(str::to_owned).to_vec(),
+            |s| {
+                s.split(',')
+                    .map(|a| a.trim().to_ascii_lowercase())
+                    .filter(|a| !a.is_empty())
+                    .collect()
+            },
+        );
+    rpc_ro::serve(
+        &cfg,
+        &rpc_ro::Options {
+            http: bind,
+            ws: m.get_flag("ws"),
+            apis,
+            forward_url: m
+                .try_get_one::<String>("rpc.tx-forward-url")
+                .ok()
+                .flatten()
+                .cloned(),
+            fork,
+            client: xone_node::services::node_name(crate::stamp(), None),
+        },
+    )
+}
+
 fn run(m: &ArgMatches) -> Result<(), String> {
-    let url = m
-        .get_one::<String>("rpc.state-url")
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or("xone rpcdaemon requires --rpc.state-url")?;
-    let token = token(m)?;
     let addr = m
         .get_one::<String>("http.addr")
         .map(String::as_str)
@@ -49,6 +110,35 @@ fn run(m: &ArgMatches) -> Result<(), String> {
         .transpose()?
         .unwrap_or(8545);
     let bind = format!("{addr}:{port}");
+    if !m.contains_id("rpc.state-url") {
+        let at = std::net::ToSocketAddrs::to_socket_addrs(&bind)
+            .map_err(|e| format!("{bind}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("{bind}: no address"))?;
+        return direct(m, at, None);
+    }
+    // --datadir beside a token has nothing to be read for: the caller meant the direct mode
+    if m.contains_id("datadir") && m.contains_id("rpc.state-token") {
+        return Err("--datadir (serve it read-only) and --rpc.state-url (proxy) exclude each other; --datadir with --rpc.state-url only says where rpc-state.token is".into());
+    }
+    let url = m
+        .get_one::<String>("rpc.state-url")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("xone rpcdaemon requires --rpc.state-url")?;
+    let token = token(m)?;
+    let num = |k: &str, d: u64| -> Result<u64, String> {
+        m.get_one::<String>(k).map_or(Ok(d), |v| {
+            v.parse().map_err(|_| format!("--{k}: not a number"))
+        })
+    };
+    let pool = Arc::new(Pool {
+        url: url.into(),
+        token: token.as_str().into(),
+        size: usize::try_from(num("rpc.state-pool-size", 16)?).map_err(|e| e.to_string())?,
+        idle: Duration::from_secs(num("rpc.state-idle-timeout", 25)?),
+        kept: Mutex::default(),
+    });
     let listener = TcpListener::bind(&bind).map_err(|e| format!("{bind}: {e}"))?;
     eprintln!("rpcdaemon: read-only worker on {bind}, state service {url}");
     if !(url.contains('/') || url.starts_with('.')) {
@@ -57,8 +147,8 @@ fn run(m: &ArgMatches) -> Result<(), String> {
         }
     }
     // Refuse to start if the token is rejected.
-    drop(connect(url, &token)?);
-    serve(listener, url.into(), token.into());
+    pool.put(connect(url, &token)?);
+    serve(listener, pool);
     Ok(())
 }
 
@@ -80,7 +170,7 @@ impl Drop for Slot {
 
 /// Serves each connection on its own thread, so one slow or silent client does not stop the
 /// others.
-fn serve(listener: TcpListener, url: Arc<str>, token: Arc<str>) {
+fn serve(listener: TcpListener, pool: Arc<Pool>) {
     let busy = Arc::new(AtomicUsize::new(0));
     for inc in listener.incoming() {
         let Ok(mut s) = inc else { continue };
@@ -91,13 +181,13 @@ fn serve(listener: TcpListener, url: Arc<str>, token: Arc<str>) {
         let slot = Slot(busy.clone());
         let _ = s.set_read_timeout(Some(CLIENT_DEADLINE));
         let _ = s.set_write_timeout(Some(CLIENT_DEADLINE));
-        let (url, token) = (url.clone(), token.clone());
+        let pool = pool.clone();
         // a failed spawn drops the closure, its slot and the stream
         let _ = std::thread::Builder::new()
             .name("rpcdaemon-conn".into())
             .spawn(move || {
                 let _slot = slot;
-                if let Err(e) = serve_http(&mut s, &url, &token) {
+                if let Err(e) = serve_http(&mut s, &pool) {
                     let body = format!(
                         "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32000,\"message\":{}}}}}",
                         json!(e)
@@ -144,8 +234,8 @@ fn connect(url: &str, token: &str) -> Result<Client<Box<dyn Stream>>, String> {
     Client::connect(io, token).map_err(|e| format!("state service: {e}"))
 }
 
-trait Stream: Read + Write {}
-impl<T: Read + Write> Stream for T {}
+trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
 
 /// largest request header block, and largest request body, that the daemon accepts.
 const MAX_HEADERS: usize = 16 << 10;
@@ -217,7 +307,7 @@ fn read_request(
     Ok(Some(body))
 }
 
-fn serve_http(s: &mut std::net::TcpStream, url: &str, token: &str) -> Result<(), String> {
+fn serve_http(s: &mut std::net::TcpStream, pool: &Pool) -> Result<(), String> {
     let body = match read_request(s, Instant::now() + CLIENT_DEADLINE) {
         Ok(Some(b)) => b,
         Ok(None) => return Ok(()),
@@ -234,7 +324,7 @@ fn serve_http(s: &mut std::net::TcpStream, url: &str, token: &str) -> Result<(),
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(json!([]));
-    let out = match call(url, token, method, &params) {
+    let out = match pool.call(method, &params) {
         Ok(r) => json!({"jsonrpc":"2.0","id":id,"result":r}),
         Err((code, msg)) => json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}}),
     };
@@ -257,13 +347,71 @@ fn write_http(s: &mut impl Write, status: u16, body: &str) -> std::io::Result<()
     )
 }
 
-fn call(url: &str, token: &str, method: &str, params: &Value) -> Result<Value, (i64, String)> {
-    let mut c = connect(url, token).map_err(|e| (-32000, e))?;
+type Conn = Client<Box<dyn Stream>>;
+
+/// Authenticated state service connections kept between requests.
+struct Pool {
+    url: Box<str>,
+    token: Box<str>,
+    size: usize,
+    idle: Duration,
+    kept: Mutex<Vec<(Conn, Instant)>>,
+}
+
+impl Pool {
+    fn kept(&self) -> std::sync::MutexGuard<'_, Vec<(Conn, Instant)>> {
+        self.kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The newest kept connection that is not idle too long.
+    fn take(&self) -> Option<Conn> {
+        let mut kept = self.kept();
+        kept.retain(|(_, at)| at.elapsed() < self.idle);
+        kept.pop().map(|(c, _)| c)
+    }
+
+    fn put(&self, c: Conn) {
+        let mut kept = self.kept();
+        if kept.len() < self.size {
+            kept.push((c, Instant::now()));
+        }
+    }
+
+    /// `method` on a kept connection, else a new one. Every method here only reads, so a kept
+    /// connection that the service has closed meanwhile is retried once on a new one.
+    fn call(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        if let Some(mut c) = self.take() {
+            let mut broken = false;
+            let out = call(&mut c, &mut broken, method, params);
+            if !broken {
+                self.put(c);
+                return out;
+            }
+        }
+        let mut c = connect(&self.url, &self.token).map_err(|e| (-32000, e))?;
+        let mut broken = false;
+        let out = call(&mut c, &mut broken, method, params);
+        if !broken {
+            self.put(c);
+        }
+        out
+    }
+}
+
+fn call(
+    c: &mut Conn,
+    broken: &mut bool,
+    method: &str,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
+    let mut io = |e: std::io::Error| {
+        *broken = true;
+        (-32000, e.to_string())
+    };
     match method {
-        "eth_blockNumber" => match c
-            .request(&Request::Head)
-            .map_err(|e| (-32000, e.to_string()))?
-        {
+        "eth_blockNumber" => match c.request(&Request::Head).map_err(&mut io)? {
             Response::Head { number, .. } => Ok(json!(format!("0x{number:x}"))),
             Response::Error { code, message } => Err((-32000, format!("{code}: {message}"))),
             _ => Err((-32000, "unexpected head reply".into())),
@@ -274,10 +422,18 @@ fn call(url: &str, token: &str, method: &str, params: &Value) -> Result<Value, (
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<Address>().ok())
                 .ok_or((-32602, "invalid address".into()))?;
+            // parsed before the pin, so a bad parameter leaves no view on a kept connection
+            let slot = if method == "eth_getStorageAt" {
+                params
+                    .get(2)
+                    .and_then(Value::as_str)
+                    .and_then(parse_b256)
+                    .ok_or((-32602, "invalid slot".into()))?
+            } else {
+                B256::ZERO
+            };
             let block = block_param(params.get(1))?;
-            let pin = c
-                .request(&Request::Pin { block })
-                .map_err(|e| (-32000, e.to_string()))?;
+            let pin = c.request(&Request::Pin { block }).map_err(&mut io)?;
             let (view, generation, code_hash) = match pin {
                 Response::Pinned {
                     view, generation, ..
@@ -295,21 +451,15 @@ fn call(url: &str, token: &str, method: &str, params: &Value) -> Result<Value, (
                         generation,
                         address: addr,
                     })
-                    .map_err(|e| (-32000, e.to_string()))?,
-                "eth_getStorageAt" => {
-                    let slot = params
-                        .get(2)
-                        .and_then(Value::as_str)
-                        .and_then(parse_b256)
-                        .ok_or((-32602, "invalid slot".into()))?;
-                    c.request(&Request::Storage {
+                    .map_err(&mut io)?,
+                "eth_getStorageAt" => c
+                    .request(&Request::Storage {
                         view,
                         generation,
                         address: addr,
                         slot,
                     })
-                    .map_err(|e| (-32000, e.to_string()))?
-                }
+                    .map_err(&mut io)?,
                 _ => {
                     // eth_getCode: account then code by hash
                     match c
@@ -318,7 +468,7 @@ fn call(url: &str, token: &str, method: &str, params: &Value) -> Result<Value, (
                             generation,
                             address: addr,
                         })
-                        .map_err(|e| (-32000, e.to_string()))?
+                        .map_err(&mut io)?
                     {
                         Response::Account {
                             code_hash, present, ..
@@ -328,7 +478,7 @@ fn call(url: &str, token: &str, method: &str, params: &Value) -> Result<Value, (
                                 generation,
                                 hash: code_hash,
                             })
-                            .map_err(|e| (-32000, e.to_string()))?,
+                            .map_err(&mut io)?,
                         Response::Account { present: false, .. } => {
                             let _ = c.request(&Request::Unpin { view });
                             return Ok(json!("0x"));
@@ -397,13 +547,23 @@ fn parse_b256(s: &str) -> Option<B256> {
 mod tests {
     use super::*;
 
+    /// No state service listens on port 1: a call answers with an error.
+    fn no_service() -> Arc<Pool> {
+        Arc::new(Pool {
+            url: "127.0.0.1:1".into(),
+            token: "t".into(),
+            size: 2,
+            idle: Duration::from_secs(30),
+            kept: Mutex::default(),
+        })
+    }
+
     /// a client that connects and sends nothing does not stop the next client.
     #[test]
     fn audit_gap1316_a_silent_client_does_not_block_the_others() {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind");
         let at = l.local_addr().expect("addr");
-        // no state service listens on port 1: the call answers with an error
-        std::thread::spawn(move || serve(l, "127.0.0.1:1".into(), "t".into()));
+        std::thread::spawn(move || serve(l, no_service()));
         let _silent = std::net::TcpStream::connect(at).expect("connect");
         std::thread::sleep(Duration::from_millis(100));
         let mut c = std::net::TcpStream::connect(at).expect("connect");
@@ -430,7 +590,7 @@ mod tests {
         fn prop_silent_clients_never_block_the_next(silent in 1usize..8) {
             let l = TcpListener::bind("127.0.0.1:0").expect("bind");
             let at = l.local_addr().expect("addr");
-            std::thread::spawn(move || serve(l, "127.0.0.1:1".into(), "t".into()));
+            std::thread::spawn(move || serve(l, no_service()));
             let held: Vec<_> = (0..silent)
                 .map(|_| std::net::TcpStream::connect(at).expect("connect"))
                 .collect();
@@ -449,7 +609,7 @@ mod tests {
     fn roundtrip(parts: &[&[u8]]) -> String {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind");
         let at = l.local_addr().expect("addr");
-        std::thread::spawn(move || serve(l, "127.0.0.1:1".into(), "t".into()));
+        std::thread::spawn(move || serve(l, no_service()));
         let mut c = std::net::TcpStream::connect(at).expect("connect");
         c.set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");

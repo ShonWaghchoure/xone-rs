@@ -147,7 +147,7 @@ resume.
 
 For coordinated upgrades at a target block height without manual stop timing:
 
-1. Stage and verify the new binary before the fork height. Pass the raw release binary (`xone-rs-v<version>-linux-<amd64|arm64>`) and the release `SHA256SUMS`; `prepare` checks `SHA256SUMS.minisig` next to it (or `--sig <file>`) with `minisign` against the two pinned release keys built into `xone`, the primary `keys/xone-release.minisign.pub` and the first key `keys/xone-release-2026-v1.minisign.pub`; a signature by either is accepted (`--pubkey <file>` uses that key file instead of both). A missing signature, a missing `minisign`, a signature by another key, a changed `SHA256SUMS` or a binary not listed in it is refused and nothing is staged. A packager GPG signature is accepted only with `--gpg --sig <file> [--keyring <pub.gpg>]`.
+1. Stage and verify the new binary before the fork height. Pass the raw release binary (`xone-rs-v<version>-linux-<amd64|arm64>`) and the release `SHA256SUMS`; `prepare` checks `SHA256SUMS.minisig` next to it (or `--sig <file>`) with `minisign` against the four pinned release keys built into `xone`, the primary `keys/xone-release.minisign.pub`, the first key `keys/xone-release-2026-v1.minisign.pub` the 2026 v2 key `keys/xone-release-2026-v2.minisign.pub` and the 2026 v3 key `keys/xone-release-2026-v3.minisign.pub`; a signature by any of them is accepted (`--pubkey <file>` uses that key file instead). A missing signature, a missing `minisign`, a signature by another key, a changed `SHA256SUMS` or a binary not listed in it is refused and nothing is staged. A packager GPG signature is accepted only with `--gpg --sig <file> [--keyring <pub.gpg>]`.
 
    ```bash
    xone upgrade prepare /path/to/xone-rs-v1.2.0-linux-amd64 \

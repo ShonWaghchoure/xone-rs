@@ -96,6 +96,7 @@ fn serve_as(
                             transactions: b.transactions.clone(),
                             uncles: b.uncles.clone(),
                             withdrawals: b.withdrawals.clone(),
+                            epoch_proof: None,
                         })
                         .collect(),
                 },

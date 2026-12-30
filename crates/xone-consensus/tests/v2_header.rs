@@ -1108,3 +1108,79 @@ fn a_qc_whose_round_is_not_the_parent_round_is_refused() {
         },
     );
 }
+
+/// WP v0.6 slot 9 (`epoch_proof_hash`) is refused as unsealed before `pqV06SidecarBlock`, and
+/// whenever that row is never, at the boundaries `fork - 1`, `fork` and `fork + 1`.
+#[test]
+fn v06_epoch_proof_hash_is_refused_as_unsealed_before_pq_v06_sidecar_fork() {
+    let vectors = spaced_vectors();
+    let v = vectors
+        .iter()
+        .find(|v| {
+            let n = header_of(&v.header).number;
+            vectors.iter().any(|w| header_of(&w.header).number == n + 1)
+                && vectors.iter().any(|w| header_of(&w.header).number + 1 == n)
+        })
+        .or(vectors.first())
+        .expect("a vector");
+    let h = header_of(&v.header);
+    let mut m = h.clone();
+    m.epoch_proof_hash = Some(B256::ZERO);
+    let base = vector::spec_of(v);
+    assert_eq!(base.pq_v06_sidecar_block, ForkBlock::Never);
+    run(v, &base, &h).unwrap();
+    // Never: refused at every height.
+    assert_eq!(run(v, &base, &m), Err(HeaderError::UnsealedFields));
+    for fork in [h.number, h.number + 1] {
+        let mut spec = base.clone();
+        spec.pq_v06_sidecar_block = ForkBlock::At(fork);
+        run(v, &spec, &h).unwrap();
+        let got = run(v, &spec, &m);
+        if h.number < fork {
+            assert_eq!(got, Err(HeaderError::UnsealedFields), "fork {fork}");
+        } else {
+            assert_ne!(got, Err(HeaderError::UnsealedFields), "fork {fork}");
+        }
+    }
+}
+
+/// Post-fork headers carrying `epoch_proof_hash` (slot 9) emit `0x80` placeholders for earlier
+/// optional integer slots, which `Header::decode_pq_v06` decodes as `Some(0)`. `unsealed_fields`
+/// accepts those `Some(0)` placeholders post-fork while still rejecting non-zero values and
+/// rejecting `Some(0)` pre-fork.
+#[test]
+fn v06_post_fork_decoded_some_zero_placeholders_pass_unsealed_fields() {
+    let vectors = spaced_vectors();
+    let v = vectors.first().expect("a vector");
+    let h = header_of(&v.header);
+    let mut m = h.clone();
+    m.epoch_proof_hash = Some(B256::repeat_byte(0x42));
+    let encoded = alloy_rlp::encode(&m);
+    let decoded = Header::decode_pq_v06(&mut encoded.as_slice(), Some(h.number)).unwrap();
+    // Encoding slot 9 emits 0x80 placeholders that decode to Some(0) for integer slots.
+    assert_eq!(decoded.blob_gas_used, Some(0));
+    assert_eq!(decoded.excess_blob_gas, Some(0));
+    assert_eq!(decoded.slot_number, Some(0));
+    assert_eq!(decoded.epoch_proof_hash, Some(B256::repeat_byte(0x42)));
+    assert_eq!(decoded.hash(), m.hash());
+
+    let mut spec = vector::spec_of(v);
+    spec.pq_v06_sidecar_block = ForkBlock::At(h.number);
+    // Decoded header must NOT fail unsealed_fields post-fork.
+    assert_ne!(run(v, &spec, &decoded), Err(HeaderError::UnsealedFields));
+
+    // Non-zero integer slot remains refused even post-fork.
+    let mut bad = decoded.clone();
+    bad.blob_gas_used = Some(1);
+    assert_eq!(run(v, &spec, &bad), Err(HeaderError::UnsealedFields));
+    let mut bad_slot = decoded.clone();
+    bad_slot.slot_number = Some(1);
+    assert_eq!(run(v, &spec, &bad_slot), Err(HeaderError::UnsealedFields));
+
+    // Pre-fork: Some(0) without slot 9 (and with slot 9) is still refused.
+    spec.pq_v06_sidecar_block = ForkBlock::At(h.number + 1);
+    assert_eq!(run(v, &spec, &decoded), Err(HeaderError::UnsealedFields));
+    let mut pre_zero = h.clone();
+    pre_zero.blob_gas_used = Some(0);
+    assert_eq!(run(v, &spec, &pre_zero), Err(HeaderError::UnsealedFields));
+}

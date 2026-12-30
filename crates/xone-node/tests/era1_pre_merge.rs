@@ -101,3 +101,75 @@ fn keep_is_the_default_and_xdc_ignores_the_flag() {
     core.prune_history(0).unwrap();
     assert_eq!(core.served_from(), 0);
 }
+
+/// Opens mainnet with `--history.chain <cut>`, imports the 20 fixture blocks, prunes.
+fn cut_run(tag: &str, cut: xone_chainspec::HistoryCut) -> (Core, Result<(), String>) {
+    let net = EthereumNetwork::Mainnet;
+    let dir = scratch(tag);
+    let opts = Opts {
+        history_cut: Some(cut),
+        ..Opts::default()
+    };
+    let core = Core::open_opts(
+        net.spec().unwrap(),
+        &net.genesis().unwrap(),
+        &dir.join("xone"),
+        0,
+        opts,
+    )
+    .unwrap();
+    for b in fixture().blocks.iter().skip(1) {
+        let (h, body) = era1::parts_of(b).unwrap();
+        core.import(h, body, now()).unwrap();
+    }
+    core.flush_persisted();
+    let r = core.prune_history(0).map_err(|e| e.to_string());
+    (core, r)
+}
+
+#[test]
+fn a_hash_cut_prunes_below_the_block_when_the_hash_matches() {
+    let hash5 = fixture().blocks[5].header.hash();
+    let (core, r) = cut_run("cut-ok", xone_chainspec::HistoryCut::At(5, hash5));
+    r.unwrap();
+    assert_eq!(core.served_from(), 5);
+    assert!(core.hist.read().header_at(2).is_some(), "headers stay");
+}
+
+#[test]
+fn a_hash_cut_with_the_wrong_hash_prunes_nothing_and_says_so() {
+    let (core, r) = cut_run(
+        "cut-bad",
+        xone_chainspec::HistoryCut::At(5, alloy_primitives::B256::repeat_byte(9)),
+    );
+    assert!(r.unwrap_err().contains("--history.chain"));
+    assert_eq!(core.served_from(), 0);
+}
+
+#[test]
+fn a_cut_above_the_head_waits() {
+    let (core, r) = cut_run(
+        "cut-wait",
+        xone_chainspec::HistoryCut::At(500, alloy_primitives::B256::repeat_byte(9)),
+    );
+    r.unwrap();
+    assert_eq!(core.served_from(), 0);
+}
+
+#[test]
+fn xdc_ignores_a_history_cut() {
+    let net = Network::Apothem;
+    let opts = Opts {
+        history_cut: Some(xone_chainspec::HistoryCut::Prague),
+        ..Opts::default()
+    };
+    // XDC ignores the flag, as it ignores --history.pre-merge
+    Core::open_opts(
+        net.spec(),
+        &net.genesis().unwrap(),
+        &scratch("cut-xdc").join("xone"),
+        0,
+        opts,
+    )
+    .unwrap();
+}

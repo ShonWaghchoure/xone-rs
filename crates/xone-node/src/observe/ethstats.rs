@@ -6,7 +6,10 @@
 use std::{
     fmt,
     sync::{
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{
+            AtomicBool,
+            Ordering::{Relaxed, SeqCst},
+        },
         Arc,
     },
     thread::{self, JoinHandle},
@@ -15,7 +18,7 @@ use std::{
 
 use tungstenite::{Message, WebSocket};
 
-use super::{hex0x, wire, BlockInfo, ChainStats, PeerStats};
+use super::{hex0x, metrics, wire, BlockInfo, ChainStats, PeerStats};
 use crate::lifecycle::{Service, ServiceError};
 use xone_primitives::limits::TokenBucket;
 
@@ -439,8 +442,35 @@ fn history_numbers(list: Vec<u64>, head: impl FnOnce() -> u64) -> Vec<u64> {
     }
 }
 
-/// Returns true when the server closes the session and false on local shutdown.
+/// The reason label of an ended session for the ethstats error counter.
+fn error_reason(outcome: &Result<bool, String>) -> &'static str {
+    match outcome {
+        Ok(_) => "closed",
+        Err(r) if r.starts_with("connect or TLS") => "connect",
+        Err(r) if r.starts_with("WebSocket handshake") => "handshake",
+        Err(r) if r == "unauthorized" || r == "bad ack" => "unauthorized",
+        Err(r) if r == "no ready from server" => "no_ready",
+        Err(r) if r.starts_with("no traffic") => "idle",
+        Err(_) => "io",
+    }
+}
+
+/// One session; the connected gauge drops when it ends, however it ends.
 fn session(
+    p: &Parsed,
+    cfg: &EthstatsCfg,
+    chain: &dyn ChainStats,
+    peers: &dyn PeerStats,
+    stop: &AtomicBool,
+    idle_limit: Duration,
+) -> Result<bool, String> {
+    let out = session_inner(p, cfg, chain, peers, stop, idle_limit);
+    metrics::ETHSTATS_CONNECTED.store(0, Relaxed);
+    out
+}
+
+/// Returns true when the server closes the session and false on local shutdown.
+fn session_inner(
     p: &Parsed,
     cfg: &EthstatsCfg,
     chain: &dyn ChainStats,
@@ -505,6 +535,7 @@ fn session(
                 let v: serde_json::Value = serde_json::from_str(&t).map_err(|_| "bad ack")?;
                 if v == serde_json::json!({"emit": ["ready"]}) {
                     tracing::info!(target: "xone_node::ethstats", "ethstats: logged in as {}", p.name);
+                    metrics::ETHSTATS_CONNECTED.store(1, Relaxed);
                     break;
                 }
                 return Err("unauthorized".into());
@@ -621,8 +652,19 @@ impl Service for Ethstats {
     }
 
     fn start(&mut self) -> Result<(), ServiceError> {
-        check_url(&self.cfg.url, self.cfg.allow_plaintext).map_err(ServiceError)?;
-        let p = parse(&self.cfg.url).map_err(ServiceError)?;
+        // A bad ethstats value must not take the node down: telemetry is not consensus. Say why
+        // it is off, once, count it, and keep the node running. The error never echoes the URL.
+        let checked =
+            check_url(&self.cfg.url, self.cfg.allow_plaintext).and_then(|()| parse(&self.cfg.url));
+        let p = match checked {
+            Ok(p) => p,
+            Err(e) => {
+                metrics::ethstats_error("config");
+                eprintln!("ethstats: disabled: {e}");
+                tracing::error!(target: "xone_node::ethstats", "ethstats: disabled: {e}");
+                return Ok(());
+            }
+        };
         log_start(&p);
         let (cfg, chain, peers, stop, idle_limit) = (
             self.cfg.clone(),
@@ -638,6 +680,9 @@ impl Service for Ethstats {
                 while !stop.load(SeqCst) {
                     let began = Instant::now();
                     let outcome = session(&p, &cfg, &*chain, &*peers, &stop, idle_limit);
+                    if !stop.load(SeqCst) {
+                        metrics::ethstats_error(error_reason(&outcome));
+                    }
                     log_outcome(&outcome, stop.load(SeqCst));
                     // A session that lasted resets the wait; quick failures back off to 60 s.
                     backoff = if began.elapsed() > Duration::from_secs(30) {
@@ -668,6 +713,31 @@ mod tests {
     use super::*;
     use crate::observe::testutil::{block as tblock, Fake};
     use std::{net::TcpListener, sync::Mutex};
+
+    #[test]
+    fn ended_sessions_map_to_fixed_error_reasons() {
+        let e = |m: &str| error_reason(&Err(m.to_owned()));
+        assert_eq!(error_reason(&Ok(true)), "closed");
+        assert_eq!(e("connect or TLS: ConnectionRefused"), "connect");
+        assert_eq!(e("WebSocket handshake returned HTTP 401"), "handshake");
+        assert_eq!(e("WebSocket handshake: TimedOut"), "handshake");
+        assert_eq!(e("unauthorized"), "unauthorized");
+        assert_eq!(e("bad ack"), "unauthorized");
+        assert_eq!(e("no ready from server"), "no_ready");
+        assert_eq!(e("no traffic for 60 s"), "idle");
+        assert_eq!(e("Connection reset"), "io");
+        for r in [
+            "closed",
+            "connect",
+            "handshake",
+            "unauthorized",
+            "no_ready",
+            "idle",
+            "io",
+        ] {
+            assert!(metrics::ETHSTATS_ERROR_REASONS.contains(&r), "{r}");
+        }
+    }
 
     fn golden() -> Vec<(String, String)> {
         include_str!("../../tests/fixtures/ethstats/golden.tsv")
@@ -772,10 +842,16 @@ mod tests {
             Arc::new(Fake::new(1)),
             Arc::new(Fake::new(1)),
         );
-        let e = svc.start().unwrap_err();
-        assert!(!e.0.contains("topsecret"), "{}", e.0);
-        // the refusal names the flag the operator can set
-        assert!(e.0.contains("--ethstats.allow-plaintext"), "{}", e.0);
+        // the refusal is logged, not fatal; it names the flag the operator can set, not the secret
+        let mut r = Err(ServiceError(String::new()));
+        let before = metrics::ETHSTATS_ERRORS[0].load(SeqCst);
+        let lines = captured(|| r = svc.start());
+        assert!(r.is_ok(), "a bad ethstats value must not stop the node");
+        assert!(metrics::ETHSTATS_ERRORS[0].load(SeqCst) > before);
+        let l = lines.join("\n");
+        assert!(l.starts_with("ERROR") && l.contains("disabled"), "{l}");
+        assert!(!l.contains("topsecret"), "{l}");
+        assert!(l.contains("--ethstats.allow-plaintext"), "{l}");
     }
 
     use crate::observe::testutil::pq_mode_lock;

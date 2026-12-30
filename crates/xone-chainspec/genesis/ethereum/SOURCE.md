@@ -17,3 +17,10 @@ Hoodi `amsterdamTime` 1797361944 (Tue, 15 Dec 2026, 19:12:24 UTC) was added on 2
 [eth-clients/hoodi#35](https://github.com/eth-clients/hoodi/pull/35) and the matching client
 changes: Besu #12058 (merged), geth #36247, reth #28782, nethermind #16447. No Amsterdam
 `blobSchedule` entry: the BPO2 schedule stays in force, as on Sepolia and in those PRs.
+
+Mainnet `amsterdamTime` 1800974423 (26 January 2027, 14:40:23 UTC) comes from
+[the mainnet genesis](https://github.com/eth-clients/mainnet/blob/3a84741ff96881da10c59bc120a3636a3a6a5ecc/metadata/genesis.json)
+merged in [eth-clients/mainnet#20](https://github.com/eth-clients/mainnet/pull/20).
+The runtime reads `mainnet.json`. Keep its config and `geth-mainnet-config.json` in sync.
+Amsterdam inherits BPO2 blob parameters. [Besu's vectors](https://github.com/besu-eth/besu/pull/12351)
+confirm the fork ID transition from `(0x07c9462e, 1800974423)` to `(0xb58019c7, 0)`.

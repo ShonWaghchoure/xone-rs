@@ -3,6 +3,7 @@
 
 use alloy_primitives::keccak256;
 use alloy_primitives::{Address, B256};
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use xone_primitives::{Cause, Durability};
 
@@ -82,6 +83,24 @@ pub struct Slot {
     pub digest: B256,
 }
 
+/// The highest leanSig leaf one key signed for each consensus message type (seal, vote, timeout),
+/// with the digest signed on it. Leaves are one-time: a leaf at or below the mark is refused unless
+/// it is the mark with the same digest (the same message again). A leaf of type `t` is always
+/// `1 + 4k + t`, whatever r0 is, so one mark per type covers every leaf of that type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeafMark {
+    /// The last 20 bytes of keccak256 of the leanSig public key.
+    pub key: [u8; 20],
+    /// Per message type: the highest leaf signed and its digest. Leaf 0 (the proof of possession)
+    /// means none.
+    pub last: [(u32, B256); 3],
+}
+
+/// leanSig keys whose leaf marks one record keeps (a key rotation keeps the old key's marks).
+pub const LEAF_KEYS: usize = 4;
+/// Bytes of one [`LeafMark`]: `key 20 | 3 x (leaf u32 | digest 32)`.
+const LEAF_MARK_LEN: usize = 20 + 3 * 36;
+
 /// Block reference of a QC. Same fields as the V2 `BlockInfo`; swap when that lands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlockRef {
@@ -103,11 +122,18 @@ pub struct SafetyRecord {
     pub lock_qc: Option<BlockRef>,
     pub highest_qc: BlockRef,
     pub highest_tc: u64,
+    /// leanSig leaf marks per key. Empty on every node that never signed a leanSig message.
+    pub leaf_marks: Vec<LeafMark>,
 }
 
+/// Bytes of a version 2 record (no leaf marks). A version 3 record is these bytes, then
+/// `count u8 | count x LeafMark`, before the checksum.
 pub const RECORD_LEN: usize = 339;
 const MAGIC: &[u8; 4] = b"XSR1";
+/// Written while no leaf mark is held, so a build that reads only version 2 still opens the record.
 const VERSION: u16 = 2;
+/// Written once a leaf mark is held: an older build refuses it (it would not keep the marks).
+const VERSION_MARKS: u16 = 3;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum DecodeError {
@@ -136,6 +162,62 @@ impl SafetyRecord {
             lock_qc: None,
             highest_qc: BlockRef::default(),
             highest_tc: 0,
+            leaf_marks: Vec::new(),
+        }
+    }
+
+    /// May `key` sign `digest` at `leaf` of message type `ty` (0 seal, 1 vote, 2 timeout)? On success
+    /// the record holds the mark; unchanged for the mark itself with the same digest (a retry).
+    pub fn mark_leaf(
+        &mut self,
+        key: [u8; 20],
+        ty: u8,
+        leaf: u32,
+        digest: B256,
+    ) -> Result<(), Refusal> {
+        let t = usize::from(ty);
+        if t >= 3 || leaf == 0 {
+            return Err(Refusal::LeafUsed { leaf, mark: 0 });
+        }
+        let at = match self.leaf_marks.iter().position(|m| m.key == key) {
+            Some(i) => i,
+            None if self.leaf_marks.len() < LEAF_KEYS => {
+                self.leaf_marks.push(LeafMark {
+                    key,
+                    ..LeafMark::default()
+                });
+                self.leaf_marks.len() - 1
+            }
+            None => return Err(Refusal::LeafKeysFull),
+        };
+        let m = &mut self.leaf_marks[at];
+        let (mark, signed) = m.last[t];
+        if leaf == mark && digest == signed {
+            return Ok(());
+        }
+        if leaf <= mark {
+            return Err(Refusal::LeafUsed { leaf, mark });
+        }
+        m.last[t] = (leaf, digest);
+        self.seq = self.seq.saturating_add(1);
+        Ok(())
+    }
+
+    /// The marks of `o` raised into `self`: per key and type the higher leaf. A key that finds no
+    /// free entry is dropped (at most [`LEAF_KEYS`] keys are ever used by one validator).
+    fn join_marks(&mut self, o: &Self) {
+        for om in &o.leaf_marks {
+            match self.leaf_marks.iter().position(|m| m.key == om.key) {
+                Some(i) => {
+                    for (a, b) in self.leaf_marks[i].last.iter_mut().zip(&om.last) {
+                        if b.0 > a.0 {
+                            *a = *b;
+                        }
+                    }
+                }
+                None if self.leaf_marks.len() < LEAF_KEYS => self.leaf_marks.push(*om),
+                None => {}
+            }
         }
     }
 
@@ -146,8 +228,14 @@ impl SafetyRecord {
     /// A QC is `hash 32 | round 8 | number 8`.
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(RECORD_LEN);
+        let marks = &self.leaf_marks;
         b.extend_from_slice(MAGIC);
-        b.extend_from_slice(&VERSION.to_le_bytes());
+        let version = if marks.is_empty() {
+            VERSION
+        } else {
+            VERSION_MARKS
+        };
+        b.extend_from_slice(&version.to_le_bytes());
         b.extend_from_slice(self.identity.as_slice());
         b.extend_from_slice(&self.seq.to_le_bytes());
         b.extend_from_slice(&self.highest_voted_round.to_le_bytes());
@@ -162,22 +250,47 @@ impl SafetyRecord {
         put_ref(&mut b, &lock);
         put_ref(&mut b, &self.highest_qc);
         b.extend_from_slice(&self.highest_tc.to_le_bytes());
+        if !marks.is_empty() {
+            // at most LEAF_KEYS (4) entries
+            #[allow(clippy::as_conversions)]
+            b.push(marks.len() as u8);
+            for m in marks {
+                b.extend_from_slice(&m.key);
+                for (leaf, digest) in &m.last {
+                    b.extend_from_slice(&leaf.to_le_bytes());
+                    b.extend_from_slice(digest.as_slice());
+                }
+            }
+        }
         let sum = keccak256(&b);
         b.extend_from_slice(sum.as_slice());
         b
     }
 
+    /// Reads version 2 (339 bytes, no leaf marks) and version 3 (with leaf marks).
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
-        if b.len() != RECORD_LEN {
+        if b.len() < RECORD_LEN {
             return Err(DecodeError::Length(b.len()));
         }
-        let (body, sum) = b.split_at(RECORD_LEN - 32);
+        let (body, sum) = b.split_at(b.len() - 32);
         if &body[..4] != MAGIC {
             return Err(DecodeError::Magic);
         }
         let version = u16::from_le_bytes([body[4], body[5]]);
-        if version != VERSION {
-            return Err(DecodeError::Version(version));
+        let n = match version {
+            VERSION if b.len() == RECORD_LEN => 0,
+            VERSION_MARKS => {
+                let n = usize::from(*body.get(RECORD_LEN - 32).ok_or(DecodeError::Short)?);
+                if n == 0 || n > LEAF_KEYS {
+                    return Err(DecodeError::Layout);
+                }
+                n
+            }
+            VERSION => return Err(DecodeError::Length(b.len())),
+            v => return Err(DecodeError::Version(v)),
+        };
+        if version == VERSION_MARKS && b.len() != RECORD_LEN + 1 + n * LEAF_MARK_LEN {
+            return Err(DecodeError::Length(b.len()));
         }
         if keccak256(body).as_slice() != sum {
             return Err(DecodeError::Checksum);
@@ -202,6 +315,17 @@ impl SafetyRecord {
         };
         let highest_qc = r.block_ref()?;
         let highest_tc = r.u64()?;
+        let mut leaf_marks = vec![LeafMark::default(); n];
+        if n > 0 {
+            r.take(1)?;
+            for m in &mut leaf_marks {
+                m.key.copy_from_slice(r.take(20)?);
+                for l in &mut m.last {
+                    let leaf: [u8; 4] = r.take(4)?.try_into().map_err(|_| DecodeError::Short)?;
+                    *l = (u32::from_le_bytes(leaf), r.b256()?);
+                }
+            }
+        }
         Ok(Self {
             identity,
             seq,
@@ -211,6 +335,7 @@ impl SafetyRecord {
             lock_qc,
             highest_qc,
             highest_tc,
+            leaf_marks,
         })
     }
 
@@ -274,6 +399,11 @@ impl SafetyRecord {
             && self.lock_qc.map(|l| l.round) >= old.lock_qc.map(|l| l.round)
             && self.highest_qc.round >= old.highest_qc.round
             && self.highest_tc >= old.highest_tc
+            && old.leaf_marks.iter().all(|o| {
+                self.leaf_marks
+                    .iter()
+                    .any(|m| m.key == o.key && m.last.iter().zip(&o.last).all(|(a, b)| a.0 >= b.0))
+            })
     }
 }
 
@@ -299,6 +429,7 @@ impl SafetyRecord {
             j.highest_qc = o.highest_qc;
         }
         j.highest_tc = j.highest_tc.max(o.highest_tc);
+        j.join_marks(o);
         // Never below either seq, so the join dominates both; one more when it holds something new.
         j.seq = self.seq.max(o.seq).saturating_add(u64::from(j != *self));
         j
@@ -354,6 +485,11 @@ pub enum Refusal {
     TimedOut { round: u64, bound: u64 },
     #[error("proposal does not extend the lock (QC round {qc_round} <= lock round {lock_round})")]
     Lock { qc_round: u64, lock_round: u64 },
+    /// A one-time leanSig leaf at or below the highest leaf this key signed for the type.
+    #[error("leanSig leaf {leaf} is not above the signed leaf {mark}: one leaf never signs two messages")]
+    LeafUsed { leaf: u32, mark: u32 },
+    #[error("the safety record already holds leaf marks of {LEAF_KEYS} leanSig keys")]
+    LeafKeysFull,
 }
 
 /// May this intent be signed? On success returns the record to persist before signing.
@@ -498,6 +634,9 @@ pub struct Fence {
     gossip: Option<Instant>,
     /// Credited time below one second, kept for the next call.
     owed: Duration,
+    /// [`Self::start_jittered`]: every window, the first and each one after a sighting, gets a
+    /// random extension below `quiet`.
+    jitter: bool,
 }
 
 impl Fence {
@@ -508,7 +647,33 @@ impl Fence {
             last: None,
             gossip: None,
             owed: Duration::ZERO,
+            jitter: false,
         }
+    }
+
+    /// ADR-010 section 8: as [`Self::start`], with a random extension in `[0, quiet)` seconds
+    /// on the first window and on every window a sighting restarts. Two instances of one key that
+    /// start (or are sighted) together sign nothing while closed, so neither sees the other: equal
+    /// windows open them together. With the extension one opens first, its first vote or timeout
+    /// is a round above the other's record, and the other's sighting closes it before it signs.
+    /// The window is never shorter than `quiet`.
+    pub fn start_jittered(quiet: u32) -> Self {
+        let mut f = Self::start(quiet);
+        f.jitter = true;
+        f.left = f.window();
+        f
+    }
+
+    /// `quiet`, plus the random extension of a jittered fence.
+    fn window(&self) -> u32 {
+        if !self.jitter || self.quiet == 0 {
+            return self.quiet;
+        }
+        use std::hash::BuildHasher as _;
+        // the standard library's per-process random keys: no dependency, not predictable by a peer
+        let r = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+        let extra = u32::try_from(r % u64::from(self.quiet)).unwrap_or(0);
+        self.quiet.saturating_add(extra)
     }
 
     /// Planned key handover (ADR-010 section 8): the first wait is `first` seconds, below the
@@ -592,7 +757,7 @@ impl Fence {
     /// `SafetyRecord::sight` returned true: restart the window. Elapsed time
     /// before the sighting is not applied to the new window.
     pub fn sighted(&mut self) {
-        self.left = self.quiet;
+        self.left = self.window();
         self.last = None;
         self.gossip = None;
         self.owed = Duration::ZERO;
@@ -608,9 +773,528 @@ impl Fence {
     }
 }
 
+/// Severity tier for proactive XMSS remaining-leaf exhaustion alerting (WP v0.6 section 7.2.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LeafAlertLevel {
+    /// Leaf allowance is comfortably above all warning thresholds.
+    Ok = 0,
+    /// Remaining leaves crossed the operator warning threshold (e.g. <10% or <30 days).
+    Warning = 1,
+    /// Remaining leaves crossed the critical threshold (e.g. <1% or <7 days).
+    Critical = 2,
+    /// Remaining leaves reached zero or the configured pre-exhaustion safety stop margin.
+    Exhausted = 3,
+}
+
+impl LeafAlertLevel {
+    pub const fn as_u64(self) -> u64 {
+        match self {
+            Self::Ok => 0,
+            Self::Warning => 1,
+            Self::Critical => 2,
+            Self::Exhausted => 3,
+        }
+    }
+}
+
+/// Configurable policy for proactive remaining-leaf alerting and pre-exhaustion safety stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeafAllowancePolicy {
+    /// Emit Warning when remaining leaves fall below this fraction (in basis points, 1000 = 10%).
+    pub warn_below_pct_bps: u64,
+    /// Emit Critical when remaining leaves fall below this fraction (in basis points, 100 = 1%).
+    pub critical_below_pct_bps: u64,
+    /// Emit Warning when estimated time remaining falls below this many seconds (default 30 days).
+    pub warn_below_seconds: u64,
+    /// Emit Critical when estimated time remaining falls below this many seconds (default 7 days).
+    pub critical_below_seconds: u64,
+    /// Worst-case leaves consumed per consensus round (seal + vote + timeout = 3).
+    pub leaves_per_round: u64,
+    /// Target consensus round duration in seconds (default 2s).
+    pub round_period_secs: u64,
+    /// Hard pre-exhaustion safety stop margin: refuse signing when remaining leaves <= margin.
+    /// Defaults to 0 so small pruned test ranges stay usable; use `Self::production` for live nodes.
+    pub safety_stop_margin: u64,
+}
+
+impl Default for LeafAllowancePolicy {
+    fn default() -> Self {
+        Self {
+            warn_below_pct_bps: 1_000,          // 10%
+            critical_below_pct_bps: 100,        // 1%
+            warn_below_seconds: 30 * 86_400,    // 30 days
+            critical_below_seconds: 7 * 86_400, // 7 days
+            leaves_per_round: 3,
+            round_period_secs: 2,
+            safety_stop_margin: 0,
+        }
+    }
+}
+
+impl LeafAllowancePolicy {
+    /// Production defaults with a 4,096-leaf pre-exhaustion safety stop margin.
+    pub const fn production() -> Self {
+        Self {
+            warn_below_pct_bps: 1_000,
+            critical_below_pct_bps: 100,
+            warn_below_seconds: 30 * 86_400,
+            critical_below_seconds: 7 * 86_400,
+            leaves_per_round: 3,
+            round_period_secs: 2,
+            safety_stop_margin: 4_096,
+        }
+    }
+
+    /// Evaluate the current remaining-leaf allowance and compute alert level + safety stop state.
+    pub fn evaluate(&self, total_leaves: u64, used_leaves: u64) -> LeafAllowanceStatus {
+        let remaining_leaves = total_leaves.saturating_sub(used_leaves);
+        let remaining_pct_bps = if total_leaves == 0 {
+            0
+        } else {
+            u64::try_from(
+                u128::from(remaining_leaves).saturating_mul(10_000) / u128::from(total_leaves),
+            )
+            .unwrap_or(10_000)
+        };
+        let leaves_per_round = self.leaves_per_round.max(1);
+        let estimated_rounds = remaining_leaves / leaves_per_round;
+        let estimated_remaining_seconds =
+            estimated_rounds.saturating_mul(self.round_period_secs.max(1));
+
+        let safety_stop_triggered = remaining_leaves == 0
+            || (self.safety_stop_margin > 0 && remaining_leaves <= self.safety_stop_margin);
+
+        // Time thresholds only count when the whole key range lasts at least that long at the
+        // nominal rate. A fresh short-lived key (for example 907k to 1.2M leaves, about 7 to 9
+        // days) would otherwise start at Warning or Critical with every leaf left; for such a key
+        // the fraction thresholds carry the alert.
+        let full_seconds =
+            (total_leaves / leaves_per_round).saturating_mul(self.round_period_secs.max(1));
+        let time_critical = full_seconds >= self.critical_below_seconds
+            && estimated_remaining_seconds < self.critical_below_seconds;
+        let time_warning = full_seconds >= self.warn_below_seconds
+            && estimated_remaining_seconds < self.warn_below_seconds;
+
+        let alert_level = if safety_stop_triggered {
+            LeafAlertLevel::Exhausted
+        } else if remaining_pct_bps < self.critical_below_pct_bps || time_critical {
+            LeafAlertLevel::Critical
+        } else if remaining_pct_bps < self.warn_below_pct_bps || time_warning {
+            LeafAlertLevel::Warning
+        } else {
+            LeafAlertLevel::Ok
+        };
+
+        LeafAllowanceStatus {
+            total_leaves,
+            used_leaves,
+            remaining_leaves,
+            remaining_pct_bps,
+            estimated_remaining_seconds,
+            alert_level,
+            safety_stop_triggered,
+        }
+    }
+}
+
+/// Snapshot of a stateful key's remaining-leaf health.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeafAllowanceStatus {
+    pub total_leaves: u64,
+    pub used_leaves: u64,
+    pub remaining_leaves: u64,
+    pub remaining_pct_bps: u64,
+    pub estimated_remaining_seconds: u64,
+    pub alert_level: LeafAlertLevel,
+    pub safety_stop_triggered: bool,
+}
+
+/// One cryptographically verified inbound consensus message observed on the network.
+///
+/// Callers MUST verify the message signature before constructing this struct so that invalid
+/// or forged gossip never triggers a false-positive double-sign alarm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedConsensusMsg {
+    pub signer: Address,
+    pub round: u64,
+    pub kind: Kind,
+    pub digest: B256,
+    pub payload: Vec<u8>,
+}
+
+/// Alarm emitted by [`DoubleSignMonitor`] when two distinct verified votes or seals share the same
+/// `(signer, round, kind)` slot or an inbound vote or seal conflicts with our local
+/// [`SafetyRecord`]. A timeout never raises it ([`DoubleSignMonitor::observe_verified`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DoubleSignAlarm {
+    pub signer: Address,
+    pub round: u64,
+    pub kind: Kind,
+    pub first_digest: B256,
+    pub second_digest: B256,
+    pub first_payload: Vec<u8>,
+    pub second_payload: Vec<u8>,
+    /// True when `signer` matches the local validator identity configured on the monitor.
+    pub is_self: bool,
+    /// True when the inbound message directly conflicts with our persisted local [`SafetyRecord`],
+    /// indicating a duplicate/standby validator instance signing with the same key.
+    pub conflicts_with_local_record: bool,
+}
+
+/// Default bounded sliding window size (number of distinct rounds retained).
+pub const DEFAULT_MONITOR_MAX_ROUNDS: usize = 256;
+
+/// Bounded sliding-window live inbound double-sign monitor (WP v0.6 section 10 Risk Register).
+///
+/// Keyed by `(round, signer, kind)` and capped at `max_rounds` distinct rounds so memory stays
+/// strictly bounded. Never accepts unverified inputs: callers must verify signatures first.
+type RoundObservations = HashMap<(Address, Kind), (B256, Vec<u8>)>;
+
+#[derive(Clone, Debug)]
+pub struct DoubleSignMonitor {
+    local_identity: Option<Address>,
+    max_rounds: usize,
+    window: BTreeMap<u64, RoundObservations>,
+    /// Payloads this node signed itself, keyed by `(round, kind)`, so a self-conflict against the
+    /// local safety record (which stores only the digest) still carries the first payload.
+    local_payloads: BTreeMap<(u64, usize), Vec<u8>>,
+    alarms_emitted: u64,
+    self_alarms_emitted: u64,
+    halt_recommended: bool,
+}
+
+impl Default for DoubleSignMonitor {
+    fn default() -> Self {
+        Self::new(None, DEFAULT_MONITOR_MAX_ROUNDS)
+    }
+}
+
+impl DoubleSignMonitor {
+    pub fn new(local_identity: Option<Address>, max_rounds: usize) -> Self {
+        Self {
+            local_identity,
+            max_rounds: max_rounds.max(1),
+            window: BTreeMap::new(),
+            local_payloads: BTreeMap::new(),
+            alarms_emitted: 0,
+            self_alarms_emitted: 0,
+            halt_recommended: false,
+        }
+    }
+
+    pub fn local_identity(&self) -> Option<Address> {
+        self.local_identity
+    }
+
+    pub fn tracked_rounds(&self) -> usize {
+        self.window.len()
+    }
+
+    pub fn alarms_emitted(&self) -> u64 {
+        self.alarms_emitted
+    }
+
+    pub fn self_alarms_emitted(&self) -> u64 {
+        self.self_alarms_emitted
+    }
+
+    /// True once a self double-sign alarm has been detected, signaling callers to fence or halt
+    /// local signing immediately.
+    pub fn halt_recommended(&self) -> bool {
+        self.halt_recommended
+    }
+
+    /// Remember a consensus message this node signed itself (vote, timeout or seal), so a later
+    /// self-conflict against the local safety record can attach the locally signed payload as
+    /// evidence. Bounded like the round window.
+    pub fn note_local_signed(&mut self, round: u64, kind: Kind, payload: Vec<u8>) {
+        self.local_payloads
+            .entry((round, kind.idx()))
+            .or_insert(payload);
+        while self.local_payloads.len() > self.max_rounds.saturating_mul(3) {
+            let Some(oldest) = self.local_payloads.keys().next().copied() else {
+                break;
+            };
+            self.local_payloads.remove(&oldest);
+        }
+    }
+
+    /// Observe one cryptographically verified inbound consensus message.
+    ///
+    /// Returns `Some(DoubleSignAlarm)` on either:
+    /// 1. A conflict with `local_record` for the local validator's own `(round, kind)` slot, or
+    /// 2. Two verified messages with distinct digests for the same `(signer, round, kind)`.
+    ///
+    /// A timeout is never a conflict. Its digest is the hash of its round and gap alone, so two
+    /// digests of one round are two gaps, and [`decide`] signs any number of those in any order.
+    ///
+    /// Identical re-broadcasts (same digest) are idempotent and return `None`.
+    pub fn observe_verified(
+        &mut self,
+        msg: ObservedConsensusMsg,
+        local_record: Option<&SafetyRecord>,
+    ) -> Option<DoubleSignAlarm> {
+        self.observe_verified_at(msg, local_record, None)
+    }
+
+    /// [`Self::observe_verified`] with the node's current consensus round as the anchor of the
+    /// bounded window. A round further than `max_rounds` from `current_round` is not tracked (it
+    /// is still checked against the local safety record), and when the window is full the round
+    /// farthest from `current_round` is evicted, so messages for far-future rounds cannot push the
+    /// active rounds out. Without an anchor the window keeps the highest rounds, as before.
+    pub fn observe_verified_at(
+        &mut self,
+        msg: ObservedConsensusMsg,
+        local_record: Option<&SafetyRecord>,
+        current_round: Option<u64>,
+    ) -> Option<DoubleSignAlarm> {
+        if msg.kind == Kind::Timeout {
+            return None;
+        }
+        let is_self = self.local_identity == Some(msg.signer)
+            || local_record.is_some_and(|r| r.identity == msg.signer);
+
+        // 1. Cross-check against our local SafetyRecord first so a standby/duplicate validator
+        //    signing a conflicting hash for our own round is caught immediately.
+        if let Some(rec) = local_record {
+            if rec.identity == msg.signer {
+                let slot = rec.signed[msg.kind.idx()];
+                if slot.round == msg.round && !slot.digest.is_zero() && slot.digest != msg.digest {
+                    self.alarms_emitted = self.alarms_emitted.saturating_add(1);
+                    self.self_alarms_emitted = self.self_alarms_emitted.saturating_add(1);
+                    self.halt_recommended = true;
+                    return Some(DoubleSignAlarm {
+                        signer: msg.signer,
+                        round: msg.round,
+                        kind: msg.kind,
+                        first_digest: slot.digest,
+                        second_digest: msg.digest,
+                        first_payload: self
+                            .local_payloads
+                            .get(&(msg.round, msg.kind.idx()))
+                            .cloned()
+                            .or_else(|| {
+                                self.window
+                                    .get(&msg.round)
+                                    .and_then(|m| m.get(&(msg.signer, msg.kind)))
+                                    .map(|(_, p)| p.clone())
+                            })
+                            .unwrap_or_else(Vec::new),
+                        second_payload: msg.payload,
+                        is_self: true,
+                        conflicts_with_local_record: true,
+                    });
+                }
+            }
+        }
+
+        // 2. Check the bounded sliding window for (round, signer, kind).
+        if let Some((first_digest, first_payload)) = self
+            .window
+            .get(&msg.round)
+            .and_then(|m| m.get(&(msg.signer, msg.kind)))
+        {
+            if *first_digest == msg.digest {
+                return None;
+            }
+            self.alarms_emitted = self.alarms_emitted.saturating_add(1);
+            if is_self {
+                self.self_alarms_emitted = self.self_alarms_emitted.saturating_add(1);
+                self.halt_recommended = true;
+            }
+            return Some(DoubleSignAlarm {
+                signer: msg.signer,
+                round: msg.round,
+                kind: msg.kind,
+                first_digest: *first_digest,
+                second_digest: msg.digest,
+                first_payload: first_payload.clone(),
+                second_payload: msg.payload,
+                is_self,
+                conflicts_with_local_record: false,
+            });
+        }
+
+        let span = u64::try_from(self.max_rounds).unwrap_or(u64::MAX);
+        if let Some(anchor) = current_round {
+            if !self.window.contains_key(&msg.round) && msg.round.abs_diff(anchor) > span {
+                // outside the tracked window around the current round: not stored
+                return None;
+            }
+        }
+        self.window
+            .entry(msg.round)
+            .or_default()
+            .insert((msg.signer, msg.kind), (msg.digest, msg.payload));
+        while self.window.len() > self.max_rounds {
+            // With an anchor, evict the round farthest from the current round; without one,
+            // evict the lowest round.
+            let far = match current_round {
+                Some(anchor) => self
+                    .window
+                    .keys()
+                    .copied()
+                    .max_by_key(|r| (r.abs_diff(anchor), std::cmp::Reverse(*r))),
+                None => self.window.keys().next().copied(),
+            };
+            let Some(far) = far else {
+                break;
+            };
+            self.window.remove(&far);
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaf_allowance_policy_thresholds_and_safety_stop() {
+        let policy = LeafAllowancePolicy::production();
+        // 1 << 24 = 16,777,216 leaves -> plenty of headroom (> 30 days & > 10%)
+        let total = 1u64 << 26;
+        let ok = policy.evaluate(total, 100);
+        assert_eq!(ok.alert_level, LeafAlertLevel::Ok);
+        assert!(!ok.safety_stop_triggered);
+
+        // < 10% remaining -> Warning
+        let warn = policy.evaluate(total, total - (total / 20)); // 5% left
+        assert_eq!(warn.alert_level, LeafAlertLevel::Warning);
+        assert!(!warn.safety_stop_triggered);
+
+        // < 1% remaining -> Critical
+        let crit = policy.evaluate(total, total - (total / 200)); // 0.5% left
+        assert_eq!(crit.alert_level, LeafAlertLevel::Critical);
+        assert!(!crit.safety_stop_triggered);
+
+        // <= safety_stop_margin (4096) -> Exhausted + safety_stop_triggered
+        let stopped = policy.evaluate(total, total - 4_096);
+        assert_eq!(stopped.alert_level, LeafAlertLevel::Exhausted);
+        assert!(stopped.safety_stop_triggered);
+
+        // A fresh short-lived key is not alerted by the time thresholds alone: 100,000 leaves
+        // (about 18 hours), 907,200 and 1,200,000 leaves (about 7 and 9 days) start at Ok.
+        for small_total in [100_000u64, 907_200, 1_200_000] {
+            let fresh = policy.evaluate(small_total, 0);
+            assert_eq!(fresh.alert_level, LeafAlertLevel::Ok, "{small_total}");
+            assert!(!fresh.safety_stop_triggered);
+        }
+
+        // Time-based threshold on a long-lived key: under 7 days left is Critical even above 1%.
+        let long_total = 1u64 << 26;
+        let per_day = 3 * 43_200;
+        let six_days_left = policy.evaluate(long_total, long_total - 6 * per_day);
+        assert_eq!(six_days_left.alert_level, LeafAlertLevel::Critical);
+        let twenty_days_left = policy.evaluate(long_total, long_total - 20 * per_day);
+        assert_eq!(twenty_days_left.alert_level, LeafAlertLevel::Warning);
+    }
+
+    #[test]
+    fn double_sign_monitor_far_future_rounds_do_not_evict_active_rounds() {
+        let peer = Address::repeat_byte(0xbb);
+        let mut mon = DoubleSignMonitor::new(None, 4);
+        let msg = |round: u64, d: u8| ObservedConsensusMsg {
+            signer: peer,
+            round,
+            kind: Kind::Vote,
+            digest: B256::repeat_byte(d),
+            payload: vec![d],
+        };
+        for r in 100..104 {
+            assert!(mon
+                .observe_verified_at(msg(r, 1), None, Some(102))
+                .is_none());
+        }
+        // far-future rounds are not tracked and do not evict rounds 100..=103
+        for r in [1_000_000, 1_000_001, 50_000] {
+            assert!(mon
+                .observe_verified_at(msg(r, 1), None, Some(102))
+                .is_none());
+        }
+        assert_eq!(mon.tracked_rounds(), 4);
+        let alarm = mon.observe_verified_at(msg(100, 2), None, Some(102));
+        assert!(alarm.is_some(), "conflict in an active round is still seen");
+        // an old round far below the current round is not tracked either
+        assert!(mon
+            .observe_verified_at(msg(3, 1), None, Some(102))
+            .is_none());
+        assert!(mon
+            .observe_verified_at(msg(100, 3), None, Some(102))
+            .is_some());
+    }
+
+    #[test]
+    fn double_sign_monitor_detects_peer_and_self_conflicts_and_stays_bounded() {
+        let self_id = Address::repeat_byte(0xaa);
+        let peer_id = Address::repeat_byte(0xbb);
+        let mut mon = DoubleSignMonitor::new(Some(self_id), 4);
+
+        // First vote from peer: no alarm
+        let v1 = ObservedConsensusMsg {
+            signer: peer_id,
+            round: 10,
+            kind: Kind::Vote,
+            digest: B256::repeat_byte(0x01),
+            payload: vec![1, 2, 3],
+        };
+        assert!(mon.observe_verified(v1.clone(), None).is_none());
+
+        // Identical re-broadcast: idempotent, no alarm
+        assert!(mon.observe_verified(v1, None).is_none());
+
+        // Conflicting vote from same peer on same round: alarm!
+        let v2 = ObservedConsensusMsg {
+            signer: peer_id,
+            round: 10,
+            kind: Kind::Vote,
+            digest: B256::repeat_byte(0x02),
+            payload: vec![4, 5, 6],
+        };
+        let alarm = mon.observe_verified(v2, None).expect("equivocation alarm");
+        assert_eq!(alarm.signer, peer_id);
+        assert_eq!(alarm.round, 10);
+        assert_eq!(alarm.first_digest, B256::repeat_byte(0x01));
+        assert_eq!(alarm.second_digest, B256::repeat_byte(0x02));
+        assert!(!alarm.is_self);
+        assert!(!mon.halt_recommended());
+
+        // Self conflict against local SafetyRecord -> immediate halt_recommended
+        let mut rec = SafetyRecord::new(self_id);
+        rec.signed[Kind::Vote.idx()] = Slot {
+            round: 11,
+            digest: B256::repeat_byte(0x10),
+        };
+        let rogue_self = ObservedConsensusMsg {
+            signer: self_id,
+            round: 11,
+            kind: Kind::Vote,
+            digest: B256::repeat_byte(0x99),
+            payload: vec![9],
+        };
+        let self_alarm = mon
+            .observe_verified(rogue_self, Some(&rec))
+            .expect("self double-sign alarm");
+        assert!(self_alarm.is_self);
+        assert!(self_alarm.conflicts_with_local_record);
+        assert!(mon.halt_recommended());
+        assert_eq!(mon.self_alarms_emitted(), 1);
+
+        // Window stays strictly bounded at max_rounds = 4
+        for r in 20u64..30u64 {
+            let b = u8::try_from(r).unwrap_or(0);
+            let m = ObservedConsensusMsg {
+                signer: peer_id,
+                round: r,
+                kind: Kind::Vote,
+                digest: B256::repeat_byte(b),
+                payload: vec![b],
+            };
+            assert!(mon.observe_verified(m, None).is_none());
+        }
+        assert_eq!(mon.tracked_rounds(), 4);
+    }
 
     fn d(n: u8) -> B256 {
         B256::with_last_byte(n)
@@ -618,6 +1302,40 @@ mod tests {
 
     fn rec() -> SafetyRecord {
         SafetyRecord::new(Address::repeat_byte(7))
+    }
+
+    /// A record without leaf marks is still the 339-byte version 2 record (an older build
+    /// opens it); with a mark it is version 3, round-trips, and the mark only goes up.
+    #[test]
+    fn leaf_marks_keep_version_2_bytes_until_used_and_round_trip() {
+        let mut r = rec();
+        let old = r.encode();
+        assert_eq!(old.len(), RECORD_LEN);
+        assert_eq!(&old[4..6], &2u16.to_le_bytes());
+        assert_eq!(SafetyRecord::decode(&old).unwrap(), r);
+        let key = [9u8; 20];
+        r.mark_leaf(key, 1, 6, d(1)).unwrap();
+        r.mark_leaf(key, 1, 6, d(1)).unwrap();
+        assert_eq!(
+            r.mark_leaf(key, 1, 6, d(2)),
+            Err(Refusal::LeafUsed { leaf: 6, mark: 6 })
+        );
+        assert_eq!(
+            r.mark_leaf(key, 1, 2, d(1)),
+            Err(Refusal::LeafUsed { leaf: 2, mark: 6 })
+        );
+        r.mark_leaf(key, 2, 3, d(3)).unwrap();
+        r.mark_leaf([8u8; 20], 1, 2, d(4)).unwrap();
+        let b = r.encode();
+        assert_eq!(b.len(), RECORD_LEN + 1 + 2 * LEAF_MARK_LEN);
+        assert_eq!(&b[4..6], &3u16.to_le_bytes());
+        let back = SafetyRecord::decode(&b).unwrap();
+        assert_eq!(back, r);
+        assert!(back.dominates(&SafetyRecord::decode(&old).unwrap()));
+        assert!(!SafetyRecord::decode(&old).unwrap().dominates(&back));
+        let mut cut = b.clone();
+        cut.truncate(b.len() - 1);
+        assert!(SafetyRecord::decode(&cut).is_err());
     }
 
     #[test]
@@ -1408,6 +2126,7 @@ mod proofs {
             lock_qc: kani::any::<bool>().then(bref),
             highest_qc: bref(),
             highest_tc: kani::any(),
+            leaf_marks: Default::default(),
         }
     }
     fn intent() -> Intent {

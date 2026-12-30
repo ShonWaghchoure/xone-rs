@@ -60,8 +60,15 @@ use super::{
 use crate::lifecycle::{Service, ServiceError};
 use crate::observe::slow;
 
+mod announced;
+mod early;
+mod siblings;
+use announced::{Announced, Meta};
+
 /// Headers asked for at a time (geth `MaxHeaderFetch` is 192).
 const BATCH: u64 = 128;
+#[cfg(feature = "pq-devnet")]
+const PQ_TIP_LAG: u64 = 4;
 /// Concurrent full-sync body ranges in flight at once.
 const MAX_BODY_PEERS: usize = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -109,11 +116,37 @@ fn bodies_answer(hashes: &[B256], mut get: impl FnMut(B256) -> Option<Body>) -> 
             withdrawals: b
                 .withdrawals
                 .map(|w| w.into_iter().map(xone_net::eth::Raw).collect()),
+            epoch_proof: b
+                .epoch_proof
+                .map(|p| xone_net::eth::Raw(lab_tamper_epoch_proof(p))),
         };
         bytes += alloy_rlp::Encodable::length(&wire);
         out.push(wire);
     }
     out
+}
+
+/// Lab only (`pq-devnet` build): with `XONE_LAB_TAMPER_EPOCH_PROOF=1` in its environment, a node
+/// serves every block-body epoch proof with its last byte flipped, so the body no longer matches the
+/// header's `epoch_proof_hash`. Its own store stays honest. Run it on a throwaway non-validator
+/// follower to check that peers refuse the body and keep following the real chain; never on a seat.
+fn lab_tamper_epoch_proof(p: alloy_primitives::Bytes) -> alloy_primitives::Bytes {
+    #[cfg(feature = "pq-devnet")]
+    if std::env::var_os("XONE_LAB_TAMPER_EPOCH_PROOF").is_some_and(|v| v == "1") {
+        return flip_last_byte(p);
+    }
+    p
+}
+
+/// The last byte of an `rlp([epoch, proof_bytes])` item is a payload byte of `proof_bytes`, so the
+/// item still decodes and only the proof hash changes.
+#[cfg(any(test, feature = "pq-devnet"))]
+fn flip_last_byte(p: alloy_primitives::Bytes) -> alloy_primitives::Bytes {
+    let mut v = p.to_vec();
+    if let Some(last) = v.last_mut() {
+        *last ^= 0x01;
+    }
+    v.into()
 }
 
 /// The hashes of a `GetCells` that an answer can look at: the first
@@ -437,6 +470,13 @@ fn headers_answer(
 }
 
 /// Commitments and cell proofs of one type-3 tx.
+/// What a branch check leaves for the adoption: the sidecars that wait for a gap block of the branch,
+/// and the body epoch proofs of epochs that end on the branch, by the hash of the block that carries them.
+#[cfg(feature = "pq-devnet")]
+type V06BranchChecks = (
+    HashMap<B256, Bytes>,
+    HashMap<B256, xone_net::pq_sidecar::BlockEpochProof>,
+);
 type CellProofs = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 
 /// What the RPC and the logs read of the follower.
@@ -469,6 +509,8 @@ const MAX_AHEAD: u64 = 1_000_000;
 /// anti-overflow / anti-`u64::MAX` cap for corroborated multi-peer claims (>100M mainnet
 /// catchup from low/mid heights without letting sybil peers report `u64::MAX`).
 const MAX_CORROBORATED_AHEAD: u64 = 500_000_000;
+
+const SYNCING_BEHIND_PERIODS: u64 = 32;
 
 /// the source of [`Progress::highest`]. Numbers proven by headers we hold (`verified`) only grow;
 /// the top of a linked run a peer served (`linked`) and a number a peer only announced (NewBlockHashes, NewBlock, BlockRangeUpdate,
@@ -540,6 +582,7 @@ struct Peer {
     rank: u64,
     /// The head the peer last advertised: its Status head, then its announcements.
     head: B256,
+    shown: B256,
     /// Measured verified throughput and RTT used to size the next request.
     cap: PeerCap,
 }
@@ -621,6 +664,13 @@ enum Stage {
     Branch(Vec<Header>, Vec<BlockBody>),
     /// The body of a sibling of our head, asked of the peer that voted for it.
     Sibling(Box<Header>),
+    /// Headers after a stopped body batch, from this hash, for the search of an epoch's committed
+    /// proof ([`ProofTail`]).
+    #[cfg(feature = "pq-devnet")]
+    ProofHeaders(B256),
+    /// The body of this header of the [`ProofTail`], a block that commits to an epoch proof.
+    #[cfg(feature = "pq-devnet")]
+    ProofBody(B256),
 }
 
 /// A vote for a block we do not hold, at the height of our head: a sibling proposal that the network
@@ -697,6 +747,9 @@ struct BodyBatch {
     supplier: PeerId,
     /// Empty bodies answers since the last filled slot.
     empty: usize,
+    /// The block whose missing sidecar stops the import, and since when.
+    #[cfg(feature = "pq-devnet")]
+    stopped: Option<(B256, Instant)>,
 }
 
 impl BodyBatch {
@@ -710,6 +763,8 @@ impl BodyBatch {
             reserved: HashMap::new(),
             supplier,
             empty: 0,
+            #[cfg(feature = "pq-devnet")]
+            stopped: None,
         }
     }
 
@@ -785,7 +840,18 @@ impl BodyBatch {
 /// full body rules run at import; this only attributes a wrong body to the peer that sent it.
 fn body_matches(h: &Header, b: &BlockBody) -> bool {
     let txs: Vec<_> = b.transactions.iter().map(from_wire).collect();
-    keccak256(alloy_rlp::encode(&b.uncles)) == h.uncle_hash
+    let epoch_proof_ok = match (&h.epoch_proof_hash, &b.epoch_proof) {
+        (None, None) => true,
+        (Some(expected), None) => expected.is_zero(),
+        (Some(expected), Some(raw)) if !expected.is_zero() => {
+            xone_consensus::verify::decode_body_epoch_proof(&raw.0)
+                .map(|(_, proof_bytes)| keccak256(&proof_bytes) == *expected)
+                .unwrap_or(false)
+        }
+        _ => false,
+    };
+    epoch_proof_ok
+        && keccak256(alloy_rlp::encode(&b.uncles)) == h.uncle_hash
         && alloy_trie::root::ordered_trie_root_encoded(&txs) == h.tx_root
 }
 
@@ -884,10 +950,16 @@ impl Server {
                 // peer-events task that also carries the BFT messages.
                 let (id, query) = (*id, query.clone());
                 return self.serve_blocking(*peer, move |core| {
+                    // A hash origin answers that exact header, never the canonical block at the same
+                    // height: a side block this node stores is answered from its own branch, and a
+                    // hash it does not hold gets an empty answer.
+                    if let Origin::Hash(x) = query.origin {
+                        if core.hist.read().header_by_hash(x).is_none() {
+                            let headers = siblings::side_headers(core, x, &query);
+                            return Message::BlockHeaders { id, headers };
+                        }
+                    }
                     let h = core.hist.read();
-                    // A hash origin answers that exact header: a hash this node does not hold
-                    // on its canonical chain (a side branch, or an index entry left by a reorg) gets
-                    // an empty answer instead of the canonical block at the same height.
                     let start = match query.origin {
                         Origin::Number(n) => Some(n),
                         Origin::Hash(x) => h.header_by_hash(x).map(|hd| hd.number),
@@ -919,7 +991,7 @@ impl Server {
             Message::GetBlockBodies { id, hashes } => {
                 let (id, hashes, budget) = (*id, served(hashes), self.budget.clone());
                 return self.serve_blocking(*peer, move |core| {
-                    let bodies = bodies_answer(&hashes, |h| core.body(core.number_of(h)?, h));
+                    let bodies = bodies_answer(&hashes, |h| siblings::body_by_hash(core, h));
                     super::upload_budget::charge(
                         budget.as_deref(),
                         alloy_rlp::Encodable::length(&bodies),
@@ -936,7 +1008,7 @@ impl Server {
                 let budget = self.budget.clone();
                 return self.serve_blocking(*peer, move |core| {
                     let (per_block, last_incomplete) = receipts_answer(&hashes, first_index, |h| {
-                        core.receipts(core.number_of(h)?, h)
+                        siblings::receipts_by_hash(core, h)
                     });
                     super::upload_budget::charge(
                         budget.as_deref(),
@@ -1032,158 +1104,6 @@ impl Server {
         if !admitted {
             tracing::debug!(target: "chain", "serving queue full: request of {} dropped", short(&peer));
         }
-    }
-}
-
-/// Hashes one peer may have announced and not yet delivered (geth `maxTxAnnounces`).
-const MAX_ANNOUNCED_PER_PEER: usize = 4096;
-/// Hashes asked for in one `GetPooledTransactions` (geth `maxTxRetrievals`).
-const MAX_ANNOUNCE_REQUEST: usize = 256;
-/// An announced hash not delivered in this time is forgotten (geth `txFetchTimeout`: 5 s; this is
-/// generous, so a slow peer is not dropped for an answer that is merely late).
-const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// eth/68+ announcement state: the metadata (type, size) of each hash a peer announced and
-/// we asked for, used to drop a peer whose `PooledTransactions` reply does not match, and the
-/// announcement order, used when the delivered hash lookup misses. Bounded: at most
-/// [`MAX_ANNOUNCED_PER_PEER`] entries per peer, oldest out first; an entry leaves on delivery,
-/// after [`ANNOUNCE_TIMEOUT`] and when the peer goes.
-#[derive(Debug, Default)]
-struct Announced {
-    meta: HashMap<PeerId, HashMap<B256, (u8, u64)>>,
-    order: HashMap<PeerId, Vec<(B256, Instant)>>,
-    /// The EIP-8077 `(source, nonce)` of each outstanding hash a peer announced on the devnet
-    /// version; it leaves with the hash's `meta` entry.
-    origin: HashMap<PeerId, HashMap<B256, (Address, u64)>>,
-}
-
-impl Announced {
-    fn meta_of(&self, peer: &PeerId) -> Option<&HashMap<B256, (u8, u64)>> {
-        self.meta.get(peer)
-    }
-
-    /// The hash announced `index`-th among the outstanding ones of `peer`.
-    fn nth(&self, peer: &PeerId, index: usize) -> Option<&B256> {
-        self.order.get(peer)?.get(index).map(|(h, _)| h)
-    }
-
-    fn origin_of(&self, peer: &PeerId) -> Option<&HashMap<B256, (Address, u64)>> {
-        self.origin.get(peer)
-    }
-
-    /// [`Self::record_with`] fetching every hash that is not held or outstanding.
-    #[cfg(test)]
-    fn record(
-        &mut self,
-        peer: PeerId,
-        ann: &xone_net::eth::NewPooledHashes,
-        now: Instant,
-        held: impl Fn(&B256) -> bool,
-    ) -> (Vec<(B256, u8)>, Vec<B256>) {
-        self.record_with(peer, ann, now, held, |_, _| true)
-    }
-
-    /// Record an announcement and return `(to request, forgotten)`. A hash `held` (in the pool)
-    /// or already outstanding from this peer is skipped, and so is the `i`-th hash of type `typ`
-    /// when `wanted(i, typ)` is false (EIP-8077 nonce scheduling); at most
-    /// [`MAX_ANNOUNCE_REQUEST`] are taken. The announced source and nonce of a taken hash are kept
-    /// for the delivery check. Timed-out entries, and then the oldest ones beyond
-    /// [`MAX_ANNOUNCED_PER_PEER`], are forgotten.
-    fn record_with(
-        &mut self,
-        peer: PeerId,
-        ann: &xone_net::eth::NewPooledHashes,
-        now: Instant,
-        held: impl Fn(&B256) -> bool,
-        mut wanted: impl FnMut(usize, u8) -> bool,
-    ) -> (Vec<(B256, u8)>, Vec<B256>) {
-        let mut gone = self.expire(&peer, now);
-        let meta = self.meta.entry(peer).or_default();
-        let order = self.order.entry(peer).or_default();
-        let origins = match (&ann.sources, &ann.nonces) {
-            (Some(s), Some(n)) => Some((s, n)),
-            _ => None,
-        };
-        let mut take = Vec::new();
-        for (i, h) in ann.hashes.iter().enumerate() {
-            if take.len() >= MAX_ANNOUNCE_REQUEST {
-                break;
-            }
-            if meta.contains_key(h) || held(h) {
-                continue;
-            }
-            let typ = ann.types.get(i).copied().unwrap_or(0);
-            if !wanted(i, typ) {
-                continue;
-            }
-            let size = ann.sizes.get(i).copied().unwrap_or(0);
-            meta.insert(*h, (typ, size));
-            if let Some((Some(s), Some(n))) = origins.map(|(s, n)| (s.get(i), n.get(i))) {
-                self.origin.entry(peer).or_default().insert(*h, (*s, *n));
-            }
-            order.push((*h, now));
-            take.push((*h, typ));
-        }
-        let over = order.len().saturating_sub(MAX_ANNOUNCED_PER_PEER);
-        let mut origin = self.origin.get_mut(&peer);
-        for (h, _) in order.drain(..over) {
-            meta.remove(&h);
-            if let Some(o) = origin.as_mut() {
-                o.remove(&h);
-            }
-            gone.push(h);
-        }
-        (take, gone)
-    }
-
-    /// Forget the entries of `peer` older than [`ANNOUNCE_TIMEOUT`]; returns their hashes.
-    fn expire(&mut self, peer: &PeerId, now: Instant) -> Vec<B256> {
-        let (Some(meta), Some(order)) = (self.meta.get_mut(peer), self.order.get_mut(peer)) else {
-            return Vec::new();
-        };
-        let old = order
-            .iter()
-            .take_while(|(_, at)| now.saturating_duration_since(*at) >= ANNOUNCE_TIMEOUT)
-            .count();
-        let mut origin = self.origin.get_mut(peer);
-        order
-            .drain(..old)
-            .map(|(h, _)| {
-                meta.remove(&h);
-                if let Some(o) = origin.as_mut() {
-                    o.remove(&h);
-                }
-                h
-            })
-            .collect()
-    }
-
-    /// Forget the delivered `hashes` of `peer`.
-    fn delivered(&mut self, peer: &PeerId, hashes: &HashSet<B256>) {
-        if let Some(m) = self.meta.get_mut(peer) {
-            m.retain(|h, _| !hashes.contains(h));
-        }
-        if let Some(m) = self.origin.get_mut(peer) {
-            m.retain(|h, _| !hashes.contains(h));
-        }
-        if let Some(o) = self.order.get_mut(peer) {
-            o.retain(|(h, _)| !hashes.contains(h));
-        }
-    }
-
-    /// Forget everything of `peer`; returns the hashes it had outstanding.
-    fn forget(&mut self, peer: &PeerId) -> Vec<B256> {
-        self.meta.remove(peer);
-        self.origin.remove(peer);
-        self.order
-            .remove(peer)
-            .map(|o| o.into_iter().map(|(h, _)| h).collect())
-            .unwrap_or_default()
-    }
-
-    #[cfg(test)]
-    fn len(&self, peer: &PeerId) -> usize {
-        self.meta.get(peer).map_or(0, HashMap::len)
     }
 }
 
@@ -1463,6 +1383,128 @@ impl PendingCellReplies {
     }
 }
 
+/// Checks the leanSig attestation record of `file` and, when `epoch` at `leaf` may be signed,
+/// records it (written and synced, with the started marker) before returning `true`. `false`
+/// refuses the attestation; a record that cannot be read or parsed is never overwritten.
+#[cfg(feature = "pq-devnet")]
+fn leansig_attestation_allowed(
+    file: &std::path::Path,
+    epoch: u64,
+    digest: B256,
+    leaf: u32,
+) -> bool {
+    let last = match read_leansig_attestation_record(file) {
+        Ok(last) => last,
+        Err(why) => {
+            tracing::error!(target: "pq", epoch, "leanSig epoch attestation refused: {why}");
+            return false;
+        }
+    };
+    if last.is_some() {
+        if let Err(e) = mark_leansig_attestation_started(file) {
+            tracing::error!(target: "pq", "leanSig attestation marker for {}: {e}", file.display());
+            return false;
+        }
+    }
+    match last {
+        Some((e, d, _)) if e > epoch || (e == epoch && d != digest) => {
+            tracing::warn!(target: "pq", epoch, "leanSig epoch attestation refused: the record holds epoch {e}");
+            return false;
+        }
+        Some((e, _, l)) if leaf < l || (leaf == l && e != epoch) => {
+            tracing::warn!(target: "pq", epoch, "leanSig epoch attestation refused: leaf {leaf} is not above the signed leaf {l}");
+            return false;
+        }
+        Some((_, _, l)) if leaf == l => {}
+        _ => {
+            let write = || -> std::io::Result<()> {
+                use std::io::Write as _;
+                let body =
+                    serde_json::to_vec(&(epoch, digest, leaf)).map_err(std::io::Error::other)?;
+                if let Some(dir) = file.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                let tmp = file.with_extension("tmp");
+                let mut w = std::fs::File::create(&tmp)?;
+                w.write_all(&body)?;
+                w.sync_all()?;
+                std::fs::rename(&tmp, file)?;
+                if let Some(dir) = file.parent() {
+                    std::fs::File::open(dir)?.sync_all()?;
+                }
+                Ok(())
+            };
+            if let Err(e) = write().and_then(|()| mark_leansig_attestation_started(file)) {
+                tracing::error!(target: "pq", "leanSig attestation record {}: {e}", file.display());
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The leanSig attestation record of `file`: `Ok(None)` only when neither the record nor its
+/// started marker exists, which is the first use of the key. A record that exists but cannot be
+/// read or parsed, and a missing record whose marker exists (the record was lost after the first
+/// signature), are errors: the caller refuses to attest instead of starting over.
+#[cfg(feature = "pq-devnet")]
+fn read_leansig_attestation_record(
+    file: &std::path::Path,
+) -> Result<Option<(u64, B256, u32)>, String> {
+    let bytes = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let marker = leansig_attestation_marker(file);
+            return match std::fs::symlink_metadata(&marker) {
+                Err(m) if m.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(format!(
+                    "leanSig attestation record {} is missing, but {} shows the key already signed",
+                    file.display(),
+                    marker.display()
+                )),
+            };
+        }
+        Err(e) => {
+            return Err(format!(
+                "leanSig attestation record {} cannot be read: {e}",
+                file.display()
+            ))
+        }
+    };
+    if let Ok(rec) = serde_json::from_slice::<(u64, B256, u32)>(&bytes) {
+        return Ok(Some(rec));
+    }
+    // A record of the older `(epoch, digest)` form reads as leaf 0.
+    if let Ok((e, d)) = serde_json::from_slice::<(u64, B256)>(&bytes) {
+        return Ok(Some((e, d, 0)));
+    }
+    Err(format!(
+        "leanSig attestation record {} is malformed",
+        file.display()
+    ))
+}
+
+/// The marker written beside the leanSig attestation record before the first signature, so a
+/// record lost later is not mistaken for a first use.
+#[cfg(feature = "pq-devnet")]
+fn leansig_attestation_marker(file: &std::path::Path) -> std::path::PathBuf {
+    file.with_extension("started")
+}
+
+/// Creates the started marker beside `file` and syncs it and its directory.
+#[cfg(feature = "pq-devnet")]
+fn mark_leansig_attestation_started(file: &std::path::Path) -> std::io::Result<()> {
+    let marker = leansig_attestation_marker(file);
+    if marker.exists() {
+        return Ok(());
+    }
+    std::fs::File::create(&marker)?.sync_all()?;
+    if let Some(dir) = marker.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Validator-side Option B PQ epoch attestation signer (loaded from `--mine.pq-key` on pq-devnet
 /// validator nodes). Signs deterministic epoch transition digests matching the validator's active
 /// leaf in `PQRegistry` (`0x009b`).
@@ -1470,6 +1512,14 @@ impl PendingCellReplies {
 pub struct EpochAttestationSigner {
     candidate: alloy_primitives::Address,
     keys: Vec<xone_consensus::v2::hybrid::PqKey>,
+    /// The leanSig `0x0017` key and the file of its (epoch, digest) record: one attestation leaf
+    /// never signs two digests ([`Self::with_leansig`]).
+    leansig: Option<(
+        std::sync::Mutex<Vec<xone_consensus::v2::hybrid::LeanSigKey>>,
+        std::path::PathBuf,
+    )>,
+    /// The next key of a rotation, loaded while the node runs ([`Self::with_next_leansig_watch`]).
+    next_leansig: Option<super::producer::NextLeanSigWatch>,
 }
 
 #[cfg(feature = "pq-devnet")]
@@ -1478,20 +1528,92 @@ impl EpochAttestationSigner {
         candidate: alloy_primitives::Address,
         keys: Vec<xone_consensus::v2::hybrid::PqKey>,
     ) -> Self {
-        Self { candidate, keys }
+        Self {
+            candidate,
+            keys,
+            leansig: None,
+            next_leansig: None,
+        }
+    }
+
+    /// Adds the leanSig key; `record` is the file of the last (epoch, digest) it signed, written and
+    /// synced before each signature.
+    pub fn with_leansig(
+        mut self,
+        key: xone_consensus::v2::hybrid::LeanSigKey,
+        record: std::path::PathBuf,
+    ) -> Self {
+        self.leansig = Some((std::sync::Mutex::new(vec![key]), record));
+        self
+    }
+
+    /// Adds the next leanSig key of a rotation: an attestation is signed by the held key
+    /// that the epoch's registry leaf names ([`Self::sign_for_leaf`]). One record serves both: the
+    /// leaf rule is chain-wide, so the leaves of the two keys never go down.
+    pub fn with_next_leansig(mut self, key: xone_consensus::v2::hybrid::LeanSigKey) -> Self {
+        if let Some((keys, _)) = self.leansig.as_mut() {
+            keys.get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(key);
+        }
+        self
+    }
+
+    /// The next key file does not exist yet: it is loaded when it appears, while the node runs.
+    pub fn with_next_leansig_watch(mut self, w: super::producer::NextLeanSigWatch) -> Self {
+        self.next_leansig = Some(w);
+        self
+    }
+
+    /// The leanSig attestation of `epoch` over `digest` at `leaf`: refused for an epoch below the
+    /// recorded one, or for its epoch with another digest. The same digest signs again (signing is
+    /// deterministic, the bytes are the same). The record also holds the leaf: r0 moves when the row
+    /// block is reorged, so a leaf below it, or the same leaf for another epoch, is refused.
+    /// A record of the older `(epoch, digest)` form reads as leaf 0.
+    /// Only a missing record with no started marker is a first use: a record that cannot be read
+    /// or parsed, or one lost after the first signature, refuses the attestation and is left as is.
+    fn sign_leansig(&self, which: usize, epoch: u64, digest: B256, leaf: u32) -> Option<Vec<u8>> {
+        let (keys, file) = self.leansig.as_ref()?;
+        let mut keys = keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = keys.get_mut(which)?;
+        if !leansig_attestation_allowed(file, epoch, digest, leaf) {
+            return None;
+        }
+        key.sign_attestation(leaf, &digest).ok()
     }
 
     pub fn candidate(&self) -> alloy_primitives::Address {
         self.candidate
     }
 
+    /// `leansig_leaf`: the epoch-attestation leaf of a leanSig `0x0017` key (`None`: such a key
+    /// signs nothing).
     pub fn sign_for_leaf(
         &self,
         leaf: &xone_consensus::v2::pq_keys_root::ActiveKeyLeaf,
+        epoch: u64,
         digest: B256,
+        leansig_leaf: Option<u32>,
     ) -> Option<Vec<u8>> {
         if leaf.candidate != self.candidate {
             return None;
+        }
+        if leaf.scheme_id == xone_consensus::v2::hybrid::LEANSIG {
+            let (keys, _) = self.leansig.as_ref()?;
+            if let Some(k) = self.next_leansig.as_ref().and_then(|w| w.take()) {
+                tracing::info!(target: "pq", "next leanSig key loaded for the epoch attestations");
+                keys.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(k);
+            }
+            let which = keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .position(|k| k.public_key().as_ref() == leaf.active_pk.as_slice())?;
+            return self.sign_leansig(which, epoch, digest, leansig_leaf?);
         }
         let key = self.keys.iter().find(|k| {
             k.id() == leaf.scheme_id && k.public_key().as_ref() == leaf.active_pk.as_slice()
@@ -1524,9 +1646,25 @@ fn cache_pq_epoch_proof(core: &Core, proof: &xone_net::pq_epoch_proof::EpochProo
     }
 }
 
+/// Masternodes, timeout keys, candidate count, certificate threshold and registry epoch index
+/// of a TC's epoch.
+#[cfg(feature = "pq-devnet")]
+type TcCommittee = (
+    Vec<alloy_primitives::Address>,
+    std::collections::BTreeMap<alloy_primitives::Address, alloy_primitives::Bytes>,
+    usize,
+    f64,
+    u64,
+);
+
 /// PQ gossip for a `pq_devnet` chain spec: active from its `pqConsensusBlock`. Other chains get none.
 #[cfg(feature = "pq-devnet")]
-fn pq_gossip_for(spec: &xone_chainspec::ChainSpec) -> Option<super::pq_gossip::NodePqGossip> {
+fn pq_gossip_for(
+    spec: &xone_chainspec::ChainSpec,
+    retain_sidecars: bool,
+    archive_dir: Option<&std::path::Path>,
+    disk_budget: (u64, usize),
+) -> Option<super::pq_gossip::NodePqGossip> {
     if !spec.pq_devnet() {
         return None;
     }
@@ -1534,8 +1672,24 @@ fn pq_gossip_for(spec: &xone_chainspec::ChainSpec) -> Option<super::pq_gossip::N
         xone_chainspec::ForkBlock::At(n) => n,
         _ => u64::MAX,
     };
-    Some(super::pq_gossip::NodePqGossip::new(fork, spec.xdpos.epoch))
+    let mut pq =
+        super::pq_gossip::NodePqGossip::new_with_archive(fork, spec.xdpos.epoch, retain_sidecars);
+    pq.set_v06_block(match spec.pq_v06_sidecar_block {
+        xone_chainspec::ForkBlock::At(n) => n,
+        _ => u64::MAX,
+    });
+    // Before the directory is read, so reloaded files are held to the configured budget.
+    pq.set_disk_budget(disk_budget.0, disk_budget.1);
+    if let Some(dir) = archive_dir {
+        pq.set_archive_dir(dir.join(PQ_SIDECAR_ARCHIVE_DIR));
+    }
+    Some(pq)
 }
+
+/// Subdirectory of the node data directory holding persisted post-quantum consensus sidecars
+/// (unbounded for archive nodes, bounded to the store's disk budget for non-archive nodes).
+#[cfg(feature = "pq-devnet")]
+const PQ_SIDECAR_ARCHIVE_DIR: &str = "pq-sidecars";
 
 struct Follower {
     core: Arc<Core>,
@@ -1552,8 +1706,6 @@ struct Follower {
     /// transactions each peer sent that were refused for a state-independent reason.
     bad_txs: HashMap<PeerId, u32>,
     next_id: u64,
-    /// Announced type-3 hashes waiting for a `GetCells` fetch.
-    pending_cells: HashSet<B256>,
     /// EIP-8070 availability check: a partial `GetCells` needs two full-availability announcers.
     avail: super::custody::Availability<PeerId>,
     /// eth/68+ announcements per peer, bounded.
@@ -1563,24 +1715,66 @@ struct Follower {
     /// PQ consensus sidecars and epoch proofs of peers on the PQ devnet eth version.
     #[cfg(feature = "pq-devnet")]
     pq: Option<super::pq_gossip::NodePqGossip>,
+    /// Historical/full sync epoch-proof collector (WP v0.6 section 5.8).
+    #[cfg(feature = "pq-devnet")]
+    pq_hist: Option<super::snapsync::pq_historical::HistoricalEpochSync>,
+    /// Next canonical block the historical sync scan reads.
+    #[cfg(feature = "pq-devnet")]
+    pq_hist_next: u64,
+    /// Synced blocks whose header commits to a block-body epoch proof, by block number.
+    /// Bounded to the trailing epochs; entries leave once their epoch is verified.
+    #[cfg(feature = "pq-devnet")]
+    pq_hist_committed: std::collections::BTreeMap<u64, alloy_primitives::B256>,
+    /// WP v0.6 public-inputs commitment of collected body proofs, by proved epoch.
+    #[cfg(feature = "pq-devnet")]
+    pq_hist_v06_hash: std::collections::BTreeMap<u64, alloy_primitives::B256>,
+    /// Collected epochs whose proof verification was tried once: a failed one is not retried.
+    #[cfg(feature = "pq-devnet")]
+    pq_hist_tried: std::collections::BTreeSet<u64>,
+    /// Head epoch of the last raw-sidecar coverage check (run once per epoch switch).
+    #[cfg(feature = "pq-devnet")]
+    pq_hist_cov_epoch: u64,
+    /// Canonical hash and header reads made by the historical sync scan (a cost gauge).
+    #[cfg(feature = "pq-devnet")]
+    pq_hist_reads: u64,
+    /// Hash of the last head sampled for P0 registration. A reorg can reuse its height.
+    #[cfg(feature = "pq-devnet")]
+    pq_p0_sampled_head: Option<B256>,
+    /// Highest canonical (block number, hash) already streamed into the epoch prover accumulator.
+    #[cfg(feature = "pq-devnet")]
+    pq_streamed_head: Option<(u64, B256)>,
+    /// Bounded cache of per-epoch PQRegistry slot-7 roots used while streaming blocks to the prover.
+    #[cfg(feature = "pq-devnet")]
+    pq_epoch_keys_root_cache: std::collections::BTreeMap<u64, B256>,
+    /// Bounded cache of per-epoch active validator roster sizes (from epoch checkpoint headers).
+    #[cfg(feature = "pq-devnet")]
+    pq_epoch_roster_size_cache: std::collections::BTreeMap<u64, usize>,
     /// Option B off-critical-path epoch prover daemon (non-masternode full nodes only).
     #[cfg(feature = "pq-devnet")]
     epoch_prover: Option<Arc<super::pq_epoch_prover::EpochProverDaemon>>,
     /// Validator-side PQ epoch attestation signer (`--mine.pq-key` on validator nodes only).
     #[cfg(feature = "pq-devnet")]
     epoch_attestation_signer: Option<Arc<EpochAttestationSigner>>,
-    /// Inbound validator epoch attestations collected over `0xe5`, bounded to 16 recent epochs.
+    /// Validator epoch attestations that came over `0xe5`, for `epoch_prover`.
     #[cfg(feature = "pq-devnet")]
-    epoch_attestations: std::collections::BTreeMap<
-        u64,
-        std::collections::BTreeMap<alloy_primitives::Address, (u16, Vec<u8>)>,
-    >,
+    epoch_attestations: super::epoch_attestations::EpochAttestations,
     /// Epochs for which this validator already originated a `0xe5` attestation (bounded to 64).
     #[cfg(feature = "pq-devnet")]
     epoch_attested: std::collections::BTreeSet<u64>,
     /// Epochs for which this prover already enqueued an Option B proof job (bounded to 64).
     #[cfg(feature = "pq-devnet")]
     epoch_proved_or_queued: std::collections::BTreeSet<u64>,
+    /// Recent hash-referenced `SyncInfoRef` messages whose QC/TC are being fetched, with the
+    /// peer that sent each, bounded.
+    #[cfg(feature = "pq-devnet")]
+    pq_sync_refs: std::collections::VecDeque<(PeerId, xone_primitives::SyncInfoRef)>,
+    /// Hash-verified QC/TC certificates fetched by hash, bounded.
+    #[cfg(feature = "pq-devnet")]
+    pq_fetched_certs:
+        std::collections::BTreeMap<(xone_net::pq_sidecar::CertKind, B256), alloy_primitives::Bytes>,
+    /// Insertion order of `pq_fetched_certs` keys, oldest first (FIFO eviction).
+    #[cfg(feature = "pq-devnet")]
+    pq_fetched_cert_order: std::collections::VecDeque<(xone_net::pq_sidecar::CertKind, B256)>,
     /// Cells delivered before the matching sidecar was stored, bounded.
     pending_cell_replies: PendingCellReplies,
     /// Open `GetPooledTransactions` and `GetCells` requests: a reply must answer one.
@@ -1615,10 +1809,21 @@ struct Follower {
     bft_ahead: u64,
     /// BFT messages each peer handed the producer this second.
     bft_rate: BftRate,
+    /// TC sidecars of each peer whose signatures were checked this second.
+    #[cfg(feature = "pq-devnet")]
+    tc_rate: BftRate,
+    /// Epoch attestations of each peer whose signature was bad this second.
+    #[cfg(feature = "pq-devnet")]
+    att_failed: BftRate,
     /// Sibling wants of votes that came while their peer had a request open, asked by `kick`.
     deferred: Vec<Want>,
+    sibling_asks: siblings::SiblingAsks,
+    sibling_relays: siblings::SiblingRelays,
     /// Blocks refused only for a timestamp ahead of our clock, kept to be imported once it arrives.
     future: FutureQueue,
+    /// Blocks and WP v0.6 consensus sidecars that wait for each other.
+    #[cfg(feature = "pq-devnet")]
+    sidecar_wait: SidecarWait,
     /// The clock the import rules read, unix seconds (a test sets its own).
     clock: fn() -> u64,
 }
@@ -1634,6 +1839,8 @@ struct Parked {
     header: Header,
     body: Body,
     peer: PeerId,
+    /// Sent as `NewBlock`, not asked for: its sender may have relayed it before importing it.
+    relayed: bool,
 }
 
 /// Blocks waiting for the clock, at most [`FUTURE_PARKED`], none further ahead than
@@ -1641,6 +1848,9 @@ struct Parked {
 #[derive(Default)]
 struct FutureQueue {
     held: Vec<Parked>,
+    branches: Vec<early::EarlyBranch>,
+    failed: Option<(B256, Instant)>,
+    retry: Option<early::Retry>,
 }
 
 impl FutureQueue {
@@ -1694,6 +1904,202 @@ impl FutureQueue {
     }
 }
 
+/// `NewBlock`s kept until their WP v0.6 consensus sidecar arrives, all peers together and per peer.
+#[cfg(feature = "pq-devnet")]
+const SIDECAR_BLOCKS: (usize, usize) = (16, 2);
+/// 0xe5 chunks kept for blocks not seen yet, all peers together and per peer (one whole sidecar).
+#[cfg(feature = "pq-devnet")]
+const SIDECAR_EARLY: (usize, usize) = (32, xone_net::pq_sidecar::MAX_SIDECAR_CHUNKS as usize);
+/// Sidecars a body batch asks for at once, and the time between two such asks: under the
+/// `MAX_SIDECAR_REQUESTS_SERVED_PER_PEER_PER_TICK` a peer answers, with room for a `NewBlock`.
+#[cfg(feature = "pq-devnet")]
+const SIDECAR_BATCH: usize = 6;
+#[cfg(feature = "pq-devnet")]
+const SIDECAR_BATCH_EVERY: Duration = Duration::from_secs(2);
+/// How long a body batch waits for one sidecar before it is dropped: the availability timeout.
+#[cfg(feature = "pq-devnet")]
+const SIDECAR_BATCH_WAIT: Duration =
+    Duration::from_secs(xone_net::pq_sidecar_avail::SIDECAR_AVAILABILITY_TIMEOUT_TICKS);
+
+/// The bound of [`SidecarWait::ready`]; more than a full set of waiting blocks and one batch ask.
+#[cfg(feature = "pq-devnet")]
+const SIDECAR_READY: usize = 32;
+/// A supplier's failures are forgotten this long after the last one.
+#[cfg(feature = "pq-devnet")]
+const SIDECAR_FAILED_FOR: Duration = Duration::from_secs(600);
+/// How long body batches stop at one block for want of its sidecar before its epoch may import
+/// against its committed epoch proof (`spec/consensus/pq-v06-sidecar-availability.md`, section 6,
+/// rule 5).
+#[cfg(feature = "pq-devnet")]
+const SIDECAR_PROOF_AFTER: Duration = Duration::from_secs(120);
+
+/// Blocks and consensus sidecars that wait for each other. A missing sidecar is never the sender's
+/// fault (`spec/consensus/pq-v06-sidecar-availability.md`, section 2), so the block is kept.
+#[cfg(feature = "pq-devnet")]
+#[derive(Default)]
+struct SidecarWait {
+    /// Blocks that extend our head and lack their sidecar: hash, sender, block.
+    blocks: std::collections::VecDeque<(B256, PeerId, Box<xone_net::eth::NewBlock>)>,
+    /// Chunks that came before their block: sender, block hash, frame.
+    early: std::collections::VecDeque<(PeerId, B256, alloy_primitives::Bytes)>,
+    /// The last time the body batch asked for sidecars.
+    asked: Option<Instant>,
+    /// Complete sidecars of blocks not imported yet: sender, block number and hash, scheme.
+    ready: std::collections::VecDeque<(PeerId, u64, B256, u16)>,
+    /// Suppliers whose batches were dropped for want of a sidecar: how often in a row, and when last.
+    failed: HashMap<PeerId, (u32, Instant)>,
+    /// Branch blocks whose sidecars were asked of their supplier, which is set aside meanwhile.
+    branch: std::collections::VecDeque<(PeerId, B256)>,
+    /// The block body batches stop at for want of its sidecar, and since when; kept across batches
+    /// (section 6, rule 5).
+    unserved: Option<(B256, Instant)>,
+    /// Blocks of an epoch whose committed proof verified: they import without their sidecars.
+    proven: std::collections::HashSet<B256>,
+    /// What the proof search fetched after the batch the stop is in.
+    tail: Option<ProofTail>,
+}
+
+/// The blocks after a stopped body batch, fetched from the batch's supplier until one commits to
+/// the proof of the stopped block's epoch: epochs of 900 blocks end far from the 128 headers of a
+/// batch. Their bodies are kept only when the header commits to an epoch proof.
+#[cfg(feature = "pq-devnet")]
+struct ProofTail {
+    /// The block the batch is stopped at.
+    stopped: B256,
+    since: Instant,
+    /// The last block number looked at: 4 epochs after the stopped block's epoch.
+    until: u64,
+    headers: Vec<Header>,
+    bodies: HashMap<B256, BlockBody>,
+}
+
+/// Where the proof search stands when no proof was verified.
+#[cfg(feature = "pq-devnet")]
+enum Unproved {
+    /// More headers or a body were asked of the supplier; the batch is kept meanwhile.
+    Asked,
+    Not(String),
+}
+
+/// How long the proof search may fetch before the batch is dropped as before.
+#[cfg(feature = "pq-devnet")]
+const PROOF_SCAN_MAX: Duration = Duration::from_secs(120);
+
+/// Makes room in `q` for one more entry of `peer`: its own oldest beyond `cap.1`, else the oldest
+/// of all beyond `cap.0`.
+#[cfg(feature = "pq-devnet")]
+fn make_room<T>(
+    q: &mut std::collections::VecDeque<T>,
+    cap: (usize, usize),
+    peer: PeerId,
+    of: impl Fn(&T) -> PeerId,
+) {
+    if q.iter().filter(|x| of(x) == peer).count() >= cap.1 {
+        if let Some(i) = q.iter().position(|x| of(x) == peer) {
+            q.remove(i);
+        }
+    } else if q.len() >= cap.0 {
+        q.pop_front();
+    }
+}
+
+#[cfg(feature = "pq-devnet")]
+impl SidecarWait {
+    fn block(&self, hash: B256) -> Option<&xone_net::eth::NewBlock> {
+        let b = self.blocks.iter().find(|b| b.0 == hash)?;
+        Some(&b.2)
+    }
+
+    fn hold(&mut self, hash: B256, peer: PeerId, nb: Box<xone_net::eth::NewBlock>) {
+        if self.block(hash).is_none() {
+            make_room(&mut self.blocks, SIDECAR_BLOCKS, peer, |b| b.1);
+            self.blocks.push_back((hash, peer, nb));
+        }
+    }
+
+    fn take(&mut self, hash: B256) -> Option<(PeerId, Box<xone_net::eth::NewBlock>)> {
+        let i = self.blocks.iter().position(|b| b.0 == hash)?;
+        self.blocks.remove(i).map(|(_, p, nb)| (p, nb))
+    }
+
+    fn ask_branch(&mut self, peer: PeerId, hash: B256) {
+        if !self.branch.contains(&(peer, hash)) {
+            make_room(
+                &mut self.branch,
+                (SIDECAR_EARLY.0, SIDECAR_EARLY.0),
+                peer,
+                |e| e.0,
+            );
+            self.branch.push_back((peer, hash));
+        }
+    }
+
+    /// A full queue drops the oldest chunk of a block not asked for a branch first: the 0xe5 pushes
+    /// of a live tip the node cannot place yet must not push out the answers it waits for.
+    fn keep_early(&mut self, peer: PeerId, hash: B256, frame: alloy_primitives::Bytes) {
+        if self.early.iter().any(|e| e.1 == hash && e.2 == frame) {
+            return;
+        }
+        let own = self.early.iter().filter(|e| e.0 == peer).count();
+        if own >= SIDECAR_EARLY.1 || self.early.len() < SIDECAR_EARLY.0 {
+            make_room(&mut self.early, SIDECAR_EARLY, peer, |e| e.0);
+        } else {
+            let asked = |h: &B256| self.branch.iter().any(|b| b.1 == *h);
+            let i = self.early.iter().position(|e| !asked(&e.1)).unwrap_or(0);
+            self.early.remove(i);
+        }
+        self.early.push_back((peer, hash, frame));
+    }
+
+    /// Counts a batch of `supplier` dropped for want of a sidecar and returns how long it rests:
+    /// [`NOT_YET`], doubled for each failure in a row, at most [`BAN`].
+    fn rest_after_failure(&mut self, supplier: PeerId) -> Duration {
+        let now = Instant::now();
+        self.failed
+            .retain(|_, f| now.duration_since(f.1) < SIDECAR_FAILED_FOR);
+        let (n, last) = self.failed.entry(supplier).or_insert((0, now));
+        let rest = NOT_YET.saturating_mul(1_u32.checked_shl(*n).unwrap_or(u32::MAX));
+        (*n, *last) = (n.saturating_add(1), now);
+        rest.min(BAN)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Sender,
+    Early,
+    Local,
+    #[cfg(feature = "pq-devnet")]
+    Unknown,
+}
+
+/// What a node can say about a certificate from a peer.
+#[cfg(feature = "pq-devnet")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Judged {
+    Valid,
+    /// Malformed or wrongly signed: the sender is at fault.
+    Invalid,
+    /// The keys or the masternodes of its epoch are not known here yet: it is dropped, and the
+    /// sender is not at fault.
+    Unknown,
+}
+
+/// Whether the encoded sidecar `raw` is the one `header` commits to. The encoding decides the
+/// stage: one that carries the ECDSA counterparts is checked with the hybrid commitments.
+#[cfg(feature = "pq-devnet")]
+fn sidecar_matches(header: &Header, extra: &xone_primitives::ExtraFieldsV3, raw: &[u8]) -> bool {
+    use xone_net::pq_sidecar::{ConsensusSidecarPayload, SidecarStage};
+    ConsensusSidecarPayload::decode(raw).is_ok_and(|p| {
+        let stage = match p.ecdsa {
+            Some(_) => SidecarStage::P1Hybrid,
+            None => SidecarStage::P2PqOnly,
+        };
+        p.verify_against_header_for_stage(header, extra, stage)
+            .is_ok()
+    })
+}
+
 /// the transactions of a peer's `Transactions` message that `ingress` takes. A limited
 /// ingress keeps only the sign transactions (to 0x89 or 0x90) of an untrusted peer, read from the
 /// RLP before any sender recovery, so the validators' liveness never depends on the policy.
@@ -1703,6 +2109,7 @@ impl FutureQueue {
 fn ingress_filter(
     ingress: crate::config::TxIngress,
     trusted: bool,
+    xdc: bool,
     mut raws: Vec<Raw>,
 ) -> Vec<Raw> {
     raws.truncate(MAX_TXS_PER_MESSAGE);
@@ -1710,7 +2117,7 @@ fn ingress_filter(
         return raws;
     }
     raws.into_iter()
-        .filter(|r| xone_builder::txpool::special::raw_is_special(&from_wire(r)))
+        .filter(|r| xdc && xone_builder::txpool::special::raw_is_special(&from_wire(r)))
         .collect()
 }
 
@@ -1823,23 +2230,90 @@ const BFT_AHEAD_PER_PEER: usize = BFT_AHEAD_QUEUE / 4;
 /// the certificate.
 const BFT_PER_PEER_SEC: u32 = 1024;
 
-/// A one-second window count per peer of the BFT messages handed to the producer.
+/// TC sidecars of one peer whose signatures are checked per second. An honest peer sends one per
+/// round that timed out, and a copy of a verified one is not checked again.
+#[cfg(feature = "pq-devnet")]
+const TC_CHECKS_PER_PEER_SEC: u32 = 8;
+
+/// Epoch attestations with a bad signature that one peer may send per second before its others wait
+/// for the next second. It is not punished: an honest peer relays such a chunk without checking it.
+#[cfg(feature = "pq-devnet")]
+const ATT_FAILED_PER_PEER_SEC: u32 = 64;
+
+/// A one-second window count per peer, such as of the BFT messages handed to the producer.
 #[derive(Default)]
-struct BftRate(HashMap<PeerId, (Instant, u32)>);
+struct BftRate {
+    peers: HashMap<PeerId, (Instant, u32)>,
+    /// A clock that tests hold still, so a slow run stays in one window.
+    #[cfg(test)]
+    held: Option<Instant>,
+}
 
 impl BftRate {
     fn allow(&mut self, peer: PeerId, now: Instant) -> bool {
+        self.allow_up_to(BFT_PER_PEER_SEC, peer, now)
+    }
+
+    fn allow_up_to(&mut self, max: u32, peer: PeerId, now: Instant) -> bool {
         // peers that left keep no entry for long
-        if self.0.len() > 4096 {
-            self.0
+        let now = self.clock(now);
+        if self.peers.len() > 4096 {
+            self.peers
                 .retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(1));
         }
-        let (start, n) = self.0.entry(peer).or_insert((now, 0));
+        let (start, n) = self.peers.entry(peer).or_insert((now, 0));
         if now.duration_since(*start) >= Duration::from_secs(1) {
             (*start, *n) = (now, 0);
         }
         *n += 1;
-        *n <= BFT_PER_PEER_SEC
+        *n <= max
+    }
+
+    /// Whether `peer` used up `max` in this window. Does not count.
+    #[cfg(feature = "pq-devnet")]
+    fn is_used_up(&self, max: u32, peer: &PeerId, now: Instant) -> bool {
+        let now = self.clock(now);
+        self.peers
+            .get(peer)
+            .is_some_and(|(t, n)| *n >= max && now.duration_since(*t) < Duration::from_secs(1))
+    }
+
+    /// `now`, or the clock a test holds.
+    fn clock(&self, now: Instant) -> Instant {
+        #[cfg(test)]
+        if let Some(held) = self.held {
+            return held;
+        }
+        now
+    }
+}
+
+#[cfg(feature = "pq-devnet")]
+const MAX_SYNC_REFS: usize = 64;
+
+#[cfg(feature = "pq-devnet")]
+const MAX_SYNC_REFS_PER_PEER: usize = 4;
+
+#[cfg(feature = "pq-devnet")]
+fn keep_sync_ref(
+    refs: &mut VecDeque<(PeerId, xone_primitives::SyncInfoRef)>,
+    peer: PeerId,
+    info: xone_primitives::SyncInfoRef,
+) {
+    if refs.contains(&(peer, info)) {
+        return;
+    }
+    refs.push_back((peer, info));
+    let held = |p: &PeerId| refs.iter().filter(|(q, _)| q == p).count();
+    let over = if held(&peer) > MAX_SYNC_REFS_PER_PEER {
+        refs.iter().position(|(p, _)| *p == peer)
+    } else if refs.len() > MAX_SYNC_REFS {
+        (0..refs.len()).min_by_key(|i| std::cmp::Reverse(refs.get(*i).map(|(p, _)| held(p))))
+    } else {
+        None
+    };
+    if let Some(i) = over {
+        refs.remove(i);
     }
 }
 
@@ -2088,8 +2562,7 @@ const BFT_AHEAD_EPOCHS: u64 = 2;
 
 /// The block the node must hold to judge `m`: the gap block of a vote or a timeout (its masternode set), the
 /// QC block of a SyncInfo. The TC of a SyncInfo is left to the machine on purpose: a near-head QC with a far TC
-/// gap is queued and judged, and `syncinfo::verify` refuses a TC gap that does not match with `GapMismatch`,
-/// which scores the sender.
+/// gap is queued and judged, and the machine drops a TC gap that does not match and judges the message on its QC.
 fn bft_needs(m: &BftMessage) -> u64 {
     match m {
         BftMessage::Vote(v) => v.gap_number,
@@ -2153,6 +2626,7 @@ pub(crate) fn to_body(b: BlockBody) -> (Body, usize) {
             transactions: b.transactions.iter().map(from_wire).collect(),
             uncles: b.uncles,
             withdrawals: b.withdrawals.map(|w| w.into_iter().map(|r| r.0).collect()),
+            epoch_proof: b.epoch_proof.map(|r| r.0),
         },
         n,
     )
@@ -2164,6 +2638,14 @@ pub(crate) fn to_body(b: BlockBody) -> (Body, usize) {
 const BAD_TXS_LIMIT: u32 = 32;
 
 impl Follower {
+    /// Charges peers for permanent refusals of frame transactions that waited out a block import
+    /// (`PoolShared::take_deferred_frame_charges`).
+    fn charge_deferred_frame_refusals(&mut self) {
+        for (peer, bad) in self.pool.take_deferred_frame_charges() {
+            self.charge_bad_txs(peer, bad);
+        }
+    }
+
     fn charge_bad_txs(&mut self, p: PeerId, bad: usize) {
         if bad == 0 {
             return;
@@ -2185,8 +2667,27 @@ impl Follower {
         self.publish_mark();
     }
 
+    fn far_behind(&self, linked: u64) -> bool {
+        let (head, at) = {
+            let h = self.core.hist.read();
+            let t = &h.tip().header;
+            (t.number, t.timestamp)
+        };
+        let window = self
+            .core
+            .spec
+            .xdpos
+            .period
+            .max(1)
+            .saturating_mul(SYNCING_BEHIND_PERIODS);
+        linked > head && at.saturating_add(window) < (self.clock)()
+    }
+
     /// the top of a linked header run `peer` served: proven while the peer stays, dropped with it.
     fn mark_linked(&mut self, peer: PeerId, n: u64) {
+        if self.far_behind(n) {
+            self.pool.set_syncing(true);
+        }
         self.mark.linked(peer, n);
         self.publish_mark();
     }
@@ -2221,25 +2722,67 @@ impl Follower {
 
     /// An import error is the peer's fault unless the block is only early: a timestamp ahead of our clock
     /// passes later, and geth queues such a block instead of punishing its sender (see [`Self::park_early`]).
-    fn blame(&mut self, p: PeerId, why: &str, early: bool) {
-        if early {
+    /// So does a missing WP v0.6 consensus sidecar. An error of this node only rests the peer.
+    fn blame(&mut self, p: PeerId, why: &str, fault: Fault) {
+        match fault {
+            Fault::Sender => self.ban(p, why),
+            Fault::Local => {
+                eprintln!(
+                    "chain: block not imported, not the fault of {}: {why}",
+                    short(&p)
+                );
+                self.rest(p);
+            }
+            _ => eprintln!(
+                "chain: block from {} is only early, not imported yet: {why}",
+                short(&p)
+            ),
+        }
+    }
+
+    /// [`Self::blame`] for a block a peer sent as `NewBlock`. An XDPoSChain peer relays a block
+    /// after its header check and before its import, so a block whose header and body are correct
+    /// and whose execution failed is not the fault of that sender. The invalid-block record keeps
+    /// only execution failures, and refuses the same block, or a descendant, from any peer without
+    /// running it again. A bad header, seal or body commitment is not recorded and is still blamed.
+    fn blame_relayed(&mut self, p: PeerId, hash: B256, why: &str, fault: Fault) {
+        if fault == Fault::Sender && self.failed_execution(hash) {
             eprintln!(
-                "chain: block from {} is ahead of our clock, not imported yet: {why}",
+                "chain: block {hash} from {} failed execution, not the fault of its sender: {why}",
                 short(&p)
             );
-        } else {
-            self.ban(p, why);
+            return;
         }
+        self.blame(p, why, fault);
+    }
+
+    fn failed_execution(&self, hash: B256) -> bool {
+        self.core
+            .chain
+            .bad_blocks()
+            .iter()
+            .any(|(h, _, _)| *h == hash)
     }
 
     /// Keeps blocks that were refused only for a timestamp ahead of our clock; [`Self::import_parked`] imports
     /// each once the clock reaches it. Nobody is blamed for them.
-    fn park_early(&mut self, blocks: Vec<(Header, Body, PeerId)>) {
+    /// `relayed`: the blocks came as `NewBlock`, not in an answer to a request of ours.
+    fn park_early(&mut self, blocks: Vec<(Header, Body, PeerId)>, relayed: bool) {
         let at = (self.clock)();
-        let head = self.core.head().0;
         for (header, body, peer) in blocks {
             let (number, time) = (header.number, header.timestamp);
-            if self.future.park(at, head, Parked { header, body, peer }) {
+            let sibling = self.core.hist.read().is_head_sibling(&header);
+            let head = self.core.head().0.saturating_sub(u64::from(sibling));
+            if self.future.park(
+                at,
+                head,
+                Parked {
+                    header,
+                    body,
+                    peer,
+                    relayed,
+                },
+            ) {
                 eprintln!(
                     "chain: block {number} from {} parked until its time {time}",
                     short(&peer)
@@ -2253,18 +2796,34 @@ impl Follower {
     async fn import_parked(&mut self) {
         let at = (self.clock)();
         let head = self.core.head().0;
-        for p in self.future.take_due(at, head) {
+        for p in self.future.take_due(at, head.saturating_sub(1)) {
             let (head, tip) = self.core.head();
+            if self.core.hist.read().is_head_sibling(&p.header) {
+                self.import_due_sibling(p).await;
+                continue;
+            }
             if p.header.number != head + 1
                 || p.header.parent_hash != tip
                 || !self.may_import(&p.header)
             {
                 continue;
             }
+            let hash = p.header.hash();
             if let Err(e) = self.import(vec![(p.header, p.body)]).await {
-                self.blame(p.peer, &e.0, e.1);
+                if p.relayed {
+                    self.blame_relayed(p.peer, hash, &e.0, e.1);
+                } else {
+                    self.blame(p.peer, &e.0, e.1);
+                }
             }
         }
+        self.adopt_due_branches().await;
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn rest_unknown(&mut self, p: PeerId, why: &str) {
+        let rest = self.sidecar_wait.rest_after_failure(p);
+        self.set_aside(p, why, rest);
     }
 
     fn ban(&mut self, p: PeerId, why: &str) {
@@ -2282,6 +2841,7 @@ impl Follower {
         let t = self.banned.entry(p).or_insert(until);
         *t = (*t).max(until);
         self.drop_claim(&p);
+        self.ann.release(&p);
         if self.inflights.remove(&p).is_some() {
             if let Some(b) = self.batch.as_mut() {
                 b.release(&p);
@@ -2325,104 +2885,44 @@ impl Follower {
         }
     }
 
-    /// Drop the announcements of a peer that went, and the cell fetches only they waited for.
+    /// Drop the announcements and the open transaction requests of a peer that went.
     fn forget_announced(&mut self, peer: &PeerId) {
-        for h in self.ann.forget(peer) {
-            self.pending_cells.remove(&h);
-        }
+        self.ann.forget(peer);
         self.avail.forget_peer(peer);
         self.tx_reqs.forget(peer);
         self.pending_cell_replies.forget(peer);
     }
 
-    fn on_announce(&mut self, peer: PeerId, ann: &xone_net::eth::NewPooledHashes) {
-        if ann.hashes.is_empty() || self.is_aside(&peer) {
-            return;
-        }
-        self.pool.gossip_known(&peer, &ann.hashes, false);
-        self.note_availability(peer, ann);
-        let pool = self.pool.clone();
-        let window = self.announce_nonce_window(ann);
-        let (take, gone) = self.ann.record_with(
-            peer,
-            ann,
-            Instant::now(),
-            |h| pool.raw(h).is_some(),
-            |i, typ| Self::announce_wanted(ann, &window, i, typ),
-        );
-        for h in gone {
-            self.pending_cells.remove(&h);
-        }
-        if take.is_empty() {
-            return;
-        }
-        for (h, typ) in &take {
-            if *typ == 0x03 {
-                self.pending_cells.insert(*h);
-            }
-        }
-        let (_, id) = self.rid(&peer);
-        self.tx_reqs.sent(peer, TxAsk::Pooled, id, Instant::now());
-        let _ = self.peers.send(
-            &peer,
-            Message::GetPooledTransactions {
-                id,
-                hashes: take.into_iter().map(|(h, _)| h).collect(),
-            },
-        );
-        // GetCells is sent after the envelope is received (on_txs) so the
-        // sidecar is already stored for cell verification.
-    }
-
-    /// EIP-8077: the `(account nonce, pending nonce)` of the announced sources whose nonce may be
-    /// judged (types 0x00-0x04, not held). The announced metadata is untrusted and its sources are
-    /// chosen by the peer, so at most [`MAX_ANNOUNCE_REQUEST`] distinct sources are read, under one
-    /// head state; empty unless the announcement carries sources and nonces.
-    fn announce_nonce_window(
-        &self,
-        ann: &xone_net::eth::NewPooledHashes,
-    ) -> HashMap<Address, (u64, u64)> {
-        let Some(sources) = ann.sources.as_ref().filter(|_| ann.nonces.is_some()) else {
-            return HashMap::new();
-        };
-        let mut who: Vec<Address> = ann
-            .hashes
+    /// EIP-8077: the `(account nonce, pending nonce)` of the announced sources of one request whose
+    /// nonce may be judged (types 0x00-0x04). The announced metadata is untrusted and its sources are
+    /// chosen by the peer: a request has at most 256 of them, read under one
+    /// head state; empty unless the announcement carried sources and nonces.
+    fn announce_nonce_window(&self, take: &[(B256, Meta)]) -> HashMap<Address, (u64, u64)> {
+        let mut who: Vec<Address> = take
             .iter()
-            .zip(sources)
-            .enumerate()
-            .filter(|(i, (h, _))| {
-                let typ = ann.types.get(*i).copied().unwrap_or(0);
-                xone_builder::txpool::announce::compares_account_nonce(typ)
-                    && self.pool.raw(h).is_none()
-            })
-            .map(|(_, (_, s))| *s)
+            .filter(|(_, m)| xone_builder::txpool::announce::compares_account_nonce(m.typ))
+            .filter_map(|(_, m)| m.origin.map(|(s, _)| s))
             .collect();
+        if who.is_empty() {
+            return HashMap::new();
+        }
         who.sort_unstable();
         who.dedup();
-        who.truncate(MAX_ANNOUNCE_REQUEST);
         self.pool.nonce_window(&who)
     }
 
-    /// EIP-8077 fetch scheduling for the `i`-th announced hash of type `typ`: skip it when its
-    /// nonce is below the account nonce of its source or far above the pending nonce
+    /// EIP-8077 fetch scheduling for an announced hash: skip it when its nonce is below the account
+    /// nonce of its source or far above the pending nonce
     /// ([`xone_builder::txpool::announce::skip`]; never for a frame transaction). A hash without
     /// a source, nonce or read nonce window is fetched.
-    fn announce_wanted(
-        ann: &xone_net::eth::NewPooledHashes,
-        window: &HashMap<Address, (u64, u64)>,
-        i: usize,
-        typ: u8,
-    ) -> bool {
-        let (Some(source), Some(nonce)) = (
-            ann.sources.as_ref().and_then(|s| s.get(i)),
-            ann.nonces.as_ref().and_then(|n| n.get(i)),
-        ) else {
+    fn announce_wanted(window: &HashMap<Address, (u64, u64)>, m: &Meta) -> bool {
+        let Some((source, nonce)) = m.origin else {
             return true;
         };
-        let Some(&(account, pending)) = window.get(source) else {
+        let Some(&(account, pending)) = window.get(&source) else {
             return true;
         };
-        xone_builder::txpool::announce::skip(typ, *nonce, account, pending).is_none()
+        xone_builder::txpool::announce::skip(m.typ, nonce, account, pending).is_none()
     }
 
     /// eth/72: count `peer` as a full-availability announcer of the type-3 hashes it announced
@@ -2537,25 +3037,26 @@ impl Follower {
         peer: PeerId,
         cons: &[u8],
         wire: &[u8],
+        id: Option<u64>,
         index: usize,
     ) -> Option<(u8, u64)> {
-        let slot = self.ann.meta_of(&peer)?;
-        for h in Self::tx_hash_candidates(cons, wire) {
-            if let Some(m) = slot.get(&h) {
-                return Some(*m);
-            }
-        }
-        slot.get(self.ann.nth(&peer, index)?).copied()
+        Self::tx_hash_candidates(cons, wire)
+            .iter()
+            .find_map(|h| self.ann.meta_of(&peer, h))
+            .or_else(|| {
+                self.ann
+                    .meta_of(&peer, self.ann.asked_at(&peer, id, index)?)
+            })
+            .map(|m| (m.typ, m.size))
     }
 
     /// The EIP-8077 `(source, nonce)` `peer` announced for the delivered `cons`, if it announced
     /// one on the devnet version. Looked up by hash only: the index fallback of
     /// [`Self::announced_meta`] could pair a delivery with another transaction's source.
     fn announced_origin(&self, peer: PeerId, cons: &[u8], wire: &[u8]) -> Option<(Address, u64)> {
-        let slot = self.ann.origin_of(&peer)?;
         Self::tx_hash_candidates(cons, wire)
-            .into_iter()
-            .find_map(|h| slot.get(&h).copied())
+            .iter()
+            .find_map(|h| self.ann.meta_of(&peer, h)?.origin)
     }
 
     fn remember_blob_sidecar(&mut self, peer: PeerId, cons: &[u8], wire: &[u8]) {
@@ -2580,7 +3081,7 @@ impl Follower {
         !self.pool.frame_txs_on() && self.pool.frame_txs_scheduled()
     }
 
-    fn on_pooled(&mut self, peer: PeerId, raws: &[Raw]) {
+    fn on_pooled(&mut self, peer: PeerId, id: Option<u64>, raws: &[Raw]) {
         // Check announcement metadata for the whole batch before any KZG work
         // so a size/type violation disconnects before Hive's ~2s read deadline.
         let skip_frames = self.skip_frame_txs();
@@ -2598,7 +3099,7 @@ impl Follower {
                 self.drop_protocol(peer, "frame transaction before Bogota");
                 return;
             }
-            let meta = self.announced_meta(peer, &cons, &r.0, i);
+            let meta = self.announced_meta(peer, &cons, &r.0, id, i);
             // Compare only geth Size() with an 8-byte wiggle. Wire and consensus
             // lengths can sit within 8 bytes of a Size()+10 announcement and
             // would hide the violation.
@@ -2639,12 +3140,6 @@ impl Follower {
                 }
             }
         }
-        // delivered: no longer outstanding
-        let done: HashSet<B256> = raws
-            .iter()
-            .flat_map(|r| Self::tx_hash_candidates(&from_wire(r), &r.0))
-            .collect();
-        self.ann.delivered(&peer, &done);
         self.flush_pending_cells();
         self.on_txs(peer, raws);
     }
@@ -2834,7 +3329,6 @@ impl Follower {
                     Ok(c) => keccak256(&c),
                     Err(_) => keccak256(&cons),
                 };
-                self.pending_cells.remove(&h);
                 cell_hashes.push(h);
             }
         }
@@ -2856,7 +3350,12 @@ impl Follower {
             self.send_cell_fetches(super::custody::merge_fetches(ready));
         }
         if self.txs.admit() {
-            let taken = ingress_filter(self.ingress, self.peers.is_trusted(&peer), raws.to_vec());
+            let taken = ingress_filter(
+                self.ingress,
+                self.peers.is_trusted(&peer),
+                !self.core.spec.ethereum_rules,
+                raws.to_vec(),
+            );
             if !taken.is_empty() {
                 let hashes: Vec<_> = taken
                     .iter()
@@ -2920,6 +3419,7 @@ impl Follower {
         for i in self.inflights.values_mut() {
             i.deadline += d;
         }
+        self.ann.delay(d);
     }
 
     fn record_timeout(&mut self, peer: PeerId) {
@@ -2987,22 +3487,49 @@ impl Follower {
             started: Instant::now(),
             bad_txs: HashMap::new(),
             next_id: 0,
-            pending_cells: HashSet::new(),
             avail: super::custody::Availability::default(),
             ann: Announced::default(),
             blob_sidecars: BlobSidecars::default(),
             #[cfg(feature = "pq-devnet")]
             pq: None,
             #[cfg(feature = "pq-devnet")]
+            pq_p0_sampled_head: None,
+            #[cfg(feature = "pq-devnet")]
+            pq_streamed_head: None,
+            #[cfg(feature = "pq-devnet")]
+            pq_epoch_keys_root_cache: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_epoch_roster_size_cache: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist: None,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_next: 0,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_committed: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_v06_hash: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_tried: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_cov_epoch: 0,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_reads: 0,
+            #[cfg(feature = "pq-devnet")]
             epoch_prover: None,
             #[cfg(feature = "pq-devnet")]
             epoch_attestation_signer: None,
             #[cfg(feature = "pq-devnet")]
-            epoch_attestations: std::collections::BTreeMap::new(),
+            epoch_attestations: Default::default(),
             #[cfg(feature = "pq-devnet")]
             epoch_attested: std::collections::BTreeSet::new(),
             #[cfg(feature = "pq-devnet")]
             epoch_proved_or_queued: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_sync_refs: std::collections::VecDeque::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_fetched_certs: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_fetched_cert_order: std::collections::VecDeque::new(),
             pending_cell_replies: PendingCellReplies::default(),
             tx_reqs: TxRequests::default(),
             inflights: HashMap::new(),
@@ -3018,8 +3545,16 @@ impl Follower {
             bft_dropped: 0,
             bft_ahead: 0,
             bft_rate: BftRate::default(),
+            #[cfg(feature = "pq-devnet")]
+            tc_rate: BftRate::default(),
+            #[cfg(feature = "pq-devnet")]
+            att_failed: BftRate::default(),
             deferred: Vec::new(),
+            sibling_asks: Default::default(),
+            sibling_relays: Default::default(),
             future: FutureQueue::default(),
+            #[cfg(feature = "pq-devnet")]
+            sidecar_wait: SidecarWait::default(),
             clock: now,
         }
     }
@@ -3050,6 +3585,8 @@ impl Follower {
                 Stage::Headers(x) => x == head || h.number_of(x).is_some(),
                 Stage::Fork(_) | Stage::Branch(..) => false,
                 Stage::Bodies(_) | Stage::Sibling(_) => true,
+                #[cfg(feature = "pq-devnet")]
+                Stage::ProofHeaders(_) | Stage::ProofBody(_) => true,
             })
         };
         if held {
@@ -3062,6 +3599,7 @@ impl Follower {
                 w.number,
                 w.hash
             );
+            self.sibling_asks.admit(&w, Instant::now());
             self.ask(w.peer, Origin::Hash(w.hash), Stage::Headers(w.hash));
             return;
         }
@@ -3187,6 +3725,11 @@ impl Follower {
             }
             Err(why) => return self.ban(peer, why),
         };
+        if self.future.holds_branch(&peer, &headers[at..])
+            || self.future.failed_lately(&headers[at])
+        {
+            return self.rest(peer);
+        }
         self.ask_branch(peer, headers[at..].to_vec(), Vec::new());
     }
 
@@ -3284,7 +3827,8 @@ impl Follower {
                 Stage::Branch(_, g) => Some(Self::body_bytes(g)),
                 _ => None,
             })
-            .sum();
+            .sum::<usize>()
+            + self.future.branch_bytes();
         if held + Self::body_bytes(&got) > BRANCH_BYTES {
             return self.set_aside(peer, "a branch over the byte cap", NOT_YET);
         }
@@ -3310,12 +3854,22 @@ impl Follower {
             return self.rest(peer);
         }
         headers.truncate(got.len());
+        let blocks = headers
+            .into_iter()
+            .zip(got)
+            .map(|(h, b)| (h, to_body(b).0))
+            .collect();
+        self.adopt_branch(peer, blocks).await;
+    }
+
+    async fn adopt_branch(&mut self, peer: PeerId, mut blocks: Vec<(Header, Body)>) {
         // the branch of another peer, adopted since this one was cut, may have unwound the block it starts on:
         // the peer is only rested. Blocks it made ours are skipped at adopt
         let stale = {
             let h = self.core.hist.read();
-            headers
+            blocks
                 .iter()
+                .map(|(x, _)| x)
                 .find(|x| h.hash_at(x.number) != Some(x.hash()))
                 .is_none_or(|x| {
                     x.number
@@ -3327,12 +3881,12 @@ impl Follower {
             return self.rest(peer);
         }
         // nothing past the halt
-        if let Some(i) = headers
+        if let Some(i) = blocks
             .iter()
-            .position(|h| !self.halt.allows(h.number, h.timestamp))
+            .position(|(h, _)| !self.halt.allows(h.number, h.timestamp))
         {
-            headers.truncate(i);
-            if headers.is_empty() {
+            blocks.truncate(i);
+            if blocks.is_empty() {
                 return;
             }
         }
@@ -3341,44 +3895,103 @@ impl Follower {
             if crate::syncstop::reached(&self.core, Some(t)) {
                 return;
             }
-            if let Some(i) = headers.iter().position(|h| h.hash() == t) {
-                headers.truncate(i + 1);
+            if let Some(i) = blocks.iter().position(|(h, _)| h.hash() == t) {
+                blocks.truncate(i + 1);
             }
         }
-        let blocks: Vec<_> = headers
-            .into_iter()
-            .zip(got)
-            .map(|(h, b)| (h, to_body(b).0))
-            .collect();
+        #[cfg(feature = "pq-devnet")]
+        let epoch_len = self.pq.as_ref().map_or(1, |pq| pq.epoch_len().max(1));
+        #[cfg(feature = "pq-devnet")]
+        let (waiting, proofs) = match self.check_v06_branch_blocks(&blocks) {
+            Ok(checks) => checks,
+            Err((why, Fault::Early)) => {
+                for (h, _) in &blocks {
+                    if self.pq_lacks_sidecar(h) {
+                        self.sidecar_wait.ask_branch(peer, h.hash());
+                    }
+                    self.pq_note_v06_block(&peer, h, false);
+                }
+                return self.set_aside(
+                    peer,
+                    &format!("branch waits for its sidecar: {why}"),
+                    NOT_YET,
+                );
+            }
+            Err((why, Fault::Unknown | Fault::Local)) => return self.rest_unknown(peer, &why),
+            Err((why, Fault::Sender)) => {
+                return self.ban(peer, &format!("branch not adopted: {why}"))
+            }
+        };
+        let at = (self.clock)();
+        let next = match self.split_early(peer, &mut blocks, at) {
+            Ok(next) => next,
+            Err(()) => return,
+        };
+        let hashes: Vec<_> = blocks.iter().map(|(h, _)| (h.number, h.hash())).collect();
+        let before = self.core.head();
         let core = self.core.clone();
         let t0 = Instant::now();
-        let r = tokio::task::spawn_blocking(move || core.adopt(blocks, now()))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r.map_err(|e| e.to_string()));
-        self.extend_deadlines(t0);
-        match r {
-            Ok((dropped, added)) => {
-                let (n, h, view) = {
-                    let g = self.core.hist.read();
-                    let tip = g.tip();
-                    (
-                        g.tip_number(),
-                        (tip.hash, g.td),
-                        (tip.header.number, tip.header.timestamp),
-                    )
+        #[cfg(not(feature = "pq-devnet"))]
+        let done =
+            tokio::task::spawn_blocking(move || (core.adopt(blocks, at), None::<Fault>)).await;
+        #[cfg(feature = "pq-devnet")]
+        let done = tokio::task::spawn_blocking(move || {
+            let refused = std::cell::Cell::new(None);
+            let check = |h: &Header| {
+                let mut r = match waiting.get(&h.hash()) {
+                    Some(raw) => check_v06_sidecar(&core, h, &[], Some(raw)).map(|_| ()),
+                    None => Ok(()),
                 };
-                self.peers.set_head(h.0, h.1);
-                self.peers.set_earliest(self.core.served_from());
-                self.peers.set_head_view(view.0, view.1);
-                self.progress.confirmed.store(false, Ordering::Relaxed);
+                if r.is_ok() {
+                    if let Some(ep) = proofs.get(&h.hash()) {
+                        r = check_branch_epoch_proof(&core, epoch_len, h, ep);
+                    }
+                }
+                r.map_err(|(why, fault)| {
+                    refused.set(Some(fault));
+                    why
+                })
+            };
+            let r = core.adopt_checked(blocks, at, &check);
+            (r, refused.get())
+        })
+        .await;
+        self.extend_deadlines(t0);
+        let moved = self.core.head() != before;
+        if moved {
+            let (h, view) = {
+                let g = self.core.hist.read();
+                let tip = g.tip();
+                ((tip.hash, g.td), (tip.header.number, tip.header.timestamp))
+            };
+            self.peers.set_head(h.0, h.1);
+            self.peers.set_earliest(self.core.served_from());
+            self.peers.set_head_view(view.0, view.1);
+            self.progress.confirmed.store(false, Ordering::Relaxed);
+        }
+        match done {
+            Ok((Ok((dropped, added)), _)) => {
                 eprintln!(
-                    "chain: adopted the branch of peer {}: {dropped} block(s) of ours dropped, {added} imported, head {n}",
-                    short(&peer)
+                    "chain: adopted the branch of peer {}: {dropped} block(s) of ours dropped, {added} imported, head {}",
+                    short(&peer),
+                    self.core.head().0
                 );
+                if let Some(next) = next {
+                    self.park_next(peer, next, false);
+                }
                 self.kick();
             }
-            Err(e) => self.ban(peer, &format!("branch not adopted: {e}")),
+            #[cfg(feature = "pq-devnet")]
+            Ok((Err(e), Some(Fault::Unknown))) => self.rest_unknown(peer, &e.to_string()),
+            Ok((Err(e), Some(_))) => self.ban(peer, &format!("branch not adopted: {e}")),
+            Ok((Err(e), None)) => {
+                self.note_failed(&e, &hashes);
+                self.refuse(peer, "branch not adopted", &e, &hashes);
+            }
+            Err(e) => {
+                eprintln!("chain: the switch to a branch stopped: {e}");
+                self.rest(peer);
+            }
         }
     }
 
@@ -3464,6 +4077,10 @@ impl Follower {
     /// Import every contiguous filled prefix; a late range cannot jump ahead of a hole.
     async fn import_ready(&mut self, peer: PeerId) {
         let at = (self.clock)();
+        #[cfg(feature = "pq-devnet")]
+        let stop = self.pq_batch_stop();
+        #[cfg(not(feature = "pq-devnet"))]
+        let stop = usize::MAX;
         let Some(batch) = self.batch.as_mut() else {
             return;
         };
@@ -3475,7 +4092,7 @@ impl Follower {
         let mut senders = Vec::new();
         // blocks dated ahead of our clock, to park if the import stops on one of them
         let mut early = Vec::new();
-        while batch.next < batch.headers.len() {
+        while batch.next < batch.headers.len().min(stop) {
             let Some(b) = batch.got[batch.next].take() else {
                 break;
             };
@@ -3491,13 +4108,22 @@ impl Follower {
         }
         let last = batch.headers.last().map(Header::hash);
         let done = batch.done();
+        #[cfg(feature = "pq-devnet")]
+        let supplier = batch.supplier;
         if done {
             self.batch = None;
         }
         if !blocks.is_empty() {
             if let Err(e) = self.import(blocks).await {
-                if e.1 {
-                    self.park_early(early);
+                #[cfg(feature = "pq-devnet")]
+                if e.1 == Fault::Unknown {
+                    self.batch = None;
+                    self.rest_unknown(supplier, &e.0);
+                    self.publish_mark();
+                    return;
+                }
+                if e.1 != Fault::Sender {
+                    self.park_early(early, false);
                 }
                 // the sender of the first block above the head is the one whose body failed
                 let (head, _) = self.core.head();
@@ -3509,6 +4135,10 @@ impl Follower {
                 self.batch = None;
                 self.publish_mark();
                 return;
+            }
+            #[cfg(feature = "pq-devnet")]
+            if done {
+                self.sidecar_wait.failed.remove(&supplier);
             }
         }
         if done {
@@ -3525,17 +4155,173 @@ impl Follower {
         self.kick();
     }
 
-    async fn import(&mut self, blocks: Vec<(Header, Body)>) -> Result<usize, (String, bool)> {
+    /// Record the block-body epoch proofs of newly imported v0.6 blocks and prune the sidecars
+    /// they release.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_record_v06_commits(
+        &mut self,
+        proofs: &[(u64, Option<xone_net::pq_sidecar::BlockEpochProof>)],
+    ) {
+        if proofs.is_empty() {
+            return;
+        }
+        // A pending reorg drops every commit above its fork, so apply it before recording the
+        // replacement branch. `pq_advance_head` applies it when no v0.6 block follows the unwind.
+        if let Some(pq) = self.pq.as_mut() {
+            if let Some(fork_block) = self.core.v06.take_reorg_fork() {
+                pq.on_reorg_v06(fork_block);
+            }
+        }
+        for (num, ep) in proofs {
+            if let Some(proof) = ep.as_ref() {
+                self.core
+                    .v06
+                    .record_committed_proof(proof.epoch, *num, proof.proof_hash());
+            }
+            if let Some(pq) = self.pq.as_mut() {
+                pq.on_committed_block_v06(*num, ep.as_ref());
+            }
+        }
+        self.pq_prune_final_proved();
+    }
+
+    /// Non-archive nodes drop the sidecars of epochs whose proof sits in a final block (at or
+    /// below the XDPoS committed block); archive nodes keep them.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_prune_final_proved(&mut self) {
+        let Some(finalized) = self.core.chain.committed().map(|l| l.number) else {
+            return;
+        };
+        if let Some(pq) = self.pq.as_mut() {
+            let pruned = pq.prune_final_proved(finalized);
+            if pruned > 0 {
+                tracing::debug!(
+                    target: "pq_gossip",
+                    finalized,
+                    pruned,
+                    "pruned WP v0.6 sidecars of epochs with a final epoch proof"
+                );
+            }
+        }
+    }
+
+    async fn import(&mut self, mut blocks: Vec<(Header, Body)>) -> Result<usize, (String, Fault)> {
+        let mut total = 0;
+        loop {
+            let (n, tail) = self.import_part(blocks).await?;
+            total += n;
+            if tail.is_empty() {
+                return Ok(total);
+            }
+            blocks = tail;
+        }
+    }
+
+    /// Make sure the roots of the epoch that a block-body epoch proof proves are recorded before the
+    /// proof is checked: after a restart, or in a sync batch, the epoch can be on the chain without
+    /// its roots. `false` when the epoch ends below the block but is not on the chain yet (it ends
+    /// inside the batch): the caller imports the blocks before this one first.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_body_proof_roots(
+        &mut self,
+        h: &Header,
+        ep: &xone_net::pq_sidecar::BlockEpochProof,
+    ) -> bool {
+        let Some(pq) = self.pq.as_ref() else {
+            return true;
+        };
+        let epoch_len = pq.epoch_len().max(1);
+        let end = ep
+            .epoch
+            .saturating_add(1)
+            .saturating_mul(epoch_len)
+            .saturating_sub(1);
+        // An epoch that has not ended at this block, or one with roots: the proof check decides.
+        if end >= h.number || pq.epoch_view().get(ep.epoch).is_some() {
+            return true;
+        }
+        if self.core.canonical_hash(end).is_none() {
+            return false;
+        }
+        self.pq_record_completed_epoch(ep.epoch);
+        true
+    }
+
+    /// Import `blocks` up to the first block whose body proof needs an epoch that ends earlier in
+    /// the same batch; returns the number imported and the blocks left for the next part.
+    async fn import_part(
+        &mut self,
+        blocks: Vec<(Header, Body)>,
+    ) -> Result<(usize, Vec<(Header, Body)>), (String, Fault)> {
+        #[cfg(feature = "pq-devnet")]
+        let mut blocks = blocks;
+        #[cfg(feature = "pq-devnet")]
+        let mut tail = Vec::new();
         let core = self.core.clone();
         let gate = self.gate.clone();
         let stop_at = self.stop_at;
         let halt = self.halt.clone();
+        // WP v0.6: capture block numbers and optional BlockBody epoch proofs before moving blocks
+        // into the blocking import task so we can verify (with pool-hit skip) and index/prune on commit.
+        #[cfg(feature = "pq-devnet")]
+        let v06_proofs: Vec<(u64, B256, Option<xone_net::pq_sidecar::BlockEpochProof>)> = {
+            let mut list = Vec::new();
+            let mut cut = None;
+            for (i, (h, b)) in blocks.iter().enumerate() {
+                if !self.may_import(h) {
+                    break;
+                }
+                if !self.core.spec.pq_v06_sidecar_block.is_active(h.number) {
+                    continue;
+                }
+                if h.extra_fields_v3().is_ok() {
+                    // a sidecar that is held is checked even in a proven epoch
+                    let proven =
+                        self.sidecar_wait.proven.contains(&h.hash()) && self.pq_lacks_sidecar(h);
+                    let raw = if proven {
+                        None
+                    } else {
+                        Some(self.v06_sidecar(h)?)
+                    };
+                    if !check_v06_sidecar(
+                        &self.core,
+                        h,
+                        &blocks[..i],
+                        raw.as_ref().map(|r| &r[..]),
+                    )? {
+                        cut = Some(i);
+                        break;
+                    }
+                }
+                let ep = match b.epoch_proof.as_ref() {
+                    Some(raw) => {
+                        let ep = xone_net::pq_sidecar::BlockEpochProof::decode_body_item(raw)
+                            .map_err(|e| (format!("block {}: {e}", h.number), Fault::Sender))?;
+                        if !self.pq_body_proof_roots(h, &ep) && i > 0 {
+                            cut = Some(i);
+                            break;
+                        }
+                        if let Some(pq) = self.pq.as_ref() {
+                            pq.verify_or_skip_body_epoch_proof(&ep)
+                                .map_err(|e| (format!("block {}: {e}", h.number), Fault::Sender))?;
+                        }
+                        Some(ep)
+                    }
+                    None => None,
+                };
+                list.push((h.number, h.hash(), ep));
+            }
+            if let Some(i) = cut {
+                tail = blocks.split_off(i);
+            }
+            list
+        };
         let txs: usize = blocks.iter().map(|(_, b)| b.transactions.len()).sum();
         let at = (self.clock)();
         let t0 = Instant::now();
         let s0 = xone_sync::timing::get();
         let pool = self.pool.clone();
-        let r = tokio::task::spawn_blocking(move || {
+        let (imported_count, failed, err) = tokio::task::spawn_blocking(move || {
             // gossiped frame transactions wait while the import runs
             let _importing = pool.block_import_guard();
             let now = at;
@@ -3549,16 +4335,38 @@ impl Follower {
                 }
                 kept.push((h, b));
             }
+            let attempted: Vec<(u64, B256)> =
+                kept.iter().map(|(h, _)| (h.number, h.hash())).collect();
             match core.import_run(kept, now) {
-                Ok(n) => (n, None),
-                Err(e) => (0, Some((e.to_string(), is_early(&e)))),
+                Ok(n) => (n, None, None),
+                Err(e) => {
+                    let hist = core.hist.read();
+                    let imported = |b: &&(u64, B256)| hist.number_of(b.1) == Some(b.0);
+                    let count = attempted.iter().filter(imported).count();
+                    let failed = attempted.iter().find(|b| !imported(b)).map(|b| b.1);
+                    drop(hist);
+                    let fault = import_fault(&core, &e, &attempted);
+                    (count, failed, Some((e.to_string(), fault)))
+                }
             }
         })
         .await
-        .map_err(|e| (e.to_string(), false))?;
+        .map_err(|e| (e.to_string(), Fault::Sender))?;
         self.extend_deadlines(t0);
         let (head, _) = self.core.head();
-        if r.0 > 0 {
+        // A batch can stop early or fail after some of its blocks are on the chain,
+        // so the canonical chain decides which proofs are committed.
+        #[cfg(feature = "pq-devnet")]
+        {
+            let committed: Vec<_> = v06_proofs
+                .into_iter()
+                .filter(|(n, hash, _)| self.core.canonical_hash(*n) == Some(*hash))
+                .map(|(n, _, ep)| (n, ep))
+                .collect();
+            self.pq_record_v06_commits(&committed);
+            self.pq_share_imported_sidecars();
+        }
+        if imported_count > 0 {
             let (h, td, view) = {
                 let g = self.core.hist.read();
                 let tip = g.tip();
@@ -3570,15 +4378,31 @@ impl Follower {
             self.progress.confirmed.store(false, Ordering::Relaxed);
             eprintln!(
                 "chain: imported {} blocks ({txs} transactions) in {} ms, head {head} ({})",
-                r.0,
+                imported_count,
                 t0.elapsed().as_millis(),
                 xone_sync::timing::get().since(&s0)
             );
         }
-        match r.1 {
-            None => Ok(r.0),
-            Some(e) => Err(e),
+        if let Some(e) = err {
+            if e.1 == Fault::Local {
+                if let Some(hash) = failed {
+                    self.future.delay(hash, Instant::now());
+                }
+            }
+            return Err(e);
         }
+        // The rest of a cut batch follows only a part that reached the chain in full.
+        #[cfg(feature = "pq-devnet")]
+        if let Some(prev) = tail
+            .first()
+            .map(|(h, _)| (h.number.wrapping_sub(1), h.parent_hash))
+        {
+            if self.core.canonical_hash(prev.0) != Some(prev.1) {
+                tail.clear();
+            }
+            return Ok((imported_count, tail));
+        }
+        Ok((imported_count, Vec::new()))
     }
 
     async fn on_headers(&mut self, peer: PeerId, origin: B256, headers: Vec<Header>) {
@@ -3599,6 +4423,9 @@ impl Follower {
             }
         }
         match headers.first().map(Header::hash) {
+            None if origin != head && self.sibling_asks.holds(origin) => {
+                return self.ask_another_for_sibling(origin);
+            }
             None => {
                 // not yet there, or our head is a block of ours that the network left (sealed, then the
                 // round timed out and the next leader built on the block below it): ask from the committed
@@ -3642,6 +4469,7 @@ impl Follower {
                 return;
             }
             self.progress.confirmed.store(true, Ordering::Relaxed);
+            self.pool.set_syncing(false);
             self.mark_verified(number);
             if self.txs.open() {
                 eprintln!(
@@ -3658,8 +4486,13 @@ impl Follower {
             self.ban(peer, "headers do not link");
             return;
         }
+        let top = rest[rest.len() - 1].number;
+        if self.future.delayed(&rest[0], Instant::now()) {
+            self.mark_linked(peer, top);
+            return self.rest(peer);
+        }
         self.batch = Some(BodyBatch::new(rest.to_vec(), peer));
-        self.mark_linked(peer, rest[rest.len() - 1].number);
+        self.mark_linked(peer, top);
         self.dispatch_bodies();
     }
 
@@ -3738,24 +4571,144 @@ impl Follower {
                 if !self.may_import(&h) {
                     return;
                 }
+                if bodies.is_empty() {
+                    return self.ask_another_for_sibling(h.hash());
+                }
                 if let Some(b) = bodies.into_iter().next() {
-                    let core = self.core.clone();
+                    #[cfg(feature = "pq-devnet")]
+                    let wire_body = b.clone();
                     let body = to_body(b).0;
-                    let (n, hash) = (h.number, h.hash());
-                    let t0 = Instant::now();
-                    let r = tokio::task::spawn_blocking(move || core.import(*h, body, now())).await;
-                    self.extend_deadlines(t0);
-                    match r {
-                        Ok(Err(e)) => self.ban(peer, &e.to_string()),
-                        Ok(Ok(o)) => eprintln!(
-                            "chain: Stage::Sibling: block {n} {hash} from {} imported: {o:?}",
-                            short(&peer)
-                        ),
-                        Err(_) => {}
+                    #[cfg(feature = "pq-devnet")]
+                    if let Err((why, fault)) =
+                        self.check_v06_branch_blocks(&[(h.as_ref().clone(), body.clone())])
+                    {
+                        if fault == Fault::Unknown {
+                            return self.rest_unknown(peer, &why);
+                        }
+                        if fault == Fault::Early {
+                            if !body_matches(&h, &wire_body) {
+                                return self.ban(peer, "a sibling body that is not its header's");
+                            }
+                            let hash = h.hash();
+                            let td = self.core.hist.read().td;
+                            let nb = Box::new(xone_net::eth::NewBlock {
+                                block: xone_net::eth::Block {
+                                    header: (*h).clone(),
+                                    transactions: wire_body.transactions,
+                                    uncles: wire_body.uncles,
+                                    withdrawals: wire_body.withdrawals,
+                                    epoch_proof: wire_body.epoch_proof,
+                                },
+                                td,
+                            });
+                            self.sidecar_wait.hold(hash, peer, nb);
+                            self.pq_note_v06_block(&peer, &h, false);
+                            return;
+                        }
+                        return self.ban(peer, &why);
                     }
+                    self.import_sibling(peer, *h, body).await;
                 }
             }
+            #[cfg(feature = "pq-devnet")]
+            Some(Inflight {
+                stage: Stage::ProofBody(hash),
+                sent,
+                ..
+            }) => {
+                self.record_ok(peer, Self::body_bytes(&bodies), sent);
+                self.on_proof_body(peer, hash, bodies);
+            }
             _ => {}
+        }
+    }
+
+    /// The answer to a [`Stage::ProofHeaders`] ask: the headers after the end of the batch and of
+    /// what the proof search holds, up to 4 epochs after the stopped block's epoch. They must start
+    /// at the block asked for and link; the next tick looks for the committing block in them.
+    #[cfg(feature = "pq-devnet")]
+    fn on_proof_headers(&mut self, peer: PeerId, origin: B256, headers: Vec<Header>) {
+        if let Some(i) = self.inflights.remove(&peer) {
+            self.record_ok(peer, Self::header_bytes(&headers), i.sent);
+        }
+        if headers.len() as u64 > MAX_HEADERS_SERVE {
+            return self.ban(peer, "answered more headers than asked");
+        }
+        let Some(first) = headers.first() else {
+            // nothing after the end: it is asked again, until the search runs out of time
+            return;
+        };
+        if first.hash() != origin {
+            return self.ban(peer, "answered from another block");
+        }
+        let (Some(t), Some(b)) = (self.sidecar_wait.tail.as_mut(), self.batch.as_ref()) else {
+            return;
+        };
+        let end = t.headers.last().or(b.headers.last());
+        if end.map(Header::hash) != Some(origin) {
+            return;
+        }
+        let linked = headers
+            .windows(2)
+            .all(|w| w[1].number == w[0].number + 1 && w[1].parent_hash == w[0].hash());
+        if !linked || end.is_some_and(|e| first.number != e.number) {
+            return self.ban(peer, "headers that do not link");
+        }
+        for h in headers.into_iter().skip(1) {
+            if t.headers.last().is_some_and(|l| l.number > t.until) {
+                break;
+            }
+            t.headers.push(h);
+        }
+    }
+
+    /// The body of a block of the proof search that commits to an epoch proof: it must be its
+    /// header's, or the peer is at fault.
+    #[cfg(feature = "pq-devnet")]
+    fn on_proof_body(&mut self, peer: PeerId, hash: B256, bodies: Vec<BlockBody>) {
+        let header = self.sidecar_wait.tail.as_ref().and_then(|t| {
+            (t.headers
+                .iter()
+                .chain(self.batch.iter().flat_map(|b| &b.headers)))
+            .find(|h| h.hash() == hash)
+            .cloned()
+        });
+        let (Some(header), Some(body)) = (header, bodies.into_iter().next()) else {
+            return self.set_aside(peer, "does not hold the body of a block it sent", NOT_YET);
+        };
+        if !body_matches(&header, &body) {
+            return self.ban(peer, "a proof block body that is not its header's");
+        }
+        if let Some(t) = self.sidecar_wait.tail.as_mut() {
+            t.bodies.insert(hash, body);
+        }
+    }
+
+    /// Asks `peer` for the body of the block `hash` of the proof search.
+    #[cfg(feature = "pq-devnet")]
+    fn ask_proof_body(&mut self, peer: PeerId, hash: B256) {
+        if self.inflights.contains_key(&peer)
+            || self.banned.get(&peer).is_some_and(|t| *t > Instant::now())
+        {
+            return;
+        }
+        let (id, wire) = self.rid(&peer);
+        let msg = Message::GetBlockBodies {
+            id: wire,
+            hashes: vec![hash],
+        };
+        if self.peers.send(&peer, msg).is_ok() {
+            let now = Instant::now();
+            self.inflights.insert(
+                peer,
+                Inflight {
+                    peer,
+                    id,
+                    stage: Stage::ProofBody(hash),
+                    deadline: now + REQUEST_TIMEOUT,
+                    sent: now,
+                },
+            );
         }
     }
 
@@ -3830,7 +4783,10 @@ impl Follower {
                 {
                     self.deferred.push(w);
                 }
-            } else if !asked && self.core.chain.reader().header(w.hash).is_none() {
+            } else if !asked
+                && self.core.chain.reader().header(w.hash).is_none()
+                && self.sibling_asks.admit(&w, Instant::now())
+            {
                 eprintln!(
                     "chain: Stage::Sibling: vote of {} names block {} {}, a sibling of our head; asking it by hash",
                     short(&w.peer),
@@ -3864,6 +4820,7 @@ impl Follower {
         if let Some(p) = self.known.get_mut(&peer) {
             p.rank = p.rank.max(rank);
             p.head = h.hash();
+            p.shown = p.head;
         }
         self.mark_claim(peer, h.number);
         if self.is_pos_head() {
@@ -3876,6 +4833,11 @@ impl Follower {
             if !self.may_import(&h) {
                 return;
             }
+            // kept for its sidecar: it comes back here once that is stored
+            #[cfg(feature = "pq-devnet")]
+            if self.sidecar_wait.block(h.hash()).is_some() {
+                return;
+            }
             let body = Body {
                 transactions: nb.block.transactions.iter().map(from_wire).collect(),
                 uncles: nb.block.uncles,
@@ -3883,14 +4845,24 @@ impl Follower {
                     .block
                     .withdrawals
                     .map(|w| w.into_iter().map(|r| r.0).collect()),
+                epoch_proof: nb.block.epoch_proof.map(|r| r.0),
             };
-            let core = self.core.clone();
-            let at = (self.clock)();
-            let t0 = Instant::now();
-            let r = tokio::task::spawn_blocking(move || core.import(h, body, at)).await;
-            self.extend_deadlines(t0);
-            if let Ok(Err(e)) = r {
-                self.blame(peer, &e.to_string(), is_early(&e));
+            #[cfg(feature = "pq-devnet")]
+            if let Err((why, fault)) = self.check_v06_branch_blocks(&[(h.clone(), body.clone())]) {
+                if fault == Fault::Early {
+                    self.pq_note_v06_block(&peer, &h, true);
+                    return self.set_aside(
+                        peer,
+                        &format!("sibling waits for its sidecar: {why}"),
+                        NOT_YET,
+                    );
+                }
+                return self.blame(peer, &why, fault);
+            }
+            let block = [(h.number, h.hash())];
+            if let Some(Err(e)) = self.store_sibling(peer, h, body, true).await {
+                let fault = import_fault(&self.core, &e, &block);
+                self.blame_relayed(peer, block[0].1, &e.to_string(), fault);
             }
             return;
         }
@@ -3899,11 +4871,17 @@ impl Follower {
         }
         if h.parent_hash == head && h.number == number + 1 {
             let hash = h.hash();
+            // kept for its sidecar: it comes back here once that is stored
+            #[cfg(feature = "pq-devnet")]
+            if self.sidecar_wait.block(hash).is_some() {
+                return;
+            }
             let relay = (!self.core.spec.ethereum_rules).then(|| xone_net::eth::Block {
                 header: h.clone(),
                 transactions: nb.block.transactions.clone(),
                 uncles: nb.block.uncles.clone(),
                 withdrawals: nb.block.withdrawals.clone(),
+                epoch_proof: nb.block.epoch_proof.clone(),
             });
             let body = Body {
                 transactions: nb.block.transactions.iter().map(from_wire).collect(),
@@ -3912,14 +4890,15 @@ impl Follower {
                     .block
                     .withdrawals
                     .map(|w| w.into_iter().map(|r| r.0).collect()),
+                epoch_proof: nb.block.epoch_proof.map(|r| r.0),
             };
             // a block dated ahead of our clock is kept for a retry when the import refuses it for that alone
             let spare = (h.timestamp > (self.clock)()).then(|| (h.clone(), body.clone(), peer));
             if let Err(e) = self.import(vec![(h, body)]).await {
-                if let Some(s) = spare.filter(|_| e.1) {
-                    self.park_early(vec![s]);
+                if let Some(s) = spare.filter(|_| e.1 != Fault::Sender) {
+                    self.park_early(vec![s], true);
                 }
-                self.blame(peer, &e.0, e.1);
+                self.blame_relayed(peer, hash, &e.0, e.1);
                 return;
             }
             // canonical `BroadcastBlock(block, true)` (`eth/fetcher/block_fetcher.go`, `eth/handler.go`): a
@@ -3937,21 +4916,62 @@ impl Follower {
         self.kick();
     }
 
-    /// Send the PQ gossip answers, disconnect peers that served a bad epoch proof, and cancel any
-    /// local epoch-prover job whose epoch was accepted from a peer (v0.5 section 5.9).
+    /// Route a 0xe9 announcement or 0xeb body through the announce-and-fetch state, send the
+    /// fetches it asks for, score a peer that served an invalid or unasked body, and hand a fetched
+    /// vote or timeout to the consensus driver once, on the same path as a full one: the driver
+    /// verifies it (hybrid where its epoch requires) before it counts or is relayed. Ignored
+    /// before announce-and-fetch is on (`pq_advance_head`).
+    #[cfg(feature = "pq-devnet")]
+    fn pq_on_vote_gossip(&mut self, peer: &PeerId, code: u64, body: &[u8]) {
+        if !self.peers.pq_announce_fetch() {
+            return;
+        }
+        let Some(pq) = self.pq.as_mut() else {
+            return;
+        };
+        let actions = pq.on_vote_gossip(peer, code, body);
+        if let Some(offence) = actions.offence {
+            self.peers.report(peer, offence);
+        }
+        for (to, code, body) in actions.send {
+            let msg = Message::Opaque {
+                code,
+                item: xone_net::eth::Raw(body.into()),
+            };
+            let _ = self.peers.send(&to, msg);
+        }
+        let Some((bft_code, full)) = actions.deliver else {
+            return;
+        };
+        if !self.peers.remember_bft_body(bft_code, &full) {
+            return;
+        }
+        let Ok(m) = xone_net::eth::BftMessage::decode_body(bft_code, &full) else {
+            return;
+        };
+        if let Some(tx) = &self.bft {
+            let head = self.core.head().0;
+            if !bft_far_ahead(&m, head, self.core.spec.xdpos.epoch)
+                && self.bft_rate.allow(*peer, Instant::now())
+            {
+                forward_bft(tx, *peer, m, head, &mut self.bft_dropped);
+            }
+        }
+    }
+
+    /// Send the PQ gossip answers, disconnect peers that served a bad epoch proof, and cache any
+    /// accepted peer epoch proof (`NodePqGossip::on_message_with` already cancels local prover work
+    /// immediately upon accepting a `0xe8` proof).
     #[cfg(feature = "pq-devnet")]
     fn pq_apply(&mut self, actions: super::pq_gossip::PqActions) {
         if let Some(epoch) = actions.accepted_proof_epoch {
             if let Some(proof) = self.pq.as_ref().and_then(|pq| pq.pooled_proof(epoch)) {
                 cache_pq_epoch_proof(&self.core, &proof);
-            }
-            if let Some(prover) = self.epoch_prover.as_ref() {
-                if prover.on_peer_proof_accepted(epoch) {
-                    tracing::debug!(
-                        target: "pq_epoch_prover",
-                        epoch,
-                        "cancelled local epoch proof job after accepting peer proof"
-                    );
+                self.core
+                    .v06
+                    .note_verified_proof(epoch, proof.proof.clone());
+                if let Some(pq) = self.pq.as_mut() {
+                    pq.note_known_proof(&proof);
                 }
             }
         }
@@ -3960,7 +4980,8 @@ impl Follower {
                 code,
                 item: xone_net::eth::Raw(body.into()),
             };
-            let _ = self.peers.send(&peer, msg);
+            let sent = self.peers.send(&peer, msg).is_ok();
+            super::pq_gossip::count_epoch_proof_send(code, sent);
         }
         for peer in actions.disconnect {
             self.peers
@@ -3968,17 +4989,1507 @@ impl Follower {
         }
     }
 
-    /// Advance PQ gossip to the current head, record committed epoch roots for `0xe6..=0xe8`,
-    /// and publish any newly completed Option B epoch proofs over `0xe6`.
+    /// The WP v0.6 consensus checks of the head-extension path ([`Self::import_part`]) for blocks
+    /// that arrive on the branch or sibling paths: the QC and seal signatures of the consensus
+    /// sidecar, and a block-body epoch proof when the body carries one. Returns the sidecars of the
+    /// blocks whose registry keys are fixed by a gap block of `blocks` itself: they are checked in
+    /// [`Core::adopt_checked`], once that gap block is on the chain. The epoch proof is checked only
+    /// when the roots of its epoch are recorded, as the head path does once those roots are on the chain.
+    #[cfg(feature = "pq-devnet")]
+    fn check_v06_branch_blocks(
+        &mut self,
+        blocks: &[(Header, Body)],
+    ) -> Result<V06BranchChecks, (String, Fault)> {
+        // a prefix that is already ours is skipped at adopt, and its sidecar may be pruned
+        let ours = {
+            let hist = self.core.hist.read();
+            blocks
+                .iter()
+                .take_while(|(x, _)| hist.hash_at(x.number) == Some(x.hash()))
+                .count()
+        };
+        let blocks = &blocks[ours..];
+        let mut waiting = HashMap::new();
+        let mut proofs = HashMap::new();
+        let first = blocks.first().map_or(0, |(h, _)| h.number);
+        let epoch_len = self.pq.as_ref().map_or(1, |pq| pq.epoch_len().max(1));
+        for (i, (h, b)) in blocks.iter().enumerate() {
+            if !self.core.spec.pq_v06_sidecar_block.is_active(h.number) {
+                continue;
+            }
+            if h.extra_fields_v3().is_ok() {
+                if self.pq_lacks_sidecar(h) {
+                    // chunks that came before the block complete its sidecar
+                    self.pq_use_early_chunks(h);
+                }
+                let raw = self.v06_sidecar(h)?;
+                if !check_v06_sidecar(&self.core, h, &blocks[..i], Some(&raw[..]))? {
+                    waiting.insert(h.hash(), raw);
+                }
+            }
+            if let Some(raw) = b.epoch_proof.as_ref() {
+                let ep = xone_net::pq_sidecar::BlockEpochProof::decode_body_item(raw)
+                    .map_err(|e| (format!("block {}: {e}", h.number), Fault::Sender))?;
+                // An epoch that ends on the branch has roots only on the branch: the recorded ones, if
+                // any, are of the chain that the adoption drops. The check runs in the adoption, once
+                // the last block of the epoch is on the chain ([`Core::adopt_checked`]).
+                let end = ep
+                    .epoch
+                    .saturating_add(1)
+                    .saturating_mul(epoch_len)
+                    .saturating_sub(1);
+                if self.pq.is_some() && end >= first {
+                    proofs.insert(h.hash(), ep);
+                    continue;
+                }
+                self.pq_body_proof_roots(h, &ep);
+                let roots_known = self
+                    .pq
+                    .as_ref()
+                    .is_some_and(|pq| pq.epoch_view().get(ep.epoch).is_some());
+                if roots_known {
+                    if let Some(pq) = self.pq.as_ref() {
+                        pq.verify_or_skip_body_epoch_proof(&ep)
+                            .map_err(|e| (format!("block {}: {e}", h.number), Fault::Sender))?;
+                    }
+                }
+            }
+        }
+        Ok((waiting, proofs))
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn v06_sidecar(&self, header: &Header) -> Result<Bytes, (String, Fault)> {
+        let epoch = header.number / self.core.spec.xdpos.epoch.max(1);
+        let hash = header.hash();
+        let fault = if self.pq_lacks_sidecar(header) {
+            Fault::Early
+        } else {
+            Fault::Sender
+        };
+        self.pq
+            .as_ref()
+            .and_then(|pq| pq.gossip().sidecars().get(epoch, hash))
+            .ok_or_else(|| {
+                let n = header.number;
+                (
+                    format!("block {n}: missing WP v0.6 consensus sidecar for {hash}"),
+                    fault,
+                )
+            })
+    }
+
+    /// Drain locally assembled WP v0.6 `ConsensusSidecarPayload` entries from `Core.v06` and
+    /// originate them as `0xe5` (`SidecarChunk`) frames to connected PQ peers.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_drain_local_sidecars(&mut self) -> usize {
+        use xone_net::pq_sidecar::{SidecarChunk, MAX_SIDECAR_CHUNK_BYTES};
+
+        if self.pq.is_none() {
+            return 0;
+        }
+        let pending = self.core.v06.drain_local_sidecars();
+        let mut originated = 0usize;
+        for (epoch, sidecar) in pending {
+            let encoded = match sidecar.encode() {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    tracing::error!(
+                        target: "pq_gossip",
+                        epoch,
+                        block_hash = %sidecar.block_hash,
+                        qc_sigs = sidecar.qc_sigs.len(),
+                        %error,
+                        "a local consensus sidecar cannot be encoded and is not sent"
+                    );
+                    continue;
+                }
+            };
+            let parts: Vec<&[u8]> = encoded.chunks(MAX_SIDECAR_CHUNK_BYTES).collect();
+            let Ok(chunk_count) = u16::try_from(parts.len()) else {
+                continue;
+            };
+            if chunk_count == 0 {
+                continue;
+            }
+            let mut ok = true;
+            for (idx, part) in parts.into_iter().enumerate() {
+                let Ok(chunk_index) = u16::try_from(idx) else {
+                    ok = false;
+                    break;
+                };
+                let chunk = SidecarChunk {
+                    epoch,
+                    block_hash: sidecar.block_hash,
+                    scheme_id: 1,
+                    chunk_index,
+                    chunk_count,
+                    payload: alloy_primitives::Bytes::copy_from_slice(part),
+                };
+                if let Some(pq) = self.pq.as_mut() {
+                    match pq.originate_sidecar(&chunk) {
+                        Ok(actions) => self.pq_apply(actions),
+                        Err(e) => {
+                            tracing::debug!(
+                                target: "pq_gossip",
+                                epoch,
+                                block_hash = %sidecar.block_hash,
+                                error = %e,
+                                "failed to originate WP v0.6 consensus sidecar over 0xe5"
+                            );
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ok {
+                // a peer that missed the push asks for it over 0xec
+                self.peers
+                    .cache_pq_sidecar(epoch, sidecar.block_hash, 1, encoded);
+                originated += 1;
+            }
+        }
+        originated
+    }
+
+    /// Remember a received hash-referenced `SyncInfoRef` until its certificates are fetched.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_remember_sync_ref(&mut self, peer: PeerId, info: xone_primitives::SyncInfoRef) {
+        if self.pq.is_none() {
+            return;
+        }
+        keep_sync_ref(&mut self.pq_sync_refs, peer, info);
+        self.pq_try_apply_sync_refs();
+    }
+
+    /// Masternodes, timeout keys, candidate count, certificate threshold and registry epoch index
+    /// of a TC's epoch.
+    #[cfg(feature = "pq-devnet")]
+    /// Timeout-committee facts for a TC of `round` with `gap_number`, from the follower's history:
+    /// the masternodes of the epoch switch at or before `round`, the gap snapshot candidates, the
+    /// timeout keys of `gap_number`, and the certificate threshold.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_tc_committee(&self, round: u64, gap_number: u64) -> Option<TcCommittee> {
+        use xone_primitives::pq_registry::Role;
+        let h = self.core.hist.read();
+        let w = h
+            .switches
+            .iter()
+            .rev()
+            .find(|w| w.round <= round)
+            .or_else(|| h.switches.last())?;
+        let masternodes = h.switch_masternodes(w);
+        let keys = h.pq_keys(Role::Timeout, gap_number)?.clone();
+        // without them no signature is checked, so a failure would say nothing about the sender
+        let candidates = h.pool(w.number).ok()?.candidates.len();
+        if masternodes.is_empty() || candidates == 0 {
+            return None;
+        }
+        let threshold = self
+            .core
+            .spec
+            .xdpos
+            .v2
+            .as_ref()
+            .and_then(|v| v.config_at_round(round))
+            .map(|c| c.cert_threshold)?;
+        let index = xone_primitives::pq_registry::epoch_index(w.number, self.core.spec.xdpos.epoch);
+        Some((masternodes, keys, candidates, threshold, index))
+    }
+
+    /// The verdict on a certificate of `round` and `gap` whose signatures do not verify. While the
+    /// switch block of its epoch is not imported, the masternodes used are those of an older epoch.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_judge_failed_cert(&self, round: u64, gap: u64) -> Judged {
+        let x = &self.core.spec.xdpos;
+        let h = self.core.hist.read();
+        let own = h.switches.iter().rev().find(|w| w.round <= round);
+        let own_gap = own.and_then(|w| {
+            xone_consensus::v2::gap_snapshot::gap_number(w.number, x.epoch, x.gap).ok()
+        });
+        if own_gap.is_some_and(|own| own >= gap) {
+            Judged::Invalid
+        } else {
+            Judged::Unknown
+        }
+    }
+
+    /// Verify an inbound ephemeral TC sidecar cryptographically. One that was verified before is not
+    /// checked again (`xone-net` matched its hash to its signatures), and one over the peer's
+    /// [`TC_CHECKS_PER_PEER_SEC`] is not checked at all.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_on_tc_sidecar(&mut self, peer: PeerId, body: &[u8]) -> Judged {
+        let Ok(tc) = xone_net::pq_sidecar::TcSidecarPayload::decode(body) else {
+            return Judged::Invalid;
+        };
+        let (round, gap, tc_hash) = (tc.round, tc.gap_number, tc.tc_hash);
+        let cert = xone_primitives::TimeoutCert {
+            round,
+            signatures: tc.tc_sigs,
+            gap_number: gap,
+        };
+        let known = |pq: &super::pq_gossip::NodePqGossip| pq.has_verified_tc(round, tc_hash);
+        if self.pq.as_ref().is_some_and(known) {
+            if xone_primitives::compute_tc_sigs_root(round, gap, &cert.signatures) != tc_hash {
+                return Judged::Invalid;
+            }
+            self.pq_hold_sidecar_tc(cert);
+            return Judged::Valid;
+        }
+        let committee = self.pq_tc_committee(round, gap);
+        let now = Instant::now();
+        if committee.is_some() && !self.tc_rate.allow_up_to(TC_CHECKS_PER_PEER_SEC, peer, now) {
+            return Judged::Unknown;
+        }
+        let on_failure = match committee {
+            Some(_) => self.pq_judge_failed_cert(round, gap),
+            None => Judged::Unknown,
+        };
+        let spec = self.core.spec.clone();
+        let Some(pq) = self.pq.as_mut() else {
+            return Judged::Unknown;
+        };
+        let taken = pq.on_ephemeral_tc_sidecar(body, |round, gap, bitmap, sigs| {
+            let Some((masternodes, keys, candidates, threshold, epoch_index)) = &committee else {
+                // fail closed: without the epoch's timeout keys nothing is verified
+                return false;
+            };
+            let ctx = super::pq_gossip::TcSidecarVerifyCtx {
+                spec: &spec,
+                keys,
+                masternodes,
+                snapshot_candidates: *candidates,
+                threshold: *threshold,
+                epoch_index: *epoch_index,
+            };
+            super::pq_gossip::verify_tc_sidecar_sigs(&ctx, round, gap, bitmap, sigs)
+        });
+        match taken {
+            Ok(_) => {
+                self.pq_hold_sidecar_tc(cert);
+                Judged::Valid
+            }
+            Err(xone_net::pq_sidecar::TcSidecarError::VerificationFailed) => on_failure,
+            // its bitmap, count or commitment is wrong, whatever the keys are
+            Err(_) => Judged::Invalid,
+        }
+    }
+
+    /// After the WP v0.6 sidecar fork, hold the TC of a verified TC sidecar under its certificate
+    /// hash, so a `SyncInfoRef` naming that hash resolves without a fetch. It sits only in the
+    /// bounded in-memory certificate cache, like a fetched TC: never in `SidecarStore`, never in
+    /// an epoch proof. Before the fork the sidecar is verified and dropped, as before.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_hold_sidecar_tc(&mut self, tc: xone_primitives::TimeoutCert) {
+        if !self.peers.pq_v06_sync_info() {
+            return;
+        }
+        let key = (
+            xone_net::pq_sidecar::CertKind::Tc,
+            xone_primitives::timeout_cert_hash(&tc),
+        );
+        self.pq_remember_fetched_cert(key, alloy_rlp::encode(&tc).into());
+        self.pq_try_apply_sync_refs();
+    }
+
+    /// The certificate held for `(kind, hash)`: fetched, from a TC sidecar, or cached for
+    /// serving. The zero hash names the blank certificate (empty bytes).
+    #[cfg(feature = "pq-devnet")]
+    fn pq_held_cert(
+        &self,
+        kind: xone_net::pq_sidecar::CertKind,
+        hash: B256,
+    ) -> Option<alloy_primitives::Bytes> {
+        if hash.is_zero() {
+            return Some(alloy_primitives::Bytes::new());
+        }
+        self.pq_fetched_certs
+            .get(&(kind, hash))
+            .cloned()
+            .or_else(|| self.peers.pq_cached_cert(kind, hash))
+    }
+
+    /// Handle a hash-validated `CertByHashMsg` response: decode the QC or TC, verify it
+    /// cryptographically, cache it for `GetCertByHash` serving, and apply it to pending
+    /// `SyncInfoRef` messages. A certificate that does not verify is never cached; it disconnects
+    /// the peer unless this node cannot judge it yet.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_on_cert_response(&mut self, peer: &PeerId, body: &[u8]) {
+        use alloy_rlp::Decodable;
+        use xone_net::pq_sidecar::CertKind;
+        let Ok(msg) = xone_net::pq_sidecar::CertByHashMsg::decode(body) else {
+            return;
+        };
+        let Some(payload) = msg.payload else {
+            return;
+        };
+        let mut raw = payload.as_ref();
+        let judged = match msg.kind {
+            CertKind::Qc => match <xone_primitives::QuorumCert as Decodable>::decode(&mut raw) {
+                Ok(qc) if raw.is_empty() => self.pq_verify_fetched_qc(&qc),
+                _ => Judged::Invalid,
+            },
+            CertKind::Tc => match <xone_primitives::TimeoutCert as Decodable>::decode(&mut raw) {
+                Ok(tc) if raw.is_empty() => self.pq_verify_fetched_tc(&tc),
+                _ => Judged::Invalid,
+            },
+        };
+        if judged != Judged::Valid {
+            tracing::debug!(target: "chain", peer = %short(peer), kind = ?msg.kind, ?judged, "fetched SyncInfo certificate refused");
+            if judged == Judged::Invalid {
+                self.peers
+                    .disconnect(peer, xone_net::rlpx::DisconnectReason::SubprotocolError);
+            }
+            return;
+        }
+        self.peers
+            .cache_cert_for_sync_info(msg.kind, msg.cert_hash, payload.clone());
+        self.pq_remember_fetched_cert((msg.kind, msg.cert_hash), payload);
+        self.pq_try_apply_sync_refs();
+    }
+
+    /// Keep a fetched certificate, evicting the oldest inserted entry first (FIFO) once 64 are
+    /// held. A certificate already held is refreshed in place and keeps its position.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_remember_fetched_cert(
+        &mut self,
+        key: (xone_net::pq_sidecar::CertKind, B256),
+        payload: alloy_primitives::Bytes,
+    ) {
+        if let Some(existing) = self.pq_fetched_certs.get_mut(&key) {
+            *existing = payload;
+            return;
+        }
+        while self.pq_fetched_certs.len() >= 64
+            || self
+                .pq_fetched_certs
+                .values()
+                .map(|b| b.len())
+                .sum::<usize>()
+                + payload.len()
+                > xone_net::pq_sidecar::MAX_CERT_CACHE_BYTES
+        {
+            let Some(oldest) = self.pq_fetched_cert_order.pop_front() else {
+                break;
+            };
+            self.pq_fetched_certs.remove(&oldest);
+        }
+        self.pq_fetched_cert_order.push_back(key);
+        self.pq_fetched_certs.insert(key, payload);
+    }
+
+    /// Cryptographic check of a QC fetched by hash against the vote keys and masternodes of its
+    /// epoch, as consensus checks a `QuorumCert` (`hybrid::verify_qc`). The blank bootstrap QC
+    /// (all zero, no signature) passes unverified. [`Judged::Unknown`] when the epoch's vote keys, the
+    /// masternodes or the V2 config cannot be resolved.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_verify_fetched_qc(&self, qc: &xone_primitives::QuorumCert) -> Judged {
+        use xone_consensus::v2::hybrid::Family;
+        use xone_primitives::pq_registry::Role;
+        let info = &qc.proposed_block_info;
+        if qc.signatures.is_empty()
+            && qc.gap_number == 0
+            && info.hash.is_zero()
+            && info.round == 0
+            && info.number == 0
+        {
+            return Judged::Valid;
+        }
+        let (masternodes, keys, epoch_index) = {
+            let h = self.core.hist.read();
+            let Some(w) = h
+                .switches
+                .iter()
+                .rev()
+                .find(|w| w.round <= info.round)
+                .or_else(|| h.switches.last())
+            else {
+                return Judged::Unknown;
+            };
+            let Some(keys) = h.pq_keys(Role::Vote, qc.gap_number) else {
+                return Judged::Unknown;
+            };
+            let index =
+                xone_primitives::pq_registry::epoch_index(w.number, self.core.spec.xdpos.epoch);
+            (h.switch_masternodes(w), keys.clone(), index)
+        };
+        if masternodes.is_empty() {
+            return Judged::Unknown;
+        }
+        let Some(threshold) = self
+            .core
+            .spec
+            .xdpos
+            .v2
+            .as_ref()
+            .and_then(|v| v.config_at_round(info.round))
+            .map(|c| c.cert_threshold)
+        else {
+            return Judged::Unknown;
+        };
+        let family = Family::of_epoch(&self.core.spec, epoch_index);
+        let ok = xone_consensus::v2::hybrid::verify_qc(
+            &self.core.spec,
+            family,
+            &keys,
+            qc,
+            &masternodes,
+            threshold,
+        )
+        .is_ok();
+        if ok {
+            Judged::Valid
+        } else {
+            self.pq_judge_failed_cert(info.round, qc.gap_number)
+        }
+    }
+
+    /// Cryptographic check of a TC fetched by hash against its epoch's timeout keys.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_verify_fetched_tc(&self, tc: &xone_primitives::TimeoutCert) -> Judged {
+        use xone_consensus::v2::hybrid::Family;
+        if xone_consensus::v2::cert::is_blank_tc(tc) {
+            return Judged::Valid;
+        }
+        let Some((masternodes, keys, candidates, threshold, epoch_index)) =
+            self.pq_tc_committee(tc.round, tc.gap_number)
+        else {
+            return Judged::Unknown;
+        };
+        let ctx = xone_consensus::v2::cert::TcContext {
+            snapshot_candidates: candidates,
+            masternodes: &masternodes,
+            threshold,
+        };
+        let family = Family::of_epoch(&self.core.spec, epoch_index);
+        if xone_consensus::v2::hybrid::verify_tc(&self.core.spec, family, &keys, tc, &ctx).is_ok() {
+            Judged::Valid
+        } else {
+            self.pq_judge_failed_cert(tc.round, tc.gap_number)
+        }
+    }
+
+    /// Rebuild every pending `SyncInfoRef` whose QC and TC are now held, and hand the full
+    /// `SyncInfo` to the BFT intake, where it is verified like any inline `SyncInfo`.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_try_apply_sync_refs(&mut self) {
+        use alloy_rlp::Decodable;
+        use xone_net::pq_sidecar::CertKind;
+        let pending = std::mem::take(&mut self.pq_sync_refs);
+        for (peer, r) in pending {
+            let (Some(qc_bytes), Some(tc_bytes)) = (
+                self.pq_held_cert(CertKind::Qc, r.highest_qc_hash),
+                self.pq_held_cert(CertKind::Tc, r.highest_tc_hash),
+            ) else {
+                self.pq_sync_refs.push_back((peer, r));
+                continue;
+            };
+            let Ok(qc) = <xone_primitives::QuorumCert as Decodable>::decode(&mut qc_bytes.as_ref())
+            else {
+                continue;
+            };
+            let tc = if tc_bytes.is_empty() {
+                xone_primitives::TimeoutCert {
+                    round: 0,
+                    signatures: Vec::new(),
+                    gap_number: 0,
+                }
+            } else {
+                match <xone_primitives::TimeoutCert as Decodable>::decode(&mut tc_bytes.as_ref()) {
+                    Ok(tc) => tc,
+                    Err(_) => continue,
+                }
+            };
+            let m = BftMessage::SyncInfo(xone_primitives::SyncInfo {
+                highest_quorum_cert: qc,
+                highest_timeout_cert: tc,
+            });
+            if let Some(tx) = &self.bft {
+                let head = self.core.head().0;
+                if !bft_far_ahead(&m, head, self.core.spec.xdpos.epoch) {
+                    forward_bft(tx, peer, m, head, &mut self.bft_dropped);
+                }
+            }
+        }
+    }
+
+    /// Note a v0.6 block received from `from`: when its consensus sidecar is not held complete,
+    /// `SidecarAvailability` requests it over `0xec` and tracks timeout, fallback and withholding.
+    /// `announced` is true for a block `from` sent (`NewBlock`), false for a body it served in sync.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_note_v06_block(
+        &mut self,
+        from: &PeerId,
+        header: &xone_primitives::Header,
+        announced: bool,
+    ) {
+        if self.pq.is_none() || !self.core.spec.pq_v06_sidecar_block.is_active(header.number) {
+            return;
+        }
+        let Ok(extra) = header.extra_fields_v3() else {
+            return;
+        };
+        let epoch = header.number / self.core.spec.xdpos.epoch.max(1);
+        let hash = header.hash();
+        let check = self.pq_sidecar_check(epoch, hash, header, &extra);
+        let actions = self
+            .peers
+            .on_pq_v06_block(epoch, hash, from, announced, check);
+        self.pq_report_sidecar_actions(&actions);
+    }
+
+    /// Whether `header` is a WP v0.6 block whose consensus sidecar is not stored.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_lacks_sidecar(&self, header: &Header) -> bool {
+        let epoch = header.number / self.core.spec.xdpos.epoch.max(1);
+        self.core.spec.pq_v06_sidecar_block.is_active(header.number)
+            && header.extra_fields_v3().is_ok()
+            && self.pq.as_ref().is_some_and(|pq| {
+                let hash = header.hash();
+                pq.gossip().sidecars().get(epoch, hash).is_none()
+            })
+    }
+
+    /// Serve a retained sidecar of any block whose header is known, imported or still waiting to
+    /// be (the tip of a halted round and its siblings included), once it matches the commitment
+    /// in that header. 5150 halted at the epoch-switch block 92,891 because the tip was not served.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_serve_retained_sidecar(&self, request: xone_net::peers::RetainedSidecarRequest) {
+        let Some(pq) = &self.pq else {
+            return;
+        };
+        self.peers.answer_retained_sidecar(request, |epoch, hash| {
+            let spec = &self.core.spec;
+            let header = self
+                .core
+                .chain
+                .reader()
+                .header(hash)
+                .or_else(|| self.pq_awaited_header(hash));
+            let served = header
+                .filter(|h| {
+                    spec.pq_v06_sidecar_block.is_active(h.number)
+                        && h.number / spec.xdpos.epoch.max(1) == epoch
+                })
+                .and_then(|header| {
+                    let extra = header.extra_fields_v3().ok()?;
+                    let (scheme, payload) = pq.gossip().sidecars().get_with_scheme(epoch, hash)?;
+                    sidecar_matches(&header, &extra, &payload).then_some((scheme, payload))
+                });
+            if served.is_none() {
+                tracing::debug!(target: "pq_gossip", epoch, %hash, "0xec: no verified sidecar held");
+            }
+            served
+        });
+    }
+
+    /// A `NewBlock` arrived. One that extends our head and lacks its sidecar is kept, chunks that
+    /// came before it are used, and a sidecar still missing is asked for. A body that is not the
+    /// header's is refused first, so that it cannot take the place of the right copy.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_await_sidecar(&mut self, peer: &PeerId, nb: &xone_net::eth::NewBlock) {
+        let h = &nb.block.header;
+        let (number, head) = self.core.head();
+        {
+            let hist = self.core.hist.read();
+            self.sidecar_wait.blocks.retain(|b| {
+                let bh = &b.2.block.header;
+                bh.number > number || (bh.number == number && hist.is_head_sibling(bh))
+            });
+        }
+        let extends = h.parent_hash == head && h.number == number + 1;
+        let sibling = h.number == number && self.core.hist.read().is_head_sibling(h);
+        let hold = (extends || sibling)
+            && !self.is_aside(peer)
+            && self.may_import(h)
+            && self.pq_lacks_sidecar(h);
+        if hold {
+            let body = BlockBody {
+                transactions: nb.block.transactions.clone(),
+                uncles: nb.block.uncles.clone(),
+                withdrawals: nb.block.withdrawals.clone(),
+                epoch_proof: nb.block.epoch_proof.clone(),
+            };
+            if !body_matches(h, &body) {
+                self.ban(*peer, "a NewBlock body that is not its header's");
+                return;
+            }
+            let hash = h.hash();
+            self.sidecar_wait.hold(hash, *peer, Box::new(nb.clone()));
+            if self.pq_use_early_chunks(h) {
+                self.sidecar_wait.take(hash);
+            }
+        }
+        self.pq_note_v06_block(peer, h, true);
+    }
+
+    /// The header of a block that is not imported and waits for its sidecar.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_awaited_header(&self, hash: B256) -> Option<Header> {
+        if let Some(nb) = self.sidecar_wait.block(hash) {
+            return Some(nb.block.header.clone());
+        }
+        let b = self.batch.as_ref()?;
+        let window = b.headers.iter().skip(b.next).take(SIDECAR_BATCH);
+        window.into_iter().find(|h| h.hash() == hash).cloned()
+    }
+
+    /// Feeds the chunks that came before `header`; `true` once its sidecar is stored.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_use_early_chunks(&mut self, header: &Header) -> bool {
+        let hash = header.hash();
+        let (ours, rest): (std::collections::VecDeque<_>, _) =
+            std::mem::take(&mut self.sidecar_wait.early)
+                .into_iter()
+                .partition(|e| e.1 == hash);
+        self.sidecar_wait.early = rest;
+        ours.iter()
+            .any(|(peer, _, frame)| self.pq_take_awaited_chunk(peer, frame, header))
+    }
+
+    /// Stores one chunk for a block that waits for it; `true` once the sidecar is complete and is
+    /// the one the header commits to. The signatures are not verified yet, so it is served and
+    /// relayed only after the import ([`Self::pq_share_imported_sidecars`]).
+    #[cfg(feature = "pq-devnet")]
+    fn pq_take_awaited_chunk(&mut self, peer: &PeerId, frame: &[u8], header: &Header) -> bool {
+        use xone_net::pq_sidecar::SidecarChunk;
+        use xone_net::pq_sidecar_avail::SidecarCheck;
+        let epoch = header.number / self.core.spec.xdpos.epoch.max(1);
+        let (Ok(chunk), Ok(extra)) = (SidecarChunk::decode(frame), header.extra_fields_v3()) else {
+            return false;
+        };
+        let hash = chunk.block_hash;
+        if chunk.epoch != epoch || hash != header.hash() {
+            return false;
+        }
+        let Some(pq) = self.pq.as_mut() else {
+            return false;
+        };
+        let scheme_id = chunk.scheme_id;
+        if let Some(Err(
+            err @ (xone_net::pq_sidecar::SidecarError::BudgetExceeded
+            | xone_net::pq_sidecar::SidecarError::StoreFull),
+        )) = pq.gossip_mut().store_awaited_sidecar(peer, chunk)
+        {
+            tracing::warn!(
+                target: "chain",
+                peer = %peer,
+                epoch,
+                block = %hash,
+                error = %err,
+                "WP v0.6 awaited sidecar rejected by sidecar store"
+            );
+        }
+        let store = pq.gossip_mut().sidecars_mut();
+        let settled = store.settle(epoch, hash, |raw| sidecar_matches(header, &extra, raw));
+        let Some(ok) = settled else {
+            return false;
+        };
+        if ok {
+            if let Some(payload) = store
+                .get(epoch, hash)
+                .and_then(|raw| xone_net::pq_sidecar::ConsensusSidecarPayload::decode(&raw).ok())
+            {
+                self.core.v06.record_settled_qc_sigs(hash, payload.qc_sigs);
+            }
+        }
+        let check = if ok {
+            SidecarCheck::Valid
+        } else {
+            SidecarCheck::Invalid
+        };
+        let actions = self.peers.on_pq_sidecar_complete(hash, check, Some(peer));
+        self.pq_report_sidecar_actions(&actions);
+        let ready = &mut self.sidecar_wait.ready;
+        if ok && !ready.iter().any(|r| r.2 == hash) {
+            if ready.len() >= SIDECAR_READY {
+                ready.pop_front();
+            }
+            ready.push_back((*peer, header.number, hash, scheme_id));
+        }
+        ok
+    }
+
+    /// Relays the awaited sidecars whose blocks are imported now, and serves them over 0xec.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_share_imported_sidecars(&mut self) {
+        let head = self.core.head().0;
+        for (from, number, hash, scheme_id) in std::mem::take(&mut self.sidecar_wait.ready) {
+            if number > head {
+                self.sidecar_wait
+                    .ready
+                    .push_back((from, number, hash, scheme_id));
+                continue;
+            }
+            let canonical = self.core.canonical_hash(number) == Some(hash);
+            let head_sibling = !canonical
+                && number == head
+                && self
+                    .core
+                    .chain
+                    .reader()
+                    .header(hash)
+                    .is_some_and(|h| self.core.hist.read().is_head_sibling(&h));
+            if !canonical && !head_sibling {
+                continue;
+            }
+            let epoch = number / self.core.spec.xdpos.epoch.max(1);
+            let Some(pq) = self.pq.as_mut() else {
+                return;
+            };
+            let Some(p) = pq.gossip().sidecars().get(epoch, hash) else {
+                continue;
+            };
+            let chunks = xone_net::pq_sidecar_avail::chunk_sidecar(epoch, hash, scheme_id, &p)
+                .unwrap_or_default();
+            let send = pq.gossip_mut().relay_sidecar(&from, &chunks);
+            self.pq_apply(super::pq_gossip::PqActions {
+                send,
+                ..Default::default()
+            });
+            self.peers.cache_pq_sidecar(epoch, hash, scheme_id, p);
+        }
+    }
+
+    /// Takes a 0xe5 chunk of a block we have not imported: `false` when it is anything else. One
+    /// that completes the sidecar of a waiting block lets that block be imported; one for a block
+    /// not seen yet is kept for a while, since the two arrive in either order.
+    #[cfg(feature = "pq-devnet")]
+    async fn pq_on_awaited_sidecar(
+        &mut self,
+        peer: PeerId,
+        code: u64,
+        frame: &alloy_primitives::Bytes,
+    ) -> bool {
+        if code != xone_net::pq_sidecar::SIDECAR_CODE || self.pq.is_none() {
+            return false;
+        }
+        let Ok(chunk) = xone_net::pq_sidecar::SidecarChunk::decode(frame) else {
+            return false;
+        };
+        let hash = chunk.block_hash;
+        if self.core.chain.reader().header(hash).is_some() {
+            return false;
+        }
+        self.pq_ingest_attestation_sidecar(peer, frame);
+        let Some(header) = self.pq_awaited_header(hash) else {
+            // a peer set aside (a branch's supplier, or a slow one) still answers the sidecar
+            // requests of a branch: its chunks are checked against the header when used
+            let asked = self.sidecar_wait.branch.iter().any(|b| b.1 == hash);
+            if !self.is_aside(&peer) || asked {
+                self.sidecar_wait.keep_early(peer, hash, frame.clone());
+            }
+            return true;
+        };
+        if self.pq_take_awaited_chunk(&peer, frame, &header) {
+            if let Some((from, nb)) = self.sidecar_wait.take(hash) {
+                self.on_new_block(from, nb).await;
+            }
+            if self.batch.is_some() {
+                self.import_ready(peer).await;
+            }
+        }
+        true
+    }
+
+    /// The first filled slot of the body batch whose block lacks its sidecar, `usize::MAX` when
+    /// none does. The sidecars from there on are asked for, a few at a time.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_batch_stop(&mut self) -> usize {
+        let head = self.core.head().0;
+        let (stop, missing) = loop {
+            let Some(b) = self.batch.as_ref() else {
+                return usize::MAX;
+            };
+            let lacks = |i: &usize| {
+                b.headers[*i].number > head
+                    && b.got[*i].is_some()
+                    && self.pq_lacks_sidecar(&b.headers[*i])
+                    && !self.sidecar_wait.proven.contains(&b.headers[*i].hash())
+            };
+            let end = (b.next..b.headers.len())
+                .find(|&i| b.got[i].is_none())
+                .unwrap_or(b.headers.len());
+            let Some(stop) = (b.next..end).find(lacks) else {
+                if let Some(b) = self.batch.as_mut() {
+                    b.stopped = None;
+                }
+                return usize::MAX;
+            };
+            let mut missing: Vec<_> = (stop..end.min(stop + SIDECAR_BATCH))
+                .filter(lacks)
+                .map(|i| (i, b.headers[i].clone(), b.from[i].unwrap_or(b.supplier)))
+                .collect();
+            missing.retain(|(_, h, _)| !self.pq_use_early_chunks(h));
+            // the first one's chunks were here already: look for the next stop
+            if missing.first().is_some_and(|m| m.0 == stop) {
+                break (stop, missing);
+            }
+        };
+        let Some((_, first, _)) = missing.first() else {
+            return stop;
+        };
+        let (now, hash) = (Instant::now(), first.hash());
+        if let Some(b) = self.batch.as_mut() {
+            if b.stopped.is_none_or(|s| s.0 != hash) {
+                b.stopped = Some((hash, now));
+            }
+        }
+        if self.sidecar_wait.unserved.is_none_or(|s| s.0 != hash) {
+            self.sidecar_wait.unserved = Some((hash, now));
+        }
+        let due = |t: Instant| now.duration_since(t) >= SIDECAR_BATCH_EVERY;
+        if self.sidecar_wait.asked.is_none_or(due) {
+            self.sidecar_wait.asked = Some(now);
+            for (_, h, from) in &missing {
+                self.pq_note_v06_block(from, h, false);
+            }
+        }
+        stop
+    }
+
+    /// Each second: asks for the next sidecars of a stopped body batch. One that waited too long is
+    /// dropped and its supplier set aside, longer each time in a row, so another peer's chain gets a
+    /// turn.
+    #[cfg(feature = "pq-devnet")]
+    async fn pq_batch_sidecar_tick(&mut self) {
+        let Some((supplier, Some((_, since)))) =
+            self.batch.as_ref().map(|b| (b.supplier, b.stopped))
+        else {
+            return;
+        };
+        if since.elapsed() >= SIDECAR_BATCH_WAIT {
+            let proof_due = (self.sidecar_wait.unserved)
+                .is_some_and(|(_, t)| t.elapsed() >= SIDECAR_PROOF_AFTER);
+            if proof_due {
+                match self.pq_prove_stopped_epoch() {
+                    Err(Unproved::Asked) => return,
+                    Ok(line) => {
+                        tracing::warn!(target: "chain", "{line}");
+                        eprintln!("chain: {line}");
+                        self.import_ready(supplier).await;
+                        return;
+                    }
+                    Err(Unproved::Not(why)) => tracing::warn!(
+                        target: "chain",
+                        "a block without its WP v0.6 sidecar keeps waiting, its epoch proof is not used: {why}"
+                    ),
+                }
+            }
+            self.sidecar_wait.tail = None;
+            self.batch = None;
+            let rest = self.sidecar_wait.rest_after_failure(supplier);
+            self.set_aside(supplier, "no peer served a sidecar of its blocks", rest);
+            self.publish_mark();
+            return;
+        }
+        self.import_ready(supplier).await;
+    }
+
+    /// WP v0.6 rule 5 (`spec/consensus/pq-v06-sidecar-availability.md`, section 6): the block the
+    /// body batch stopped at has no sidecar on any peer, so its epoch imports against the committed
+    /// Option B proof of that epoch. A later block, at most 4 epochs after the epoch, must commit to
+    /// it (non-zero `epochProofHash` equal to keccak256 of the proof in its body; a proof of
+    /// another epoch is passed over), and the proof must verify under roots computed here: the
+    /// headers root and signer bitmaps of the epoch's blocks (ours below the stop, the batch's from
+    /// it), `pqKeysRoot[epoch]` from our state and 2/3+1 of the epoch's masternodes. Then the
+    /// epoch's blocks of the batch from the stop on import without their sidecars; the line to log,
+    /// else why not. The committing block is looked for in the batch, then in the headers after it
+    /// that the batch's supplier is asked for ([`ProofTail`]), page by page, and the body of each
+    /// block that commits to a proof; `Unproved::Asked` while that goes on.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_prove_stopped_epoch(&mut self) -> Result<String, Unproved> {
+        use xone_consensus::v2::pq_epoch_prover::{compute_headers_root, supermajority_quorum};
+        let no = |why: &str| Unproved::Not(why.to_string());
+        let len = self
+            .pq
+            .as_ref()
+            .ok_or(no("no WP v0.6 store"))?
+            .epoch_len()
+            .max(1);
+        let b = self.batch.as_ref().ok_or(no("no body batch"))?;
+        let hash = b.stopped.ok_or(no("the batch is not stopped"))?.0;
+        let i0 = (b.headers.iter().position(|h| h.hash() == hash)).ok_or(no("no stopped block"))?;
+        let h0 = &b.headers[i0];
+        let (n0, epoch) = (h0.number, h0.number / len);
+        let (first, last) = (epoch * len, epoch * len + len - 1);
+        let (head, head_hash) = self.core.head();
+        if n0 != head + 1 || h0.parent_hash != head_hash {
+            return Err(Unproved::Not(format!(
+                "block {n0} does not link to our head"
+            )));
+        }
+        let tail = &mut self.sidecar_wait.tail;
+        if tail.as_ref().is_none_or(|t| t.stopped != hash) {
+            *tail = Some(ProofTail {
+                stopped: hash,
+                since: Instant::now(),
+                until: last + 4 * len,
+                headers: Vec::new(),
+                bodies: HashMap::new(),
+            });
+        }
+        let tail = tail.as_ref().ok_or(no("no proof search"))?;
+        let mut found = None;
+        let mut need = None;
+        let mut beyond = false;
+        let after = b.headers.iter().zip(&b.got).skip(i0 + 1);
+        let fetched = tail.headers.iter().map(|h| (h, None, true));
+        for (h, body, past) in after.map(|(h, g)| (h, g.as_ref(), false)).chain(fetched) {
+            if h.number <= last {
+                continue;
+            }
+            if h.number > tail.until {
+                beyond = true;
+                break;
+            }
+            let Some(c) = h.epoch_proof_hash.filter(|c| !c.is_zero()) else {
+                continue;
+            };
+            let n = h.number;
+            let Some(body) = body.or_else(|| tail.bodies.get(&h.hash())) else {
+                if !past {
+                    // the batch is still fetching it
+                    return Err(Unproved::Not(format!(
+                        "the body of block {n} is not here yet"
+                    )));
+                }
+                need = Some(Stage::ProofBody(h.hash()));
+                break;
+            };
+            let ep = (body.epoch_proof.as_ref())
+                .and_then(|r| xone_net::pq_sidecar::BlockEpochProof::decode_body_item(&r.0).ok())
+                .ok_or(Unproved::Not(format!(
+                    "block {n} commits to a proof its body lacks"
+                )))?;
+            if ep.proof_hash() != c {
+                return Err(Unproved::Not(format!(
+                    "the proof in block {n} is not the one its header commits to"
+                )));
+            }
+            if ep.epoch == epoch {
+                found = Some((n, ep));
+                break;
+            }
+        }
+        let Some((at, ep)) = found else {
+            if beyond || tail.since.elapsed() >= PROOF_SCAN_MAX {
+                return Err(Unproved::Not(format!(
+                    "no block up to 4 epochs after epoch {epoch} commits to its proof"
+                )));
+            }
+            let end = tail.headers.last().or(b.headers.last()).map(Header::hash);
+            let supplier = b.supplier;
+            let stage = need.or(end.map(Stage::ProofHeaders));
+            match stage {
+                Some(Stage::ProofBody(h)) => self.ask_proof_body(supplier, h),
+                Some(Stage::ProofHeaders(h)) => {
+                    self.ask(supplier, Origin::Hash(h), Stage::ProofHeaders(h))
+                }
+                _ => {}
+            }
+            return Err(Unproved::Asked);
+        };
+        let tail_headers = self
+            .sidecar_wait
+            .tail
+            .as_ref()
+            .map_or(&[][..], |t| &t.headers[..]);
+        let reader = self.core.chain.reader();
+        let headers = (first..=last)
+            .map(|n| match n.checked_sub(n0) {
+                None => reader.canonical_hash(n).and_then(|x| reader.header(x)),
+                Some(i) => {
+                    // the batch from the stop, then the headers fetched after it
+                    let at = i0 + usize::try_from(i).ok()?;
+                    let beyond = at.checked_sub(b.headers.len());
+                    let fetched = beyond.and_then(|k| tail_headers.get(k));
+                    b.headers.get(at).or(fetched).cloned()
+                }
+            })
+            .collect::<Option<Vec<Header>>>()
+            .ok_or(Unproved::Not(format!(
+                "a block of epoch {epoch} is not here"
+            )))?;
+        let hashes: Vec<B256> = headers.iter().map(Header::hash).collect();
+        let last_block_hash = *hashes.last().ok_or(no("an empty epoch"))?;
+        let headers_root = compute_headers_root(&hashes);
+        let pq_keys_root = Self::pq_keys_root_of(&self.core, epoch, head_hash);
+        if pq_keys_root.is_zero() {
+            return Err(Unproved::Not(format!("no pqKeysRoot of epoch {epoch}")));
+        }
+        let roster = Self::roster_size_of(&self.core, epoch, len, head_hash, headers.first())
+            .ok_or(Unproved::Not(format!(
+                "no masternode list of epoch {epoch}"
+            )))?;
+        let min_quorum = supermajority_quorum(roster);
+        let public_inputs_hash = Self::pq_v06_public_inputs(
+            &self.core,
+            epoch,
+            len,
+            &hashes,
+            headers_root,
+            pq_keys_root,
+            &|i| headers.get(i).cloned(),
+        )
+        .map(|v06| v06.public_inputs_hash());
+        let roots = super::pq_gossip::EpochRoots {
+            last_block_hash,
+            headers_root,
+            pq_keys_root,
+            min_quorum,
+            public_inputs_hash,
+            stark: self.core.spec.pq_stark_epoch_block.is_active(first),
+        };
+        if !roots.verify_body_option_b(epoch, &ep.proof_bytes) {
+            return Err(Unproved::Not(format!(
+                "the proof of epoch {epoch} in block {at} does not verify (quorum {min_quorum} of {roster}, the epoch's headers root and pqKeysRoot)"
+            )));
+        }
+        let from = usize::try_from(n0 - first).unwrap_or(usize::MAX);
+        self.sidecar_wait.proven = hashes.into_iter().skip(from).collect();
+        self.sidecar_wait.tail = None;
+        Ok(format!(
+            "EPOCH PROOF IMPORT: no peer served the sidecar of block {n0}; epoch {epoch} (blocks {first}-{last}) is imported from it WITHOUT its sidecars, against the epoch proof committed in block {at} (quorum {min_quorum} of {roster} masternodes, verified over the epoch's headers root and pqKeysRoot)"
+        ))
+    }
+
+    /// Check of the complete stored sidecar of `(epoch, block_hash)` against its header, or `None`
+    /// when no complete sidecar is held.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_sidecar_check(
+        &self,
+        epoch: u64,
+        block_hash: B256,
+        header: &xone_primitives::Header,
+        extra: &xone_primitives::ExtraFieldsV3,
+    ) -> Option<xone_net::pq_sidecar_avail::SidecarCheck> {
+        use xone_net::pq_sidecar_avail::SidecarCheck;
+        let store = self.pq.as_ref()?.gossip().sidecars();
+        if store.is_retained(epoch, block_hash) {
+            return Some(SidecarCheck::Valid);
+        }
+        let payload = store.get(epoch, block_hash)?;
+        Some(if sidecar_matches(header, extra, &payload) {
+            SidecarCheck::Valid
+        } else {
+            SidecarCheck::Invalid
+        })
+    }
+
+    /// A complete sidecar for `block_hash` is stored: complete any pending availability entry.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_note_sidecar_complete(&mut self, epoch: u64, block_hash: B256, from: &PeerId) {
+        if self.pq.is_none() || self.peers.pq_sidecar_pending_len() == 0 {
+            return;
+        }
+        let Some(header) = self.core.chain.reader().header(block_hash) else {
+            return;
+        };
+        let Ok(extra) = header.extra_fields_v3() else {
+            return;
+        };
+        let Some(check) = self.pq_sidecar_check(epoch, block_hash, &header, &extra) else {
+            return;
+        };
+        let actions = self
+            .peers
+            .on_pq_sidecar_complete(block_hash, check, Some(from));
+        self.pq_report_sidecar_actions(&actions);
+    }
+
+    /// Log and count availability outcomes instead of discarding them.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_report_sidecar_actions(&self, actions: &xone_net::pq_sidecar_avail::AvailActions) {
+        for h in &actions.withheld {
+            tracing::warn!(target: "chain", block = %h, "WP v0.6 consensus sidecar withheld by peers: block parked, not imported");
+        }
+        for h in &actions.invalid {
+            tracing::warn!(target: "chain", block = %h, "WP v0.6 consensus sidecar does not match its header");
+        }
+        for h in &actions.available {
+            tracing::debug!(target: "chain", block = %h, "WP v0.6 consensus sidecar available");
+        }
+    }
+
+    /// Whether the follower is currently catching up to peers (suppresses `0xe6..=0xe8` epoch
+    /// proof gossip per WP v0.6 section 5.8): more than [`PQ_TIP_LAG`] blocks behind, or not yet
+    /// shown to be caught up since its first peer connected. Every import clears
+    /// `progress.confirmed` until the next header poll, so that alone does not end the caught-up
+    /// state.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_is_syncing(&self) -> bool {
+        let batch_top = (self.batch.as_ref())
+            .and_then(|b| b.headers.last())
+            .map_or(0, |h| h.number);
+        let highest = self
+            .progress
+            .highest
+            .load(Ordering::Relaxed)
+            .max(self.core.engine_target())
+            .max(batch_top);
+        if self.core.head().0.saturating_add(PQ_TIP_LAG) < highest {
+            return true;
+        }
+        let caught_up = self.progress.confirmed.load(Ordering::Relaxed)
+            || self.pq.as_ref().is_some_and(|pq| pq.is_caught_up());
+        !self.known.is_empty() && !caught_up
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn pq_refresh_syncing(&mut self) {
+        let syncing = self.pq_is_syncing();
+        let caught_up = !syncing && !self.known.is_empty();
+        if let Some(pq) = self.pq.as_mut() {
+            pq.set_syncing(syncing);
+            pq.set_caught_up(caught_up);
+        }
+    }
+
+    /// Record a cryptographically verified block-body `EpochProof` discovered during historical
+    /// or full sync: marks the epoch committed on chain and caches it for RPC.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_record_synced_epoch_proof(&mut self, proof: xone_net::pq_epoch_proof::EpochProof) {
+        cache_pq_epoch_proof(&self.core, &proof);
+        if let Some(pq) = self.pq.as_mut() {
+            pq.mark_proof_on_chain(proof.epoch);
+        }
+    }
+
+    /// Live historical/full sync scan (WP v0.6 sections 5.8 and 8.3), run from
+    /// [`Self::pq_advance_head`]. Reads newly canonical synced headers since the last scan,
+    /// checks their `epoch_proof_hash` commitments on both sides of `pqV06SidecarBlock` with
+    /// [`check_pq_v06_synced_header_commitments`], collects a block-body epoch proof for each
+    /// committed header when one is available, verifies collected proofs of finished epochs
+    /// against the synced header-hash chain and `PQKeysRoot`, records verified proofs with
+    /// [`Self::pq_record_synced_epoch_proof`], and evaluates raw-sidecar coverage
+    /// ([`HistoricalEpochSync::verify_epoch_coverage`]) for finished epochs in view.
+    ///
+    /// Block bodies on the current wire and store layout do not carry the trailing
+    /// `rlp([epoch, proof_bytes])` item yet, so a body proof is taken from the local
+    /// epoch-proof pool only when its bytes match the header commitment
+    /// (`keccak256(proof_bytes) == epoch_proof_hash`). A committed header without a matching
+    /// proof stays unverified, and its epoch keeps requiring raw sidecars.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_historical_sync_scan(&mut self) {
+        use super::snapsync::pq_historical::{
+            check_pq_v06_synced_header_commitments, HistoricalEpochSync,
+        };
+        use xone_chainspec::ForkBlock;
+        use xone_net::pq_sidecar::{BlockEpochProof, DEFAULT_SIDECAR_RETENTION_EPOCHS};
+
+        /// Most canonical blocks read in one scan.
+        const SCAN_BATCH: u64 = 4096;
+
+        if self.pq.is_none() {
+            return;
+        }
+        let spec = self.core.spec.clone();
+        if !spec.pq_devnet() {
+            return;
+        }
+        let ForkBlock::At(fork) = spec.pq_v06_sidecar_block else {
+            return;
+        };
+        let Some(epoch_len) = self.pq.as_ref().map(|pq| pq.epoch_len()) else {
+            return;
+        };
+        let head = self.core.head().0;
+        if self.pq_hist.is_none() || self.pq_hist_next > head.saturating_add(1) {
+            // First scan, or a reorg/set-head moved below the cursor: restart from the fork.
+            self.pq_hist = Some(HistoricalEpochSync::with_default_retention(fork));
+            self.pq_hist_next = fork;
+            self.pq_hist_committed.clear();
+            self.pq_hist_v06_hash.clear();
+            self.pq_hist_tried.clear();
+        }
+        // Each step below costs work only for what is new since the last call: this runs on the
+        // chain task for every tick, vote and PQ gossip message, so it must not reread the chain.
+        let start = self.pq_hist_next.max(fork);
+        if start <= head {
+            let end = head.min(start.saturating_add(SCAN_BATCH - 1));
+            let mut headers = Vec::new();
+            {
+                let reader = self.core.chain.reader();
+                for n in start..=end {
+                    self.pq_hist_reads = self.pq_hist_reads.saturating_add(1);
+                    let Some(hash) = self.core.canonical_hash(n) else {
+                        break;
+                    };
+                    let Some(h) = reader.header(hash) else {
+                        break;
+                    };
+                    headers.push(h);
+                }
+            }
+            if let Some(last) = headers.last() {
+                self.pq_hist_next = last.number.saturating_add(1);
+                if let Err(e) = check_pq_v06_synced_header_commitments(&spec, &headers) {
+                    tracing::debug!(target: "pq_epoch_prover", error = %e, "synced header epoch proof commitment rejected");
+                }
+                for h in &headers {
+                    if h.number >= fork {
+                        if let Some(commit) = h.epoch_proof_hash.filter(|c| !c.is_zero()) {
+                            self.pq_hist_committed.insert(h.number, commit);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect body proofs available for committed synced headers. A commitment maps to a
+        // known proof by hash (no I/O); only a match reads its header, once: the entry leaves
+        // whether the proof is collected or refused, and an unknown one waits for its proof.
+        let matched: Vec<(u64, B256, u64)> = match self.pq.as_ref() {
+            Some(pq) => self
+                .pq_hist_committed
+                .iter()
+                .filter_map(|(n, c)| Some((*n, *c, pq.known_proof_epoch(*c)?)))
+                .collect(),
+            None => Vec::new(),
+        };
+        for (n, commit, epoch) in matched {
+            let Some(pooled) = self
+                .pq
+                .as_ref()
+                .and_then(|pq| pq.pooled_proof(epoch))
+                .filter(|p| p.proof_hash() == commit)
+            else {
+                continue;
+            };
+            self.pq_hist_committed.remove(&n);
+            self.pq_hist_reads = self.pq_hist_reads.saturating_add(1);
+            let header = self
+                .core
+                .canonical_hash(n)
+                .and_then(|hash| self.core.chain.reader().header(hash));
+            let Some(header) = header.filter(|h| h.epoch_proof_hash == Some(commit)) else {
+                // A reorg replaced the block.
+                continue;
+            };
+            let body_proof = BlockEpochProof {
+                epoch,
+                proof_bytes: pooled.proof,
+            };
+            if let Some(hist) = self.pq_hist.as_mut() {
+                if hist.collect_block_proof(&header, &[body_proof]).is_ok() {
+                    if let Some(h) = pooled.public_inputs_hash.filter(|h| !h.is_zero()) {
+                        self.pq_hist_v06_hash.insert(epoch, h);
+                    }
+                }
+            }
+        }
+
+        // Verify collected proofs of finished epochs, each once.
+        let head_epoch = head / epoch_len;
+        let Some(finished_through) = head_epoch.checked_sub(1) else {
+            return;
+        };
+        let collected = self
+            .pq_hist
+            .as_ref()
+            .map(|h| h.collected_epochs())
+            .unwrap_or_default();
+        for epoch in collected {
+            if epoch > finished_through || self.pq_hist_tried.contains(&epoch) {
+                continue;
+            }
+            let Some(roots) = self.pq.as_ref().and_then(|pq| pq.epoch_view().get(epoch)) else {
+                continue;
+            };
+            self.pq_hist_tried.insert(epoch);
+            let start_e = epoch.saturating_mul(epoch_len);
+            let end_e = start_e.saturating_add(epoch_len).saturating_sub(1);
+            let mut hashes = Vec::new();
+            for n in start_e..=end_e {
+                self.pq_hist_reads = self.pq_hist_reads.saturating_add(1);
+                let Some(h) = self.core.canonical_hash(n) else {
+                    break;
+                };
+                hashes.push(h);
+            }
+            if u64::try_from(hashes.len()).ok() != Some(epoch_len)
+                || hashes.last() != Some(&roots.last_block_hash)
+            {
+                continue;
+            }
+            let v06_hash = self.pq_hist_v06_hash.get(&epoch).copied();
+            let verified = self.pq_hist.as_mut().map(|h| {
+                h.verify_epoch_proof(
+                    epoch,
+                    &hashes,
+                    roots.pq_keys_root,
+                    roots.min_quorum,
+                    v06_hash,
+                )
+            });
+            match verified {
+                Some(Ok(wire)) => self.pq_record_synced_epoch_proof(wire),
+                Some(Err(e)) => {
+                    tracing::debug!(target: "pq_epoch_prover", epoch, error = %e, "synced epoch proof rejected");
+                }
+                None => {}
+            }
+        }
+
+        // Raw-sidecar coverage of the epoch that just finished, once per epoch switch: earlier
+        // epochs were checked at their own switch.
+        let floor_epoch =
+            head_epoch.saturating_sub(DEFAULT_SIDECAR_RETENTION_EPOCHS.saturating_mul(2));
+        if self.pq_hist_cov_epoch != head_epoch {
+            self.pq_hist_cov_epoch = head_epoch;
+            let epoch = finished_through;
+            let start_e = epoch.saturating_mul(epoch_len).max(fork);
+            let end_e = epoch
+                .saturating_add(1)
+                .saturating_mul(epoch_len)
+                .saturating_sub(1);
+            let mut hashes = Vec::new();
+            for n in start_e..=end_e {
+                self.pq_hist_reads = self.pq_hist_reads.saturating_add(1);
+                if let Some(h) = self.core.canonical_hash(n) {
+                    hashes.push(h);
+                }
+            }
+            if let (Some(hist), Some(pq)) = (self.pq_hist.as_ref(), self.pq.as_ref()) {
+                if !hashes.is_empty()
+                    && hist
+                        .verify_epoch_coverage(epoch, head_epoch, &hashes, pq.gossip().sidecars())
+                        .is_err()
+                {
+                    tracing::debug!(target: "pq_epoch_prover", epoch, "synced epoch without verified epoch proof or complete raw sidecars");
+                }
+            }
+        }
+        // Bound retained state to the epochs in view.
+        if let Some(hist) = self.pq_hist.as_mut() {
+            hist.forget_below(floor_epoch);
+        }
+        self.pq_hist_v06_hash = self.pq_hist_v06_hash.split_off(&floor_epoch);
+        self.pq_hist_tried = self.pq_hist_tried.split_off(&floor_epoch);
+        let keep_from = floor_epoch.saturating_mul(epoch_len);
+        self.pq_hist_committed = self.pq_hist_committed.split_off(&keep_from);
+    }
+
+    /// Map canonical headers that commit an epoch proof (`epoch_proof_hash`) to proofs this node
+    /// knows, and start the `K`-epoch sidecar pruning countdown for each proved epoch.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_scan_committed_proofs(&mut self, head: u64) {
+        let Some(pq) = self.pq.as_mut() else {
+            return;
+        };
+        let reader = self.core.chain.reader();
+        let core = &self.core;
+        let recorded = pq.scan_committed_proofs(head, |n| {
+            let hash = core.canonical_hash(n)?;
+            reader.header(hash).and_then(|h| h.epoch_proof_hash)
+        });
+        if !recorded.is_empty() {
+            tracing::debug!(
+                target: "pq_epoch_prover",
+                ?recorded,
+                "recorded committed epoch proofs for sidecar pruning"
+            );
+        }
+    }
+
+    /// Advance PQ gossip to the current head, sync its gossip-suppression state and any pending
+    /// reorgs to `NodePqGossip`, drain locally queued WP v0.6 sidecars for `0xe5` broadcast,
+    /// record committed epoch roots for `0xe6..=0xe8`, and publish any newly completed Option B
+    /// epoch proofs over `0xe6`.
     #[cfg(feature = "pq-devnet")]
     fn pq_advance_head(&mut self) {
-        let head = self.core.head().0;
+        let reorged_proofs = self.core.v06.take_reorged_proofs();
+        let (head, head_hash) = self.core.head();
+        self.pq_refresh_syncing();
+        let reorg_fork = self.core.v06.take_reorg_fork();
+        if self.pq.is_none() {
+            return;
+        }
+        // Reorg check: a remembered canonical block that is no longer canonical invalidates
+        // pooled epoch proofs, roots, and proof-commit records from that epoch on.
+        let reorg_from = {
+            let core = &self.core;
+            self.pq
+                .as_mut()
+                .and_then(|pq| pq.observe_canonical(head, head_hash, |n| core.canonical_hash(n)))
+        };
+        if let Some(from_epoch) = reorg_from {
+            let mut cache = self
+                .core
+                .pq_epoch_proofs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = cache.split_off(&from_epoch);
+            drop(cache);
+            tracing::info!(
+                target: "pq_epoch_prover",
+                from_epoch,
+                head,
+                "canonical chain reorged; invalidated cached epoch proofs from that epoch"
+            );
+            if let Some(epoch_len) = self.pq.as_ref().map(|pq| pq.epoch_len()) {
+                let head_epoch = head / epoch_len.max(1);
+                // Re-record committed roots of completed epochs on the new canonical branch.
+                for epoch in from_epoch..head_epoch {
+                    self.pq_record_completed_epoch(epoch);
+                }
+            }
+        }
+        // Record this head's proof commits before `on_head` may prune at an epoch boundary.
+        self.pq_scan_committed_proofs(head);
         let completed_epoch = match self.pq.as_mut() {
-            Some(pq) => pq.on_head(head),
+            Some(pq) => {
+                if let Some(fork_block) = reorg_fork {
+                    let invalidated = pq.on_reorg_v06(fork_block);
+                    if !invalidated.is_empty() {
+                        tracing::debug!(
+                            target: "pq_gossip",
+                            fork_block,
+                            invalidated_epochs = invalidated.len(),
+                            "synced WP v0.6 reorg to NodePqGossip"
+                        );
+                    }
+                }
+                pq.on_head(head)
+            }
             None => return,
         };
+        // A proof commit becomes final a few blocks after it is imported.
+        self.pq_prune_final_proved();
+        self.pq_drain_local_sidecars();
+        if let Some(pq) = self.pq.as_mut() {
+            let reader = self.core.chain.reader();
+            pq.retain_imported_sidecars(head_hash, |h| reader.header(h), sidecar_matches);
+        }
+        if let Some(pq) = self.pq.as_ref() {
+            pq.publish_sidecar_gauges();
+        }
+        self.pq_sample_p0_registration(head, head_hash);
+        let v06 = self.core.spec.pq_v06_sidecar_block.is_active(head);
+        // announce-and-fetch is a WP v0.6 rule: on from the `pqV06SidecarBlock` row, with the PQ fork
+        if let Some(pq) = self.pq.as_ref() {
+            self.peers.set_pq_announce_fetch(pq.is_active() && v06);
+        }
+        self.pq_stream_blocks_to_prover(head);
+        self.peers.set_pq_v06_sync_info(v06);
         if let Some(epoch) = completed_epoch {
             self.pq_record_completed_epoch(epoch);
+        }
+        self.pq_historical_sync_scan();
+        if completed_epoch.is_some() {
+            let overdue = self
+                .pq
+                .as_ref()
+                .map_or(0, super::pq_gossip::NodePqGossip::unproven_overdue_epochs);
+            if overdue > 0 {
+                tracing::warn!(
+                    target: "pq_epoch_prover",
+                    overdue_epochs = overdue,
+                    "epochs older than K = 10 have no committed epoch proof; their sidecars are retained"
+                );
+            }
         }
         let unannounced = match self.epoch_prover.as_ref() {
             Some(prover) => prover.take_unannounced(),
@@ -3989,78 +6500,457 @@ impl Follower {
                 let Some(pq) = self.pq.as_ref() else {
                     break;
                 };
-                super::pq_gossip::envelope_to_wire_proof(
+                let roots = pq.epoch_view().get(done.envelope.epoch);
+                let hash = roots.and_then(|r| r.public_inputs_hash);
+                let version = match roots {
+                    Some(r) => r.circuit_version(pq.epoch_view().circuit_version),
+                    None => pq.epoch_view().circuit_version,
+                };
+                let Some(wire) = super::pq_gossip::envelope_to_wire_proof_checked(
                     &done.envelope,
                     done.last_block_hash,
                     done.headers_root,
-                    pq.epoch_view().circuit_version,
-                )
+                    version,
+                    hash,
+                ) else {
+                    continue;
+                };
+                wire
             };
-            cache_pq_epoch_proof(&self.core, &wire);
-            if let Some(pq) = self.pq.as_mut() {
-                let actions = pq.publish_local_proof(wire);
-                tracing::info!(
-                    target: "pq_epoch_prover",
-                    epoch = done.envelope.epoch,
-                    bytes = done.envelope.proof_bytes.len(),
-                    peers = actions.send.len(),
-                    "announced local Option B epoch proof over 0xe6"
-                );
-                self.pq_apply(actions);
+            self.pq_publish_proof(wire);
+        }
+        self.pq_offer_reorged_proofs(head, reorged_proofs);
+        // Publish after the scan, pruning, and local proof commits of this head.
+        if let Some(pq) = self.pq.as_ref() {
+            pq.publish_sidecar_gauges();
+        }
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn pq_publish_proof(&mut self, wire: xone_net::pq_epoch_proof::EpochProof) {
+        let Some(pq) = self.pq.as_mut() else {
+            return;
+        };
+        cache_pq_epoch_proof(&self.core, &wire);
+        self.core
+            .v06
+            .note_verified_proof(wire.epoch, wire.proof.clone());
+        pq.note_known_proof(&wire);
+        let (epoch, bytes) = (wire.epoch, wire.proof.len());
+        let actions = pq.publish_local_proof(wire);
+        tracing::info!(
+            target: "pq_epoch_prover",
+            epoch,
+            bytes,
+            peers = actions.send.len(),
+            "announced Option B epoch proof over 0xe6"
+        );
+        self.pq_apply(actions);
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn pq_offer_reorged_proofs(
+        &mut self,
+        head: u64,
+        proofs: std::collections::BTreeMap<u64, Bytes>,
+    ) {
+        let Some((epoch_len, syncing)) = self
+            .pq
+            .as_ref()
+            .map(|pq| (pq.epoch_len().max(1), pq.is_syncing()))
+        else {
+            return;
+        };
+        for (epoch, proof) in proofs {
+            if self.core.v06.committed_proof(epoch).is_some() {
+                continue;
+            }
+            if syncing || epoch >= head / epoch_len {
+                self.core.v06.set_aside_proofs([(epoch, proof)]);
+                continue;
+            }
+            let known = |pq: &super::pq_gossip::NodePqGossip| pq.epoch_view().get(epoch).is_some();
+            if !self.pq.as_ref().is_some_and(known) {
+                self.pq_record_completed_epoch(epoch);
+            }
+            if let Some(wire) = self.pq.as_ref().and_then(|pq| pq.wire_proof(epoch, proof)) {
+                self.pq_publish_proof(wire);
             }
         }
     }
 
-    /// Compute `(last_block_hash, headers_root, pq_keys_root, min_quorum)` for a completed epoch
-    /// and record it in `NodeEpochView` so `0xe6..=0xe8` relay checks 2..=4 can accept proofs.
+    /// Sample the live P0 stake-weighted post-quantum registration of the `0x88` candidates from
+    /// the head state, once per new head, for `/metrics`.
     #[cfg(feature = "pq-devnet")]
-    fn pq_record_completed_epoch(&mut self, epoch: u64) {
-        use xone_consensus::v2::pq_epoch_prover::{compute_headers_root, supermajority_quorum};
+    fn pq_sample_p0_registration(&mut self, head: u64, hash: B256) {
+        use xone_consensus::v2::pq_registry_a1::{read_candidate_record, PQ_REGISTRY_A1_ADDRESS};
+        use xone_state::{system_contracts::validator_0x88, StateRead};
+
+        if self.pq_p0_sampled_head == Some(hash) || self.core.head() != (head, hash) {
+            return;
+        }
+        let Some(st) = self.core.owned_state(hash) else {
+            return;
+        };
+        let epoch_len = self.core.spec.xdpos.epoch.max(1);
+        let epoch = head / epoch_len;
+        let mut registered = 0u64;
+        let mut total = 0u64;
+        let mut registered_stake = alloy_primitives::U256::ZERO;
+        let mut total_stake = alloy_primitives::U256::ZERO;
+        for candidate in validator_0x88::candidates(&st) {
+            if candidate.is_zero() {
+                continue;
+            }
+            let cap = validator_0x88::candidate_cap(&st, candidate);
+            total = total.saturating_add(1);
+            total_stake = total_stake.saturating_add(cap);
+            let current_owner = validator_0x88::candidate_owner(&st, candidate);
+            let record =
+                read_candidate_record(candidate, |s| st.storage(PQ_REGISTRY_A1_ADDRESS, s));
+            if !record
+                .effective_keys_for_owner(epoch, current_owner)
+                .is_empty()
+            {
+                registered = registered.saturating_add(1);
+                registered_stake = registered_stake.saturating_add(cap);
+            }
+        }
+        let bps = if total_stake.is_zero() {
+            0
+        } else {
+            u64::try_from(
+                registered_stake.saturating_mul(alloy_primitives::U256::from(10_000u64))
+                    / total_stake,
+            )
+            .unwrap_or(10_000)
+            .min(10_000)
+        };
+        super::pq_gossip::record_p0_registration(registered, total, bps);
+        self.pq_p0_sampled_head = Some(hash);
+    }
+
+    /// Resolve the active validator roster size for `block_epoch` from cached epoch checkpoint
+    /// headers (or genesis / state candidates), avoiding the non-checkpoint empty-validators
+    /// fallback to 4 on live 108-validator epochs.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_resolve_epoch_roster_size(
+        &mut self,
+        block_epoch: u64,
+        epoch_len: u64,
+        block_hash: B256,
+        header: Option<&Header>,
+    ) -> usize {
+        if let Some(&cached) = self.pq_epoch_roster_size_cache.get(&block_epoch) {
+            return cached;
+        }
+        if let Some(size) =
+            Self::roster_size_of(&self.core, block_epoch, epoch_len, block_hash, header)
+        {
+            self.pq_epoch_roster_size_cache.insert(block_epoch, size);
+            while self.pq_epoch_roster_size_cache.len() > 16 {
+                if let Some(&oldest) = self.pq_epoch_roster_size_cache.keys().next() {
+                    self.pq_epoch_roster_size_cache.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            size
+        } else {
+            4
+        }
+    }
+
+    /// The roster size of `block_epoch` read from the chain, uncached.
+    #[cfg(feature = "pq-devnet")]
+    fn roster_size_of(
+        core: &Core,
+        block_epoch: u64,
+        epoch_len: u64,
+        block_hash: B256,
+        header: Option<&Header>,
+    ) -> Option<usize> {
+        let reader = core.chain.reader();
+        let epoch_start = block_epoch.saturating_mul(epoch_len);
+        let from_checkpoint = reader
+            .canonical_hash(epoch_start)
+            .and_then(|h| reader.header(h))
+            .map(|h| h.validators.len() / 20)
+            .filter(|&k| k > 0);
+        let from_prev_switch = || {
+            epoch_start
+                .checked_sub(1)
+                .and_then(|n| reader.canonical_hash(n))
+                .and_then(|h| reader.header(h))
+                .map(|h| h.validators.len() / 20)
+                .filter(|&k| k > 0)
+        };
+        let from_current = || header.map(|h| h.validators.len() / 20).filter(|&k| k > 0);
+        let from_genesis = || {
+            reader
+                .canonical_hash(0)
+                .and_then(|h| reader.header(h))
+                .map(|h| h.validators.len() / 20)
+                .filter(|&k| k > 0)
+        };
+        let from_state = || {
+            core.owned_state(block_hash).and_then(|st| {
+                let n = xone_state::system_contracts::validator_0x88::candidates(&st)
+                    .into_iter()
+                    .filter(|a| !a.is_zero())
+                    .count();
+                (n > 0).then_some(n)
+            })
+        };
+        from_checkpoint
+            .or_else(from_prev_switch)
+            .or_else(from_current)
+            .or_else(from_genesis)
+            .or_else(from_state)
+    }
+
+    /// Build a `BlockBatchItem` from canonical header extra fields (`ExtraFieldsV3` signer bitmap),
+    /// local `0xe5` sidecar store payload, and the active epoch's validator roster size.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_build_streamed_block_item(
+        block_number: u64,
+        block_hash: B256,
+        header: Option<&Header>,
+        raw_sidecar: Option<&[u8]>,
+        roster_size: usize,
+    ) -> xone_consensus::v2::pq_epoch_prover::BlockBatchItem {
+        use xone_consensus::v2::pq_epoch_prover::{
+            supermajority_quorum, BlockBatchItem, V06_SIGNER_BITMAP_BYTES,
+        };
+
+        let extra_v3 = header.and_then(|h| h.extra_fields_v3().ok());
+        let signer_bitmap = extra_v3
+            .as_ref()
+            .map(|e| e.quorum_cert.signer_bitmap)
+            .unwrap_or([0u8; V06_SIGNER_BITMAP_BYTES]);
+        let bitmap_sigs = extra_v3
+            .as_ref()
+            .map(|e| e.quorum_cert.signer_count())
+            .unwrap_or(0);
+        let sidecar_payload_hash = raw_sidecar
+            .map(alloy_primitives::keccak256)
+            .unwrap_or(B256::ZERO);
+        let sidecar_sigs = raw_sidecar
+            .and_then(|raw| xone_net::pq_sidecar::ConsensusSidecarPayload::decode(raw).ok())
+            .map(|p| p.qc_sigs.len())
+            .unwrap_or(0);
+        let signature_count = if bitmap_sigs > 0 {
+            u32::try_from(bitmap_sigs).unwrap_or(u32::MAX)
+        } else if sidecar_sigs > 0 {
+            u32::try_from(sidecar_sigs).unwrap_or(u32::MAX)
+        } else {
+            u32::from(supermajority_quorum(roster_size))
+        };
+        BlockBatchItem {
+            block_number,
+            block_hash,
+            signer_bitmap,
+            signature_count,
+            sidecar_payload_hash,
+        }
+    }
+
+    /// Feed newly committed canonical blocks of the active epoch into the streaming
+    /// in-epoch batch accumulator (~18 blocks / ~1,300 signatures per batch, WP v0.6 section 5.9).
+    /// Detects mid-epoch canonical reorgs, invalidates affected streaming accumulators, and
+    /// re-streams the canonical prefix of the current epoch so orphaned hashes never leak into
+    /// batches.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_stream_blocks_to_prover(&mut self, head: u64) {
+        let Some(prover) = self.epoch_prover.as_ref().cloned() else {
+            return;
+        };
+        let Some((epoch_len, fork_block, active)) = self
+            .pq
+            .as_ref()
+            .map(|pq| (pq.epoch_len(), pq.fork_block(), pq.is_active()))
+        else {
+            return;
+        };
+        if !active {
+            return;
+        }
+        let epoch_len = epoch_len.max(1);
+        let start_num = match self.pq_streamed_head {
+            Some((prev_num, prev_hash)) => {
+                let prev_still_canonical = head >= prev_num
+                    && self.core.chain.reader().canonical_hash(prev_num) == Some(prev_hash);
+                if prev_still_canonical {
+                    if head == prev_num {
+                        return;
+                    }
+                    prev_num.saturating_add(1)
+                } else {
+                    // Canonical reorg (height rewind or hash mismatch at prev_num): invalidate
+                    // every affected epoch so orphaned block hashes cannot pollute leaf batches.
+                    let head_epoch = head / epoch_len;
+                    let prev_epoch = prev_num / epoch_len;
+                    let lo = head_epoch.min(prev_epoch);
+                    let hi = head_epoch.max(prev_epoch);
+                    for ep in lo..=hi {
+                        prover.invalidate_epoch(ep);
+                        self.pq_epoch_keys_root_cache.remove(&ep);
+                        self.pq_epoch_roster_size_cache.remove(&ep);
+                    }
+                    self.pq_streamed_head = None;
+                    head_epoch.saturating_mul(epoch_len).max(fork_block)
+                }
+            }
+            None => (head / epoch_len).saturating_mul(epoch_len).max(fork_block),
+        };
+        for n in start_num..=head {
+            let Some(block_hash) = self.core.chain.reader().canonical_hash(n) else {
+                continue;
+            };
+            let block_epoch = n / epoch_len;
+            let pq_keys_root =
+                if let Some(&cached) = self.pq_epoch_keys_root_cache.get(&block_epoch) {
+                    cached
+                } else {
+                    let root = Self::pq_keys_root_of(&self.core, block_epoch, block_hash);
+                    if !root.is_zero() {
+                        self.pq_epoch_keys_root_cache.insert(block_epoch, root);
+                        while self.pq_epoch_keys_root_cache.len() > 16 {
+                            if let Some(&oldest) = self.pq_epoch_keys_root_cache.keys().next() {
+                                self.pq_epoch_keys_root_cache.remove(&oldest);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    root
+                };
+            let header = self.core.chain.reader().header(block_hash);
+            let roster_size = self.pq_resolve_epoch_roster_size(
+                block_epoch,
+                epoch_len,
+                block_hash,
+                header.as_ref(),
+            );
+            let raw_sidecar = self
+                .pq
+                .as_ref()
+                .and_then(|pq| pq.gossip().sidecars().get(block_epoch, block_hash));
+            let item = Self::pq_build_streamed_block_item(
+                n,
+                block_hash,
+                header.as_ref(),
+                raw_sidecar.as_deref().map(|b| b.as_ref()),
+                roster_size,
+            );
+            let _ = prover.record_block(block_epoch, pq_keys_root, item);
+            self.pq_streamed_head = Some((n, block_hash));
+        }
+    }
+
+    /// `PQRegistry.pqKeysRoot[epoch]` at block `at`, or at the head when the state of `at` is gone
+    /// (`--gcmode full` keeps a window of recent states; a fresh sync or a restart asks for older
+    /// epochs). The slot is written once, at the gap block of `epoch - 1`, and never rewritten, so
+    /// the head holds the same value (as in the matching xOneGo change). Zero when neither state reads.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_keys_root_of(core: &Core, epoch: u64, at: B256) -> B256 {
         use xone_consensus::v2::pq_registry_a1::{
             mapping_u64_slot, PQ_REGISTRY_A1_ADDRESS, SLOT_PQ_KEYS_ROOT,
         };
         use xone_state::StateRead;
-
-        let Some(epoch_len) = self.pq.as_ref().map(|pq| pq.epoch_len()) else {
-            return;
+        let slot = mapping_u64_slot(epoch, SLOT_PQ_KEYS_ROOT);
+        let read = |h: B256| {
+            let st = core.owned_state(h)?;
+            let v = st.storage(PQ_REGISTRY_A1_ADDRESS, slot);
+            (!st.read_failed()).then(|| B256::from(v.to_be_bytes::<32>()))
         };
+        read(at)
+            .or_else(|| {
+                let head = core.head().1;
+                tracing::debug!(
+                    target: "pq_epoch_prover",
+                    epoch,
+                    %at,
+                    %head,
+                    "state of the epoch's block is pruned: pqKeysRoot read at the head"
+                );
+                read(head)
+            })
+            .unwrap_or(B256::ZERO)
+    }
+
+    /// and record it in `NodeEpochView` so `0xe6..=0xe8` relay checks 2..=4 can accept proofs.
+    /// The roots of epoch `epoch` read from the canonical chain, with its block hashes; `None`
+    /// when the epoch is not complete on the chain or its registry holds no key root.
+    #[cfg(feature = "pq-devnet")]
+    fn epoch_roots_of(
+        core: &Core,
+        epoch: u64,
+        epoch_len: u64,
+        roster: &mut dyn FnMut(B256, Option<&Header>) -> usize,
+    ) -> Option<(super::pq_gossip::EpochRoots, Vec<B256>)> {
+        use xone_consensus::v2::pq_epoch_prover::{compute_headers_root, supermajority_quorum};
+
         let start = epoch.saturating_mul(epoch_len);
         let end = start.saturating_add(epoch_len).saturating_sub(1);
-        let reader = self.core.chain.reader();
-        let Some(last_block_hash) = reader.canonical_hash(end) else {
-            return;
-        };
+        let reader = core.chain.reader();
+        let last_block_hash = reader.canonical_hash(end)?;
         let mut hashes = Vec::with_capacity(usize::try_from(epoch_len).unwrap_or(900));
         for n in start..=end {
-            let Some(h) = reader.canonical_hash(n) else {
-                return;
-            };
-            hashes.push(h);
+            hashes.push(reader.canonical_hash(n)?);
         }
         let headers_root = compute_headers_root(&hashes);
-        let pq_keys_root = self
-            .core
-            .owned_state(last_block_hash)
-            .map(|st| {
-                let slot = mapping_u64_slot(epoch, SLOT_PQ_KEYS_ROOT);
-                B256::from(st.storage(PQ_REGISTRY_A1_ADDRESS, slot).to_be_bytes::<32>())
-            })
-            .unwrap_or(B256::ZERO);
+        let pq_keys_root = Self::pq_keys_root_of(core, epoch, last_block_hash);
         if pq_keys_root.is_zero() {
-            return;
+            tracing::warn!(
+                target: "pq_epoch_prover",
+                epoch,
+                %last_block_hash,
+                "no pqKeysRoot for completed PQ epoch: its roots stay unrecorded"
+            );
+            return None;
         }
-        let roster_size = reader
-            .header(last_block_hash)
-            .map(|h| h.validators.len() / 20)
-            .filter(|&n| n > 0)
-            .unwrap_or(4);
+        let last_header = reader.header(last_block_hash);
+        let roster_size = roster(last_block_hash, last_header.as_ref());
         let min_quorum = supermajority_quorum(roster_size);
+        let public_inputs_hash = Self::pq_v06_public_inputs(
+            core,
+            epoch,
+            epoch_len,
+            &hashes,
+            headers_root,
+            pq_keys_root,
+            &|i| reader.header(hashes[i]),
+        )
+        .map(|v06| v06.public_inputs_hash());
         let roots = super::pq_gossip::EpochRoots {
             last_block_hash,
             headers_root,
             pq_keys_root,
             min_quorum,
+            public_inputs_hash,
+            stark: core.spec.pq_stark_epoch_block.is_active(start),
         };
+        Some((roots, hashes))
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn pq_record_completed_epoch(&mut self, epoch: u64) {
+        let Some(epoch_len) = self.pq.as_ref().map(|pq| pq.epoch_len()) else {
+            return;
+        };
+        let core = self.core.clone();
+        let Some((roots, hashes)) =
+            Self::epoch_roots_of(&core, epoch, epoch_len, &mut |hash, header| {
+                self.pq_resolve_epoch_roster_size(epoch, epoch_len, hash, header)
+            })
+        else {
+            return;
+        };
+        let last_block_hash = roots.last_block_hash;
+        let headers_root = roots.headers_root;
+        let pq_keys_root = roots.pq_keys_root;
+        let min_quorum = roots.min_quorum;
         if let Some(pq) = self.pq.as_mut() {
             if pq.record_committed_epoch(epoch, roots) {
                 tracing::debug!(
@@ -4076,17 +6966,10 @@ impl Follower {
         }
         if let Some(signer) = self.epoch_attestation_signer.clone() {
             if !self.epoch_attested.contains(&epoch) {
-                self.pq_originate_epoch_attestation(
-                    epoch,
-                    epoch_len,
-                    last_block_hash,
-                    headers_root,
-                    pq_keys_root,
-                    &hashes,
-                    &signer,
-                );
+                self.pq_originate_epoch_attestation(epoch, epoch_len, &roots, &hashes, &signer);
             }
         }
+        self.pq_check_waiting_attestations();
         self.pq_try_enqueue_epoch_proof(epoch);
     }
 
@@ -4105,14 +6988,13 @@ impl Follower {
         };
         let mut leaves = Vec::new();
         for candidate in xone_state::system_contracts::validator_0x88::candidates(&st) {
+            let current_owner =
+                xone_state::system_contracts::validator_0x88::candidate_owner(&st, candidate);
             let record =
                 read_candidate_record(candidate, |s| st.storage(PQ_REGISTRY_A1_ADDRESS, s));
-            if let Some(k) = record.effective_at(epoch) {
-                leaves.push(ActiveKeyLeaf {
-                    candidate,
-                    scheme_id: k.scheme_id,
-                    active_pk: k.public_key.to_vec(),
-                });
+            let keys = record.effective_keys_for_owner(epoch, current_owner);
+            if let Some(leaf) = ActiveKeyLeaf::from_effective_keys(candidate, &keys) {
+                leaves.push(leaf);
             }
         }
         leaves.sort_by_key(|l| l.candidate);
@@ -4120,23 +7002,18 @@ impl Follower {
     }
 
     #[cfg(feature = "pq-devnet")]
-    #[allow(clippy::too_many_arguments)]
     fn pq_originate_epoch_attestation(
         &mut self,
         epoch: u64,
         epoch_len: u64,
-        last_block_hash: B256,
-        headers_root: B256,
-        pq_keys_root: B256,
+        roots: &super::pq_gossip::EpochRoots,
         hashes: &[B256],
         signer: &EpochAttestationSigner,
     ) {
-        use xone_consensus::v2::pq_epoch_prover::{
-            compute_epoch_sidecar_commitment, encode_epoch_attestation_sidecar,
-            epoch_attestation_digest,
-        };
+        use xone_consensus::v2::pq_epoch_prover::encode_epoch_attestation_sidecar;
         use xone_net::pq_sidecar::SidecarChunk;
 
+        let last_block_hash = roots.last_block_hash;
         let leaves = self.pq_active_leaves(epoch, last_block_hash);
         let Some((seat_idx, leaf)) = leaves
             .iter()
@@ -4145,19 +7022,9 @@ impl Follower {
         else {
             return;
         };
-        let quorum_cert_count = u32::try_from(epoch_len).unwrap_or(60).max(1);
-        let sidecar_commitment =
-            compute_epoch_sidecar_commitment(epoch, last_block_hash, headers_root);
-        let digest = epoch_attestation_digest(
-            epoch,
-            last_block_hash,
-            headers_root,
-            pq_keys_root,
-            B256::ZERO,
-            sidecar_commitment,
-            quorum_cert_count,
-        );
-        let Some(signature) = signer.sign_for_leaf(leaf, digest) else {
+        let (digest, _, _) = Self::pq_epoch_digest(epoch, epoch_len, roots);
+        let at = self.pq_attestation_leaf(last_block_hash).map(|(_, l)| l);
+        let Some(signature) = signer.sign_for_leaf(leaf, epoch, digest, at) else {
             return;
         };
         let payload =
@@ -4206,69 +7073,184 @@ impl Follower {
         }
     }
 
+    /// Takes a `0xe5` chunk that carries an epoch attestation, when this node runs the prover. It is
+    /// checked against the committed epoch; one for an epoch that is about to be recorded waits.
     #[cfg(feature = "pq-devnet")]
-    fn pq_ingest_attestation_sidecar(&mut self, raw_body: &[u8]) {
+    fn pq_ingest_attestation_sidecar(&mut self, peer: PeerId, raw_body: &[u8]) {
         use xone_consensus::v2::pq_epoch_prover::decode_epoch_attestation_sidecar;
         use xone_net::pq_sidecar::SidecarChunk;
 
+        if self.epoch_prover.is_none() {
+            return;
+        }
         let Ok(chunk) = SidecarChunk::decode(raw_body) else {
             return;
         };
-        let Some((att_epoch, candidate, scheme_id, signature)) =
+        let Some((epoch, candidate, scheme_id, signature)) =
             decode_epoch_attestation_sidecar(chunk.payload.as_ref())
         else {
             return;
         };
-        if att_epoch != chunk.epoch || scheme_id != chunk.scheme_id {
+        if epoch != chunk.epoch
+            || scheme_id != chunk.scheme_id
+            || self.epoch_proved_or_queued.contains(&epoch)
+        {
             return;
         }
-        self.epoch_attestations
-            .entry(att_epoch)
-            .or_default()
-            .insert(candidate, (scheme_id, signature));
-        while self.epoch_attestations.len() > 16 {
-            if let Some(&oldest) = self.epoch_attestations.keys().next() {
-                self.epoch_attestations.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-        self.pq_try_enqueue_epoch_proof(att_epoch);
-    }
-
-    #[cfg(feature = "pq-devnet")]
-    fn pq_try_enqueue_epoch_proof(&mut self, epoch: u64) {
-        use xone_consensus::v2::pq_epoch_prover::{
-            compute_epoch_sidecar_commitment, epoch_attestation_digest, EpochProofInput,
-            EpochQuorumAttestation,
-        };
-        use xone_consensus::v2::pq_keys_root::{pq_keys_root as compute_root, prove_inclusion};
-
-        let Some(prover) = self.epoch_prover.as_ref() else {
-            return;
-        };
-        if self.epoch_proved_or_queued.contains(&epoch) {
-            return;
-        }
-        let Some((roots, epoch_len)) = self
+        let Some((recorded, epoch_len)) = self
             .pq
             .as_ref()
-            .and_then(|pq| pq.epoch_view().get(epoch).map(|r| (r, pq.epoch_len())))
+            .map(|pq| (pq.epoch_view().get(epoch).is_some(), pq.epoch_len()))
         else {
             return;
         };
-        let Some(raw_atts) = self.epoch_attestations.get(&epoch) else {
-            return;
+        let a = super::epoch_attestations::Attestation {
+            epoch,
+            candidate,
+            scheme_id,
+            signature,
         };
-        if raw_atts.len() < usize::from(roots.min_quorum) {
+        if recorded {
+            let (max, now) = (ATT_FAILED_PER_PEER_SEC, Instant::now());
+            if self.att_failed.is_used_up(max, &peer, now) {
+                // it may be valid and come only once: the next second checks it
+                self.epoch_attestations.keep_early(peer, a);
+            } else if self.pq_check_attestation(peer, a, now) {
+                self.pq_try_enqueue_epoch_proof(epoch);
+            }
             return;
         }
-        let leaves = self.pq_active_leaves(epoch, roots.last_block_hash);
-        if compute_root(&leaves).ok() != Some(roots.pq_keys_root) {
+        // an honest validator signs once the epoch is complete, so it is at most one ahead of us
+        let ours = self.core.head().0 / epoch_len.max(1);
+        if epoch.abs_diff(ours) <= 1 {
+            self.epoch_attestations.keep_early(peer, a);
+        }
+    }
+
+    /// Checks an attestation of a recorded epoch; `true` when it is now stored. A bad signature counts
+    /// against the peer's [`ATT_FAILED_PER_PEER_SEC`].
+    #[cfg(feature = "pq-devnet")]
+    fn pq_check_attestation(
+        &mut self,
+        peer: PeerId,
+        a: super::epoch_attestations::Attestation,
+        now: Instant,
+    ) -> bool {
+        self.pq_open_epoch_attestations(a.epoch);
+        let ok = self.epoch_attestations.add(a);
+        if ok == Some(false) {
+            self.att_failed
+                .allow_up_to(ATT_FAILED_PER_PEER_SEC, peer, now);
+        }
+        ok == Some(true)
+    }
+
+    /// Checks the attestations that wait, once their epoch is recorded and their peer is within its
+    /// limit. Runs each second and when an epoch is recorded.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_check_waiting_attestations(&mut self) {
+        let waiting = self.epoch_attestations.take_waiting();
+        if waiting.is_empty() {
             return;
         }
-        let quorum_cert_count = u32::try_from(epoch_len).unwrap_or(60).max(1);
-        let sidecar_commitment =
+        let mut later = std::collections::VecDeque::new();
+        let mut grown = std::collections::BTreeSet::new();
+        // one clock reading for the whole tick, so a slow tick stays in one window
+        let now = Instant::now();
+        for (peer, a) in waiting {
+            let Some((recorded, epoch_len)) = self
+                .pq
+                .as_ref()
+                .map(|pq| (pq.epoch_view().get(a.epoch).is_some(), pq.epoch_len()))
+            else {
+                return;
+            };
+            let ours = self.core.head().0 / epoch_len.max(1);
+            if self.epoch_proved_or_queued.contains(&a.epoch)
+                || (!recorded && a.epoch.abs_diff(ours) > 1)
+            {
+                continue;
+            }
+            let max = ATT_FAILED_PER_PEER_SEC;
+            if !recorded || self.att_failed.is_used_up(max, &peer, now) {
+                later.push_back((peer, a));
+                continue;
+            }
+            let epoch = a.epoch;
+            if self.pq_check_attestation(peer, a, now) {
+                grown.insert(epoch);
+            }
+        }
+        self.epoch_attestations.put_back(later);
+        for epoch in grown {
+            self.pq_try_enqueue_epoch_proof(epoch);
+        }
+    }
+
+    /// WP v0.6 section 5.3 public inputs of `epoch` from the canonical `hashes` of its blocks, or
+    /// `None` before the `pqV06SidecarBlock` row (the whole epoch must be past it, so every block
+    /// carries an `ExtraFieldsV3` signer bitmap; epochs before it keep v0.5 proofs).
+    ///
+    /// Each block contributes the QC signer bitmap of its `ExtraFieldsV3`; a header without one
+    /// (block 0) contributes an all-zero bitmap. The key set of epoch `E` is `pqKeysRoot[E]`,
+    /// written once at the gap block of `E - 1` (slot 8 is monotonic, so it is never rewritten), so
+    /// no key-set change takes effect inside `E`: `next_pq_keys_root` and `key_switch_index` are
+    /// `None`, and a different key set at that gap block gives a different `pq_keys_root` and hash.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_v06_public_inputs(
+        core: &Core,
+        epoch: u64,
+        epoch_len: u64,
+        hashes: &[B256],
+        headers_root: B256,
+        pq_keys_root: B256,
+        header: &dyn Fn(usize) -> Option<Header>,
+    ) -> Option<xone_consensus::v2::pq_epoch_prover::V06EpochPublicInputs> {
+        use xone_consensus::v2::pq_epoch_prover::{V06EpochPublicInputs, V06_SIGNER_BITMAP_BYTES};
+
+        if !core
+            .spec
+            .pq_v06_sidecar_block
+            .is_active(epoch.saturating_mul(epoch_len))
+            || u64::try_from(hashes.len()).ok() != Some(epoch_len)
+        {
+            return None;
+        }
+        let block_signer_bitmaps = (0..hashes.len())
+            .map(|i| {
+                header(i)
+                    .and_then(|hd| hd.extra_fields_v3().ok())
+                    .map_or([0u8; V06_SIGNER_BITMAP_BYTES], |e| {
+                        e.quorum_cert.signer_bitmap
+                    })
+            })
+            .collect();
+        let v06 = V06EpochPublicInputs {
+            epoch,
+            last_block_hash: *hashes.last()?,
+            headers_root,
+            pq_keys_root,
+            next_pq_keys_root: None,
+            key_switch_index: None,
+            block_signer_bitmaps,
+        };
+        v06.validate().is_ok().then_some(v06)
+    }
+
+    /// The digest that the attestations of a committed epoch sign, with its sidecar commitment and
+    /// certificate count.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_epoch_digest(
+        epoch: u64,
+        epoch_len: u64,
+        roots: &super::pq_gossip::EpochRoots,
+    ) -> (B256, B256, u32) {
+        use xone_consensus::v2::pq_epoch_prover::{
+            compute_epoch_sidecar_commitment, epoch_attestation_digest,
+            v06_epoch_attestation_digest,
+        };
+        let count = u32::try_from(epoch_len).unwrap_or(60).max(1);
+        let commitment =
             compute_epoch_sidecar_commitment(epoch, roots.last_block_hash, roots.headers_root);
         let digest = epoch_attestation_digest(
             epoch,
@@ -4276,26 +7258,101 @@ impl Follower {
             roots.headers_root,
             roots.pq_keys_root,
             B256::ZERO,
-            sidecar_commitment,
-            quorum_cert_count,
+            commitment,
+            count,
         );
-        let mut verified = Vec::with_capacity(raw_atts.len());
-        for (&candidate, (scheme_id, sig)) in raw_atts {
-            let Some(leaf) = leaves
-                .iter()
-                .find(|l| l.candidate == candidate && l.scheme_id == *scheme_id)
-            else {
+        // From the v0.6 row on, validators sign the section 5.3 public inputs too.
+        let digest = match roots.public_inputs_hash {
+            Some(h) => v06_epoch_attestation_digest(digest, h),
+            None => digest,
+        };
+        (digest, commitment, count)
+    }
+
+    /// Reads the key leaves of a recorded epoch, once per chain, so its attestations can be checked.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_open_epoch_attestations(&mut self, epoch: u64) {
+        let Some((roots, epoch_len)) = self
+            .pq
+            .as_ref()
+            .and_then(|pq| pq.epoch_view().get(epoch).map(|r| (r, pq.epoch_len())))
+        else {
+            return;
+        };
+        let last = roots.last_block_hash;
+        if self.epoch_attestations.is_open(epoch, last) || !self.epoch_attestations.has_room(epoch)
+        {
+            return;
+        }
+        let mut leaves = self.pq_active_leaves(epoch, last);
+        if xone_consensus::v2::pq_keys_root::pq_keys_root(&leaves).ok() != Some(roots.pq_keys_root)
+        {
+            leaves.clear();
+        }
+        let (digest, _, _) = Self::pq_epoch_digest(epoch, epoch_len, &roots);
+        let leansig_leaf = self.pq_attestation_leaf(last).map(|(_, l)| l);
+        self.epoch_attestations
+            .open(epoch, last, digest, leaves, leansig_leaf);
+    }
+
+    /// The V2 round of the epoch's last block `last` and the leanSig epoch-attestation leaf
+    /// `1 + 4 * (round - r0) + 3`; `None` without that header or without r0.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_attestation_leaf(&self, last: B256) -> Option<(u64, u32)> {
+        use xone_evm::pq_leansig as ls;
+        let round = {
+            let h = self.core.hist.read();
+            let h = h.header_by_hash(last)?;
+            h.extra_fields_v3()
+                .map(|e| e.round)
+                .or_else(|_| h.extra_fields_v2().map(|e| e.round))
+                .ok()?
+        };
+        let origin = xone_consensus::v2::hybrid::leansig_origin_of(self.core.spec.chain_id)?;
+        Some((
+            round,
+            ls::consensus_leaf(round, origin, ls::MSG_EPOCH_ATTESTATION)?,
+        ))
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn pq_try_enqueue_epoch_proof(&mut self, epoch: u64) {
+        use xone_consensus::v2::pq_epoch_prover::{EpochProofInput, EpochQuorumAttestation};
+        use xone_consensus::v2::pq_keys_root::prove_inclusion;
+
+        if self.epoch_prover.is_none() || self.epoch_proved_or_queued.contains(&epoch) {
+            return;
+        }
+        let Some(prover) = self.epoch_prover.as_ref() else {
+            return;
+        };
+        let Some((roots, epoch_len)) = self
+            .pq
+            .as_ref()
+            .and_then(|pq| pq.epoch_view().get(epoch).map(|r| (r, pq.epoch_len())))
+        else {
+            return;
+        };
+        if !self
+            .epoch_attestations
+            .is_open(epoch, roots.last_block_hash)
+        {
+            return;
+        }
+        let Some((leaves, signatures)) = self.epoch_attestations.verified(epoch) else {
+            return;
+        };
+        if signatures.len() < usize::from(roots.min_quorum) {
+            return;
+        }
+        let (_, sidecar_commitment, quorum_cert_count) =
+            Self::pq_epoch_digest(epoch, epoch_len, &roots);
+        let mut verified = Vec::with_capacity(signatures.len());
+        for (&candidate, sig) in signatures {
+            let Some(leaf) = leaves.iter().find(|l| l.candidate == candidate) else {
                 continue;
             };
-            if !xone_evm::precompiles::pq_devnet_verify(
-                leaf.scheme_id,
-                &leaf.active_pk,
-                digest.as_slice(),
-                sig,
-            ) {
-                continue;
-            }
-            let Ok((_, key_proof)) = prove_inclusion(&leaves, candidate) else {
+            let Ok((_, key_proof)) = prove_inclusion(leaves, candidate) else {
                 continue;
             };
             verified.push(EpochQuorumAttestation {
@@ -4307,6 +7364,33 @@ impl Follower {
         if verified.len() < usize::from(roots.min_quorum) {
             return;
         }
+        // Rebuild the v0.6 public inputs from the canonical chain; a reorg since the epoch was
+        // recorded changes the hash, and the job waits for the epoch to be recorded again.
+        let v06_public_inputs = match roots.public_inputs_hash {
+            None => None,
+            Some(h) => {
+                let start = epoch.saturating_mul(epoch_len);
+                let reader = self.core.chain.reader();
+                let hashes: Option<Vec<B256>> = (start..start.saturating_add(epoch_len))
+                    .map(|n| reader.canonical_hash(n))
+                    .collect();
+                let v06 = hashes.and_then(|hashes| {
+                    Self::pq_v06_public_inputs(
+                        &self.core,
+                        epoch,
+                        epoch_len,
+                        &hashes,
+                        roots.headers_root,
+                        roots.pq_keys_root,
+                        &|i| reader.header(hashes[i]),
+                    )
+                });
+                match v06 {
+                    Some(v06) if v06.public_inputs_hash() == h => Some(v06),
+                    _ => return,
+                }
+            }
+        };
         let input = EpochProofInput {
             epoch,
             last_block_hash: roots.last_block_hash,
@@ -4317,9 +7401,10 @@ impl Follower {
             quorum_cert_count,
             quorum_threshold: roots.min_quorum,
             attestations: verified,
+            v06_public_inputs,
         };
         let att_count = input.attestations.len();
-        match prover.enqueue(input) {
+        match prover.commit_epoch(input) {
             Ok(()) => {
                 self.epoch_proved_or_queued.insert(epoch);
                 while self.epoch_proved_or_queued.len() > 64 {
@@ -4349,7 +7434,12 @@ impl Follower {
     }
 
     async fn on_event(&mut self, ev: Event) {
+        self.charge_deferred_frame_refusals();
         match ev {
+            #[cfg(feature = "pq-devnet")]
+            Event::RetainedSidecarRequest { request, .. } => {
+                self.pq_serve_retained_sidecar(request)
+            }
             Event::Connected {
                 peer,
                 version,
@@ -4375,12 +7465,17 @@ impl Follower {
                         version,
                         rank,
                         head,
+                        shown: head,
                         cap: PeerCap::default(),
                     },
                 );
                 #[cfg(feature = "pq-devnet")]
-                if let Some(pq) = self.pq.as_mut() {
-                    pq.on_connected(peer, version);
+                {
+                    // Refresh the sync state before the new peer can exchange 0xe6..=0xe8.
+                    self.pq_refresh_syncing();
+                    if let Some(pq) = self.pq.as_mut() {
+                        pq.on_connected(peer, version);
+                    }
                 }
                 // geth `syncTransactions`: the new peer is sent the pending pool
                 self.pool.sync_new_peer(&peer, version);
@@ -4410,17 +7505,24 @@ impl Follower {
                     self.kick();
                 }
             }
-            Event::Disconnected { peer } => {
+            Event::Disconnected { peer, .. } => {
                 #[cfg(feature = "pq-devnet")]
                 if let Some(pq) = self.pq.as_mut() {
                     let actions = pq.on_disconnected(&peer);
                     self.pq_apply(actions);
                 }
+                #[cfg(feature = "pq-devnet")]
+                self.pq_sync_refs
+                    .retain(|(p, r)| *p != peer || self.peers.pq_cert_wanted(r));
                 self.known.remove(&peer);
                 self.drop_claim(&peer);
                 self.forget_announced(&peer);
+                self.fetch_released();
                 // the proof was bound to a peer session
                 self.progress.confirmed.store(false, Ordering::Relaxed);
+                #[cfg(feature = "pq-devnet")]
+                // Recompute after the peer left: without peers the caught-up state ends.
+                self.pq_refresh_syncing();
                 if self.inflights.remove(&peer).is_some() {
                     if let Some(b) = self.batch.as_mut() {
                         b.release(&peer);
@@ -4431,19 +7533,119 @@ impl Follower {
             Event::Message { peer, msg, .. } => match msg {
                 #[cfg(feature = "pq-devnet")]
                 Message::Opaque { code, ref item }
+                    if matches!(
+                        code,
+                        xone_net::eth::codes::VOTE_ANNOUNCE | xone_net::eth::codes::VOTE_BODY
+                    ) =>
+                {
+                    self.pq_advance_head();
+                    self.pq_on_vote_gossip(&peer, code, &item.0);
+                }
+                #[cfg(feature = "pq-devnet")]
+                Message::Opaque {
+                    code: xone_net::eth::codes::SYNC_INFO,
+                    ref item,
+                } => {
+                    let mut slice = item.0.as_ref();
+                    if let Ok(info) =
+                        <xone_primitives::SyncInfoRef as alloy_rlp::Decodable>::decode(&mut slice)
+                    {
+                        if slice.is_empty() {
+                            self.pq_remember_sync_ref(peer, info);
+                            // Fetch by hash only what is not held. A TC that came attached in a
+                            // verified TC sidecar is held under its certificate hash
+                            // (`pq_hold_sidecar_tc`), so it is not fetched again.
+                            use xone_net::pq_sidecar::CertKind;
+                            for (kind, hash) in [
+                                (CertKind::Qc, info.highest_qc_hash),
+                                (CertKind::Tc, info.highest_tc_hash),
+                            ] {
+                                if self.pq_held_cert(kind, hash).is_none() {
+                                    let _ = self.peers.request_missing_cert(&peer, kind, hash);
+                                }
+                            }
+                        }
+                    }
+                }
+                #[cfg(feature = "pq-devnet")]
+                Message::Opaque { code, ref item }
                     if xone_net::eth::codes::PQ_WIRE_RESERVED.contains(&code) =>
                 {
                     self.pq_advance_head();
-                    if let Some(pq) = self.pq.as_mut() {
-                        let reader = self.core.chain.reader();
-                        if let Some(actions) =
-                            pq.on_message_with(&peer, code, &item.0, |h| reader.header(h).is_some())
+                    if code == xone_net::pq_sidecar::SIDECAR_CODE
+                        && item.0.starts_with(xone_net::pq_sidecar::TC_SIDECAR_MAGIC)
+                    {
+                        if self.pq.is_some()
+                            && self.pq_on_tc_sidecar(peer, &item.0) == Judged::Invalid
                         {
+                            // malformed, or the TC signatures fail cryptographic verification
+                            // against the timeout keys and masternodes of the TC's epoch
+                            self.peers.disconnect(
+                                &peer,
+                                xone_net::rlpx::DisconnectReason::SubprotocolError,
+                            );
+                        }
+                    } else if code == xone_net::pq_sidecar::SIDECAR_CODE
+                        && item.0.starts_with(xone_net::pq_sidecar::CERT_RESP_MAGIC)
+                    {
+                        // Hash-validated by CertRefFetcher in peer sessions; never inserted into
+                        // SidecarStore. Verify the certificate and apply it to pending SyncInfoRefs.
+                        self.pq_on_cert_response(&peer, &item.0);
+                    } else if !self.pq_on_awaited_sidecar(peer, code, &item.0).await {
+                        let actions = self.pq.as_mut().and_then(|pq| {
+                            let reader = self.core.chain.reader();
+                            pq.on_message_with(&peer, code, &item.0, |h| reader.header(h).is_some())
+                        });
+                        if let Some(actions) = actions {
                             self.pq_apply(actions);
                         }
-                    }
-                    if code == xone_net::pq_sidecar::SIDECAR_CODE {
-                        self.pq_ingest_attestation_sidecar(&item.0);
+                        if code == xone_net::pq_sidecar::SIDECAR_CODE {
+                            if let Ok(chunk) = xone_net::pq_sidecar::SidecarChunk::decode(&item.0) {
+                                if let Some(header) =
+                                    self.core.chain.reader().header(chunk.block_hash)
+                                {
+                                    if let Ok(extra) = header.extra_fields_v3() {
+                                        if let Some(pq) = self.pq.as_mut() {
+                                            let _ = pq.gossip_mut().sidecars_mut().settle(
+                                                chunk.epoch,
+                                                chunk.block_hash,
+                                                |raw| sidecar_matches(&header, &extra, raw),
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some(payload) = self.pq.as_ref().and_then(|pq| {
+                                    pq.gossip()
+                                        .sidecars()
+                                        .get_in_memory(chunk.epoch, chunk.block_hash)
+                                }) {
+                                    if let Ok(decoded) =
+                                        xone_net::pq_sidecar::ConsensusSidecarPayload::decode(
+                                            &payload,
+                                        )
+                                    {
+                                        self.core.v06.record_settled_qc_sigs(
+                                            chunk.block_hash,
+                                            decoded.qc_sigs,
+                                        );
+                                    }
+                                    self.peers.cache_pq_sidecar(
+                                        chunk.epoch,
+                                        chunk.block_hash,
+                                        chunk.scheme_id,
+                                        payload,
+                                    );
+                                    self.pq_note_sidecar_complete(
+                                        chunk.epoch,
+                                        chunk.block_hash,
+                                        &peer,
+                                    );
+                                }
+                            }
+                        }
+                        if code == xone_net::pq_sidecar::SIDECAR_CODE {
+                            self.pq_ingest_attestation_sidecar(peer, &item.0);
+                        }
                     }
                 }
                 Message::BlockHeaders { id, headers } if self.matches(&peer, id) => {
@@ -4453,6 +7655,11 @@ impl Follower {
                             self.on_headers(peer, origin, headers).await;
                         }
                         Some(Stage::Fork(_)) => self.on_fork_headers(peer, headers),
+                        #[cfg(feature = "pq-devnet")]
+                        Some(Stage::ProofHeaders(origin)) => {
+                            let origin = *origin;
+                            self.on_proof_headers(peer, origin, headers);
+                        }
                         _ => {}
                     }
                 }
@@ -4468,6 +7675,8 @@ impl Follower {
                     self.progress
                         .last_peer_block
                         .store(super::core::now(), Ordering::Relaxed);
+                    #[cfg(feature = "pq-devnet")]
+                    self.pq_await_sidecar(&peer, &nb);
                     self.on_new_block(peer, nb).await
                 }
                 // eth/69 BlockRangeUpdate (validated by the session): the peer's latest block
@@ -4480,6 +7689,7 @@ impl Follower {
                         if let Some(p) = self.known.get_mut(&peer) {
                             p.rank = p.rank.max(latest);
                             p.head = hash;
+                            p.shown = hash;
                         }
                         if latest > 0 {
                             self.mark_claim(peer, latest);
@@ -4497,6 +7707,7 @@ impl Follower {
                         let m = a.number;
                         if let Some(p) = self.known.get_mut(&peer) {
                             p.head = a.hash;
+                            p.shown = a.hash;
                         }
                         self.mark_claim(peer, m);
                         if m > self.core.head().0 {
@@ -4514,7 +7725,7 @@ impl Follower {
                         .tx_reqs
                         .answer(&peer, TxAsk::Pooled, id, Instant::now())
                     {
-                        self.on_pooled(peer, &txs);
+                        self.on_pooled_answer(peer, id, &txs);
                     } else {
                         tracing::debug!(target: "chain", "unsolicited PooledTransactions from {} dropped", short(&peer));
                     }
@@ -4577,13 +7788,49 @@ impl Follower {
                     None => break,
                 },
                 _ = tick.tick() => {
+                    self.charge_deferred_frame_refusals();
                     self.drain_wants();
                     #[cfg(feature = "pq-devnet")]
                     {
                         self.pq_advance_head();
                         if let Some(pq) = self.pq.as_mut() {
                             let actions = pq.on_tick();
+                            let (retry, slow) = pq.on_vote_tick();
                             self.pq_apply(actions);
+                            // announced a body and did not serve it in time: a light score, so an
+                            // honest peer that is slow once in a while stays
+                            for peer in slow {
+                                self.peers
+                                    .report(&peer, xone_primitives::limits::Offence::Useless);
+                            }
+                            for (peer, code, body) in retry {
+                                let msg = Message::Opaque {
+                                    code,
+                                    item: xone_net::eth::Raw(body.into()),
+                                };
+                                let _ = self.peers.send(&peer, msg);
+                            }
+                        }
+                        self.peers.pq_vote_tick();
+                        let avail = self.peers.pq_sidecar_tick();
+                        self.pq_report_sidecar_actions(&avail);
+                        super::pq_gossip::record_sidecar_availability(
+                            self.peers.pq_sidecar_avail_stats(),
+                            self.sidecar_wait.blocks.len(),
+                        );
+                        self.pq_batch_sidecar_tick().await;
+                        self.pq_check_waiting_attestations();
+                        for (kind, hash) in self.peers.pq_cert_fetch_tick() {
+                            tracing::debug!(
+                                target: "chain",
+                                ?kind,
+                                %hash,
+                                "SyncInfoRef certificate fetch timed out; round-timeout recovery proceeds"
+                            );
+                            self.pq_sync_refs.retain(|(_, r)| match kind {
+                                xone_net::pq_sidecar::CertKind::Qc => r.highest_qc_hash != hash,
+                                xone_net::pq_sidecar::CertKind::Tc => r.highest_tc_hash != hash,
+                            });
                         }
                     }
                     let now = Instant::now();
@@ -4595,10 +7842,15 @@ impl Follower {
                         .collect();
                     for p in expired {
                         self.record_timeout(p);
+                        let sibling = self.sibling_asked_of(&p);
                         self.ban(p, "request timed out");
+                        if let Some(hash) = sibling {
+                            self.ask_another_for_sibling(hash);
+                        }
                     }
                     self.banned.retain(|_, t| *t > now);
                     self.custody_tick(now);
+                    self.fetch_tick(now);
                     let fallback = self.avail.expire(now.into_std());
                     self.send_cell_fetches(fallback);
                     self.import_parked().await;
@@ -4637,6 +7889,14 @@ pub struct ChainService {
     /// Validator-side PQ epoch attestation signer (`--mine.pq-key` on validator nodes only).
     #[cfg(feature = "pq-devnet")]
     epoch_attestation_signer: Option<Arc<EpochAttestationSigner>>,
+    /// [`crate::config::Config::retain_pq_sidecars`]: keep PQ sidecars across all epochs.
+    #[cfg(feature = "pq-devnet")]
+    retain_pq_sidecars: bool,
+    /// `--pq.sidecar.disk-bytes` and `--pq.sidecar.disk-entries`.
+    #[cfg(feature = "pq-devnet")]
+    pq_sidecar_disk: (u64, usize),
+    #[cfg(feature = "pq-devnet")]
+    pq_sidecar_retain_blocks: u64,
     /// The follower, the event pump and the data server are critical workers.
     supervisor: crate::lifecycle::Supervisor,
 }
@@ -4719,6 +7979,8 @@ impl ChainService {
         progress.start.store(n, Ordering::Relaxed);
         progress.highest.store(n, Ordering::Relaxed);
         progress.proven.store(n, Ordering::Relaxed);
+        #[cfg(feature = "pq-devnet")]
+        let retain_pq_sidecars = core.archive;
         Self {
             core,
             rt,
@@ -4740,8 +8002,38 @@ impl ChainService {
             epoch_prover: None,
             #[cfg(feature = "pq-devnet")]
             epoch_attestation_signer: None,
+            #[cfg(feature = "pq-devnet")]
+            retain_pq_sidecars,
+            #[cfg(feature = "pq-devnet")]
+            pq_sidecar_disk: (
+                xone_net::pq_sidecar::MAX_SIDECAR_DISK_BYTES,
+                xone_net::pq_sidecar::MAX_SIDECAR_DISK_ENTRIES,
+            ),
+            #[cfg(feature = "pq-devnet")]
+            pq_sidecar_retain_blocks: 0,
             supervisor: Default::default(),
         }
+    }
+
+    /// Set PQ sidecar retention from [`crate::config::Config::retain_pq_sidecars`].
+    #[cfg(feature = "pq-devnet")]
+    pub fn with_retain_pq_sidecars(mut self, retain: bool) -> Self {
+        self.retain_pq_sidecars = retain;
+        self
+    }
+
+    /// Set `--pq.sidecar.retain-blocks`.
+    #[cfg(feature = "pq-devnet")]
+    pub fn with_pq_sidecar_retain_blocks(mut self, blocks: u64) -> Self {
+        self.pq_sidecar_retain_blocks = blocks;
+        self
+    }
+
+    /// Set the sidecar disk budget from `--pq.sidecar.disk-bytes` and `--pq.sidecar.disk-entries`.
+    #[cfg(feature = "pq-devnet")]
+    pub fn with_pq_sidecar_disk(mut self, bytes: u64, entries: usize) -> Self {
+        self.pq_sidecar_disk = (bytes, entries);
+        self
     }
 }
 
@@ -4776,7 +8068,6 @@ impl Service for ChainService {
             started: Instant::now(),
             bad_txs: HashMap::new(),
             next_id: 0,
-            pending_cells: HashSet::new(),
             avail: super::custody::Availability::default(),
             ann: Announced::default(),
             blob_sidecars: BlobSidecars::default(),
@@ -4786,17 +8077,53 @@ impl Service for ChainService {
             batch: None,
             bft: self.bft.take(),
             #[cfg(feature = "pq-devnet")]
-            pq: pq_gossip_for(&self.core.spec),
+            pq: pq_gossip_for(
+                &self.core.spec,
+                self.retain_pq_sidecars,
+                Some(self.core.dir.as_path()),
+                self.pq_sidecar_disk,
+            )
+            .map(|pq| pq.with_retain_blocks(self.pq_sidecar_retain_blocks))
+            .map(|pq| pq.with_epoch_prover(self.epoch_prover.clone()))
+            .map(|g| g.with_sig_cache(self.core.v06.sig_cache().clone())),
+            #[cfg(feature = "pq-devnet")]
+            pq_p0_sampled_head: None,
+            #[cfg(feature = "pq-devnet")]
+            pq_streamed_head: None,
+            #[cfg(feature = "pq-devnet")]
+            pq_epoch_keys_root_cache: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_epoch_roster_size_cache: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist: None,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_next: 0,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_committed: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_v06_hash: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_tried: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_cov_epoch: 0,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_reads: 0,
             #[cfg(feature = "pq-devnet")]
             epoch_prover: self.epoch_prover.clone(),
             #[cfg(feature = "pq-devnet")]
             epoch_attestation_signer: self.epoch_attestation_signer.clone(),
             #[cfg(feature = "pq-devnet")]
-            epoch_attestations: std::collections::BTreeMap::new(),
+            epoch_attestations: Default::default(),
             #[cfg(feature = "pq-devnet")]
             epoch_attested: std::collections::BTreeSet::new(),
             #[cfg(feature = "pq-devnet")]
             epoch_proved_or_queued: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_sync_refs: std::collections::VecDeque::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_fetched_certs: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_fetched_cert_order: std::collections::VecDeque::new(),
             gate: self.gate.clone(),
             stop_at: self.stop_at,
             halt: self.halt.clone(),
@@ -4812,8 +8139,16 @@ impl Service for ChainService {
             bft_dropped: 0,
             bft_ahead: 0,
             bft_rate: BftRate::default(),
+            #[cfg(feature = "pq-devnet")]
+            tc_rate: BftRate::default(),
+            #[cfg(feature = "pq-devnet")]
+            att_failed: BftRate::default(),
             deferred: Vec::new(),
+            sibling_asks: Default::default(),
+            sibling_relays: Default::default(),
             future: FutureQueue::default(),
+            #[cfg(feature = "pq-devnet")]
+            sidecar_wait: SidecarWait::default(),
             clock: now,
         };
         // Data requests are answered by a task of their own; the follower gets the rest.
@@ -4921,11 +8256,11 @@ pub fn decode_cells(cells: &Raw, want: usize) -> Result<Vec<Vec<Bytes>>, &'stati
 }
 
 /// The peers a received block `hash` from `from` is relayed to: every other peer whose last
-/// announcement is not that block, on a version that carries `NewBlock` (eth/69 to eth/72 dropped it).
+/// announcement is not that block (a vote for it is no announcement), on a version that carries `NewBlock` (eth/69 to eth/72 dropped it).
 fn relay_targets(known: &HashMap<PeerId, Peer>, from: &PeerId, hash: B256) -> Vec<PeerId> {
     known
         .iter()
-        .filter(|(id, p)| *id != from && p.head != hash && !(69..100).contains(&p.version))
+        .filter(|(id, p)| *id != from && p.shown != hash && !(69..100).contains(&p.version))
         .map(|(id, _)| *id)
         .collect()
 }
@@ -4951,7 +8286,162 @@ fn reply_matches(version: Option<u64>, want: u64, got: Option<u64>) -> bool {
     got == (xone_net::eth::framing(v) == Framing::RequestId).then_some(want)
 }
 
+/// Verifies the body epoch proof of block `h` during a branch adoption, against the roots of its epoch
+/// read from the chain as it is then: the epoch ends on the branch, and the recorded roots, if any,
+/// are of the chain that the adoption drops. The same verdict as [`Follower::import_part`].
+#[cfg(feature = "pq-devnet")]
+fn check_branch_epoch_proof(
+    core: &Core,
+    epoch_len: u64,
+    h: &Header,
+    ep: &xone_net::pq_sidecar::BlockEpochProof,
+) -> Result<(), (String, Fault)> {
+    let refuse = |e: &str| (format!("block {}: {e}", h.number), Fault::Sender);
+    // an epoch that has not ended below this block has no roots yet
+    let ended = ep.epoch.saturating_add(1).saturating_mul(epoch_len) <= h.number;
+    let roots = ended
+        .then(|| {
+            Follower::epoch_roots_of(core, ep.epoch, epoch_len, &mut |hash, header| {
+                Follower::roster_size_of(core, ep.epoch, epoch_len, hash, header).unwrap_or(4)
+            })
+        })
+        .flatten()
+        .ok_or_else(|| refuse("no committed epoch roots for block body epoch proof"))?
+        .0;
+    if roots.verify_body_option_b(ep.epoch, &ep.proof_bytes) {
+        Ok(())
+    } else {
+        Err(refuse(
+            "block body epoch proof failed cryptographic verification",
+        ))
+    }
+}
+
+/// Cryptographically verify a WP v0.6 `ExtraFieldsV3` block's `ConsensusSidecarPayload` `raw`
+/// against its header using the shared `PqVerifiedSigCache` before live import. `ahead` holds the
+/// blocks of the header's own chain between the history and the header. `false` when a gap block in
+/// `ahead` fixes its registry keys: nothing is checked, and the caller imports that block first.
+/// `raw` is `None` for a block of an epoch whose committed proof verified and whose sidecar no peer
+/// has (section 6, rule 5): the registry keys and the QC gap number are checked, the signatures not.
+#[cfg(feature = "pq-devnet")]
+fn check_v06_sidecar(
+    core: &Core,
+    header: &Header,
+    ahead: &[(Header, Body)],
+    raw: Option<&[u8]>,
+) -> Result<bool, (String, Fault)> {
+    let n = header.number;
+    let refuse = |why: String| (format!("block {n}: {why}"), Fault::Sender);
+    let extra = header
+        .extra_fields_v3()
+        .map_err(|e| refuse(format!("invalid ExtraFieldsV3: {e}")))?;
+    let sidecar = raw
+        .map(xone_net::pq_sidecar::ConsensusSidecarPayload::decode)
+        .transpose()
+        .map_err(|e| refuse(format!("malformed WP v0.6 consensus sidecar: {e}")))?;
+    let ctx = core
+        .hist
+        .read()
+        .sidecar_ctx(header, ahead)
+        .map_err(|e| (format!("block {n}: {e}"), Fault::Unknown))?;
+    let ctx = match ctx {
+        Some(ctx) => ctx,
+        None if ahead.is_empty() => {
+            let why = format!("block {n}: the registry keys of its epoch are not known");
+            return Err((why, Fault::Unknown));
+        }
+        None => return Ok(false),
+    };
+    let info = &extra.quorum_cert.proposed_block_info;
+    let gap = extra.quorum_cert.gap_number;
+    if gap != ctx.vote_gap {
+        return Err(refuse(format!(
+            "QC gap number {gap} is not {} of its epoch",
+            ctx.vote_gap
+        )));
+    }
+    let Some(sidecar) = sidecar else {
+        return Ok(true);
+    };
+    let qc_msg_hash = xone_consensus::v2::cert::vote_digest(info, gap);
+    let proposer = header.coinbase;
+    let spec = &core.spec;
+    let (vote_keys, seal_keys) = (ctx.keys.vote_keys.as_ref(), ctx.keys.seal_keys.as_ref());
+    // The cache is keyed by the signature bytes and message; bind the stage's ECDSA
+    // counterpart into the key so a cached post-quantum half never vouches for another
+    // ECDSA counterpart.
+    let cache_key = |sig: &[u8], ecdsa: Option<&[u8]>| -> Bytes {
+        match ecdsa {
+            Some(ec) => Bytes::from([sig, ec].concat()),
+            None => Bytes::copy_from_slice(sig),
+        }
+    };
+    let cache = core.v06.sig_cache();
+    let seal_leansig = xone_consensus::v2::hybrid::seal_lean(
+        spec,
+        header,
+        ctx.parent_switch,
+        (ctx.keys.leansig_origin, ctx.keys.leansig_p2_origin),
+    );
+    xone_net::pq_sidecar::verify_extra_v3_sidecar(
+        spec,
+        header,
+        &extra,
+        &sidecar,
+        &ctx.masternodes,
+        |_, addr, sig, ec| {
+            let msg = signer_msg(qc_msg_hash, addr, vote_keys);
+            cache.verify_or_cache(&cache_key(sig, ec), msg, || {
+                xone_consensus::v2::hybrid::sidecar_qc_signer_ok(
+                    spec, vote_keys, info, gap, addr, sig, ec,
+                )
+            })
+        },
+        |seal_msg, sig, ec| {
+            let msg = signer_msg(*seal_msg, proposer, seal_keys);
+            cache.verify_or_cache(&cache_key(sig, ec), msg, || {
+                xone_consensus::v2::hybrid::sidecar_seal_signer_ok_lean(
+                    spec,
+                    seal_keys,
+                    seal_msg,
+                    (n, extra.round),
+                    seal_leansig,
+                    proposer,
+                    sig,
+                    ec,
+                )
+            })
+        },
+    )
+    .map_err(|e| {
+        refuse(format!(
+            "WP v0.6 consensus sidecar verification failed: {e}"
+        ))
+    })?;
+    Ok(true)
+}
+
+#[cfg(feature = "pq-devnet")]
+fn signer_msg(
+    msg: B256,
+    who: Address,
+    keys: Option<&std::collections::BTreeMap<Address, Bytes>>,
+) -> B256 {
+    let key = keys.and_then(|k| k.get(&who)).map_or(&[][..], |k| &k[..]);
+    keccak256([msg.as_slice(), who.as_slice(), key].concat())
+}
+
 /// True when the import failed only because the block's timestamp is ahead of our clock.
+fn import_fault(core: &Core, e: &super::core::CoreError, blocks: &[(u64, B256)]) -> Fault {
+    if is_early(e) {
+        Fault::Early
+    } else if core.refusal(e, blocks) == super::core::Refusal::Block {
+        Fault::Sender
+    } else {
+        Fault::Local
+    }
+}
+
 fn is_early(e: &super::core::CoreError) -> bool {
     use super::core::CoreError;
     use xone_consensus::verify::HeaderError;
@@ -5492,6 +8982,7 @@ mod tests {
             transactions: vec![r],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         assert!(body_matches(&header, &body(Raw(legacy.clone()))));
         let wrapped = Raw(alloy_rlp::encode(&legacy).into());
@@ -5528,6 +9019,7 @@ mod tests {
             transactions: vec![Raw(alloy_rlp::encode(Bytes::from(vec![i; 3])).into())],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         let header = |bd: &BlockBody, n: u64| {
             let txs: Vec<_> = bd.transactions.iter().map(from_wire).collect();
@@ -5722,132 +9214,6 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].peer, b);
         assert_eq!(p.len(), 0);
-    }
-
-    /// EIP-8077 scheduling on announcements of the devnet version: a type-2 hash whose nonce is
-    /// below its source's account nonce is not fetched, a frame transaction (type 6) with the same
-    /// source and nonce is, and so is a second frame transaction with the same source and nonce
-    /// (`<source, nonce>` is not its identity). The announced source and nonce are kept for the
-    /// delivery check and leave with the delivery.
-    #[test]
-    fn sender_announce_skips_stale_nonces_but_never_frame_transactions() {
-        use xone_net::eth::NewPooledHashes;
-        let peer = PeerId::from([5u8; 64]);
-        let src = Address::repeat_byte(0xaa);
-        let ann = NewPooledHashes {
-            types: vec![0x02u8, 0x06, 0x06, 0x02].into(),
-            sizes: vec![100; 4],
-            hashes: (1..=4u8).map(B256::repeat_byte).collect(),
-            mask: None,
-            sources: Some(vec![src; 4]),
-            nonces: Some(vec![5, 5, 5, 1_000 + 5]),
-        };
-        let window: HashMap<Address, (u64, u64)> = [(src, (1_000, 1_000))].into_iter().collect();
-        let mut a = Announced::default();
-        let (take, _) = a.record_with(
-            peer,
-            &ann,
-            Instant::now(),
-            |_| false,
-            |i, typ| Follower::announce_wanted(&ann, &window, i, typ),
-        );
-        let taken: Vec<B256> = take.iter().map(|(h, _)| *h).collect();
-        assert_eq!(
-            taken,
-            vec![
-                B256::repeat_byte(2),
-                B256::repeat_byte(3),
-                B256::repeat_byte(4)
-            ]
-        );
-        let origin = a.origin_of(&peer).cloned().unwrap_or_default();
-        assert_eq!(origin.get(&B256::repeat_byte(2)), Some(&(src, 5)));
-        assert!(!origin.contains_key(&B256::repeat_byte(1)));
-        // a fetched sender or nonce unlike the announced one is the peer's fault
-        let announced = origin[&B256::repeat_byte(4)];
-        assert!(xone_builder::txpool::announce::origin_mismatch(
-            announced,
-            (Address::repeat_byte(0xbb), 1_005)
-        ));
-        assert!(!xone_builder::txpool::announce::origin_mismatch(
-            announced,
-            (src, 1_005)
-        ));
-        a.delivered(&peer, &[B256::repeat_byte(4)].into_iter().collect());
-        assert!(!a
-            .origin_of(&peer)
-            .is_some_and(|o| o.contains_key(&B256::repeat_byte(4))));
-        // an announcement without sources (every shipped version) fetches as before
-        let plain = NewPooledHashes {
-            sources: None,
-            nonces: None,
-            hashes: (11..=14u8).map(B256::repeat_byte).collect(),
-            ..ann.clone()
-        };
-        let (take, _) = a.record_with(
-            peer,
-            &plain,
-            Instant::now(),
-            |_| false,
-            |i, typ| Follower::announce_wanted(&plain, &window, i, typ),
-        );
-        assert_eq!(take.len(), 4);
-    }
-
-    /// three times the per-peer cap, announced in several messages, keeps the state and
-    /// every request at or below the caps; held and repeated hashes are not asked again; delivery,
-    /// timeout and disconnect remove entries.
-    #[test]
-    fn announcement_state_is_bounded() {
-        use xone_net::eth::NewPooledHashes;
-        let peer = PeerId::from([3u8; 64]);
-        let mut a = Announced::default();
-        let hash = |i: usize| keccak256(i.to_be_bytes());
-        let msg = |from: usize, n: usize| NewPooledHashes {
-            types: vec![3u8; n].into(),
-            sizes: vec![100; n],
-            hashes: (from..from + n).map(hash).collect(),
-            mask: None,
-            sources: None,
-            nonces: None,
-        };
-        let t0 = Instant::now();
-        let total = 3 * MAX_ANNOUNCED_PER_PEER;
-        let per = 1000;
-        let mut asked = 0;
-        for from in (0..total).step_by(per) {
-            let (take, _) = a.record(peer, &msg(from, per), t0, |_| false);
-            assert!(take.len() <= MAX_ANNOUNCE_REQUEST);
-            asked += take.len();
-            assert!(a.len(&peer) <= MAX_ANNOUNCED_PER_PEER);
-            assert!(a.order[&peer].len() <= MAX_ANNOUNCED_PER_PEER);
-        }
-        assert!(asked > 0);
-        // at the cap: the oldest entries made room
-        let mut b = Announced::default();
-        for from in (0..total).step_by(MAX_ANNOUNCE_REQUEST) {
-            b.record(peer, &msg(from, MAX_ANNOUNCE_REQUEST), t0, |_| false);
-        }
-        assert_eq!(b.len(&peer), MAX_ANNOUNCED_PER_PEER);
-        assert!(!b.meta[&peer].contains_key(&hash(0)));
-        assert!(b.meta[&peer].contains_key(&hash(total - 1)));
-        // a repeated or pool-held hash is not asked again
-        let (take, _) = b.record(peer, &msg(total - 10, 10), t0, |_| false);
-        assert!(take.is_empty());
-        let mut c = Announced::default();
-        let (take, _) = c.record(peer, &msg(0, 10), t0, |h| *h == hash(0));
-        assert_eq!(take.len(), 9);
-        // delivery forgets, the order fallback follows
-        c.delivered(&peer, &HashSet::from([hash(1)]));
-        assert_eq!(c.len(&peer), 8);
-        assert_eq!(c.nth(&peer, 0), Some(&hash(2)));
-        // timeout: the next announcement after ANNOUNCE_TIMEOUT forgets the old entries
-        let (_, gone) = c.record(peer, &msg(100, 1), t0 + ANNOUNCE_TIMEOUT, |_| false);
-        assert_eq!(gone.len(), 8);
-        assert_eq!(c.len(&peer), 1);
-        // disconnect
-        assert_eq!(c.forget(&peer), vec![hash(100)]);
-        assert_eq!(c.len(&peer), 0);
     }
 
     /// a repeated `(peer, hash)` is queued once, and the queue stops at `MAX_BLOCK_WANTS`.
@@ -6061,12 +9427,16 @@ mod tests {
         ));
         let plain = raw(alloy_primitives::Address::repeat_byte(7));
         let both = || vec![sign.clone(), plain.clone()];
-        assert_eq!(ingress_filter(TxIngress::All, false, both()).len(), 2);
-        assert_eq!(ingress_filter(TxIngress::Trusted, true, both()).len(), 2);
+        assert_eq!(ingress_filter(TxIngress::All, false, true, both()).len(), 2);
+        assert_eq!(
+            ingress_filter(TxIngress::Trusted, true, true, both()).len(),
+            2
+        );
         for (i, t) in [(TxIngress::Trusted, false), (TxIngress::None, true)] {
-            let kept = ingress_filter(i, t, both());
+            let kept = ingress_filter(i, t, true, both());
             assert_eq!(kept.len(), 1, "{i:?}");
             assert_eq!(kept[0].0, sign.0);
+            assert!(ingress_filter(i, t, false, both()).is_empty(), "{i:?}");
         }
     }
 
@@ -6078,7 +9448,7 @@ mod tests {
         let raws: Vec<Raw> = (0..MAX_TXS_PER_MESSAGE + 500)
             .map(|i| Raw(Bytes::from(i.to_be_bytes().to_vec())))
             .collect();
-        let kept = ingress_filter(TxIngress::All, false, raws.clone());
+        let kept = ingress_filter(TxIngress::All, false, true, raws.clone());
         assert_eq!(kept.len(), MAX_TXS_PER_MESSAGE);
         assert_eq!(kept[..], raws[..MAX_TXS_PER_MESSAGE]);
     }
@@ -6099,7 +9469,7 @@ mod tests {
             let raws: Vec<Raw> = (0..extra)
                 .map(|i| Raw(Bytes::from(i.to_be_bytes().to_vec())))
                 .collect();
-            let kept = ingress_filter(ingress, trusted, raws.clone());
+            let kept = ingress_filter(ingress, trusted, true, raws.clone());
             proptest::prop_assert!(kept.len() <= MAX_TXS_PER_MESSAGE);
             if ingress.takes(trusted) {
                 proptest::prop_assert_eq!(&kept[..], &raws[..extra.min(MAX_TXS_PER_MESSAGE)]);
@@ -6204,6 +9574,7 @@ mod tests {
                 .withdrawals
                 .as_ref()
                 .map(|w| w.iter().map(|r| r.0.clone()).collect()),
+            epoch_proof: None,
         };
         for b in &blocks[1..=64] {
             core.import(b.header.clone(), body(b), now()).unwrap();
@@ -6614,7 +9985,7 @@ mod tests {
             let p = pid(1);
             connect(&mut f, p, 1);
             if pooled {
-                f.on_pooled(p, std::slice::from_ref(&raw));
+                f.on_pooled(p, None, std::slice::from_ref(&raw));
             } else {
                 f.on_txs(p, std::slice::from_ref(&raw));
             }
@@ -6655,7 +10026,7 @@ mod tests {
             let p = pid(1);
             connect(&mut f, p, 1);
             if pooled {
-                f.on_pooled(p, std::slice::from_ref(&raw));
+                f.on_pooled(p, None, std::slice::from_ref(&raw));
             } else {
                 f.on_txs(p, std::slice::from_ref(&raw));
             }
@@ -6725,7 +10096,7 @@ mod tests {
             let mut f = follower("h5445");
             let p = pid(1);
             connect(&mut f, p, 1);
-            f.on_pooled(p, &[wrapper(proofs)]);
+            f.on_pooled(p, None, &[wrapper(proofs)]);
             f.blob_sidecars
                 .map
                 .values()
@@ -6744,7 +10115,7 @@ mod tests {
     /// A signed blob-less wrapper of `version` from `k` at `nonce` with `blobs` blobs and their
     /// proofs (one per blob for version 0, the cell proofs for version 1), as a
     /// `PooledTransactions` item; without `valid_sig` its `r` is zero.
-    fn signed_blobless_wrapper(
+    pub(super) fn signed_blobless_wrapper(
         k: &secp256k1::SecretKey,
         chain: u64,
         nonce: u64,
@@ -6953,16 +10324,20 @@ mod tests {
         let k = secp256k1::SecretKey::from_secret_bytes([8; 32]).unwrap();
         let (mut f, dir) = blob_follower("osaka", r#", "osakaTime": 0"#);
         let p = pid(1);
-        f.on_pooled(p, &[signed_blobless_wrapper(&k, 1337, 0, 1, 1, false)]);
+        f.on_pooled(
+            p,
+            None,
+            &[signed_blobless_wrapper(&k, 1337, 0, 1, 1, false)],
+        );
         assert_eq!(
             f.blob_sidecars.len(),
             0,
             "a bad signature's sidecar is cached"
         );
-        f.on_pooled(p, &[signed_blobless_wrapper(&k, 1337, 0, 1, 7, true)]);
+        f.on_pooled(p, None, &[signed_blobless_wrapper(&k, 1337, 0, 1, 7, true)]);
         assert_eq!(f.blob_sidecars.len(), 0, "a 7-blob Osaka sidecar is cached");
         let good = signed_blobless_wrapper(&k, 1337, 0, 1, 1, true);
-        f.on_pooled(p, std::slice::from_ref(&good));
+        f.on_pooled(p, None, std::slice::from_ref(&good));
         assert_eq!(
             f.blob_sidecars
                 .get(&pooled_hash(&good))
@@ -6984,14 +10359,14 @@ mod tests {
         let (mut f, dir) = blob_follower("prague", "");
         let p = pid(1);
         let ten = signed_blobless_wrapper(&k, 1337, 0, 0, 10, true);
-        f.on_pooled(p, std::slice::from_ref(&ten));
+        f.on_pooled(p, None, std::slice::from_ref(&ten));
         assert_eq!(
             f.blob_sidecars.len(),
             0,
             "a 10-blob Prague sidecar is cached"
         );
         let nine = signed_blobless_wrapper(&k, 1337, 0, 0, 9, true);
-        f.on_pooled(p, std::slice::from_ref(&nine));
+        f.on_pooled(p, None, std::slice::from_ref(&nine));
         assert_eq!(
             f.blob_sidecars
                 .get(&pooled_hash(&nine))
@@ -7012,6 +10387,7 @@ mod tests {
             version,
             rank: 0,
             head,
+            shown: head,
             cap: PeerCap::default(),
         };
         let known: HashMap<PeerId, Peer> = [
@@ -7163,6 +10539,30 @@ mod tests {
     /// none of the range answers an empty list, one that holds the first blocks answers those and stops
     /// at the first gap, and the answer is cut at the soft limit and at 1024 blocks.
     #[test]
+    fn lab_tamper_flips_only_the_proof_hash() {
+        let proof = alloy_primitives::Bytes::from(vec![7u8; 64]);
+        let payload = [alloy_rlp::encode(20u64), alloy_rlp::encode(&proof)].concat();
+        let mut raw = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut raw);
+        raw.extend(payload);
+        let raw = alloy_primitives::Bytes::from(raw);
+        let bad = flip_last_byte(raw.clone());
+        let (e0, p0) = xone_consensus::verify::decode_body_epoch_proof(&raw).unwrap();
+        let (e1, p1) = xone_consensus::verify::decode_body_epoch_proof(&bad).unwrap();
+        assert_eq!(e0, e1);
+        assert_ne!(
+            alloy_primitives::keccak256(&p0),
+            alloy_primitives::keccak256(&p1)
+        );
+        // unset, the served proof is the stored one
+        assert_eq!(lab_tamper_epoch_proof(raw.clone()), raw);
+    }
+
+    #[test]
     fn a_peer_that_does_not_hold_the_range_answers_an_empty_list() {
         let (hashes, none) = range(128, 0, 1);
         assert!(bodies_answer(&hashes, none).is_empty());
@@ -7244,12 +10644,13 @@ mod tests {
             transactions: b.transactions.iter().map(from_wire).collect(),
             uncles: b.uncles.clone(),
             withdrawals: None,
+            epoch_proof: None,
         }
     }
 
     /// A follower over an Apothem store that holds blocks `1..=n` of the replay vector. No peer is
     /// connected, so no request leaves: `next_id` counts the requests the follower built.
-    fn apothem_follower(tag: &str, n: usize) -> Follower {
+    pub(super) fn apothem_follower(tag: &str, n: usize) -> Follower {
         let net = xone_chainspec::Network::Apothem;
         let dir = std::env::temp_dir().join(format!("xone-follower-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7273,22 +10674,49 @@ mod tests {
             started: Instant::now(),
             bad_txs: HashMap::new(),
             next_id: 0,
-            pending_cells: HashSet::new(),
             avail: super::super::custody::Availability::default(),
             ann: Announced::default(),
             blob_sidecars: BlobSidecars::default(),
             #[cfg(feature = "pq-devnet")]
             pq: None,
             #[cfg(feature = "pq-devnet")]
+            pq_p0_sampled_head: None,
+            #[cfg(feature = "pq-devnet")]
+            pq_streamed_head: None,
+            #[cfg(feature = "pq-devnet")]
+            pq_epoch_keys_root_cache: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_epoch_roster_size_cache: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist: None,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_next: 0,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_committed: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_v06_hash: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_tried: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_cov_epoch: 0,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_reads: 0,
+            #[cfg(feature = "pq-devnet")]
             epoch_prover: None,
             #[cfg(feature = "pq-devnet")]
             epoch_attestation_signer: None,
             #[cfg(feature = "pq-devnet")]
-            epoch_attestations: std::collections::BTreeMap::new(),
+            epoch_attestations: Default::default(),
             #[cfg(feature = "pq-devnet")]
             epoch_attested: std::collections::BTreeSet::new(),
             #[cfg(feature = "pq-devnet")]
             epoch_proved_or_queued: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_sync_refs: std::collections::VecDeque::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_fetched_certs: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_fetched_cert_order: std::collections::VecDeque::new(),
             pending_cell_replies: PendingCellReplies::default(),
             tx_reqs: TxRequests::default(),
             inflights: HashMap::new(),
@@ -7304,8 +10732,16 @@ mod tests {
             bft_dropped: 0,
             bft_ahead: 0,
             bft_rate: BftRate::default(),
+            #[cfg(feature = "pq-devnet")]
+            tc_rate: BftRate::default(),
+            #[cfg(feature = "pq-devnet")]
+            att_failed: BftRate::default(),
             deferred: Vec::new(),
+            sibling_asks: Default::default(),
+            sibling_relays: Default::default(),
             future: FutureQueue::default(),
+            #[cfg(feature = "pq-devnet")]
+            sidecar_wait: SidecarWait::default(),
             clock: now,
         }
     }
@@ -7318,6 +10754,7 @@ mod tests {
                 version: 100,
                 rank,
                 head,
+                shown: head,
                 cap: PeerCap::default(),
             },
         );
@@ -7361,6 +10798,7 @@ mod tests {
             header,
             body: Body::default(),
             peer: pid(1),
+            relayed: false,
         }
     }
 
@@ -7454,6 +10892,32 @@ mod tests {
             !f.progress.confirmed.load(Ordering::Relaxed),
             "an eth/100 peer ahead of us left the caught-up proof standing"
         );
+    }
+
+    /// A peer that serves blocks above an old head makes the pool refuse special transactions until a
+    /// peer proves the head is the tip. At a fresh head served blocks do not.
+    #[tokio::test]
+    async fn the_pool_is_syncing_from_served_blocks_above_an_old_head_until_the_tip_is_proven() {
+        let mut f = apothem_follower("pool-syncing", 0);
+        f.clock = test_clock;
+        let (number, hash) = f.core.head();
+        let at = f.core.hist.read().tip().header.timestamp;
+        let window = f.core.spec.xdpos.period * SYNCING_BEHIND_PERIODS;
+        let a = pid(1);
+        connect(&mut f, a, 0);
+        TEST_CLOCK.store(at + window, Ordering::Relaxed);
+        f.mark_linked(a, number + 200);
+        assert!(!f.pool.is_syncing(), "the head is still fresh");
+        TEST_CLOCK.store(at + window + 1, Ordering::Relaxed);
+        f.mark_claim(a, number + 200);
+        f.mark_linked(a, number);
+        assert!(!f.pool.is_syncing(), "nothing is served above the head");
+        f.mark_linked(a, number + 1);
+        assert!(f.pool.is_syncing());
+        let ours = f.core.hist.read().tip().header.clone();
+        f.on_headers(a, hash, vec![ours]).await;
+        assert!(f.progress.confirmed.load(Ordering::Relaxed));
+        assert!(!f.pool.is_syncing(), "the tip is proven");
     }
 
     /// A block dated one second ahead of our clock is not imported and not blamed, leaves no dump, is kept,
@@ -7667,6 +11131,7 @@ mod tests {
             transactions: b.transactions.clone(),
             uncles: b.uncles.clone(),
             withdrawals: None,
+            epoch_proof: None,
         };
         let blocks = apothem_blocks(5);
         let branch: Vec<Header> = blocks[1..].iter().map(|b| b.header.clone()).collect();
@@ -7708,6 +11173,7 @@ mod tests {
                     transactions: x.transactions.clone(),
                     uncles: x.uncles.clone(),
                     withdrawals: None,
+                    epoch_proof: None,
                 })
                 .collect()
         };
@@ -7731,6 +11197,7 @@ mod tests {
             transactions: vec![],
             uncles: vec![blocks[0].header.clone()],
             withdrawals: None,
+            epoch_proof: None,
         };
         f.on_branch_bodies(c, headers(1..6), Vec::new(), vec![wrong])
             .await;
@@ -7740,6 +11207,7 @@ mod tests {
             transactions: blocks[5].transactions.clone(),
             uncles: vec![blocks[0].header.clone(); BRANCH_BYTES / 500],
             withdrawals: None,
+            epoch_proof: None,
         };
         let mut hs = headers(5..6);
         hs[0].uncle_hash = keccak256(alloy_rlp::encode(&big.uncles));
@@ -7762,6 +11230,7 @@ mod tests {
                 transactions: blocks[i].transactions.clone(),
                 uncles: vec![blocks[0].header.clone(); BRANCH_BYTES / 2 / 500],
                 withdrawals: None,
+                epoch_proof: None,
             };
             let mut h = blocks[i].header.clone();
             h.uncle_hash = keccak256(alloy_rlp::encode(&body.uncles));
@@ -7913,22 +11382,49 @@ mod tests {
             started: Instant::now(),
             bad_txs: HashMap::new(),
             next_id: 0,
-            pending_cells: HashSet::new(),
             avail: super::super::custody::Availability::default(),
             ann: Announced::default(),
             blob_sidecars: BlobSidecars::default(),
             #[cfg(feature = "pq-devnet")]
             pq: None,
             #[cfg(feature = "pq-devnet")]
+            pq_p0_sampled_head: None,
+            #[cfg(feature = "pq-devnet")]
+            pq_streamed_head: None,
+            #[cfg(feature = "pq-devnet")]
+            pq_epoch_keys_root_cache: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_epoch_roster_size_cache: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist: None,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_next: 0,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_committed: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_v06_hash: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_tried: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_cov_epoch: 0,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_reads: 0,
+            #[cfg(feature = "pq-devnet")]
             epoch_prover: None,
             #[cfg(feature = "pq-devnet")]
             epoch_attestation_signer: None,
             #[cfg(feature = "pq-devnet")]
-            epoch_attestations: std::collections::BTreeMap::new(),
+            epoch_attestations: Default::default(),
             #[cfg(feature = "pq-devnet")]
             epoch_attested: std::collections::BTreeSet::new(),
             #[cfg(feature = "pq-devnet")]
             epoch_proved_or_queued: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_sync_refs: std::collections::VecDeque::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_fetched_certs: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_fetched_cert_order: std::collections::VecDeque::new(),
             pending_cell_replies: PendingCellReplies::default(),
             tx_reqs: TxRequests::default(),
             inflights: HashMap::new(),
@@ -7944,8 +11440,16 @@ mod tests {
             bft_dropped: 0,
             bft_ahead: 0,
             bft_rate: BftRate::default(),
+            #[cfg(feature = "pq-devnet")]
+            tc_rate: BftRate::default(),
+            #[cfg(feature = "pq-devnet")]
+            att_failed: BftRate::default(),
             deferred: Vec::new(),
+            sibling_asks: Default::default(),
+            sibling_relays: Default::default(),
             future: FutureQueue::default(),
+            #[cfg(feature = "pq-devnet")]
+            sidecar_wait: SidecarWait::default(),
             clock: now,
         }
     }
@@ -7955,6 +11459,7 @@ mod tests {
             version: 100,
             rank,
             head: B256::repeat_byte(0xee),
+            shown: B256::repeat_byte(0xee),
             cap: PeerCap::default(),
         };
         f.known.insert(p, peer);
@@ -8902,6 +12407,513 @@ mod tests {
             "a timed-out entry is still held"
         );
     }
+    #[cfg(feature = "pq-devnet")]
+    #[tokio::test]
+    async fn pq_v06_follower_rejects_unverifiable_tc_sidecar_and_cert_response() {
+        let mut f = follower("pq-v06-tc");
+        f.pq = Some(crate::services::pq_gossip::NodePqGossip::new(0, 900));
+        let slots: Vec<usize> = (0..3).collect();
+        let bitmap = xone_primitives::encode_signer_bitmap(&slots).unwrap();
+        let tc_sigs: Vec<alloy_primitives::Bytes> = (0..3u8)
+            .map(|i| alloy_primitives::Bytes::from(vec![i + 9; 64]))
+            .collect();
+        let tc_hash = xone_primitives::compute_tc_sigs_root(12, 450, &tc_sigs);
+        let wire = xone_net::pq_sidecar::TcSidecarPayload {
+            round: 12,
+            gap_number: 450,
+            tc_hash,
+            signer_bitmap: bitmap,
+            tc_sigs,
+        }
+        .encode()
+        .unwrap();
+        // structurally valid with a matching root, but no loaded timeout keys: refused, and not
+        // recorded as verified
+        assert_eq!(
+            f.pq_on_tc_sidecar(PeerId::repeat_byte(3), &wire),
+            Judged::Unknown
+        );
+        assert!(!f.pq.as_ref().unwrap().has_verified_tc(12, tc_hash));
+
+        // a fetched TC whose signatures do not verify is refused and not cached
+        let tc = xone_primitives::TimeoutCert {
+            round: 12,
+            signatures: vec![alloy_primitives::Bytes::from(vec![7; 65]); 3],
+            gap_number: 450,
+        };
+        assert_eq!(f.pq_verify_fetched_tc(&tc), Judged::Unknown);
+        let peer = PeerId::repeat_byte(3);
+        let resp = xone_net::pq_sidecar::CertByHashMsg {
+            request_id: 1,
+            kind: xone_net::pq_sidecar::CertKind::Tc,
+            cert_hash: xone_primitives::timeout_cert_hash(&tc),
+            payload: Some(alloy_rlp::encode(&tc).into()),
+        };
+        f.pq_on_cert_response(&peer, &resp.encode().unwrap());
+        assert!(f.pq_fetched_certs.is_empty());
+
+        // connect the responding peer, so a disconnect can be seen
+        let (fake, _rx) = Peers::new(
+            xone_net::peers::Config::new("fake", 1, B256::ZERO),
+            secp256k1::SecretKey::from_secret_bytes([9u8; 32]).unwrap(),
+        );
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (ours, _) = tokio::join!(f.peers.attach(a, None), fake.attach(b, Some(f.peers.id())));
+        let peer = ours.unwrap();
+        assert_eq!(f.peers.peer_count(), 1);
+
+        // a fetched QC of an epoch whose keys are not loaded is refused and neither kept nor cached
+        // for serving, but the peer is not at fault
+        let qc = xone_primitives::QuorumCert {
+            proposed_block_info: xone_primitives::BlockInfo {
+                hash: B256::repeat_byte(5),
+                round: 11,
+                number: 700,
+            },
+            signatures: vec![alloy_primitives::Bytes::from(vec![1; 65])],
+            gap_number: 450,
+        };
+        assert_eq!(f.pq_verify_fetched_qc(&qc), Judged::Unknown);
+        let qc_hash = xone_primitives::quorum_cert_hash(&qc);
+        let qc_bytes: alloy_primitives::Bytes = alloy_rlp::encode(&qc).into();
+        f.pq_remember_sync_ref(
+            peer,
+            xone_primitives::SyncInfoRef {
+                highest_qc_round: 11,
+                highest_qc_hash: qc_hash,
+                highest_tc_round: 0,
+                highest_tc_hash: B256::ZERO,
+            },
+        );
+        assert_eq!(f.pq_sync_refs.len(), 1);
+        let resp = xone_net::pq_sidecar::CertByHashMsg {
+            request_id: 2,
+            kind: xone_net::pq_sidecar::CertKind::Qc,
+            cert_hash: qc_hash,
+            payload: Some(qc_bytes.clone()),
+        };
+        f.pq_on_cert_response(&peer, &resp.encode().unwrap());
+        assert!(
+            f.pq_fetched_certs.is_empty(),
+            "an unverifiable fetched QC was kept"
+        );
+        assert_eq!(
+            f.peers
+                .pq_cached_cert(xone_net::pq_sidecar::CertKind::Qc, qc_hash),
+            None,
+            "an unverifiable fetched QC was cached for serving"
+        );
+        assert_eq!(
+            f.pq_sync_refs.len(),
+            1,
+            "an unverifiable fetched QC completed a SyncInfoRef"
+        );
+        assert_eq!(
+            f.peers.peer_count(),
+            1,
+            "the peer was disconnected for a QC this node cannot judge"
+        );
+
+        // the blank bootstrap QC is accepted, kept and cached for serving, and completes the
+        // pending SyncInfoRef
+        let blank = xone_primitives::QuorumCert {
+            proposed_block_info: xone_primitives::BlockInfo {
+                hash: B256::ZERO,
+                round: 0,
+                number: 0,
+            },
+            signatures: Vec::new(),
+            gap_number: 0,
+        };
+        assert_eq!(f.pq_verify_fetched_qc(&blank), Judged::Valid);
+        let blank_hash = xone_primitives::quorum_cert_hash(&blank);
+        let blank_bytes: alloy_primitives::Bytes = alloy_rlp::encode(&blank).into();
+        f.pq_sync_refs.clear();
+        f.pq_remember_sync_ref(
+            peer,
+            xone_primitives::SyncInfoRef {
+                highest_qc_round: 0,
+                highest_qc_hash: blank_hash,
+                highest_tc_round: 0,
+                highest_tc_hash: B256::ZERO,
+            },
+        );
+        assert_eq!(f.pq_sync_refs.len(), 1);
+        let resp = xone_net::pq_sidecar::CertByHashMsg {
+            request_id: 3,
+            kind: xone_net::pq_sidecar::CertKind::Qc,
+            cert_hash: blank_hash,
+            payload: Some(blank_bytes.clone()),
+        };
+        f.pq_on_cert_response(&peer, &resp.encode().unwrap());
+        assert_eq!(
+            f.peers
+                .pq_cached_cert(xone_net::pq_sidecar::CertKind::Qc, blank_hash),
+            Some(blank_bytes)
+        );
+        assert!(
+            f.pq_sync_refs.is_empty(),
+            "SyncInfoRef applied once its QC arrived"
+        );
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[tokio::test]
+    async fn pq_v06_fetched_certs_evict_the_oldest_inserted_first() {
+        use xone_net::pq_sidecar::CertKind;
+        let mut f = follower("pq-v06-fifo");
+        // 63 blank TCs (round 0, no signatures), then a QC inserted last
+        for gap in 1..=63u64 {
+            let tc = xone_primitives::TimeoutCert {
+                round: 0,
+                signatures: Vec::new(),
+                gap_number: gap,
+            };
+            f.pq_remember_fetched_cert(
+                (CertKind::Tc, xone_primitives::timeout_cert_hash(&tc)),
+                alloy_rlp::encode(&tc).into(),
+            );
+        }
+        let qc = xone_primitives::QuorumCert {
+            proposed_block_info: xone_primitives::BlockInfo {
+                hash: B256::ZERO,
+                round: 0,
+                number: 0,
+            },
+            signatures: Vec::new(),
+            gap_number: 0,
+        };
+        let qc_key = (CertKind::Qc, xone_primitives::quorum_cert_hash(&qc));
+        f.pq_remember_fetched_cert(qc_key, alloy_rlp::encode(&qc).into());
+        assert_eq!(f.pq_fetched_certs.len(), 64);
+        let oldest = *f.pq_fetched_cert_order.front().unwrap();
+        assert_eq!(oldest.0, CertKind::Tc);
+
+        // the 65th entry evicts the oldest TC, not the newest QC
+        let tc = xone_primitives::TimeoutCert {
+            round: 0,
+            signatures: Vec::new(),
+            gap_number: 64,
+        };
+        f.pq_remember_fetched_cert(
+            (CertKind::Tc, xone_primitives::timeout_cert_hash(&tc)),
+            alloy_rlp::encode(&tc).into(),
+        );
+        assert_eq!(f.pq_fetched_certs.len(), 64);
+        assert_eq!(f.pq_fetched_cert_order.len(), 64);
+        assert!(
+            !f.pq_fetched_certs.contains_key(&oldest),
+            "the oldest fetched certificate was not evicted"
+        );
+        assert!(
+            f.pq_fetched_certs.contains_key(&qc_key),
+            "the newest fetched QC was evicted ahead of older TCs"
+        );
+    }
+
+    /// WP v0.6 section 5.4: a `SyncInfoRef` names its TC by certificate hash; a verified TC
+    /// sidecar supplies that TC without a fetch after the fork, and only when its signature set
+    /// is the one the hash names. Before the fork the sidecar is dropped and the TC fetched.
+    #[cfg(feature = "pq-devnet")]
+    #[tokio::test]
+    async fn pq_v06_sync_info_ref_takes_its_tc_from_a_tc_sidecar_after_the_fork() {
+        let mut f = follower("pq-v06-syncref-tc");
+        f.pq = Some(crate::services::pq_gossip::NodePqGossip::new(0, 900));
+        let (fake, _rx) = Peers::new(
+            xone_net::peers::Config::new("fake", 1, B256::ZERO),
+            secp256k1::SecretKey::from_secret_bytes([9u8; 32]).unwrap(),
+        );
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (ours, _) = tokio::join!(f.peers.attach(a, None), fake.attach(b, Some(f.peers.id())));
+        let peer = ours.unwrap();
+
+        let sig = |b: u8| alloy_primitives::Bytes::from(vec![b; 65]);
+        // the inline TC (arrival order) and the TC a sidecar rebuilds (slot order)
+        let inline = |round: u64, sigs: &[u8]| xone_primitives::TimeoutCert {
+            round,
+            signatures: sigs.iter().map(|b| sig(*b)).collect(),
+            gap_number: 450,
+        };
+        let sync_ref = |tc: &xone_primitives::TimeoutCert| Event::Message {
+            peer,
+            msg: Message::Opaque {
+                code: xone_net::eth::codes::SYNC_INFO,
+                item: xone_net::eth::Raw(
+                    alloy_rlp::encode(xone_primitives::SyncInfoRef {
+                        highest_qc_round: 0,
+                        highest_qc_hash: B256::ZERO,
+                        highest_tc_round: tc.round,
+                        highest_tc_hash: xone_primitives::timeout_cert_hash(tc),
+                    })
+                    .into(),
+                ),
+            },
+            held: Default::default(),
+        };
+
+        // before the fork: the sidecar TC is not held, the SyncInfoRef fetches its TC
+        f.pq_hold_sidecar_tc(inline(11, &[1, 2, 3]));
+        assert!(
+            f.pq_fetched_certs.is_empty(),
+            "a TC was held before the fork"
+        );
+        f.on_event(sync_ref(&inline(11, &[3, 1, 2]))).await;
+        assert_eq!(f.pq_sync_refs.len(), 1);
+        assert_eq!(f.peers.pq_cert_inflight_len(), 1);
+        f.pq_sync_refs.clear();
+
+        // after the fork: the TC from the sidecar resolves the reference, no fetch
+        f.peers.set_pq_v06_sync_info(true);
+        f.pq_hold_sidecar_tc(inline(12, &[1, 2, 3]));
+        f.on_event(sync_ref(&inline(12, &[3, 1, 2]))).await;
+        assert!(
+            f.pq_sync_refs.is_empty(),
+            "the sidecar TC did not resolve it"
+        );
+        assert_eq!(f.peers.pq_cert_inflight_len(), 1, "a held TC was fetched");
+
+        // a sidecar with another signature set does not resolve it: the TC is fetched
+        f.pq_hold_sidecar_tc(inline(13, &[1, 2, 4]));
+        f.on_event(sync_ref(&inline(13, &[3, 1, 2]))).await;
+        assert_eq!(f.pq_sync_refs.len(), 1, "a mismatched sidecar TC was used");
+        assert_eq!(f.peers.pq_cert_inflight_len(), 2);
+        f.pq_sync_refs.clear();
+
+        // no sidecar yet: the TC is fetched; a sidecar arriving later still completes it
+        f.on_event(sync_ref(&inline(14, &[3, 1, 2]))).await;
+        assert_eq!(f.pq_sync_refs.len(), 1);
+        assert_eq!(f.peers.pq_cert_inflight_len(), 3);
+        f.pq_hold_sidecar_tc(inline(14, &[1, 2, 3]));
+        assert!(
+            f.pq_sync_refs.is_empty(),
+            "a late sidecar TC did not complete it"
+        );
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[tokio::test]
+    async fn pq_v06_new_block_without_sidecar_starts_a_tracked_sidecar_fetch() {
+        let mut f = follower("pq-v06-avail");
+        {
+            let mut spec = xone_chainspec::EthereumNetwork::Hoodi.spec().unwrap();
+            spec.set_pq_devnet(true);
+            spec.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(0);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().to_path_buf();
+            f.core = Arc::new(
+                Core::open(
+                    spec,
+                    &xone_chainspec::EthereumNetwork::Hoodi.genesis().unwrap(),
+                    &dir.join("xone"),
+                    0,
+                )
+                .unwrap(),
+            );
+        }
+        f.pq = Some(crate::services::pq_gossip::NodePqGossip::new(0, 900));
+
+        // connect one peer session over an in-memory pipe
+        let (fake, _rx) = Peers::new(
+            xone_net::peers::Config::new("fake", 1, B256::ZERO),
+            secp256k1::SecretKey::from_secret_bytes([9u8; 32]).unwrap(),
+        );
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (ours, _) = tokio::join!(f.peers.attach(a, None), fake.attach(b, Some(f.peers.id())));
+        let peer = ours.unwrap();
+
+        let mut header = xone_primitives::Header {
+            number: 5,
+            ..Default::default()
+        };
+        let bitmap = xone_primitives::encode_signer_bitmap(&[0, 1, 2]).unwrap();
+        header.extra_data = xone_primitives::ExtraFieldsV3 {
+            round: 9,
+            quorum_cert: xone_primitives::QuorumCertV3 {
+                proposed_block_info: xone_primitives::BlockInfo {
+                    hash: B256::repeat_byte(0x22),
+                    round: 8,
+                    number: 5,
+                },
+                gap_number: 0,
+                signer_bitmap: bitmap,
+                sigs_root: B256::repeat_byte(0x33),
+            },
+        }
+        .encode_extra();
+        assert!(header.extra_fields_v3().is_ok());
+        let block = xone_net::eth::Block {
+            header,
+            transactions: Vec::new(),
+            uncles: Vec::new(),
+            withdrawals: None,
+            epoch_proof: None,
+        };
+        assert_eq!(f.peers.pq_sidecar_pending_len(), 0);
+        f.on_event(Event::Message {
+            peer,
+            msg: Message::NewBlock(Box::new(xone_net::eth::NewBlock {
+                block,
+                td: alloy_primitives::U256::from(1),
+            })),
+            held: Default::default(),
+        })
+        .await;
+        assert_eq!(
+            f.peers.pq_sidecar_pending_len(),
+            1,
+            "a v0.6 block without its sidecar is tracked for a 0xec fetch"
+        );
+
+        // ticks report withheld sidecars instead of dropping the result
+        let mut withheld = false;
+        for _ in 0..80 {
+            let actions = f.peers.pq_sidecar_tick();
+            f.pq_report_sidecar_actions(&actions);
+            withheld |= !actions.withheld.is_empty();
+        }
+        assert!(
+            withheld,
+            "a tracked sidecar past its timeout is reported as withheld"
+        );
+    }
+
+    /// Frame transactions held back during a block import are scored and credited to their
+    /// sending peer when the import ends, as a delivery admitted at once is.
+    #[test]
+    fn deferred_frame_txs_score_and_credit_their_sending_peer() {
+        let json = format!(
+            r#"{{"config":{{"chainId":{},"homesteadBlock":0,"eip150Block":0,"eip155Block":0,
+            "eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,
+            "istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,
+            "terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,"shanghaiTime":0,
+            "cancunTime":0,"bogotaTime":0}},
+            "nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x1c9c380",
+            "difficulty":"0x0","mixHash":"0x{}","coinbase":"0x{}","baseFeePerGas":"0x7",
+            "alloc":{{"{:?}":{{"balance":"0x3635c9adc5dea00000"}}}}}}"#,
+            crate::dev::CHAIN_ID,
+            "0".repeat(64),
+            "0".repeat(40),
+            crate::dev::DEV_ACCOUNT,
+        );
+        let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+        let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+        let dir = std::env::temp_dir().join(format!("xone-deferred-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Arc::new(Core::open(spec, &g, &dir.join("xone"), 0).unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let mut f = Follower::for_test(core);
+        let gossip = Arc::new(super::super::txgossip::TxGossip::new(
+            f.peers.clone(),
+            pid(9),
+        ));
+        f.pool.set_gossip(gossip.clone());
+        f.txs.open();
+
+        // the valid frame transaction of the dev account, as the pool tests build it
+        let valid = {
+            use xone_evm::frame::{Frame, FrameTx, Mode, Profile, APPROVE_SCOPE};
+            let key = secp256k1::SecretKey::from_secret_bytes(
+                alloy_primitives::hex::decode(crate::dev::DEV_ACCOUNT_KEY)
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            )
+            .unwrap();
+            let frame = |mode, flags, to, gas, data: Vec<u8>| Frame {
+                mode,
+                flags,
+                to,
+                execution_gas: gas,
+                state_gas: 0,
+                value: alloy_primitives::U256::ZERO,
+                data: data.into(),
+            };
+            let mut proof = crate::dev::DEV_ACCOUNT.into_word().to_vec();
+            proof.extend_from_slice(&[0; 32 + 65]);
+            let mut t = FrameTx {
+                chain_id: crate::dev::CHAIN_ID,
+                profile: Profile::Hegota0,
+                nonce_keys: vec![],
+                nonce_seq: 0,
+                sender: crate::dev::DEV_ACCOUNT,
+                frames: vec![
+                    frame(
+                        Mode::Proof,
+                        0,
+                        Some(xone_evm::frame_claim::SECP256K1_VERIFIER),
+                        40_000,
+                        proof,
+                    ),
+                    frame(Mode::Verify, APPROVE_SCOPE, None, 50_000, vec![]),
+                    frame(
+                        Mode::Default,
+                        0,
+                        Some(alloy_primitives::Address::repeat_byte(0x77)),
+                        30_000,
+                        vec![],
+                    ),
+                ],
+                max_fee: alloy_primitives::U256::from(10u64)
+                    .pow(alloy_primitives::U256::from(17))
+                    .to_be_bytes_trimmed_vec()
+                    .into(),
+                max_priority_fee: alloy_primitives::U256::from(10_000_000_000u64)
+                    .to_be_bytes_trimmed_vec()
+                    .into(),
+                blob_hashes: vec![],
+            };
+            let h = t.signature_hash();
+            let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
+                secp256k1::Message::from_digest(h.0),
+                &key,
+            );
+            let (id, rs) = sig.serialize_compact();
+            let mut d = t.frames[0].data[..64].to_vec();
+            d.push(u8::from(id));
+            d.extend_from_slice(&rs);
+            t.frames[0].data = d.into();
+            t.encode()
+        };
+        // the same transaction above the pool size limit: refused for good
+        let oversized = {
+            let mut t = xone_evm::frame::FrameTx::decode(&valid[1..]).unwrap();
+            t.frames[2].data = vec![1u8; 140 * 1024].into();
+            t.encode()
+        };
+        let hash = xone_executor::tx::tx_hash(&valid);
+
+        let guard = f.pool.block_import_guard();
+        f.on_txs(pid(1), &[Raw(Bytes::from(oversized))]);
+        f.on_txs(pid(2), &[Raw(Bytes::from(valid))]);
+        assert_eq!(f.pool.deferred_frames_len(), 2, "both wait for the import");
+        assert_eq!(f.bad_txs.get(&pid(1)), None);
+        drop(guard);
+        assert_eq!(f.pool.deferred_frames_len(), 0);
+        assert_eq!(
+            f.bad_txs.get(&pid(1)),
+            None,
+            "charged once the follower runs"
+        );
+        f.charge_deferred_frame_refusals();
+        assert_eq!(
+            f.bad_txs.get(&pid(1)),
+            Some(&1),
+            "the deferred permanent refusal charges its sender"
+        );
+        assert_eq!(
+            f.bad_txs.get(&pid(2)),
+            None,
+            "a valid frame tx charges nobody"
+        );
+        assert_eq!(
+            gossip.first_sender(&hash),
+            Some(pid(2)),
+            "the deferred valid frame tx credits its sender"
+        );
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -9170,5 +13182,6513 @@ mod pooled_answer_tests {
         assert_eq!(c.body_count(usize::MAX), start);
         c.record(40, Duration::from_secs(5));
         assert!(c.body_count(usize::MAX) <= start);
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn v06_sign_ecdsa(key: &secp256k1::SecretKey, digest: B256) -> alloy_primitives::Bytes {
+        let msg = secp256k1::Message::from_digest(digest.0);
+        let (rec, sig) = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(msg, key)
+            .serialize_compact();
+        let mut out = [0u8; 65];
+        out[..64].copy_from_slice(&sig);
+        out[64] = rec.to_u8();
+        alloy_primitives::Bytes::copy_from_slice(&out)
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    pub(super) fn v06_ecdsa_address(key: &secp256k1::SecretKey) -> Address {
+        let pk = secp256k1::PublicKey::from_secret_key(key).serialize_uncompressed();
+        let hash = keccak256(&pk[1..]);
+        Address::from_slice(&hash[12..])
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    pub(super) fn v06_test_follower(core: Arc<Core>) -> Follower {
+        let (peers, _) = Peers::new(
+            xone_net::peers::Config::new("t", core.spec.chain_id, core.genesis),
+            secp256k1::SecretKey::from_secret_bytes([4; 32]).unwrap(),
+        );
+        Follower {
+            snap: mpsc::channel(1).0,
+            pool: Arc::new(PoolShared::new(core.clone()).unwrap()),
+            core: core.clone(),
+            peers,
+            progress: Arc::default(),
+            known: HashMap::new(),
+            banned: HashMap::new(),
+            rested: HashMap::new(),
+            started: Instant::now(),
+            bad_txs: HashMap::new(),
+            next_id: 0,
+            avail: super::super::custody::Availability::default(),
+            ann: Announced::default(),
+            blob_sidecars: BlobSidecars::default(),
+            pq: Some(
+                crate::services::pq_gossip::NodePqGossip::new(1, core.spec.xdpos.epoch)
+                    .with_sig_cache(core.v06.sig_cache().clone()),
+            ),
+            pq_p0_sampled_head: None,
+            pq_streamed_head: None,
+            pq_epoch_keys_root_cache: std::collections::BTreeMap::new(),
+            pq_epoch_roster_size_cache: std::collections::BTreeMap::new(),
+            pq_hist: None,
+            pq_hist_next: 0,
+            pq_hist_committed: std::collections::BTreeMap::new(),
+            pq_hist_v06_hash: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_tried: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_cov_epoch: 0,
+            #[cfg(feature = "pq-devnet")]
+            pq_hist_reads: 0,
+            epoch_prover: None,
+            epoch_attestation_signer: None,
+            epoch_attestations: Default::default(),
+            epoch_attested: std::collections::BTreeSet::new(),
+            epoch_proved_or_queued: std::collections::BTreeSet::new(),
+            pq_sync_refs: std::collections::VecDeque::new(),
+            pq_fetched_certs: std::collections::BTreeMap::new(),
+            pq_fetched_cert_order: std::collections::VecDeque::new(),
+            pending_cell_replies: PendingCellReplies::default(),
+            tx_reqs: TxRequests::default(),
+            inflights: HashMap::new(),
+            batch: None,
+            bft: None,
+            gate: Default::default(),
+            stop_at: None,
+            halt: Default::default(),
+            txs: TxIntake::default(),
+            ingress: Default::default(),
+            wants: BlockWants::default(),
+            mark: Mark::default(),
+            bft_dropped: 0,
+            bft_ahead: 0,
+            bft_rate: BftRate::default(),
+            #[cfg(feature = "pq-devnet")]
+            tc_rate: BftRate::default(),
+            #[cfg(feature = "pq-devnet")]
+            att_failed: BftRate::default(),
+            deferred: Vec::new(),
+            sibling_asks: Default::default(),
+            sibling_relays: Default::default(),
+            future: FutureQueue::default(),
+            #[cfg(feature = "pq-devnet")]
+            sidecar_wait: SidecarWait::default(),
+            clock: now,
+        }
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[tokio::test]
+    async fn v06_live_import_verifies_sidecar_with_sig_cache_and_rejects_forged_sigs() {
+        use xone_net::pq_sidecar::{ConsensusSidecarPayload, SidecarChunk};
+
+        let k0 = secp256k1::SecretKey::from_secret_bytes([0x11; 32]).unwrap();
+        let k1 = secp256k1::SecretKey::from_secret_bytes([0x22; 32]).unwrap();
+        let k_forger = secp256k1::SecretKey::from_secret_bytes([0x33; 32]).unwrap();
+        let a0 = v06_ecdsa_address(&k0);
+        let a1 = v06_ecdsa_address(&k1);
+
+        let tmp = tempfile::Builder::new()
+            .prefix("xone-v06-import-")
+            .tempdir()
+            .unwrap();
+        let dir = tmp.path().to_path_buf();
+        let (genesis_json, table) = crate::dev::chain_with_v2(
+            &[a0, a1],
+            2,
+            crate::dev::CHAIN_ID,
+            crate::dev::Upgrades::Devnet,
+        )
+        .unwrap();
+        let mut spec = xone_chainspec::load_custom(&table).unwrap();
+        spec.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(1);
+        let genesis = xone_chainspec::Genesis::from_json(&genesis_json).unwrap();
+        let core = Arc::new(Core::open(spec, &genesis, &dir.join("xone"), 0).unwrap());
+        let parent = core.hist.read().tip().header.clone();
+        let mut follower = v06_test_follower(core.clone());
+
+        let block_info = xone_primitives::BlockInfo {
+            hash: parent.hash(),
+            round: 0,
+            number: 0,
+        };
+        let qc_msg_hash = xone_consensus::v2::cert::vote_digest(&block_info, 0);
+        let qc_sigs = vec![
+            v06_sign_ecdsa(&k0, qc_msg_hash),
+            v06_sign_ecdsa(&k1, qc_msg_hash),
+        ];
+        let bitmap = xone_primitives::encode_signer_bitmap(&[0, 1]).unwrap();
+
+        let make_header = |sigs: &[alloy_primitives::Bytes], seal: &alloy_primitives::Bytes| {
+            let extra = xone_primitives::ExtraFieldsV3 {
+                round: 1,
+                quorum_cert: xone_primitives::QuorumCertV3 {
+                    proposed_block_info: block_info.clone(),
+                    gap_number: 0,
+                    signer_bitmap: bitmap,
+                    sigs_root: xone_primitives::compute_sigs_root(sigs, seal),
+                },
+            };
+            Header {
+                parent_hash: parent.hash(),
+                coinbase: a0,
+                number: 1,
+                timestamp: parent.timestamp + 2,
+                extra_data: extra.encode_extra(),
+                validator: alloy_primitives::Bytes::copy_from_slice(
+                    xone_primitives::compute_validator_seal_hash(seal).as_slice(),
+                ),
+                epoch_proof_hash: Some(B256::ZERO),
+                ..Header::default()
+            }
+        };
+
+        let empty_body = Body {
+            transactions: Vec::new(),
+            uncles: Vec::new(),
+            withdrawals: None,
+            epoch_proof: None,
+        };
+
+        // 1. Missing sidecar is rejected on live Follower::import.
+        let dummy_seal = v06_sign_ecdsa(&k0, B256::repeat_byte(0x01));
+        let missing_hdr = make_header(&qc_sigs, &dummy_seal);
+        let err = follower
+            .import(vec![(missing_hdr, empty_body.clone())])
+            .await
+            .unwrap_err();
+        assert!(
+            err.0.contains("missing WP v0.6 consensus sidecar"),
+            "unexpected error: {}",
+            err.0
+        );
+
+        // 2. Forged QC signature is rejected on live Follower::import and not cached.
+        let mut forged_qc = qc_sigs.clone();
+        forged_qc[1] = v06_sign_ecdsa(&k_forger, qc_msg_hash);
+        let forged_qc_hdr = make_header(&forged_qc, &dummy_seal);
+        let forged_qc_sidecar = ConsensusSidecarPayload {
+            block_hash: forged_qc_hdr.hash(),
+            qc_sigs: forged_qc.clone(),
+            seal_sig: dummy_seal.clone(),
+            ecdsa: None,
+        };
+        let chunk = SidecarChunk {
+            epoch: 0,
+            block_hash: forged_qc_hdr.hash(),
+            scheme_id: 1,
+            chunk_index: 0,
+            chunk_count: 1,
+            payload: forged_qc_sidecar.encode().unwrap(),
+        };
+        follower
+            .pq
+            .as_mut()
+            .unwrap()
+            .originate_sidecar(&chunk)
+            .unwrap();
+        let err = follower
+            .import(vec![(forged_qc_hdr, empty_body.clone())])
+            .await
+            .unwrap_err();
+        assert!(
+            err.0.contains("QC signature") || err.0.contains("sidecar verification failed"),
+            "unexpected error: {}",
+            err.0
+        );
+        assert!(!core
+            .v06
+            .sig_cache()
+            .contains(&forged_qc[1], signer_msg(qc_msg_hash, a1, None)));
+
+        // 3. Forged seal signature (wrong signer) is rejected on live Follower::import and not cached.
+        let forged_seal_hdr = make_header(&qc_sigs, &dummy_seal);
+        let forged_seal = v06_sign_ecdsa(&k_forger, forged_seal_hdr.hash_no_validator());
+        let forged_seal_hdr = make_header(&qc_sigs, &forged_seal);
+        let forged_seal_sidecar = ConsensusSidecarPayload {
+            block_hash: forged_seal_hdr.hash(),
+            qc_sigs: qc_sigs.clone(),
+            seal_sig: forged_seal.clone(),
+            ecdsa: None,
+        };
+        let chunk = SidecarChunk {
+            epoch: 0,
+            block_hash: forged_seal_hdr.hash(),
+            scheme_id: 1,
+            chunk_index: 0,
+            chunk_count: 1,
+            payload: forged_seal_sidecar.encode().unwrap(),
+        };
+        follower
+            .pq
+            .as_mut()
+            .unwrap()
+            .originate_sidecar(&chunk)
+            .unwrap();
+        let err = follower
+            .import(vec![(forged_seal_hdr.clone(), empty_body)])
+            .await
+            .unwrap_err();
+        assert!(
+            err.0.contains("seal signature") || err.0.contains("sidecar verification failed"),
+            "unexpected error: {}",
+            err.0
+        );
+        assert!(!core.v06.sig_cache().contains(
+            &forged_seal,
+            signer_msg(forged_seal_hdr.hash_no_validator(), a0, None)
+        ));
+
+        // 4. Valid QC signatures populated PqVerifiedSigCache during live verification.
+        assert!(core
+            .v06
+            .sig_cache()
+            .contains(&qc_sigs[0], signer_msg(qc_msg_hash, a0, None)));
+        assert!(core
+            .v06
+            .sig_cache()
+            .contains(&qc_sigs[1], signer_msg(qc_msg_hash, a1, None)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    pub(super) fn v06_hybrid_sig(
+        spec: &xone_chainspec::ChainSpec,
+        key: &secp256k1::SecretKey,
+        pq: &xone_consensus::v2::hybrid::PqKey,
+        domain: xone_primitives::Domain,
+        payload: &[u8],
+    ) -> (alloy_primitives::Bytes, alloy_primitives::Bytes) {
+        let m = xone_consensus::v2::hybrid::message(domain, spec, payload);
+        let ec = v06_sign_ecdsa(key, keccak256(&m));
+        let pq_sig = alloy_primitives::Bytes::from(pq.sign(&m).unwrap());
+        (ec, pq_sig)
+    }
+
+    /// A hybrid (ECDSA + post-quantum) v0.6 sidecar imports; a flipped byte in the post-quantum
+    /// half of the seal or of a QC signature, with the ECDSA half still valid, is rejected on live
+    /// import and never cached. The same holds for a pure-PQ seal and QC signatures.
+    #[cfg(feature = "pq-devnet")]
+    #[tokio::test]
+    async fn v06_live_import_verifies_hybrid_and_pure_pq_sidecar_signatures() {
+        use xone_consensus::v2::hybrid::PqKey;
+        use xone_net::pq_sidecar::{ConsensusSidecarPayload, SidecarChunk};
+        use xone_primitives::Domain;
+
+        let k0 = secp256k1::SecretKey::from_secret_bytes([0x11; 32]).unwrap();
+        let k1 = secp256k1::SecretKey::from_secret_bytes([0x22; 32]).unwrap();
+        let a0 = v06_ecdsa_address(&k0);
+        let a1 = v06_ecdsa_address(&k1);
+        let (p0, p1) = (PqKey::from_seed(&[0x51; 32]), PqKey::from_seed(&[0x52; 32]));
+
+        let tmp = tempfile::Builder::new()
+            .prefix("xone-v06-hybrid-")
+            .tempdir()
+            .unwrap();
+        let (genesis_json, table) = crate::dev::chain_with_v2(
+            &[a0, a1],
+            2,
+            crate::dev::CHAIN_ID,
+            crate::dev::Upgrades::Devnet,
+        )
+        .unwrap();
+        let mut spec = xone_chainspec::load_custom(&table).unwrap();
+        spec.set_pq_devnet(true);
+        spec.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(1);
+        let genesis = xone_chainspec::Genesis::from_json(&genesis_json).unwrap();
+        let core = Arc::new(Core::open(spec, &genesis, &tmp.path().join("xone"), 0).unwrap());
+        let parent = core.hist.read().tip().header.clone();
+        let gap0 = core.hist.read().hash_at(0).unwrap();
+        {
+            let vote: std::collections::BTreeMap<Address, alloy_primitives::Bytes> =
+                [(a0, p0.public_key()), (a1, p1.public_key())].into();
+            let mut h = core.hist.write();
+            h.pq.by_gap.insert(
+                0,
+                crate::services::hist::PqGap {
+                    member: None,
+                    hash: gap0,
+                    seal: vote.clone(),
+                    vote,
+                    timeout: Default::default(),
+                },
+            );
+        }
+        let keys = [(a0, p0.public_key()), (a1, p1.public_key())].into();
+        let by = |msg: B256, who: Address| signer_msg(msg, who, Some(&keys));
+        let mut follower = v06_test_follower(core.clone());
+        let spec = core.spec.clone();
+
+        let block_info = xone_primitives::BlockInfo {
+            hash: parent.hash(),
+            round: 0,
+            number: 0,
+        };
+        let qc_msg_hash = xone_consensus::v2::cert::vote_digest(&block_info, 0);
+        let vote_payload = xone_consensus::v2::cert::vote_payload(&block_info, 0);
+        let bitmap = xone_primitives::encode_signer_bitmap(&[0, 1]).unwrap();
+        let hybrid_qc: Vec<(alloy_primitives::Bytes, alloy_primitives::Bytes)> =
+            [(&k0, &p0), (&k1, &p1)]
+                .iter()
+                .map(|(k, p)| v06_hybrid_sig(&spec, k, p, Domain::VoteV2, &vote_payload))
+                .collect();
+
+        let make_header = |sigs_root: B256, validator: B256| Header {
+            parent_hash: parent.hash(),
+            coinbase: a0,
+            number: 1,
+            gas_limit: parent.gas_limit,
+            uncle_hash: keccak256([0xc0]),
+            tx_root: alloy_primitives::TxHash::from(alloy_primitives::hex!(
+                "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+            )),
+            receipt_root: alloy_primitives::TxHash::from(alloy_primitives::hex!(
+                "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+            )),
+            state_root: parent.state_root,
+            validators: alloy_primitives::Bytes::from([a0.as_slice(), a1.as_slice()].concat()),
+            difficulty: alloy_primitives::U256::from(1),
+            timestamp: parent.timestamp + 2,
+            extra_data: xone_primitives::ExtraFieldsV3 {
+                round: 2,
+                quorum_cert: xone_primitives::QuorumCertV3 {
+                    proposed_block_info: block_info.clone(),
+                    gap_number: 0,
+                    signer_bitmap: bitmap,
+                    sigs_root,
+                },
+            }
+            .encode_extra(),
+            validator: alloy_primitives::Bytes::copy_from_slice(validator.as_slice()),
+            epoch_proof_hash: Some(B256::ZERO),
+            ..Header::default()
+        };
+        let empty_body = Body {
+            transactions: Vec::new(),
+            uncles: Vec::new(),
+            withdrawals: None,
+            epoch_proof: None,
+        };
+        let store = |follower: &mut Follower, hash: B256, sidecar: &ConsensusSidecarPayload| {
+            let chunk = SidecarChunk {
+                epoch: 0,
+                block_hash: hash,
+                scheme_id: 1,
+                chunk_index: 0,
+                chunk_count: 1,
+                payload: sidecar.encode().unwrap(),
+            };
+            follower
+                .pq
+                .as_mut()
+                .unwrap()
+                .originate_sidecar(&chunk)
+                .unwrap();
+        };
+        let flip = |b: &alloy_primitives::Bytes, at: usize| {
+            let mut v = b.to_vec();
+            v[at] ^= 0x01;
+            alloy_primitives::Bytes::from(v)
+        };
+        let concat = |a: &alloy_primitives::Bytes, b: &alloy_primitives::Bytes| {
+            alloy_primitives::Bytes::from([a.as_ref(), b.as_ref()].concat())
+        };
+
+        // Hybrid, concatenated: qc_sigs and seal_sig are ecdsa || pq.
+        let qc: Vec<alloy_primitives::Bytes> =
+            hybrid_qc.iter().map(|(ec, pq)| concat(ec, pq)).collect();
+        // The seal is made on the V2 header, before its extra is rewritten to ExtraFieldsV3,
+        // so it signs v2_sig_hash of the V2 header rebuilt from the QC signatures.
+        let seal_msg = {
+            let mut v2 = make_header(B256::ZERO, B256::ZERO);
+            v2.extra_data = alloy_primitives::Bytes::from(
+                xone_primitives::ExtraFieldsV2 {
+                    round: 2,
+                    quorum_cert: xone_primitives::QuorumCert {
+                        proposed_block_info: block_info.clone(),
+                        signatures: qc.clone(),
+                        gap_number: 0,
+                    },
+                }
+                .encode_extra(),
+            );
+            spec.v2_sig_hash(&v2)
+        };
+        let (seal_ec, seal_pq) =
+            v06_hybrid_sig(&spec, &k0, &p0, Domain::SealV2, seal_msg.as_slice());
+        let seal = concat(&seal_ec, &seal_pq);
+        let root = xone_primitives::compute_sigs_root(&qc, &seal);
+        let hdr = make_header(root, xone_primitives::compute_validator_seal_hash(&seal));
+        let good = ConsensusSidecarPayload {
+            block_hash: hdr.hash(),
+            qc_sigs: qc.clone(),
+            seal_sig: seal.clone(),
+            ecdsa: None,
+        };
+
+        // 1. Tampered post-quantum half of the seal (ECDSA half valid): rejected, not cached.
+        let bad_seal = concat(&seal_ec, &flip(&seal_pq, 10));
+        let bad_seal_hdr = make_header(
+            xone_primitives::compute_sigs_root(&qc, &bad_seal),
+            xone_primitives::compute_validator_seal_hash(&bad_seal),
+        );
+        let bad = ConsensusSidecarPayload {
+            block_hash: bad_seal_hdr.hash(),
+            qc_sigs: qc.clone(),
+            seal_sig: bad_seal.clone(),
+            ecdsa: None,
+        };
+        store(&mut follower, bad_seal_hdr.hash(), &bad);
+        let err = follower
+            .import(vec![(bad_seal_hdr.clone(), empty_body.clone())])
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("sidecar"), "unexpected error: {}", err.0);
+        let cache = core.v06.sig_cache();
+        assert!(!cache.contains(&bad_seal, by(seal_msg, a0)));
+        assert!(cache.contains(&qc[0], by(qc_msg_hash, a0)));
+
+        // 2. Tampered post-quantum half of QC signature 1 (ECDSA half valid): rejected, not cached.
+        let mut bad_qc = qc.clone();
+        bad_qc[1] = concat(&hybrid_qc[1].0, &flip(&hybrid_qc[1].1, 10));
+        let bad_qc_hdr = make_header(
+            xone_primitives::compute_sigs_root(&bad_qc, &seal),
+            xone_primitives::compute_validator_seal_hash(&seal),
+        );
+        let bad = ConsensusSidecarPayload {
+            block_hash: bad_qc_hdr.hash(),
+            qc_sigs: bad_qc.clone(),
+            seal_sig: seal.clone(),
+            ecdsa: None,
+        };
+        store(&mut follower, bad_qc_hdr.hash(), &bad);
+        let err = follower
+            .import(vec![(bad_qc_hdr, empty_body.clone())])
+            .await
+            .unwrap_err();
+        assert!(
+            err.0.contains("QC signature"),
+            "unexpected error: {}",
+            err.0
+        );
+        assert!(!cache.contains(&bad_qc[1], by(qc_msg_hash, a1)));
+
+        // 3. Valid hybrid sidecar: the block imports.
+        store(&mut follower, hdr.hash(), &good);
+        let n = follower
+            .import(vec![(hdr.clone(), empty_body.clone())])
+            .await
+            .unwrap_or_else(|e| panic!("valid hybrid v0.6 block refused: {}", e.0));
+        assert_eq!(n, 1);
+        assert_eq!(core.head().0, 1);
+        assert!(cache.contains(&seal, by(seal_msg, a0)));
+        assert!(cache.contains(&qc[1], by(qc_msg_hash, a1)));
+
+        // 4. Stage P1 split encoding on a fresh chain: PQ halves in qc_sigs/seal_sig, the ECDSA
+        // counterparts beside them. A tampered PQ half is rejected and not cached.
+        {
+            let tmp = tempfile::Builder::new()
+                .prefix("xone-v06-p1-")
+                .tempdir()
+                .unwrap();
+            let mut spec = xone_chainspec::load_custom(&table).unwrap();
+            spec.set_pq_devnet(true);
+            spec.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(1);
+            let core = Arc::new(Core::open(spec, &genesis, &tmp.path().join("xone"), 0).unwrap());
+            {
+                let vote: std::collections::BTreeMap<Address, alloy_primitives::Bytes> =
+                    [(a0, p0.public_key()), (a1, p1.public_key())].into();
+                let mut h = core.hist.write();
+                h.pq.by_gap.insert(
+                    0,
+                    crate::services::hist::PqGap {
+                        member: None,
+                        hash: gap0,
+                        seal: vote.clone(),
+                        vote,
+                        timeout: Default::default(),
+                    },
+                );
+            }
+            let mut follower = v06_test_follower(core.clone());
+            let arr = |b: &alloy_primitives::Bytes| -> [u8; 65] { b.as_ref().try_into().unwrap() };
+            let p1_qc: Vec<alloy_primitives::Bytes> =
+                hybrid_qc.iter().map(|(_, pq)| pq.clone()).collect();
+            let ec_qc: Vec<[u8; 65]> = hybrid_qc.iter().map(|(ec, _)| arr(ec)).collect();
+            let root = |pq_qc: &[alloy_primitives::Bytes], pq_seal: &alloy_primitives::Bytes| {
+                xone_primitives::compute_sigs_root_hybrid(pq_qc, pq_seal, &ec_qc, &arr(&seal_ec))
+            };
+            let vhash = |pq_seal: &alloy_primitives::Bytes| {
+                xone_primitives::compute_validator_seal_hash_hybrid(pq_seal, &arr(&seal_ec))
+            };
+            let side = |h: &Header,
+                        pq_qc: &[alloy_primitives::Bytes],
+                        pq_seal: &alloy_primitives::Bytes| {
+                ConsensusSidecarPayload {
+                    block_hash: h.hash(),
+                    qc_sigs: pq_qc.to_vec(),
+                    seal_sig: pq_seal.clone(),
+                    ecdsa: Some(xone_net::pq_sidecar::HybridEcdsaSigs {
+                        qc_sigs: ec_qc.clone(),
+                        seal_sig: arr(&seal_ec),
+                    }),
+                }
+            };
+            let cache = core.v06.sig_cache();
+            let key = |pq: &alloy_primitives::Bytes, ec: &alloy_primitives::Bytes| {
+                alloy_primitives::Bytes::from([pq.as_ref(), ec.as_ref()].concat())
+            };
+            let bad_seal_pq = flip(&seal_pq, 10);
+            let h = make_header(root(&p1_qc, &bad_seal_pq), vhash(&bad_seal_pq));
+            store(&mut follower, h.hash(), &side(&h, &p1_qc, &bad_seal_pq));
+            let err = follower
+                .import(vec![(h.clone(), empty_body.clone())])
+                .await
+                .unwrap_err();
+            assert!(err.0.contains("seal"), "unexpected error: {}", err.0);
+            assert!(!cache.contains(&key(&bad_seal_pq, &seal_ec), by(seal_msg, a0)));
+
+            let mut bad_qc = p1_qc.clone();
+            bad_qc[1] = flip(&hybrid_qc[1].1, 10);
+            let h = make_header(root(&bad_qc, &seal_pq), vhash(&seal_pq));
+            store(&mut follower, h.hash(), &side(&h, &bad_qc, &seal_pq));
+            let err = follower
+                .import(vec![(h.clone(), empty_body.clone())])
+                .await
+                .unwrap_err();
+            assert!(
+                err.0.contains("QC signature"),
+                "unexpected error: {}",
+                err.0
+            );
+            assert!(!cache.contains(&key(&bad_qc[1], &hybrid_qc[1].0), by(qc_msg_hash, a1)));
+
+            let h = make_header(root(&p1_qc, &seal_pq), vhash(&seal_pq));
+            store(&mut follower, h.hash(), &side(&h, &p1_qc, &seal_pq));
+            let n = follower
+                .import(vec![(h.clone(), empty_body.clone())])
+                .await
+                .unwrap_or_else(|e| panic!("valid P1 hybrid v0.6 block refused: {}", e.0));
+            assert_eq!(n, 1);
+            assert!(cache.contains(&key(&seal_pq, &seal_ec), by(seal_msg, a0)));
+        }
+
+        // 5. Pure-PQ stage (v0.5 Stage 4): QC signatures and the seal are bare PQ signatures.
+        {
+            let tmp = tempfile::Builder::new()
+                .prefix("xone-v06-pure-")
+                .tempdir()
+                .unwrap();
+            let mut spec0 = xone_chainspec::load_custom(&table).unwrap();
+            spec0.set_pq_devnet(true);
+            spec0.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(1);
+            spec0.pq_v05_stage4_block = xone_chainspec::ForkBlock::At(0);
+            let core = Arc::new(Core::open(spec0, &genesis, &tmp.path().join("xone"), 0).unwrap());
+            {
+                let vote: std::collections::BTreeMap<Address, alloy_primitives::Bytes> =
+                    [(a0, p0.public_key()), (a1, p1.public_key())].into();
+                let mut h = core.hist.write();
+                h.pq.by_gap.insert(
+                    0,
+                    crate::services::hist::PqGap {
+                        member: None,
+                        hash: gap0,
+                        seal: vote.clone(),
+                        vote,
+                        timeout: Default::default(),
+                    },
+                );
+            }
+            let mut follower = v06_test_follower(core.clone());
+            let spec = core.spec.clone();
+            let m_vote = xone_consensus::v2::hybrid::message(Domain::VoteV2, &spec, &vote_payload);
+            let pure_qc: Vec<alloy_primitives::Bytes> = [&p0, &p1]
+                .iter()
+                .map(|p| alloy_primitives::Bytes::from(p.sign(&m_vote).unwrap()))
+                .collect();
+            // The rebuilt V2 header carries the pure-PQ QC signatures, so its seal digest differs.
+            let pure_seal_msg = {
+                let mut v2 = make_header(B256::ZERO, B256::ZERO);
+                v2.extra_data = alloy_primitives::Bytes::from(
+                    xone_primitives::ExtraFieldsV2 {
+                        round: 2,
+                        quorum_cert: xone_primitives::QuorumCert {
+                            proposed_block_info: block_info.clone(),
+                            signatures: pure_qc.clone(),
+                            gap_number: 0,
+                        },
+                    }
+                    .encode_extra(),
+                );
+                spec.v2_sig_hash(&v2)
+            };
+            let m_seal = xone_consensus::v2::hybrid::message(
+                Domain::SealV2,
+                &spec,
+                pure_seal_msg.as_slice(),
+            );
+            let pure_seal = alloy_primitives::Bytes::from(p0.sign(&m_seal).unwrap());
+            let mk = |q: &[alloy_primitives::Bytes], s: &alloy_primitives::Bytes| {
+                let h = make_header(
+                    xone_primitives::compute_sigs_root(q, s),
+                    xone_primitives::compute_validator_seal_hash(s),
+                );
+                let sc = ConsensusSidecarPayload {
+                    block_hash: h.hash(),
+                    qc_sigs: q.to_vec(),
+                    seal_sig: s.clone(),
+                    ecdsa: None,
+                };
+                (h, sc)
+            };
+            let cache = core.v06.sig_cache();
+            let bad_seal = flip(&pure_seal, 10);
+            let (h, sc) = mk(&pure_qc, &bad_seal);
+            store(&mut follower, h.hash(), &sc);
+            let err = follower
+                .import(vec![(h.clone(), empty_body.clone())])
+                .await
+                .unwrap_err();
+            assert!(err.0.contains("seal"), "unexpected error: {}", err.0);
+            assert!(!cache.contains(&bad_seal, by(pure_seal_msg, a0)));
+
+            let mut bad_qc = pure_qc.clone();
+            bad_qc[1] = flip(&pure_qc[1], 10);
+            let (h, sc) = mk(&bad_qc, &pure_seal);
+            store(&mut follower, h.hash(), &sc);
+            let err = follower
+                .import(vec![(h.clone(), empty_body.clone())])
+                .await
+                .unwrap_err();
+            assert!(
+                err.0.contains("QC signature"),
+                "unexpected error: {}",
+                err.0
+            );
+            assert!(!cache.contains(&bad_qc[1], by(qc_msg_hash, a1)));
+
+            let (h, sc) = mk(&pure_qc, &pure_seal);
+            store(&mut follower, h.hash(), &sc);
+            let n = follower
+                .import(vec![(h.clone(), empty_body.clone())])
+                .await
+                .unwrap_or_else(|e| panic!("valid pure-PQ v0.6 block refused: {}", e.0));
+            assert_eq!(n, 1);
+            assert!(cache.contains(&pure_seal, by(pure_seal_msg, a0)));
+
+            // 6. The same block with a committed body proof: alone (control), then in a batch whose
+            // second block fails.
+            let proof = xone_net::pq_sidecar::BlockEpochProof {
+                epoch: 0,
+                proof_bytes: alloy_primitives::Bytes::from_static(&[0xe1; 32]),
+            };
+            let seal = {
+                let mut v2 = make_header(B256::ZERO, B256::ZERO);
+                v2.epoch_proof_hash = Some(proof.proof_hash());
+                v2.extra_data = alloy_primitives::Bytes::from(
+                    xone_primitives::ExtraFieldsV2 {
+                        round: 2,
+                        quorum_cert: xone_primitives::QuorumCert {
+                            proposed_block_info: block_info.clone(),
+                            signatures: pure_qc.clone(),
+                            gap_number: 0,
+                        },
+                    }
+                    .encode_extra(),
+                );
+                let m = xone_consensus::v2::hybrid::message(
+                    Domain::SealV2,
+                    &spec,
+                    spec.v2_sig_hash(&v2).as_slice(),
+                );
+                alloy_primitives::Bytes::from(p0.sign(&m).unwrap())
+            };
+            let mut h = make_header(
+                xone_primitives::compute_sigs_root(&pure_qc, &seal),
+                xone_primitives::compute_validator_seal_hash(&seal),
+            );
+            h.epoch_proof_hash = Some(proof.proof_hash());
+            let sc = ConsensusSidecarPayload {
+                block_hash: h.hash(),
+                qc_sigs: pure_qc.clone(),
+                seal_sig: seal,
+                ecdsa: None,
+            };
+            let body = Body {
+                epoch_proof: Some(proof.encode_body_item()),
+                ..empty_body.clone()
+            };
+            let bad = Header {
+                parent_hash: h.hash(),
+                number: 2,
+                timestamp: h.timestamp + 2,
+                ..Header::default()
+            };
+            let want = Some((1, proof.proof_hash()));
+            for with_bad in [false, true] {
+                core.unwind_to(0).unwrap();
+                follower.pq_advance_head();
+                let pq = follower.pq.as_mut().unwrap();
+                pq.set_v06_block(1);
+                assert_eq!(core.v06.committed_proof(0), None);
+                assert_eq!(pq.inclusion_index().committed_proof(0), None);
+                pq.on_head(1);
+                pq.publish_local_proof(xone_net::pq_epoch_proof::EpochProof {
+                    epoch: 0,
+                    circuit_version: 1,
+                    last_block_hash: B256::ZERO,
+                    headers_root: B256::ZERO,
+                    pq_keys_root: B256::ZERO,
+                    public_inputs_hash: None,
+                    proof: proof.proof_bytes.clone(),
+                });
+                // the previous round's commit can prune the epoch 0 sidecar
+                if !pq.gossip().sidecars().is_complete(0, h.hash()) {
+                    store(&mut follower, h.hash(), &sc);
+                }
+                let mut batch = vec![(h.clone(), body.clone())];
+                if with_bad {
+                    batch.push((bad.clone(), empty_body.clone()));
+                }
+                let r = follower.import(batch).await;
+                match &r {
+                    Ok(n) => assert_eq!((*n, with_bad), (1, false)),
+                    Err((e, _)) => assert!(with_bad && e.starts_with("block 2:"), "{e}"),
+                }
+                assert_eq!(core.canonical_hash(1), Some(h.hash()), "{r:?}");
+                follower.pq_advance_head();
+                follower.pq_advance_head();
+                let pq = follower.pq.as_ref().unwrap();
+                assert_eq!(
+                    (
+                        core.v06.committed_proof(0),
+                        pq.inclusion_index().committed_proof(0),
+                    ),
+                    (want, want),
+                    "with_bad={with_bad} import={r:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn v06_live_reorg_invalidates_core_and_pq_gossip_inclusion_index() {
+        let tmp = tempfile::Builder::new()
+            .prefix("xone-v06-reorg-")
+            .tempdir()
+            .unwrap();
+        let dir = tmp.path().to_path_buf();
+        let net = xone_chainspec::Network::Apothem;
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        {
+            use std::io::BufRead;
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../conformance/vectors/replay/apothem-0-1800.jsonl.gz"
+            );
+            let gz = flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap());
+            for line in std::io::BufReader::new(gz).lines().skip(1).take(5) {
+                let v: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let raw = alloy_primitives::hex::decode(v["raw"].as_str().unwrap()).unwrap();
+                let b: xone_net::eth::Block = alloy_rlp::Decodable::decode(&mut &raw[..]).unwrap();
+                let body = Body {
+                    transactions: b.transactions.iter().map(from_wire).collect(),
+                    uncles: b.uncles.clone(),
+                    withdrawals: None,
+                    epoch_proof: None,
+                };
+                core.import(b.header, body, now()).unwrap();
+            }
+        }
+        let mut follower = v06_test_follower(core);
+        let h0 = B256::repeat_byte(0xa0);
+        let h1 = B256::repeat_byte(0xa1);
+        follower.core.v06.record_committed_proof(0, 2, h0);
+        follower.core.v06.record_committed_proof(1, 4, h1);
+        follower
+            .pq
+            .as_mut()
+            .unwrap()
+            .inclusion_index_mut()
+            .record_committed_proof(0, 2, h0);
+        follower
+            .pq
+            .as_mut()
+            .unwrap()
+            .inclusion_index_mut()
+            .record_committed_proof(1, 4, h1);
+
+        // Live reorg unwinds above block 3: Core::unwind_to invalidates Core.v06 and records fork 3.
+        follower.core.unwind_to(3).unwrap();
+        assert_eq!(follower.core.v06.committed_proof(0), Some((2, h0)));
+        assert_eq!(follower.core.v06.committed_proof(1), None);
+
+        // Follower::pq_advance_head syncs the reorg into NodePqGossip::on_reorg_v06.
+        follower.pq_advance_head();
+        let pq = follower.pq.as_ref().unwrap();
+        assert_eq!(pq.inclusion_index().committed_proof(0), Some((2, h0)));
+        assert_eq!(pq.inclusion_index().committed_proof(1), None);
+
+        // A replacement branch re-proves epoch 1 at the orphaned height before the head advances:
+        // its new hash replaces the orphaned one and survives.
+        let old = xone_net::pq_sidecar::BlockEpochProof {
+            epoch: 1,
+            proof_bytes: alloy_primitives::Bytes::from_static(&[0xa1]),
+        };
+        let new = xone_net::pq_sidecar::BlockEpochProof {
+            epoch: 1,
+            proof_bytes: alloy_primitives::Bytes::from_static(&[0xb1]),
+        };
+        assert_ne!(old.proof_hash(), new.proof_hash());
+        follower.pq_record_v06_commits(&[(4, Some(old))]);
+        follower.core.v06.reorg_above(3);
+        follower.pq_record_v06_commits(&[(4, Some(new.clone()))]);
+        follower.pq_advance_head();
+        let want = Some((4, new.proof_hash()));
+        assert_eq!(follower.core.v06.committed_proof(1), want);
+        let pq = follower.pq.as_ref().unwrap();
+        assert_eq!(pq.inclusion_index().committed_proof(1), want);
+        assert!(pq.inclusion_index().is_proved(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Blocks 1..=3 of the Apothem replay fixture, on a chain whose v0.6 fork is block 3.
+    #[cfg(feature = "pq-devnet")]
+    fn v06_partial_batch() -> (tempfile::TempDir, Follower, Vec<(Header, Body)>) {
+        use std::io::BufRead;
+        let tmp = tempfile::Builder::new()
+            .prefix("xone-v06-partial-")
+            .tempdir()
+            .unwrap();
+        let net = xone_chainspec::Network::Apothem;
+        let mut spec = net.spec();
+        spec.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(3);
+        let core = Arc::new(
+            Core::open(spec, &net.genesis().unwrap(), &tmp.path().join("xone"), 0).unwrap(),
+        );
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/vectors/replay/apothem-0-1800.jsonl.gz"
+        );
+        let gz = flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap());
+        let blocks = std::io::BufReader::new(gz)
+            .lines()
+            .skip(1)
+            .take(3)
+            .map(|line| {
+                let v: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let raw = alloy_primitives::hex::decode(v["raw"].as_str().unwrap()).unwrap();
+                let b: xone_net::eth::Block = alloy_rlp::Decodable::decode(&mut &raw[..]).unwrap();
+                let body = Body {
+                    transactions: b.transactions.iter().map(from_wire).collect(),
+                    uncles: b.uncles.clone(),
+                    withdrawals: None,
+                    epoch_proof: None,
+                };
+                (b.header, body)
+            })
+            .collect();
+        let mut follower = v06_test_follower(core);
+        follower.pq = None;
+        (tmp, follower, blocks)
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[tokio::test]
+    async fn v06_partial_batch_does_not_record_an_unimported_proof() {
+        let (_tmp, mut follower, mut blocks) = v06_partial_batch();
+        let proof = xone_net::pq_sidecar::BlockEpochProof {
+            epoch: 0,
+            proof_bytes: alloy_primitives::Bytes::from_static(&[1]),
+        };
+        blocks[2].1.epoch_proof = Some(proof.encode_body_item());
+        follower.halt = Arc::new(crate::syncstop::Halt::new(Some(2), None));
+        assert_eq!(follower.import(blocks).await.unwrap(), 2);
+        assert_eq!(follower.core.head().0, 2);
+        assert_eq!(follower.core.v06.committed_proof(0), None);
+    }
+
+    /// A body proof of an epoch that ends earlier in the same batch no longer fails the whole
+    /// batch for want of epoch roots: the blocks before it import, then the epoch roots are
+    /// recorded from the chain and the proof is checked.
+    #[cfg(feature = "pq-devnet")]
+    #[tokio::test]
+    async fn v06_body_proof_of_an_epoch_in_the_same_batch_imports_the_blocks_before_it() {
+        let proof = |epoch| xone_net::pq_sidecar::BlockEpochProof {
+            epoch,
+            proof_bytes: alloy_primitives::Bytes::from_static(&[1]),
+        };
+        // One-block PQ epochs, so epoch 1 ends at block 1 inside the batch 1..=3.
+        let (_tmp, mut follower, mut blocks) = v06_partial_batch();
+        follower.pq = Some(crate::services::pq_gossip::NodePqGossip::new(1, 1));
+        blocks[2].1.epoch_proof = Some(proof(1).encode_body_item());
+        let err = follower.import(blocks).await.unwrap_err();
+        assert_eq!(follower.core.head().0, 2, "blocks 1 and 2 import first");
+        // Block 3 is then checked against the epoch 1 roots read from the chain; this fixture's
+        // registry holds no key root, so its junk proof is refused there.
+        assert!(err.0.starts_with("block 3:"), "{}", err.0);
+        assert!(err.0.contains("no committed epoch roots"), "{}", err.0);
+    }
+
+    /// An epoch that ends on a branch is not checked against recorded roots, which are of the chain
+    /// that the adoption drops: the proof waits for the adoption, which reads the roots of the branch
+    /// Before, the recorded roots refused a correct proof, and no roots let a bad one pass.
+    #[cfg(feature = "pq-devnet")]
+    #[tokio::test]
+    async fn v06_branch_proof_of_an_epoch_that_ends_in_it_waits_for_the_adoption() {
+        use crate::services::pq_gossip::EpochRoots;
+        let proof = xone_net::pq_sidecar::BlockEpochProof {
+            epoch: 1,
+            proof_bytes: alloy_primitives::Bytes::from_static(&[1]),
+        };
+        // One-block PQ epochs: epoch 1 ends at block 1, inside the branch 1..=3.
+        let (_tmp, mut follower, mut blocks) = v06_partial_batch();
+        let mut pq = crate::services::pq_gossip::NodePqGossip::new(1, 1);
+        let one = B256::repeat_byte(1);
+        pq.record_committed_epoch(
+            1,
+            EpochRoots {
+                last_block_hash: one,
+                headers_root: one,
+                pq_keys_root: one,
+                min_quorum: 1,
+                public_inputs_hash: None,
+                stark: false,
+            },
+        );
+        follower.pq = Some(pq);
+        blocks[2].1.epoch_proof = Some(proof.encode_body_item());
+        let (_, proofs) = follower.check_v06_branch_blocks(&blocks).unwrap();
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs[&blocks[2].0.hash()], proof);
+
+        // The adoption check reads the roots from the chain as it is then: block 1 is on it, and this
+        // fixture's registry holds no key root, so the proof is refused, as `import_part` refuses it.
+        assert_eq!(follower.import(blocks[..2].to_vec()).await.unwrap(), 2);
+        let (e, fault) =
+            check_branch_epoch_proof(&follower.core, 1, &blocks[2].0, &proof).unwrap_err();
+        assert!(e.contains("no committed epoch roots"), "{e}");
+        assert_eq!(fault, Fault::Sender);
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn v06_live_drain_local_sidecars_originates_0xe5_frames_to_pq_peers() {
+        use xone_net::pq_sidecar::ConsensusSidecarPayload;
+
+        let tmp = tempfile::Builder::new()
+            .prefix("xone-v06-drain-")
+            .tempdir()
+            .unwrap();
+        let dir = tmp.path().to_path_buf();
+        let net = xone_chainspec::Network::Apothem;
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        let mut follower = v06_test_follower(core);
+        let peer = PeerId::repeat_byte(0x77);
+        follower.pq.as_mut().unwrap().on_connected(peer, 111);
+
+        let sidecar = ConsensusSidecarPayload {
+            block_hash: B256::repeat_byte(0x5a),
+            qc_sigs: vec![alloy_primitives::Bytes::from_static(&[0x11; 65])],
+            seal_sig: alloy_primitives::Bytes::from_static(&[0x22; 65]),
+            ecdsa: None,
+        };
+        follower.core.v06.push_local_sidecar(2, sidecar.clone());
+
+        // Live pq_advance_head drains Core.v06 local sidecars and originates 0xe5 frames.
+        follower.pq_advance_head();
+
+        assert!(follower.core.v06.drain_local_sidecars().is_empty());
+        let stored = follower
+            .pq
+            .as_ref()
+            .unwrap()
+            .gossip()
+            .sidecars()
+            .get(2, sidecar.block_hash)
+            .expect("drained sidecar stored in NodePqGossip sidecar store");
+        assert_eq!(stored, sidecar.encode().unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn v06_local_sidecar_that_does_not_encode_is_logged_and_does_not_stop_the_next_one() {
+        use xone_net::pq_sidecar::ConsensusSidecarPayload;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let net = xone_chainspec::Network::Apothem;
+        let core = Arc::new(
+            Core::open(
+                net.spec(),
+                &net.genesis().unwrap(),
+                &tmp.path().join("xone"),
+                0,
+            )
+            .unwrap(),
+        );
+        let mut follower = v06_test_follower(core);
+        let sidecar = |hash: u8, n: usize| ConsensusSidecarPayload {
+            block_hash: B256::repeat_byte(hash),
+            qc_sigs: vec![alloy_primitives::Bytes::from(vec![0x11; 10_000]); n],
+            seal_sig: alloy_primitives::Bytes::from_static(&[0x22; 65]),
+            ecdsa: None,
+        };
+        follower.core.v06.push_local_sidecar(2, sidecar(0x5a, 108));
+        follower.core.v06.push_local_sidecar(2, sidecar(0x5b, 2));
+
+        let mut sent = 0;
+        let log = crate::services::rpc::builder_tests::captured_lines(|| {
+            sent = follower.pq_drain_local_sidecars();
+        });
+        assert_eq!(sent, 1);
+        let store = follower.pq.as_ref().unwrap().gossip().sidecars();
+        assert!(store.get(2, B256::repeat_byte(0x5a)).is_none());
+        assert!(store.get(2, B256::repeat_byte(0x5b)).is_some());
+        let errors: Vec<_> = log.iter().filter(|l| l.starts_with("ERROR")).collect();
+        assert_eq!(errors.len(), 1, "{log:?}");
+        assert!(errors[0].contains("qc_sigs=108"), "{log:?}");
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[tokio::test]
+    async fn v06_import_batch_records_only_canonical_block_proofs() {
+        use xone_consensus::v2::hybrid::PqKey;
+        use xone_net::pq_epoch_proof::{EpochProof, CIRCUIT_VERSION_V06};
+        use xone_net::pq_sidecar::{BlockEpochProof, ConsensusSidecarPayload, SidecarChunk};
+        use xone_primitives::Domain;
+
+        let build_fixture = |prefix: &str, ep0_bytes: &'static [u8], ep1_bytes: &'static [u8]| {
+            let k0 = secp256k1::SecretKey::from_secret_bytes([0x11; 32]).unwrap();
+            let k1 = secp256k1::SecretKey::from_secret_bytes([0x22; 32]).unwrap();
+            let a0 = v06_ecdsa_address(&k0);
+            let a1 = v06_ecdsa_address(&k1);
+            let (p0, p1) = (PqKey::from_seed(&[0x51; 32]), PqKey::from_seed(&[0x52; 32]));
+
+            let tmp = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+            let (genesis_json, table) = crate::dev::chain_with_v2(
+                &[a0, a1],
+                2,
+                crate::dev::CHAIN_ID,
+                crate::dev::Upgrades::Devnet,
+            )
+            .unwrap();
+            let mut spec = xone_chainspec::load_custom(&table).unwrap();
+            spec.set_pq_devnet(true);
+            spec.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(1);
+            let genesis = xone_chainspec::Genesis::from_json(&genesis_json).unwrap();
+            let core = Arc::new(Core::open(spec, &genesis, &tmp.path().join("xone"), 0).unwrap());
+            let parent = core.hist.read().tip().header.clone();
+            let gap0 = core.hist.read().hash_at(0).unwrap();
+            {
+                let vote: std::collections::BTreeMap<Address, alloy_primitives::Bytes> =
+                    [(a0, p0.public_key()), (a1, p1.public_key())].into();
+                let mut h = core.hist.write();
+                h.pq.by_gap.insert(
+                    0,
+                    crate::services::hist::PqGap {
+                        member: None,
+                        hash: gap0,
+                        seal: vote.clone(),
+                        vote,
+                        timeout: Default::default(),
+                    },
+                );
+            }
+            let mut follower = v06_test_follower(core.clone());
+            let spec = core.spec.clone();
+
+            let ep0 = BlockEpochProof {
+                epoch: 0,
+                proof_bytes: alloy_primitives::Bytes::from_static(ep0_bytes),
+            };
+            let ep1 = BlockEpochProof {
+                epoch: 1,
+                proof_bytes: alloy_primitives::Bytes::from_static(ep1_bytes),
+            };
+            follower.pq.as_mut().unwrap().on_head(1);
+            for ep in [&ep0, &ep1] {
+                follower
+                    .pq
+                    .as_mut()
+                    .unwrap()
+                    .publish_local_proof(EpochProof {
+                        epoch: ep.epoch,
+                        circuit_version: CIRCUIT_VERSION_V06,
+                        last_block_hash: B256::repeat_byte(0x10 + ep.epoch as u8),
+                        headers_root: B256::repeat_byte(0x20 + ep.epoch as u8),
+                        pq_keys_root: B256::repeat_byte(0x30 + ep.epoch as u8),
+                        public_inputs_hash: Some(B256::repeat_byte(0x40 + ep.epoch as u8)),
+                        proof: ep.proof_bytes.clone(),
+                    });
+            }
+
+            let block_info = xone_primitives::BlockInfo {
+                hash: parent.hash(),
+                round: 0,
+                number: 0,
+            };
+            let vote_payload = xone_consensus::v2::cert::vote_payload(&block_info, 0);
+            let bitmap = xone_primitives::encode_signer_bitmap(&[0, 1]).unwrap();
+            let hybrid_qc: Vec<(alloy_primitives::Bytes, alloy_primitives::Bytes)> =
+                [(&k0, &p0), (&k1, &p1)]
+                    .iter()
+                    .map(|(k, p)| v06_hybrid_sig(&spec, k, p, Domain::VoteV2, &vote_payload))
+                    .collect();
+            let qc: Vec<alloy_primitives::Bytes> = hybrid_qc
+                .iter()
+                .map(|(ec, pq)| alloy_primitives::Bytes::from([ec.as_ref(), pq.as_ref()].concat()))
+                .collect();
+
+            let make_b1 = |sigs_root: B256, validator: B256| Header {
+                parent_hash: parent.hash(),
+                coinbase: a0,
+                number: 1,
+                gas_limit: parent.gas_limit,
+                uncle_hash: keccak256([0xc0]),
+                tx_root: alloy_primitives::TxHash::from(alloy_primitives::hex!(
+                    "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+                )),
+                receipt_root: alloy_primitives::TxHash::from(alloy_primitives::hex!(
+                    "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+                )),
+                state_root: parent.state_root,
+                validators: alloy_primitives::Bytes::from([a0.as_slice(), a1.as_slice()].concat()),
+                difficulty: alloy_primitives::U256::from(1),
+                timestamp: parent.timestamp + 2,
+                extra_data: xone_primitives::ExtraFieldsV3 {
+                    round: 2,
+                    quorum_cert: xone_primitives::QuorumCertV3 {
+                        proposed_block_info: block_info.clone(),
+                        gap_number: 0,
+                        signer_bitmap: bitmap,
+                        sigs_root,
+                    },
+                }
+                .encode_extra(),
+                validator: alloy_primitives::Bytes::copy_from_slice(validator.as_slice()),
+                epoch_proof_hash: Some(ep0.proof_hash()),
+                ..Header::default()
+            };
+            let seal_msg = {
+                let mut v2 = make_b1(B256::ZERO, B256::ZERO);
+                v2.extra_data = alloy_primitives::Bytes::from(
+                    xone_primitives::ExtraFieldsV2 {
+                        round: 2,
+                        quorum_cert: xone_primitives::QuorumCert {
+                            proposed_block_info: block_info.clone(),
+                            signatures: qc.clone(),
+                            gap_number: 0,
+                        },
+                    }
+                    .encode_extra(),
+                );
+                spec.v2_sig_hash(&v2)
+            };
+            let (seal_ec, seal_pq) =
+                v06_hybrid_sig(&spec, &k0, &p0, Domain::SealV2, seal_msg.as_slice());
+            let seal = alloy_primitives::Bytes::from([seal_ec.as_ref(), seal_pq.as_ref()].concat());
+            let b1_hdr = make_b1(
+                xone_primitives::compute_sigs_root(&qc, &seal),
+                xone_primitives::compute_validator_seal_hash(&seal),
+            );
+            let b1_sidecar = ConsensusSidecarPayload {
+                block_hash: b1_hdr.hash(),
+                qc_sigs: qc,
+                seal_sig: seal,
+                ecdsa: None,
+            };
+            follower
+                .pq
+                .as_mut()
+                .unwrap()
+                .originate_sidecar(&SidecarChunk {
+                    epoch: 0,
+                    block_hash: b1_hdr.hash(),
+                    scheme_id: 1,
+                    chunk_index: 0,
+                    chunk_count: 1,
+                    payload: b1_sidecar.encode().unwrap(),
+                })
+                .unwrap();
+            let b1_body = Body {
+                transactions: Vec::new(),
+                uncles: Vec::new(),
+                withdrawals: None,
+                epoch_proof: Some(ep0.encode_body_item()),
+            };
+
+            // Block 2 carries an epoch 1 proof and fails inside Core::import_run (bad parent_hash
+            // and no V3 extra so pre-import sidecar verification does not reject it ahead of time).
+            let b2_hdr = Header {
+                parent_hash: B256::repeat_byte(0xff),
+                coinbase: a1,
+                number: 2,
+                gas_limit: parent.gas_limit,
+                uncle_hash: keccak256([0xc0]),
+                tx_root: b1_hdr.tx_root,
+                receipt_root: b1_hdr.receipt_root,
+                state_root: parent.state_root,
+                difficulty: alloy_primitives::U256::from(1),
+                timestamp: b1_hdr.timestamp + 2,
+                epoch_proof_hash: Some(ep1.proof_hash()),
+                ..Header::default()
+            };
+            let b2_body = Body {
+                transactions: Vec::new(),
+                uncles: Vec::new(),
+                withdrawals: None,
+                epoch_proof: Some(ep1.encode_body_item()),
+            };
+
+            (
+                tmp,
+                core,
+                follower,
+                (b1_hdr, b1_body),
+                (b2_hdr, b2_body),
+                ep0,
+                ep1,
+            )
+        };
+
+        // 1. Full batch succeeds: block 1's epoch proof is recorded in both indexes.
+        {
+            let (_tmp, core, mut follower, b1, _b2, ep0, _ep1) =
+                build_fixture("xone-v06-batch-ok-", &[0x0a, 0x01], &[0x0b, 0x01]);
+            let b1_hash = b1.0.hash();
+            let n = follower.import(vec![b1]).await.unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(core.hist.read().number_of(b1_hash), Some(1));
+            assert_eq!(core.v06.committed_proof(0), Some((1, ep0.proof_hash())));
+            assert_eq!(
+                follower
+                    .pq
+                    .as_ref()
+                    .unwrap()
+                    .inclusion_index()
+                    .committed_proof(0),
+                Some((1, ep0.proof_hash()))
+            );
+        }
+
+        // 2. Partial batch failure: block 1 stays canonical while block 2 fails in Core::import_run.
+        // Block 1's proof must be recorded in both indexes; block 2's proof must not be recorded.
+        {
+            let (_tmp, core, mut follower, b1, b2, ep0, _ep1) =
+                build_fixture("xone-v06-batch-partial-", &[0x0a, 0x02], &[0x0b, 0x02]);
+            let b1_hash = b1.0.hash();
+            let err = follower.import(vec![b1, b2]).await.unwrap_err();
+            assert!(!err.0.is_empty());
+            assert_eq!(core.hist.read().number_of(b1_hash), Some(1));
+            assert_eq!(core.v06.committed_proof(0), Some((1, ep0.proof_hash())));
+            assert_eq!(
+                follower
+                    .pq
+                    .as_ref()
+                    .unwrap()
+                    .inclusion_index()
+                    .committed_proof(0),
+                Some((1, ep0.proof_hash()))
+            );
+            assert_eq!(core.v06.committed_proof(1), None);
+            assert_eq!(
+                follower
+                    .pq
+                    .as_ref()
+                    .unwrap()
+                    .inclusion_index()
+                    .committed_proof(1),
+                None
+            );
+        }
+
+        // 3. Batch crossing stop_at: block 2 is not imported and its proof must not be recorded.
+        {
+            let (_tmp, core, mut follower, b1, b2, ep0, _ep1) =
+                build_fixture("xone-v06-batch-halt-", &[0x0a, 0x03], &[0x0b, 0x03]);
+            follower.halt = Arc::new(crate::syncstop::Halt::new(Some(1), None));
+            let b1_hash = b1.0.hash();
+            let n = follower.import(vec![b1, b2]).await.unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(core.hist.read().number_of(b1_hash), Some(1));
+            assert_eq!(core.v06.committed_proof(0), Some((1, ep0.proof_hash())));
+            assert_eq!(
+                follower
+                    .pq
+                    .as_ref()
+                    .unwrap()
+                    .inclusion_index()
+                    .committed_proof(0),
+                Some((1, ep0.proof_hash()))
+            );
+            assert_eq!(core.v06.committed_proof(1), None);
+            assert_eq!(
+                follower
+                    .pq
+                    .as_ref()
+                    .unwrap()
+                    .inclusion_index()
+                    .committed_proof(1),
+                None
+            );
+        }
+
+        // 4. A block made canonical outside the batch path (the proposer's own seal, a branch
+        // switch) takes its proof out of the proposer pool too, and a restart keeps it out: an
+        // epoch's proof is committed once (5051 halts at 17,101 and 18,001).
+        {
+            let (tmp, core, follower, b1, _b2, ep0, _ep1) =
+                build_fixture("xone-v06-own-seal-", &[0x0a, 0x04], &[0x0b, 0x04]);
+            core.v06.note_verified_proof(0, ep0.proof_bytes.clone());
+            assert_eq!(
+                core.v06.select_oldest_unproven_proof(1).map(|p| p.epoch),
+                Some(0),
+                "setup: the pooled proof is attachable"
+            );
+            assert_eq!(
+                core.import(b1.0, b1.1, now()).unwrap(),
+                xone_sync::chain::Outcome::Extended
+            );
+            assert_eq!(core.v06.committed_proof(0), Some((1, ep0.proof_hash())));
+            assert!(core.v06.select_oldest_unproven_proof(1).is_none());
+            // the same proof gossiped again is still not attached
+            core.v06.note_verified_proof(0, ep0.proof_bytes.clone());
+            assert!(core.v06.select_oldest_unproven_proof(1).is_none());
+
+            // A restart: the in-memory index starts empty, and the start-up scan rebuilds it.
+            drop(follower);
+            let Ok(mut core) = Arc::try_unwrap(core) else {
+                panic!("setup: the core has one owner")
+            };
+            core.v06 = Arc::new(crate::services::pq_gossip::V06Coordinator::new());
+            core.v06.note_verified_proof(0, ep0.proof_bytes.clone());
+            assert!(
+                core.v06.select_oldest_unproven_proof(1).is_some(),
+                "setup: an empty index after the restart"
+            );
+            core.load_committed_epoch_proofs();
+            assert_eq!(core.v06.committed_proof(0), Some((1, ep0.proof_hash())));
+            assert!(
+                core.v06.select_oldest_unproven_proof(1).is_none(),
+                "a restarted proposer attaches a committed proof again"
+            );
+            drop(tmp);
+        }
+    }
+
+    /// The historical sync scan runs on the chain task for every tick, vote and PQ message. A call
+    /// at an unchanged head reads nothing, however many committed headers (one per block that
+    /// repeats a proof) and pooled proofs it holds; a matching commitment is read once.
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn pq_historical_scan_work_per_call_does_not_grow() {
+        let reads = |entries: u64, pooled: u64| -> (u64, u64) {
+            let tmp = tempfile::Builder::new()
+                .prefix("xone-v06-scan-")
+                .tempdir()
+                .unwrap();
+            let net = xone_chainspec::Network::Apothem;
+            let mut spec = net.spec();
+            spec.set_pq_devnet(true);
+            spec.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(1);
+            let core = Arc::new(
+                Core::open(spec, &net.genesis().unwrap(), &tmp.path().join("xone"), 0).unwrap(),
+            );
+            let mut f = v06_test_follower(core);
+            let mut known = B256::ZERO;
+            {
+                let pq = f.pq.as_mut().unwrap();
+                pq.on_head(1);
+                for e in 0..pooled {
+                    let p = xone_net::pq_epoch_proof::EpochProof {
+                        epoch: e,
+                        circuit_version: 1,
+                        last_block_hash: B256::ZERO,
+                        headers_root: B256::ZERO,
+                        pq_keys_root: B256::ZERO,
+                        public_inputs_hash: None,
+                        proof: alloy_primitives::Bytes::from(vec![u8::try_from(e).unwrap(); 64]),
+                    };
+                    known = p.proof_hash();
+                    pq.note_known_proof(&p);
+                    let _ = pq.publish_local_proof(p);
+                    assert!(pq.pooled_proof(e).is_some(), "setup: proof {e} pooled");
+                }
+            }
+            f.pq_historical_sync_scan();
+            for n in 0..entries {
+                f.pq_hist_committed
+                    .insert(n, B256::from(alloy_primitives::U256::from(n + 1)));
+            }
+            f.pq_hist_committed.insert(entries, known);
+            let r0 = f.pq_hist_reads;
+            f.pq_historical_sync_scan();
+            let r1 = f.pq_hist_reads;
+            for _ in 0..10 {
+                f.pq_historical_sync_scan();
+            }
+            (r1 - r0, f.pq_hist_reads - r1)
+        };
+        // first call: the one known commitment is read; later calls read nothing
+        assert_eq!(reads(10, 1), (1, 0));
+        assert_eq!(reads(5000, 64), (1, 0));
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn pq_stream_blocks_invalidates_epoch_and_rewinds_on_mid_epoch_reorg() {
+        use std::sync::{Arc, Mutex};
+        use xone_consensus::v2::pq_epoch_prover::{
+            encode_option_b_batch_proof, BatchProof, BatchProofInput, EpochProofEnvelope,
+            EpochProofInput, EpochProofVerifier, EpochProverBackend, EpochProverError,
+            StreamingBatchConfig, EPOCH_PROOF_ENVELOPE_VERSION,
+        };
+
+        struct RecordingBackend(Arc<Mutex<Vec<BatchProofInput>>>);
+        impl EpochProverBackend for RecordingBackend {
+            fn prove(
+                &mut self,
+                input: &EpochProofInput,
+            ) -> Result<EpochProofEnvelope, EpochProverError> {
+                Ok(EpochProofEnvelope {
+                    version: EPOCH_PROOF_ENVELOPE_VERSION,
+                    epoch: input.epoch,
+                    pq_keys_root: input.pq_keys_root,
+                    prover_scheme_id: 1,
+                    proof_bytes: vec![1u8; 32],
+                })
+            }
+            fn prove_batch(
+                &mut self,
+                input: &BatchProofInput,
+            ) -> Result<BatchProof, EpochProverError> {
+                self.0.lock().unwrap().push(input.clone());
+                encode_option_b_batch_proof(input)
+            }
+        }
+        struct OkVerifier;
+        impl EpochProofVerifier for OkVerifier {
+            fn verify(&self, _e: &EpochProofEnvelope, _i: &EpochProofInput) -> bool {
+                true
+            }
+        }
+
+        let recorded = Arc::new(Mutex::new(Vec::<BatchProofInput>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let backends = super::super::pq_epoch_prover::EpochProverBackends {
+            factory: Arc::new(move || Box::new(RecordingBackend(Arc::clone(&rec_clone)))),
+            verifier: Arc::new(OkVerifier),
+        };
+        let cfg = super::super::pq_epoch_prover::EpochProverConfig {
+            enabled: true,
+            threads: 1,
+            backend: super::super::pq_epoch_prover::EpochProverBackendKind::External,
+            batch: StreamingBatchConfig {
+                max_blocks_per_batch: 6,
+                max_signatures_per_batch: 1_300,
+            },
+        };
+        let prover = Arc::new(
+            super::super::pq_epoch_prover::EpochProverDaemon::start(&cfg, false, Some(backends))
+                .unwrap(),
+        );
+
+        let mut f = super::tests::apothem_follower("pq-reorg-invalidation", 5);
+        let mut g = super::super::pq_gossip::NodePqGossip::new(0, 900)
+            .with_epoch_prover(Some(Arc::clone(&prover)));
+        g.on_head(5);
+        f.pq = Some(g);
+        f.epoch_prover = Some(Arc::clone(&prover));
+
+        // Initial stream of blocks 0..=5 (6 blocks -> flushes 1 batch).
+        f.pq_stream_blocks_to_prover(5);
+        let head5_hash = f.core.chain.reader().canonical_hash(5).unwrap();
+        assert_eq!(f.pq_streamed_head, Some((5, head5_hash)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while recorded.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "initial batch was not proved");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Case 1: Same-height reorg (hash mismatch at previously streamed height 5).
+        // Seed an orphaned hash into epoch 0 first to prove invalidate_epoch drops it.
+        f.pq_streamed_head = Some((5, B256::repeat_byte(0xee)));
+        f.pq_stream_blocks_to_prover(5);
+        assert_eq!(f.pq_streamed_head, Some((5, head5_hash)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while recorded.lock().unwrap().len() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "re-streamed batch after hash mismatch was not proved"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let restreamed = recorded.lock().unwrap()[1].clone();
+        assert_eq!(restreamed.start_block_number, 0);
+        assert_eq!(restreamed.end_block_number, 5);
+        assert_eq!(restreamed.block_hashes.len(), 6);
+        assert!(!restreamed.block_hashes.contains(&B256::repeat_byte(0xee)));
+
+        // Case 2: Backward height rewind (previously streamed head 8 > canonical head 5).
+        f.pq_streamed_head = Some((8, B256::repeat_byte(0xdd)));
+        f.pq_stream_blocks_to_prover(5);
+        assert_eq!(f.pq_streamed_head, Some((5, head5_hash)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while recorded.lock().unwrap().len() < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "re-streamed batch after height rewind was not proved"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let rewound = recorded.lock().unwrap()[2].clone();
+        assert_eq!(rewound.start_block_number, 0);
+        assert_eq!(rewound.end_block_number, 5);
+        assert_eq!(rewound.block_hashes.last().copied(), Some(head5_hash));
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn pq_stream_108_validator_epoch_triggers_signature_cap_and_populates_sidecar_metadata() {
+        use std::sync::{Arc, Mutex};
+        use xone_consensus::v2::pq_epoch_prover::{
+            encode_option_b_batch_proof, BatchProof, BatchProofInput, EpochProofEnvelope,
+            EpochProofInput, EpochProofVerifier, EpochProverBackend, EpochProverError,
+            StreamingBatchConfig, EPOCH_PROOF_ENVELOPE_VERSION,
+        };
+        use xone_primitives::{encode_signer_bitmap, BlockInfo, ExtraFieldsV3, QuorumCertV3};
+
+        struct RecordingBackend(Arc<Mutex<Vec<BatchProofInput>>>);
+        impl EpochProverBackend for RecordingBackend {
+            fn prove(
+                &mut self,
+                input: &EpochProofInput,
+            ) -> Result<EpochProofEnvelope, EpochProverError> {
+                Ok(EpochProofEnvelope {
+                    version: EPOCH_PROOF_ENVELOPE_VERSION,
+                    epoch: input.epoch,
+                    pq_keys_root: input.pq_keys_root,
+                    prover_scheme_id: 1,
+                    proof_bytes: vec![1u8; 32],
+                })
+            }
+            fn prove_batch(
+                &mut self,
+                input: &BatchProofInput,
+            ) -> Result<BatchProof, EpochProverError> {
+                self.0.lock().unwrap().push(input.clone());
+                encode_option_b_batch_proof(input)
+            }
+        }
+        struct OkVerifier;
+        impl EpochProofVerifier for OkVerifier {
+            fn verify(&self, _e: &EpochProofEnvelope, _i: &EpochProofInput) -> bool {
+                true
+            }
+        }
+
+        // 1. Non-checkpoint block (empty header.validators) in a 108-validator epoch uses
+        //    roster_size = 108 -> quorum = 73 sigs/block so the default 1,300-sig cap flushes
+        //    batch 0 at 17 blocks (17 * 73 = 1,241 <= 1,300; 18 * 73 = 1,314 > 1,300).
+        let recorded = Arc::new(Mutex::new(Vec::<BatchProofInput>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let backends = super::super::pq_epoch_prover::EpochProverBackends {
+            factory: Arc::new(move || Box::new(RecordingBackend(Arc::clone(&rec_clone)))),
+            verifier: Arc::new(OkVerifier),
+        };
+        let cfg = super::super::pq_epoch_prover::EpochProverConfig {
+            enabled: true,
+            threads: 1,
+            backend: super::super::pq_epoch_prover::EpochProverBackendKind::External,
+            batch: StreamingBatchConfig::default(),
+        };
+        let prover =
+            super::super::pq_epoch_prover::EpochProverDaemon::start(&cfg, false, Some(backends))
+                .unwrap();
+
+        let non_checkpoint = Header::default();
+        assert!(non_checkpoint.validators.is_empty());
+        let root = B256::repeat_byte(0xab);
+        for n in 1..=18u64 {
+            let mut hb = [0u8; 32];
+            hb[..8].copy_from_slice(&n.to_be_bytes());
+            hb[31] = 0x77;
+            let item = Follower::pq_build_streamed_block_item(
+                n,
+                B256::from(hb),
+                Some(&non_checkpoint),
+                None,
+                108,
+            );
+            assert_eq!(item.signature_count, 73);
+            let flushed = prover.record_block(1, root, item).unwrap();
+            assert_eq!(flushed, n == 18, "1,300-sig cap must flush on block 18");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while recorded.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "108-validator batch was not proved"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let batch0 = recorded.lock().unwrap()[0].clone();
+        assert_eq!(batch0.block_hashes.len(), 17);
+        assert_eq!(batch0.signature_count, 17 * 73);
+
+        // 2. With ExtraFieldsV3 signer_bitmap (100 signers) and a 0xe5 sidecar payload,
+        //    pq_build_streamed_block_item binds the real bitmap, sidecar hash, and sig count.
+        let slots: Vec<usize> = (0..100).collect();
+        let bitmap = encode_signer_bitmap(&slots).unwrap();
+        let extra = ExtraFieldsV3 {
+            round: 42,
+            quorum_cert: QuorumCertV3 {
+                proposed_block_info: BlockInfo {
+                    hash: B256::repeat_byte(0x11),
+                    round: 42,
+                    number: 901,
+                },
+                gap_number: 450,
+                signer_bitmap: bitmap,
+                sigs_root: B256::repeat_byte(0x22),
+            },
+        };
+        let v3_header = Header {
+            extra_data: extra.encode_extra(),
+            ..Default::default()
+        };
+        let raw_sidecar = b"example-0xe5-sidecar-bytes";
+        let item = Follower::pq_build_streamed_block_item(
+            901,
+            B256::repeat_byte(0x33),
+            Some(&v3_header),
+            Some(raw_sidecar),
+            108,
+        );
+        assert_eq!(item.signer_bitmap, bitmap);
+        assert_eq!(item.signature_count, 100);
+        assert_eq!(
+            item.sidecar_payload_hash,
+            alloy_primitives::keccak256(raw_sidecar)
+        );
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    const DEFAULT_DISK: (u64, usize) = (
+        xone_net::pq_sidecar::MAX_SIDECAR_DISK_BYTES,
+        xone_net::pq_sidecar::MAX_SIDECAR_DISK_ENTRIES,
+    );
+
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn pq_gossip_for_propagates_archive_retention_flag() {
+        let mut spec = xone_chainspec::Network::Apothem.spec();
+        spec.pq_consensus_block = xone_chainspec::ForkBlock::At(0);
+
+        let archive_gossip = pq_gossip_for(&spec, true, None, DEFAULT_DISK).expect("pq devnet");
+        assert!(archive_gossip.is_archive());
+
+        let full_gossip = pq_gossip_for(&spec, false, None, DEFAULT_DISK).expect("pq devnet");
+        assert!(!full_gossip.is_archive());
+
+        let non_pq = xone_chainspec::Network::Apothem.spec();
+        assert!(pq_gossip_for(&non_pq, true, None, DEFAULT_DISK).is_none());
+
+        // Non-archive nodes also persist settled sidecars under <datadir>/pq-sidecars and reload
+        // them across restarts.
+        let tmp = tempfile::tempdir().unwrap();
+        let hash = B256::repeat_byte(0x42);
+        let chunk = xone_net::pq_sidecar::SidecarChunk {
+            epoch: 7,
+            block_hash: hash,
+            scheme_id: 1,
+            chunk_index: 0,
+            chunk_count: 1,
+            payload: Bytes::from_static(b"persisted-non-archive-sidecar"),
+        };
+        let mut first =
+            pq_gossip_for(&spec, false, Some(tmp.path()), DEFAULT_DISK).expect("pq devnet");
+        assert!(!first.is_archive());
+        assert_eq!(
+            first.gossip_mut().sidecars_mut().insert(chunk.clone()),
+            Ok(xone_net::pq_sidecar::InsertOutcome::Complete)
+        );
+        drop(first);
+
+        let reopened =
+            pq_gossip_for(&spec, false, Some(tmp.path()), DEFAULT_DISK).expect("pq devnet");
+        assert_eq!(
+            reopened.gossip().sidecars().get(7, hash),
+            Some(chunk.payload)
+        );
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn follower_pq_advance_head_toggles_sync_mode_on_progress() {
+        let mut f = super::tests::apothem_follower("pq-sync-toggle", 4);
+        f.pq = Some(crate::services::pq_gossip::NodePqGossip::new_with_archive(
+            0, 10, false,
+        ));
+
+        // Caught up locally (head = 4, highest = 0, no peers): not syncing.
+        f.pq_advance_head();
+        assert!(!f.pq_is_syncing());
+        assert!(!f.pq.as_ref().unwrap().is_syncing());
+
+        // Peer advertises a higher head (highest = 100 > 4): syncing, 0xe6..=0xe8 suppressed.
+        f.progress.highest.store(100, Ordering::Relaxed);
+        f.pq_advance_head();
+        assert!(f.pq_is_syncing());
+        assert!(f.pq.as_ref().unwrap().is_syncing());
+
+        // Once caught up (highest <= head, confirmed): syncing clears and gossip resumes.
+        f.progress.highest.store(4, Ordering::Relaxed);
+        f.progress.confirmed.store(true, Ordering::Relaxed);
+        f.pq_advance_head();
+        assert!(!f.pq_is_syncing());
+        assert!(!f.pq.as_ref().unwrap().is_syncing());
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn follower_connect_and_disconnect_refresh_pq_sync_mode() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut f = super::tests::apothem_follower("pq-sync-conn", 4);
+        f.pq = Some(crate::services::pq_gossip::NodePqGossip::new_with_archive(
+            0, 10, false,
+        ));
+        let p = PeerId::repeat_byte(0x33);
+        f.progress.confirmed.store(false, Ordering::Relaxed);
+        f.progress.highest.store(100, Ordering::Relaxed);
+        assert!(!f.pq.as_ref().unwrap().is_syncing());
+        // Connecting a peer before the sync proof makes the node syncing: the connect arm
+        // refreshes the gossip suppression state without waiting for pq_advance_head.
+        rt.block_on(f.on_event(Event::Connected {
+            peer: p,
+            version: 100,
+            rank: 0,
+            head: B256::repeat_byte(0x64),
+            inbound: false,
+            subs: Vec::new(),
+        }));
+        assert!(f.pq_is_syncing());
+        assert!(
+            f.pq.as_ref().unwrap().is_syncing(),
+            "connect must refresh sync mode"
+        );
+
+        // Caught up, then the peer leaves: the disconnect clears the sync proof, so the node is
+        // syncing again and the disconnect arm refreshes the suppression state.
+        f.progress.highest.store(f.core.head().0, Ordering::Relaxed);
+        f.progress.confirmed.store(true, Ordering::Relaxed);
+        f.pq_advance_head();
+        assert!(!f.pq.as_ref().unwrap().is_syncing());
+        // A body batch is in flight (full sync) when the peer drops.
+        let far = Header {
+            number: 100,
+            ..Default::default()
+        };
+        f.batch = Some(BodyBatch::new(vec![far], p));
+        rt.block_on(f.on_event(Event::Disconnected {
+            peer: p,
+            reason: xone_net::rlpx::DisconnectReason::Requested,
+        }));
+        assert!(
+            f.pq.as_ref().unwrap().is_syncing(),
+            "disconnect must refresh sync mode"
+        );
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[tokio::test]
+    async fn an_import_at_the_tip_does_not_stop_epoch_proof_gossip() {
+        fn connected(peer: PeerId) -> Event {
+            Event::Connected {
+                peer,
+                version: 100,
+                rank: 0,
+                head: B256::repeat_byte(0x64),
+                inbound: false,
+                subs: Vec::new(),
+            }
+        }
+        fn syncing(f: &mut Follower, highest: u64, confirmed: bool) -> bool {
+            f.progress.highest.store(highest, Ordering::Relaxed);
+            f.progress.confirmed.store(confirmed, Ordering::Relaxed);
+            f.pq_advance_head();
+            f.pq.as_ref().unwrap().is_syncing()
+        }
+        let mut f = super::tests::apothem_follower("pq-sync-tip", 4);
+        f.pq = Some(crate::services::pq_gossip::NodePqGossip::new_with_archive(
+            0, 10, false,
+        ));
+        let (p, q) = (PeerId::repeat_byte(0x33), PeerId::repeat_byte(0x34));
+        assert!(!syncing(&mut f, 4, false), "alone");
+        f.on_event(connected(p)).await;
+        assert!(syncing(&mut f, 4, false), "not shown to be caught up");
+        assert!(!syncing(&mut f, 4, true));
+
+        assert!(!syncing(&mut f, 4, false), "after an import");
+        assert!(!syncing(&mut f, 4 + PQ_TIP_LAG, false), "a few blocks");
+        let next = Header {
+            number: 5,
+            ..Default::default()
+        };
+        f.batch = Some(BodyBatch::new(vec![next], p));
+        assert!(!syncing(&mut f, 4, false), "the next block is fetched");
+        let far = Header {
+            number: 5 + PQ_TIP_LAG,
+            ..Default::default()
+        };
+        f.batch = Some(BodyBatch::new(vec![far], p));
+        assert!(syncing(&mut f, 4, true), "a long batch");
+        f.batch = None;
+        assert!(!syncing(&mut f, 4, true));
+        f.on_event(connected(q)).await;
+        f.on_event(Event::Disconnected {
+            peer: q,
+            reason: xone_net::rlpx::DisconnectReason::Requested,
+        })
+        .await;
+        assert!(!syncing(&mut f, 4, false), "one peer of two left");
+
+        assert!(syncing(&mut f, 5 + PQ_TIP_LAG, false), "behind");
+        assert!(syncing(&mut f, 4, false), "caught up is shown again first");
+        assert!(!syncing(&mut f, 4, true));
+
+        f.on_event(Event::Disconnected {
+            peer: p,
+            reason: xone_net::rlpx::DisconnectReason::Requested,
+        })
+        .await;
+        f.on_event(connected(q)).await;
+        assert!(syncing(&mut f, 4, false), "a first peer again");
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn follower_pq_advance_head_runs_live_historical_sync_scan() {
+        let mut f = super::tests::apothem_follower("pq-hist-live", 4);
+        f.pq = Some(crate::services::pq_gossip::NodePqGossip::new_with_archive(
+            0, 2, false,
+        ));
+        let net = xone_chainspec::Network::Apothem;
+        let mut spec = net.spec();
+        spec.pq_consensus_block = xone_chainspec::ForkBlock::At(0);
+        spec.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(0);
+        let tmp = tempfile::tempdir().unwrap();
+        f.core = Arc::new(
+            Core::open(spec, &net.genesis().unwrap(), &tmp.path().join("xone"), 0).unwrap(),
+        );
+        assert!(f.pq_hist.is_none());
+        f.pq_advance_head();
+        // The live scan ran from the head advance and created the historical collector.
+        assert!(
+            f.pq_hist.is_some(),
+            "pq_advance_head must run the historical scan"
+        );
+        assert_eq!(f.pq_hist_next, f.core.head().0 + 1);
+    }
+}
+
+#[cfg(all(test, feature = "pq-devnet"))]
+mod pq_epoch_proof_cache_tests {
+    use super::*;
+
+    /// A canonical reorg evicts `Core::pq_epoch_proofs` (the `eth_getPqEpochProof`
+    /// cache) from the reorged epoch on, and keeps proofs of earlier epochs.
+    #[test]
+    fn reorg_evicts_cached_pq_epoch_proofs_from_the_reorged_epoch() {
+        use std::io::Read as _;
+        let fx =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sibling");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let gunzip = |name: &str| {
+            let mut out = String::new();
+            flate2::read::GzDecoder::new(std::fs::File::open(fx.join(name)).unwrap())
+                .read_to_string(&mut out)
+                .unwrap();
+            out
+        };
+        std::fs::write(dir.join("genesis.json"), gunzip("genesis.json.gz")).unwrap();
+        let cfg = crate::Config {
+            override_genesis: Some(dir.join("genesis.json")),
+            datadir: dir.join("node"),
+            ..crate::Config::default()
+        };
+        let (_, spec, genesis) = crate::datadir::prepare_chain(&cfg).unwrap();
+        let core = Arc::new(Core::open(spec, &genesis, &dir.join("node/xone"), 0).unwrap());
+        let blocks: Vec<xone_net::eth::Block> = gunzip("blocks.jsonl.gz")
+            .lines()
+            .take(66)
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let raw = alloy_primitives::hex::decode(v["raw"].as_str().unwrap()).unwrap();
+                alloy_rlp::Decodable::decode(&mut &raw[..]).unwrap()
+            })
+            .collect();
+        let import = |b: &xone_net::eth::Block| {
+            core.import(
+                b.header.clone(),
+                Body {
+                    transactions: b.transactions.iter().map(from_wire).collect(),
+                    uncles: b.uncles.clone(),
+                    withdrawals: b
+                        .withdrawals
+                        .as_ref()
+                        .map(|w| w.iter().map(|r| r.0.clone()).collect()),
+                    epoch_proof: None,
+                },
+                super::super::core::now(),
+            )
+            .unwrap();
+        };
+        for b in &blocks[1..=64] {
+            import(b);
+        }
+        assert_eq!(core.head().0, 64);
+
+        let mut f = Follower::for_test(core.clone());
+        // Epoch length 30: blocks 0..=29 are epoch 0, 30..=59 epoch 1, 60..=64 epoch 2.
+        f.pq = Some(super::super::pq_gossip::NodePqGossip::new(0, 30));
+        f.pq_advance_head();
+        let view = |epoch: u64| xone_rpc::api::PqEpochProofView {
+            epoch,
+            circuit_version: 2,
+            last_block_hash: B256::repeat_byte(1),
+            headers_root: B256::repeat_byte(2),
+            pq_keys_root: B256::repeat_byte(3),
+            proof: Bytes::from(vec![4u8; 8]),
+        };
+        {
+            let mut cache = core.pq_epoch_proofs.write().unwrap();
+            for epoch in 0..=2 {
+                cache.insert(epoch, view(epoch));
+            }
+        }
+        // Extending or staying on the same canonical chain evicts nothing.
+        f.pq_advance_head();
+        assert_eq!(core.pq_epoch_proofs.read().unwrap().len(), 3);
+
+        // Unwind to block 62 (above the committed block 61): blocks 63..=64 leave the canonical
+        // chain (first changed block 63, epoch 2).
+        core.unwind_to(62).unwrap();
+        assert_eq!(core.head().0, 62);
+        f.pq_advance_head();
+        let cache = core.pq_epoch_proofs.read().unwrap();
+        assert!(cache.contains_key(&0), "epoch 0 proof stays cached");
+        assert!(cache.contains_key(&1), "epoch 1 proof stays cached");
+        assert!(!cache.contains_key(&2), "epoch 2 proof evicted");
+        drop(cache);
+
+        // The follower can miss the intermediate unwind and see two distinct heads at 64.
+        import(&blocks[63]);
+        import(&blocks[64]);
+        f.pq_advance_head();
+        let first = core.head();
+        assert_eq!(f.pq_p0_sampled_head, Some(first.1));
+        core.unwind_to(63).unwrap();
+        import(&blocks[65]);
+        assert_eq!(core.head().0, first.0);
+        assert_ne!(core.head().1, first.1);
+        f.pq_advance_head();
+        assert_eq!(
+            f.pq_p0_sampled_head,
+            Some(core.head().1),
+            "sample the sibling"
+        );
+        drop(f);
+        drop(tmp);
+    }
+}
+
+/// Option B epoch attestations that reach a node with the epoch prover from a peer.
+#[cfg(all(test, feature = "pq-devnet"))]
+mod epoch_attestation_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::services::pq_epoch_prover::{
+        EpochProverBackendKind, EpochProverBackends, EpochProverConfig, EpochProverDaemon,
+    };
+    use crate::services::pq_gossip::{EpochRoots, NodePqGossip};
+    use xone_consensus::v2::hybrid::PqKey;
+    use xone_consensus::v2::pq_epoch_prover::{
+        encode_epoch_attestation_sidecar, EpochProofEnvelope, EpochProofInput, EpochProofVerifier,
+        EpochProverBackend, EpochProverError,
+    };
+    use xone_consensus::v2::pq_keys_root::{pq_keys_root, ActiveKeyLeaf};
+    use xone_net::pq_sidecar::{SidecarChunk, SIDECAR_CODE};
+
+    const HONEST: PeerId = PeerId::repeat_byte(0x77);
+    const BAD: PeerId = PeerId::repeat_byte(0x78);
+    const EPOCH_LEN: u64 = 60;
+
+    struct NoBackend;
+    impl EpochProverBackend for NoBackend {
+        fn prove(&mut self, _: &EpochProofInput) -> Result<EpochProofEnvelope, EpochProverError> {
+            Err(EpochProverError::BackendFailed)
+        }
+    }
+    struct NoVerifier;
+    impl EpochProofVerifier for NoVerifier {
+        fn verify(&self, _: &EpochProofEnvelope, _: &EpochProofInput) -> bool {
+            false
+        }
+    }
+
+    fn key(i: u8) -> PqKey {
+        PqKey::from_seed(&[i; 32])
+    }
+
+    fn roster() -> Vec<ActiveKeyLeaf> {
+        (1..=4)
+            .map(|i| ActiveKeyLeaf {
+                candidate: Address::repeat_byte(i),
+                scheme_id: key(i).id(),
+                active_pk: key(i).public_key().to_vec(),
+            })
+            .collect()
+    }
+
+    fn roots() -> EpochRoots {
+        EpochRoots {
+            last_block_hash: B256::repeat_byte(0x11),
+            headers_root: B256::repeat_byte(0x22),
+            pq_keys_root: pq_keys_root(&roster()).unwrap(),
+            min_quorum: 3,
+            public_inputs_hash: None,
+            stark: false,
+        }
+    }
+
+    fn prover_node(tag: &str) -> Follower {
+        let mut f = super::tests::apothem_follower(tag, 4);
+        let backends = EpochProverBackends {
+            factory: Arc::new(|| Box::new(NoBackend)),
+            verifier: Arc::new(NoVerifier),
+        };
+        let cfg = EpochProverConfig {
+            enabled: true,
+            threads: 1,
+            backend: EpochProverBackendKind::External,
+            ..Default::default()
+        };
+        let prover = EpochProverDaemon::start(&cfg, false, Some(backends)).unwrap();
+        f.epoch_prover = Some(Arc::new(prover));
+        f.pq = Some(NodePqGossip::new(0, EPOCH_LEN));
+        f
+    }
+
+    /// Records `epoch` as committed. The key leaves come from the test, not from the registry.
+    fn commit(f: &mut Follower, epoch: u64) {
+        let r = roots();
+        assert!(f.pq.as_mut().unwrap().record_committed_epoch(epoch, r));
+        let (digest, _, _) = Follower::pq_epoch_digest(epoch, EPOCH_LEN, &r);
+        f.epoch_attestations
+            .open(epoch, r.last_block_hash, digest, roster(), None);
+    }
+
+    async fn attest(f: &mut Follower, peer: PeerId, epoch: u64, who: u8, sig: Vec<u8>) {
+        attest_in(f, B256::repeat_byte(0x42), peer, epoch, who, sig).await;
+    }
+
+    /// The attestation in a chunk for `block`. One for a block not imported here goes the way of an
+    /// awaited sidecar, any other one through gossip.
+    async fn attest_in(
+        f: &mut Follower,
+        block: B256,
+        peer: PeerId,
+        epoch: u64,
+        who: u8,
+        sig: Vec<u8>,
+    ) {
+        let id = key(1).id();
+        let payload = encode_epoch_attestation_sidecar(epoch, Address::repeat_byte(who), id, &sig);
+        let chunk = SidecarChunk {
+            epoch,
+            block_hash: block,
+            scheme_id: id,
+            chunk_index: 0,
+            chunk_count: 1,
+            payload: payload.into(),
+        };
+        let msg = Message::Opaque {
+            code: SIDECAR_CODE,
+            item: Raw(chunk.encode().unwrap().into()),
+        };
+        let held = Default::default();
+        f.on_event(Event::Message { peer, msg, held }).await;
+    }
+
+    fn sign(epoch: u64, who: u8) -> Vec<u8> {
+        let (digest, _, _) = Follower::pq_epoch_digest(epoch, EPOCH_LEN, &roots());
+        key(who).sign(digest.as_slice()).unwrap()
+    }
+
+    /// Junk before and after each honest attestation, and for far epochs, does not stop the epoch
+    /// from reaching its quorum.
+    #[tokio::test]
+    async fn junk_attestations_do_not_stop_an_epoch_proof() {
+        let mut f = prover_node("att-junk");
+        commit(&mut f, 5);
+        for who in 1..=3 {
+            attest(&mut f, BAD, 5, who, vec![0; 3_309]).await;
+            assert!(!f.epoch_proved_or_queued.contains(&5));
+            attest(&mut f, HONEST, 5, who, sign(5, who)).await;
+            attest(&mut f, BAD, 5, who, vec![0]).await;
+            for e in 0..16 {
+                attest(&mut f, BAD, u64::MAX - e, who, vec![0; 3_309]).await;
+            }
+        }
+        assert!(f.epoch_proved_or_queued.contains(&5));
+        assert!(!f.epoch_attestations.waiting(u64::MAX));
+    }
+
+    /// Attestations that come before this node recorded their epoch count once it did.
+    #[tokio::test]
+    async fn early_attestations_count_once_the_epoch_is_recorded() {
+        let mut f = prover_node("att-early");
+        for who in 1..=3 {
+            attest(&mut f, BAD, 0, who, vec![0; 3_309]).await;
+            attest(&mut f, HONEST, 0, who, sign(0, who)).await;
+        }
+        assert!(f.epoch_attestations.waiting(0));
+        commit(&mut f, 0);
+        f.pq_check_waiting_attestations();
+        assert!(f.epoch_proved_or_queued.contains(&0));
+    }
+
+    /// After 64 bad signatures in a second a peer's attestations wait for the next one, on both ways
+    /// in, and a valid one among them is not lost. Another peer's do not wait.
+    #[tokio::test]
+    async fn one_peer_has_a_bounded_count_of_failed_checks() {
+        let stored = |f: &Follower| f.epoch_attestations.verified(5).unwrap().1.len();
+        for imported in [false, true] {
+            let mut f = prover_node("att-rate");
+            commit(&mut f, 5);
+            let block = match imported {
+                true => f.core.head().1,
+                false => B256::repeat_byte(0x42),
+            };
+            assert_eq!(f.core.chain.reader().header(block).is_some(), imported);
+            f.att_failed.held = Some(Instant::now());
+            for _ in 0..64 {
+                attest_in(&mut f, block, BAD, 5, 1, vec![0; 3_309]).await;
+            }
+            attest_in(&mut f, block, BAD, 5, 2, sign(5, 2)).await;
+            assert_eq!(stored(&f), 0, "checked over the limit, imported={imported}");
+            attest_in(&mut f, block, HONEST, 5, 3, sign(5, 3)).await;
+            assert_eq!(stored(&f), 1, "imported={imported}");
+            f.pq_check_waiting_attestations();
+            assert_eq!(stored(&f), 1, "checked in the same second");
+            let start = &mut f.att_failed.peers.get_mut(&BAD).unwrap().0;
+            *start = start.checked_sub(Duration::from_secs(1)).unwrap();
+            f.pq_check_waiting_attestations();
+            assert_eq!(stored(&f), 2, "a valid attestation was lost");
+            assert!(!f.epoch_attestations.waiting(5));
+            attest_in(&mut f, block, BAD, 5, 4, sign(5, 4)).await;
+            assert!(f.epoch_proved_or_queued.contains(&5), "heard again");
+        }
+    }
+
+    /// What waits from before the epoch was recorded counts against the same limit: bad signatures use
+    /// it up when the epoch is recorded, and the valid one behind them is stored a second later.
+    #[tokio::test]
+    async fn early_attestations_share_the_limit_of_their_peer() {
+        let mut f = prover_node("att-early-rate");
+        f.att_failed.held = Some(Instant::now());
+        for fill in 0..64 {
+            attest(&mut f, BAD, 0, 1, vec![fill; 3_309]).await;
+        }
+        attest(&mut f, BAD, 0, 2, sign(0, 2)).await;
+        commit(&mut f, 0);
+        f.pq_check_waiting_attestations();
+        assert!(f.epoch_attestations.verified(0).unwrap().1.is_empty());
+        assert!(f.epoch_attestations.waiting(0), "dropped, not kept");
+
+        let start = &mut f.att_failed.peers.get_mut(&BAD).unwrap().0;
+        *start = start.checked_sub(Duration::from_secs(1)).unwrap();
+        f.pq_check_waiting_attestations();
+        let stored = f.epoch_attestations.verified(0).unwrap().1.clone();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[&Address::repeat_byte(2)], sign(0, 2));
+        assert!(!f.epoch_attestations.waiting(0));
+    }
+
+    /// A node without the prover keeps no attestation.
+    #[tokio::test]
+    async fn a_node_without_the_prover_keeps_nothing() {
+        let mut f = prover_node("att-none");
+        f.epoch_prover = None;
+        attest(&mut f, HONEST, 0, 1, sign(0, 1)).await;
+        assert!(!f.epoch_attestations.waiting(0));
+    }
+}
+
+/// The leanSig attestation record fails closed: only a first use reads as missing.
+#[cfg(all(test, feature = "pq-devnet"))]
+mod leansig_attestation_record_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    fn record_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        dir.path().join("leansig-attestation.json")
+    }
+
+    #[test]
+    fn a_first_use_records_the_attestation_and_its_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = record_path(&dir);
+        assert_eq!(read_leansig_attestation_record(&file), Ok(None));
+        assert!(leansig_attestation_allowed(
+            &file,
+            5,
+            B256::repeat_byte(1),
+            8
+        ));
+        assert_eq!(
+            read_leansig_attestation_record(&file),
+            Ok(Some((5, B256::repeat_byte(1), 8)))
+        );
+        assert!(leansig_attestation_marker(&file).is_file());
+        // the same epoch and digest sign again; another digest of it does not
+        assert!(leansig_attestation_allowed(
+            &file,
+            5,
+            B256::repeat_byte(1),
+            8
+        ));
+        assert!(!leansig_attestation_allowed(
+            &file,
+            5,
+            B256::repeat_byte(2),
+            8
+        ));
+    }
+
+    #[test]
+    fn a_corrupt_record_is_an_error_and_is_not_overwritten() {
+        for bad in [
+            &b""[..],
+            b"{",
+            b"[5, \"0x01\"",
+            b"not json",
+            b"null",
+            b"[5]",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = record_path(&dir);
+            std::fs::write(&file, bad).unwrap();
+            let err = read_leansig_attestation_record(&file).unwrap_err();
+            assert!(err.contains("malformed"), "{err}");
+            assert!(!leansig_attestation_allowed(
+                &file,
+                6,
+                B256::repeat_byte(2),
+                12
+            ));
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                bad,
+                "corrupt record was replaced"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_record_is_an_error_distinct_from_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = record_path(&dir);
+        // a directory in place of the record: reading it fails with an error other than NotFound
+        std::fs::create_dir(&file).unwrap();
+        let err = read_leansig_attestation_record(&file).unwrap_err();
+        assert!(err.contains("cannot be read"), "{err}");
+        assert!(!leansig_attestation_allowed(
+            &file,
+            6,
+            B256::repeat_byte(2),
+            12
+        ));
+        assert!(file.is_dir());
+    }
+
+    #[test]
+    fn a_record_lost_after_the_first_signature_is_not_a_first_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = record_path(&dir);
+        assert!(leansig_attestation_allowed(
+            &file,
+            5,
+            B256::repeat_byte(1),
+            8
+        ));
+        std::fs::remove_file(&file).unwrap();
+        let err = read_leansig_attestation_record(&file).unwrap_err();
+        assert!(err.contains("missing"), "{err}");
+        assert!(!leansig_attestation_allowed(
+            &file,
+            5,
+            B256::repeat_byte(2),
+            8
+        ));
+        assert!(!file.exists(), "a lost record was recreated");
+    }
+
+    #[test]
+    fn a_record_from_before_the_marker_gets_one_when_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = record_path(&dir);
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&(5u64, B256::repeat_byte(1), 8u32)).unwrap(),
+        )
+        .unwrap();
+        assert!(!leansig_attestation_allowed(
+            &file,
+            5,
+            B256::repeat_byte(2),
+            8
+        ));
+        assert!(leansig_attestation_marker(&file).is_file());
+        // the older two-field form still reads, as leaf 0
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&(5u64, B256::repeat_byte(1))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_leansig_attestation_record(&file),
+            Ok(Some((5, B256::repeat_byte(1), 0)))
+        );
+    }
+}
+
+#[cfg(all(test, feature = "pq-devnet"))]
+mod cert_fetch_tests;
+
+/// WP v0.6 blocks and consensus sidecars that reach a follower from a peer.
+#[cfg(all(test, feature = "pq-devnet"))]
+mod v06_peer_sidecar_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::pooled_answer_tests::{v06_ecdsa_address, v06_hybrid_sig, v06_test_follower};
+    use super::*;
+    use crate::services::pq_gossip::tests::real_wire_epoch_proof_of;
+    use xone_net::pq_sidecar::{
+        BlockEpochProof, ConsensusSidecarPayload, SidecarChunk, SIDECAR_CODE,
+    };
+
+    /// Chain with two masternodes a0/a1 and their hybrid PQ keys loaded for gap 0; the v0.6
+    /// sidecar fork is block 1.
+    pub(super) struct Fx {
+        pub(super) core: Arc<Core>,
+        pub(super) k0: secp256k1::SecretKey,
+        pub(super) k1: secp256k1::SecretKey,
+        pub(super) p0: xone_consensus::v2::hybrid::PqKey,
+        pub(super) p1: xone_consensus::v2::hybrid::PqKey,
+        pub(super) a0: Address,
+        pub(super) a1: Address,
+        pub(super) more: Vec<(secp256k1::SecretKey, xone_consensus::v2::hybrid::PqKey)>,
+        pub(super) _tmp: tempfile::TempDir,
+    }
+
+    pub(super) fn fx() -> Fx {
+        fx_with(|_| {})
+    }
+
+    /// [`fx`] with `edit` applied to the chain spec.
+    pub(super) fn fx_with(edit: impl FnOnce(&mut xone_chainspec::ChainSpec)) -> Fx {
+        fx_of(0, edit)
+    }
+
+    /// [`fx_with`] with `more` masternodes besides a0 and a1.
+    pub(super) fn fx_of(more: u8, edit: impl FnOnce(&mut xone_chainspec::ChainSpec)) -> Fx {
+        fx_on(more, edit, |_| {})
+    }
+
+    fn fx_on(
+        more: u8,
+        edit: impl FnOnce(&mut xone_chainspec::ChainSpec),
+        alloc: impl FnOnce(&mut xone_chainspec::Genesis),
+    ) -> Fx {
+        use xone_consensus::v2::hybrid::PqKey;
+        let k0 = secp256k1::SecretKey::from_secret_bytes([0x11; 32]).unwrap();
+        let k1 = secp256k1::SecretKey::from_secret_bytes([0x22; 32]).unwrap();
+        let a0 = v06_ecdsa_address(&k0);
+        let a1 = v06_ecdsa_address(&k1);
+        let (p0, p1) = (PqKey::from_seed(&[0x51; 32]), PqKey::from_seed(&[0x52; 32]));
+        let more: Vec<_> = (0..more)
+            .map(|i| {
+                let mut seed = [0x77; 32];
+                seed[31] = i;
+                let k = secp256k1::SecretKey::from_secret_bytes(seed).unwrap();
+                (k, PqKey::from_seed(&seed))
+            })
+            .collect();
+        let mut masternodes = vec![a0, a1];
+        masternodes.extend(more.iter().map(|(k, _)| v06_ecdsa_address(k)));
+        let tmp = tempfile::Builder::new()
+            .prefix("xone-v06-wait-")
+            .tempdir()
+            .unwrap();
+        let (genesis_json, table) = crate::dev::chain_with_v2(
+            &masternodes,
+            2,
+            crate::dev::CHAIN_ID,
+            crate::dev::Upgrades::Devnet,
+        )
+        .unwrap();
+        let mut spec = xone_chainspec::load_custom(&table).unwrap();
+        spec.set_pq_devnet(true);
+        // the seal covers the base fee, which a header from the wire always carries from v0.6
+        spec.eip1559 = xone_chainspec::ForkBlock::At(1);
+        spec.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(1);
+        edit(&mut spec);
+        let mut genesis = xone_chainspec::Genesis::from_json(&genesis_json).unwrap();
+        alloc(&mut genesis);
+        let core = Arc::new(Core::open(spec, &genesis, &tmp.path().join("xone"), 0).unwrap());
+        {
+            let gap0 = core.hist.read().hash_at(0).unwrap();
+            let mut vote: std::collections::BTreeMap<Address, alloy_primitives::Bytes> =
+                [(a0, p0.public_key()), (a1, p1.public_key())].into();
+            vote.extend(
+                more.iter()
+                    .map(|(k, p)| (v06_ecdsa_address(k), p.public_key())),
+            );
+            let mut h = core.hist.write();
+            h.pq.by_gap.insert(
+                0,
+                crate::services::hist::PqGap {
+                    member: None,
+                    hash: gap0,
+                    seal: vote.clone(),
+                    vote: vote.clone(),
+                    timeout: vote,
+                },
+            );
+        }
+        Fx {
+            core,
+            k0,
+            k1,
+            p0,
+            p1,
+            a0,
+            a1,
+            more,
+            _tmp: tmp,
+        }
+    }
+
+    /// A valid hybrid v0.6 block and its consensus sidecar in the fixture's first epoch.
+    fn v06_block(f: &Fx) -> (Header, xone_net::pq_sidecar::ConsensusSidecarPayload) {
+        v06_block_with(f, 2, B256::ZERO)
+    }
+
+    fn v06_block_with(
+        f: &Fx,
+        gap: u64,
+        epoch_proof_hash: B256,
+    ) -> (Header, xone_net::pq_sidecar::ConsensusSidecarPayload) {
+        use xone_primitives::Domain;
+        let spec = f.core.spec.clone();
+        let parent = f.core.hist.read().tip().header.clone();
+        let number = parent.number + 1;
+        let (parent_round, round, validators) = if parent.number == 0 {
+            (
+                0,
+                2,
+                Bytes::from([f.a0.as_slice(), f.a1.as_slice()].concat()),
+            )
+        } else {
+            let parent_round = parent.extra_fields_v3().unwrap().round;
+            (parent_round, parent_round + 1, Bytes::new())
+        };
+        let (coinbase, seal_key, seal_pq_key) = if round.is_multiple_of(2) {
+            (f.a0, &f.k0, &f.p0)
+        } else {
+            (f.a1, &f.k1, &f.p1)
+        };
+        let block_info = xone_primitives::BlockInfo {
+            hash: parent.hash(),
+            round: parent_round,
+            number: parent.number,
+        };
+        let vote_payload = xone_consensus::v2::cert::vote_payload(&block_info, 0);
+        let bitmap = xone_primitives::encode_signer_bitmap(&[0, 1]).unwrap();
+        let concat = |a: &alloy_primitives::Bytes, b: &alloy_primitives::Bytes| {
+            alloy_primitives::Bytes::from([a.as_ref(), b.as_ref()].concat())
+        };
+        let qc: Vec<alloy_primitives::Bytes> = [(&f.k0, &f.p0), (&f.k1, &f.p1)]
+            .iter()
+            .map(|(k, p)| {
+                let (ec, pq) = v06_hybrid_sig(&spec, k, p, Domain::VoteV2, &vote_payload);
+                concat(&ec, &pq)
+            })
+            .collect();
+        let make_header = |sigs_root: B256, validator: B256| Header {
+            parent_hash: parent.hash(),
+            coinbase,
+            number,
+            gas_limit: parent.gas_limit,
+            uncle_hash: keccak256([0xc0]),
+            tx_root: alloy_primitives::TxHash::from(alloy_primitives::hex!(
+                "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+            )),
+            receipt_root: alloy_primitives::TxHash::from(alloy_primitives::hex!(
+                "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+            )),
+            state_root: parent.state_root,
+            validators: validators.clone(),
+            difficulty: alloy_primitives::U256::from(1),
+            timestamp: parent.timestamp + gap,
+            base_fee: xone_builder::producer::gaslimit::base_fee(&f.core.spec, number)
+                .map(alloy_primitives::U256::from),
+            extra_data: xone_primitives::ExtraFieldsV3 {
+                round,
+                quorum_cert: xone_primitives::QuorumCertV3 {
+                    proposed_block_info: block_info.clone(),
+                    gap_number: 0,
+                    signer_bitmap: bitmap,
+                    sigs_root,
+                },
+            }
+            .encode_extra(),
+            validator: alloy_primitives::Bytes::copy_from_slice(validator.as_slice()),
+            epoch_proof_hash: Some(epoch_proof_hash),
+            ..Header::default()
+        };
+        let seal_msg = {
+            let mut v2 = make_header(B256::ZERO, B256::ZERO);
+            v2.extra_data = alloy_primitives::Bytes::from(
+                xone_primitives::ExtraFieldsV2 {
+                    round,
+                    quorum_cert: xone_primitives::QuorumCert {
+                        proposed_block_info: block_info.clone(),
+                        signatures: qc.clone(),
+                        gap_number: 0,
+                    },
+                }
+                .encode_extra(),
+            );
+            spec.v2_sig_hash(&v2)
+        };
+        let (seal_ec, seal_pq) = v06_hybrid_sig(
+            &spec,
+            seal_key,
+            seal_pq_key,
+            Domain::SealV2,
+            seal_msg.as_slice(),
+        );
+        let seal = concat(&seal_ec, &seal_pq);
+        let root = xone_primitives::compute_sigs_root(&qc, &seal);
+        let hdr = make_header(root, xone_primitives::compute_validator_seal_hash(&seal));
+        let good = xone_net::pq_sidecar::ConsensusSidecarPayload {
+            block_hash: hdr.hash(),
+            qc_sigs: qc,
+            seal_sig: seal,
+            ecdsa: None,
+        };
+        (hdr, good)
+    }
+
+    fn sidecar_frame(hdr: &Header, sc: &xone_net::pq_sidecar::ConsensusSidecarPayload) -> Vec<u8> {
+        xone_net::pq_sidecar::SidecarChunk {
+            epoch: 0,
+            block_hash: hdr.hash(),
+            scheme_id: 1,
+            chunk_index: 0,
+            chunk_count: 1,
+            payload: sc.encode().unwrap(),
+        }
+        .encode()
+        .unwrap()
+    }
+
+    const A: PeerId = PeerId::repeat_byte(0x77);
+    const B: PeerId = PeerId::repeat_byte(0x78);
+
+    /// A follower with two PQ peers, a valid block 1 for it, and the frame of that block's sidecar.
+    fn world() -> (Fx, Follower, Header, Vec<u8>) {
+        let f = fx();
+        let (hdr, good) = v06_block(&f);
+        let mut node = v06_test_follower(f.core.clone());
+        let pq = node.pq.as_mut().unwrap();
+        pq.on_connected(A, 111);
+        pq.on_connected(B, 111);
+        let frame = sidecar_frame(&hdr, &good);
+        (f, node, hdr, frame)
+    }
+
+    fn new_block(header: &Header) -> Message {
+        let block = xone_net::eth::Block {
+            header: header.clone(),
+            transactions: Vec::new(),
+            uncles: Vec::new(),
+            withdrawals: None,
+            epoch_proof: None,
+        };
+        Message::NewBlock(Box::new(xone_net::eth::NewBlock {
+            block,
+            td: alloy_primitives::U256::from(3),
+        }))
+    }
+
+    fn sidecar(frame: &[u8]) -> Message {
+        Message::Opaque {
+            code: SIDECAR_CODE,
+            item: Raw(frame.to_vec().into()),
+        }
+    }
+
+    async fn give(node: &mut Follower, peer: PeerId, msg: Message) {
+        let held = Default::default();
+        node.on_event(Event::Message { peer, msg, held }).await;
+    }
+
+    /// The time since when the body batch waits for a sidecar.
+    fn stopped(node: &mut Follower) -> &mut Option<(B256, Instant)> {
+        &mut node.batch.as_mut().unwrap().stopped
+    }
+
+    /// Makes the wait of the body batch `secs` seconds old.
+    fn age(node: &mut Follower, secs: u64) {
+        let since = Instant::now().checked_sub(Duration::from_secs(secs));
+        stopped(node).as_mut().unwrap().1 = since.unwrap();
+    }
+
+    /// A batch of `supplier` with the one block `hdr`, its (empty) body here or not yet.
+    fn batch_of(supplier: PeerId, hdr: &Header, body: bool) -> BodyBatch {
+        let mut batch = BodyBatch::new(vec![hdr.clone()], supplier);
+        if body {
+            batch.fill(supplier, 0, 1, vec![empty_body()]).unwrap();
+        }
+        batch
+    }
+
+    fn empty_body() -> BlockBody {
+        BlockBody {
+            transactions: Vec::new(),
+            uncles: Vec::new(),
+            withdrawals: None,
+            epoch_proof: None,
+        }
+    }
+
+    /// Whether `d` is `secs` seconds, less the moment that passed since it was set.
+    fn about(d: Duration, secs: u64) -> bool {
+        d <= Duration::from_secs(secs) && d + Duration::from_secs(1) > Duration::from_secs(secs)
+    }
+
+    struct Reorg {
+        f: Fx,
+        node: Follower,
+        proof: BlockEpochProof,
+    }
+
+    /// [`fx`] whose registry holds the key root of [`real_wire_epoch_proof_of`] for epoch 0, and
+    /// a follower of it whose epoch proofs are of 2 blocks.
+    fn proof_fx() -> (Fx, Follower) {
+        use xone_consensus::v2::pq_registry_a1::{
+            mapping_u64_slot, PQ_REGISTRY_A1_ADDRESS, SLOT_PQ_KEYS_ROOT,
+        };
+        let keys_root = real_wire_epoch_proof_of(0, &[B256::repeat_byte(1)], None)
+            .0
+            .pq_keys_root;
+        let f = fx_on(
+            0,
+            |_| {},
+            |g| {
+                let registry = g.alloc.entry(PQ_REGISTRY_A1_ADDRESS).or_default();
+                registry
+                    .storage
+                    .insert(mapping_u64_slot(0, SLOT_PQ_KEYS_ROOT), keys_root);
+            },
+        );
+        let mut node = v06_test_follower(f.core.clone());
+        node.pq = Some(crate::services::pq_gossip::NodePqGossip::new(1, 2));
+        (f, node)
+    }
+
+    impl Reorg {
+        async fn new() -> Self {
+            let (f, mut node) = proof_fx();
+            node.pq.as_mut().unwrap().on_connected(A, 111);
+            node.pq_advance_head();
+            let mut w = Self {
+                f,
+                node,
+                proof: BlockEpochProof {
+                    epoch: 0,
+                    proof_bytes: Bytes::new(),
+                },
+            };
+            w.block(2, None).await;
+            let hashes = [0, 1].map(|n| w.f.core.canonical_hash(n).unwrap());
+            w.proof.proof_bytes = real_wire_epoch_proof_of(0, &hashes, None).1.proof;
+            w
+        }
+
+        async fn block(&mut self, gap: u64, proof: Option<BlockEpochProof>) {
+            let want = self.f.core.head().0 + 1;
+            let hash = proof
+                .as_ref()
+                .map_or(B256::ZERO, BlockEpochProof::proof_hash);
+            let (hdr, sc) = v06_block_with(&self.f, gap, hash);
+            let Message::NewBlock(mut b) = new_block(&hdr) else {
+                panic!("not a NewBlock");
+            };
+            b.block.epoch_proof = proof.map(|p| Raw(p.encode_body_item()));
+            give(&mut self.node, A, Message::NewBlock(b)).await;
+            give(&mut self.node, A, sidecar(&sidecar_frame(&hdr, &sc))).await;
+            assert_eq!(self.f.core.head(), (want, hdr.hash()));
+            self.node.pq_advance_head();
+        }
+
+        fn unwind(&mut self, to: u64) {
+            self.f.core.unwind_to(to).unwrap();
+            self.node.progress.highest.store(to, Ordering::Relaxed);
+            self.node.pq_advance_head();
+        }
+
+        fn offered(&self) -> [Option<Bytes>; 2] {
+            let gossip = self.node.pq.as_ref().unwrap().pooled_proof(0);
+            [
+                self.f
+                    .core
+                    .v06
+                    .select_oldest_unproven_proof(1)
+                    .map(|p| p.proof_bytes),
+                gossip.map(|p| p.proof),
+            ]
+        }
+
+        fn both(&self) -> [Option<Bytes>; 2] {
+            [
+                Some(self.proof.proof_bytes.clone()),
+                Some(self.proof.proof_bytes.clone()),
+            ]
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reorg_of_the_block_with_an_epoch_proof_offers_the_proof_again() {
+        let mut w = Reorg::new().await;
+        w.block(2, None).await;
+        w.block(2, Some(w.proof.clone())).await;
+        assert_eq!(w.offered(), [None, None]);
+        assert_eq!(w.f.core.v06.committed_proof(0).unwrap().0, 3);
+
+        w.unwind(2);
+        assert_eq!(w.offered(), w.both());
+        let view = w.f.core.pq_epoch_proofs.read().unwrap()[&0].clone();
+        assert_eq!(view.proof, w.proof.proof_bytes);
+        assert_eq!(view.last_block_hash, w.f.core.canonical_hash(1).unwrap());
+        let known = w.node.pq.as_ref().unwrap();
+        assert_eq!(known.known_proof_epoch(w.proof.proof_hash()), Some(0));
+
+        w.block(4, None).await;
+        assert_eq!(w.offered(), w.both());
+        w.block(2, Some(w.proof.clone())).await;
+        assert_eq!(w.offered(), [None, None]);
+        assert!(w.f.core.v06.take_reorged_proofs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_proof_put_back_on_chain_before_the_head_step_is_not_offered() {
+        let mut w = Reorg::new().await;
+        w.block(2, None).await;
+        w.block(2, Some(w.proof.clone())).await;
+        let dropped = w.f.core.unwind_to(2).unwrap();
+        for s in dropped {
+            w.f.core.import(s.header, s.body, now()).unwrap();
+        }
+        w.node.pq_advance_head();
+        assert_eq!(w.offered(), [None, None]);
+        assert!(w.f.core.v06.take_reorged_proofs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_told_once_more_of_a_reorged_proof_when_the_node_is_not_behind() {
+        use xone_net::pq_epoch_proof::{EpochProofMessage, NewEpochProof, NEW_EPOCH_PROOF};
+        let peers = |key: u8, core: &Core| {
+            let mut c = xone_net::peers::Config::new("t", core.spec.chain_id, core.genesis);
+            c.versions = xone_net::eth::with_pq_wire(c.versions);
+            Peers::new(
+                c,
+                secp256k1::SecretKey::from_secret_bytes([key; 32]).unwrap(),
+            )
+        };
+        async fn told(events: &mut mpsc::Receiver<Event>) -> EpochProofMessage {
+            let next = async {
+                loop {
+                    if let Event::Message {
+                        msg: Message::Opaque { code, item },
+                        ..
+                    } = events.recv().await.unwrap()
+                    {
+                        if code == NEW_EPOCH_PROOF {
+                            return EpochProofMessage::decode(code, &item.0).unwrap();
+                        }
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), next)
+                .await
+                .unwrap()
+        }
+        fn quiet(w: &mut Reorg) {
+            for _ in 0..3 {
+                w.node.pq_advance_head();
+                let tick = w.node.pq.as_mut().unwrap().on_tick();
+                assert!(tick.send.is_empty(), "{:?}", tick.send);
+            }
+        }
+        let mut w = Reorg::new().await;
+        w.block(2, None).await;
+        let (ours, _ours_events) = peers(4, &w.f.core);
+        w.node.peers = ours;
+        let (other, mut events) = peers(9, &w.f.core);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let to = w.node.peers.id();
+        let (id, back) = tokio::join!(w.node.peers.attach(a, None), other.attach(b, Some(to)));
+        back.unwrap();
+        let pq = w.node.pq.as_mut().unwrap();
+        pq.on_connected(id.unwrap(), 111);
+        let news = EpochProofMessage::New(NewEpochProof {
+            epoch: 0,
+            proof_hash: w.proof.proof_hash(),
+            size: u64::try_from(w.proof.proof_bytes.len()).unwrap(),
+        });
+        let first = [(0, w.proof.proof_bytes.clone())];
+        w.f.core.v06.set_aside_proofs(first);
+        w.node.pq_advance_head();
+        assert_eq!(told(&mut events).await, news);
+        quiet(&mut w);
+        w.block(2, Some(w.proof.clone())).await;
+
+        w.f.core.unwind_to(2).unwrap();
+        w.node.progress.highest.store(7, Ordering::Relaxed);
+        w.node.pq_advance_head();
+        assert!(w.node.pq.as_ref().unwrap().is_syncing());
+        assert_eq!(w.offered(), [None, None]);
+        quiet(&mut w);
+        w.node.progress.highest.store(0, Ordering::Relaxed);
+        w.block(4, None).await;
+        assert_eq!(w.offered(), w.both());
+        assert_eq!(told(&mut events).await, news);
+        quiet(&mut w);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_node_offers_a_proof_of_an_epoch_it_has_no_roots_of() {
+        let mut w = Reorg::new().await;
+        for _ in 2..=6 {
+            w.block(2, None).await;
+        }
+        w.block(2, Some(w.proof.clone())).await;
+        w.node = v06_test_follower(w.f.core.clone());
+        w.node.pq = Some(crate::services::pq_gossip::NodePqGossip::new(1, 2));
+        w.unwind(6);
+        assert_eq!(w.offered(), w.both());
+    }
+
+    #[tokio::test]
+    async fn a_proof_waits_until_its_epoch_is_complete_again() {
+        let mut w = Reorg::new().await;
+        w.block(2, Some(w.proof.clone())).await;
+        w.unwind(1);
+        assert_eq!(w.offered(), [None, None]);
+        w.node.pq_advance_head();
+        assert_eq!(w.offered(), [None, None]);
+        w.block(4, None).await;
+        assert_eq!(w.offered(), w.both());
+    }
+
+    #[tokio::test]
+    async fn a_proof_of_a_replaced_epoch_is_not_offered() {
+        let mut w = Reorg::new().await;
+        w.block(2, None).await;
+        w.block(2, Some(w.proof.clone())).await;
+        w.unwind(0);
+        assert_eq!(w.offered(), [None, None]);
+        for gap in [4, 2, 2] {
+            w.block(gap, None).await;
+            assert_eq!(w.offered(), [None, None]);
+        }
+        assert!(w.node.pq.as_ref().unwrap().epoch_view().get(0).is_some());
+        assert!(w.f.core.v06.take_reorged_proofs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pooled_proof_leaves_the_proposer_when_its_epoch_is_replaced() {
+        let mut w = Reorg::new().await;
+        w.block(2, None).await;
+        w.f.core
+            .v06
+            .set_aside_proofs([(0, w.proof.proof_bytes.clone())]);
+        w.node.pq_advance_head();
+        assert_eq!(w.offered(), w.both());
+        w.unwind(1);
+        assert_eq!(w.f.core.v06.select_oldest_unproven_proof(1), None);
+        w.block(4, None).await;
+        assert_eq!(w.offered(), w.both());
+        w.unwind(0);
+        w.block(4, None).await;
+        w.block(2, None).await;
+        assert_eq!(w.offered(), [None, None]);
+    }
+
+    /// A copy of the block with a wrong body does not take the place of the right one.
+    #[tokio::test]
+    async fn a_wrong_body_does_not_shut_out_the_block() {
+        let (_f, mut node, hdr, frame) = world();
+        let Message::NewBlock(mut bad) = new_block(&hdr) else {
+            panic!("not a NewBlock");
+        };
+        bad.block.uncles = vec![Header::default()];
+        give(&mut node, B, Message::NewBlock(bad)).await;
+        give(&mut node, A, new_block(&hdr)).await;
+        give(&mut node, A, sidecar(&frame)).await;
+        assert_eq!(node.core.head().0, 1, "the right copy was shut out");
+        assert!(!node.is_aside(&A));
+        assert!(node.is_aside(&B), "its body is not the header's");
+    }
+
+    /// A chunk sent again while its block still waits does not add a second entry, so repeats do
+    /// not push out the sidecars of other blocks.
+    #[tokio::test]
+    async fn a_repeated_chunk_is_ready_once() {
+        let (_f, mut node, hdr, frame) = world();
+        node.batch = Some(batch_of(A, &hdr, false));
+        for _ in 0..3 {
+            give(&mut node, B, sidecar(&frame)).await;
+        }
+        assert_eq!(node.core.head().0, 0, "the body is not here yet");
+        assert_eq!(node.sidecar_wait.ready.len(), 1);
+    }
+
+    /// A sidecar is served to others only once its block is imported: a peer can make up a header
+    /// and a sidecar that fit each other but carry a bad signature.
+    #[tokio::test]
+    async fn a_made_up_sidecar_is_not_served() {
+        let (f, mut node, _, _) = world();
+        let (mut hdr, mut sc) = v06_block(&f);
+        let mut seal = sc.seal_sig.to_vec();
+        *seal.last_mut().unwrap() ^= 1;
+        sc.seal_sig = seal.into();
+        let mut extra = hdr.extra_fields_v3().unwrap();
+        extra.quorum_cert.sigs_root = xone_primitives::compute_sigs_root(&sc.qc_sigs, &sc.seal_sig);
+        hdr.extra_data = extra.encode_extra();
+        let seal_hash = xone_primitives::compute_validator_seal_hash(&sc.seal_sig);
+        hdr.validator = alloy_primitives::Bytes::copy_from_slice(seal_hash.as_slice());
+        sc.block_hash = hdr.hash();
+        give(&mut node, A, new_block(&hdr)).await;
+        give(&mut node, A, sidecar(&sidecar_frame(&hdr, &sc))).await;
+        assert_eq!(node.core.head().0, 0);
+        assert!(node.is_aside(&A), "the signature is bad");
+        assert!(!node.peers.pq_sidecar_cached(0, hdr.hash()));
+    }
+
+    /// An epoch proof does not stand in for a pruned sidecar while peers may still send it: the
+    /// batch stops at the block until a peer that kept the sidecar, such as an archive node, sends it.
+    #[tokio::test]
+    async fn a_block_with_a_pruned_sidecar_waits_for_a_peer_that_kept_it() {
+        use xone_net::pq_sidecar::SidecarStore;
+        let (_f, mut node, hdr, frame) = world();
+        let kept = |archive: bool| {
+            let mut store = SidecarStore::default().with_archive(archive);
+            store.insert(SidecarChunk::decode(&frame).unwrap()).unwrap();
+            store.prune_proved_epochs(&[0]);
+            store.is_complete(0, hdr.hash())
+        };
+        assert!(!kept(false), "a full node prunes a proved epoch");
+        assert!(kept(true), "an archive node keeps it");
+
+        node.pq.as_mut().unwrap().mark_proof_on_chain(0);
+        node.batch = Some(batch_of(A, &hdr, true));
+        node.import_ready(A).await;
+        assert_eq!(node.core.head().0, 0, "imported without its sidecar");
+        age(&mut node, 16);
+        node.pq_batch_sidecar_tick().await;
+        assert!(node.batch.is_none() && node.is_aside(&A));
+        assert!(node.peers.banned().is_empty());
+
+        node.batch = Some(batch_of(B, &hdr, true));
+        node.import_ready(B).await;
+        assert_eq!(node.core.head().0, 0);
+        give(&mut node, B, sidecar(&frame)).await;
+        assert_eq!(node.core.head(), (1, hdr.hash()));
+    }
+
+    /// Section 6, rule 5: every peer pruned the sidecar of block 1. A fresh node waits for it as
+    /// long as a peer may still send it; 2 minutes on, epoch 0 (blocks 0 and 1) imports against the
+    /// proof that block 3 commits to, and the node reaches the tip. A peer that serves the proof
+    /// with a byte changed (`XONE_LAB_TAMPER_EPOCH_PROOF`) does not get it passed.
+    #[tokio::test]
+    async fn a_pruned_sidecar_is_passed_by_the_committed_proof_of_its_epoch() {
+        let mut src = Reorg::new().await;
+        src.block(2, None).await;
+        src.block(2, Some(src.proof.clone())).await;
+        let chain: Vec<(Header, BlockBody, Vec<u8>)> = (1..=3)
+            .map(|n| {
+                let hash = src.f.core.canonical_hash(n).unwrap();
+                let header = src.f.core.chain.reader().header(hash).unwrap();
+                let body = src.f.core.body(n, hash).unwrap();
+                let raw = src
+                    .node
+                    .pq
+                    .as_ref()
+                    .unwrap()
+                    .gossip()
+                    .sidecars()
+                    .get(0, hash);
+                let frame = SidecarChunk {
+                    epoch: 0,
+                    block_hash: hash,
+                    scheme_id: 1,
+                    chunk_index: 0,
+                    chunk_count: 1,
+                    payload: raw.unwrap(),
+                };
+                let body = BlockBody {
+                    epoch_proof: body.epoch_proof.map(Raw),
+                    ..empty_body()
+                };
+                (header, body, frame.encode().unwrap())
+            })
+            .collect();
+        let tip = (3, chain[2].0.hash());
+
+        for tamper in [false, true] {
+            let (f, mut node) = proof_fx();
+            assert_eq!(f.core.genesis, src.f.core.genesis);
+            for p in [A, B] {
+                node.pq.as_mut().unwrap().on_connected(p, 111);
+            }
+            let batch = || {
+                let headers = chain.iter().map(|c| c.0.clone()).collect();
+                let mut b = BodyBatch::new(headers, A);
+                for (i, (_, body, _)) in chain.iter().enumerate() {
+                    let mut body = body.clone();
+                    if tamper {
+                        body.epoch_proof = body.epoch_proof.map(|p| Raw(flip_last_byte(p.0)));
+                    }
+                    let _ = b.fill(A, i, i + 1, vec![body]);
+                }
+                b
+            };
+            // the sidecars of blocks 2 and 3 are served; the one of block 1 is pruned everywhere
+            node.batch = Some(batch());
+            for (_, _, frame) in &chain[1..] {
+                give(&mut node, B, sidecar(frame)).await;
+            }
+            node.import_ready(A).await;
+            assert_eq!(node.core.head().0, 0, "imported without its sidecar");
+            age(&mut node, 16);
+            node.pq_batch_sidecar_tick().await;
+            assert!(node.batch.is_none(), "a peer may still send it");
+            assert_eq!(node.core.head().0, 0);
+
+            node.batch = Some(batch());
+            node.import_ready(A).await;
+            assert_eq!(node.core.head().0, 0);
+            age(&mut node, 16);
+            let unserved = node.sidecar_wait.unserved.as_mut().unwrap();
+            assert_eq!(unserved.0, chain[0].0.hash());
+            unserved.1 = Instant::now().checked_sub(SIDECAR_PROOF_AFTER).unwrap();
+            node.pq_batch_sidecar_tick().await;
+            if tamper {
+                assert_eq!(node.core.head().0, 0, "passed by a changed proof");
+                assert!(node.batch.is_none() && node.sidecar_wait.proven.is_empty());
+            } else {
+                assert_eq!(
+                    node.core.head(),
+                    tip,
+                    "the fresh node did not reach the tip"
+                );
+                assert!(node.sidecar_wait.proven.contains(&chain[0].0.hash()));
+            }
+        }
+    }
+
+    /// The committing block is not in the batch (a 900-block epoch ends far from the 128 headers of
+    /// a batch; here the batch is the one block 1 of a 2-block epoch, the proof is in block 3):
+    /// the supplier is asked for the headers after the batch, page by page, then for the body of
+    /// the block that commits to the proof; then the epoch imports as when the proof is in the
+    /// batch. A supplier whose body is not its header's is set aside, and a search that finds no
+    /// committing block within 4 epochs ends with the batch dropped.
+    #[tokio::test]
+    async fn the_committed_proof_is_fetched_when_it_is_past_the_batch() {
+        let mut src = Reorg::new().await;
+        src.block(2, None).await;
+        src.block(2, Some(src.proof.clone())).await;
+        let chain: Vec<(Header, BlockBody)> = (1..=3)
+            .map(|n| {
+                let hash = src.f.core.canonical_hash(n).unwrap();
+                let header = src.f.core.chain.reader().header(hash).unwrap();
+                let body = src.f.core.body(n, hash).unwrap();
+                let body = BlockBody {
+                    epoch_proof: body.epoch_proof.map(Raw),
+                    ..empty_body()
+                };
+                (header, body)
+            })
+            .collect();
+        let (f, mut node) = proof_fx();
+        assert_eq!(f.core.genesis, src.f.core.genesis);
+        // a real supplier: the requests of the node reach it
+        let peers = |key: u8| {
+            let mut c = xone_net::peers::Config::new("t", f.core.spec.chain_id, f.core.genesis);
+            c.versions = xone_net::eth::with_pq_wire(c.versions);
+            Peers::new(
+                c,
+                secp256k1::SecretKey::from_secret_bytes([key; 32]).unwrap(),
+            )
+        };
+        let (ours, _events) = peers(4);
+        node.peers = ours;
+        let (other, _seen) = peers(9);
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let to = node.peers.id();
+        let (supplier, back) = tokio::join!(node.peers.attach(x, None), other.attach(y, Some(to)));
+        back.unwrap();
+        let supplier = supplier.unwrap();
+        node.pq.as_mut().unwrap().on_connected(supplier, 111);
+
+        let hash = |i: usize| chain[i].0.hash();
+        let hashes: Vec<B256> = chain.iter().map(|c| c.0.hash()).collect();
+        let what = |node: &Follower| match node.inflights.get(&supplier).map(|i| &i.stage) {
+            Some(Stage::ProofHeaders(h)) => {
+                format!("headers from {:?}", hashes.iter().position(|x| x == h))
+            }
+            Some(Stage::ProofBody(h)) => {
+                format!("body of {:?}", hashes.iter().position(|x| x == h))
+            }
+            Some(_) => "another".to_string(),
+            None => "nothing".to_string(),
+        };
+        let mut batch = BodyBatch::new(vec![chain[0].0.clone()], supplier);
+        batch
+            .fill(supplier, 0, 1, vec![chain[0].1.clone()])
+            .unwrap();
+        node.batch = Some(batch);
+        node.import_ready(supplier).await;
+        assert_eq!(node.core.head().0, 0, "imported without its sidecar");
+        age(&mut node, 16);
+        let unserved = node.sidecar_wait.unserved.as_mut().unwrap();
+        unserved.1 = Instant::now().checked_sub(SIDECAR_PROOF_AFTER).unwrap();
+
+        // 1: the headers after the batch, from its last block; one block a page
+        node.pq_batch_sidecar_tick().await;
+        assert_eq!(what(&node), "headers from Some(0)");
+        assert!(
+            node.batch.is_some(),
+            "the batch is kept while the proof is looked for"
+        );
+        let page = |a: usize, b: usize| Message::BlockHeaders {
+            id: None,
+            headers: chain[a..=b].iter().map(|c| c.0.clone()).collect(),
+        };
+        give(&mut node, supplier, page(0, 1)).await;
+        assert_eq!(node.core.head().0, 0);
+        // 2: block 2 commits to nothing: the next page
+        node.pq_batch_sidecar_tick().await;
+        assert_eq!(what(&node), "headers from Some(1)");
+        let Message::BlockHeaders { headers, .. } = page(1, 2) else {
+            unreachable!()
+        };
+        give(
+            &mut node,
+            supplier,
+            Message::BlockHeaders { id: None, headers },
+        )
+        .await;
+        // 3: block 3 commits to the proof of epoch 0: its body is asked
+        node.pq_batch_sidecar_tick().await;
+        assert_eq!(what(&node), "body of Some(2)");
+        let mut wrong = chain[2].1.clone();
+        wrong.epoch_proof = wrong.epoch_proof.map(|p| Raw(flip_last_byte(p.0)));
+        give(
+            &mut node,
+            supplier,
+            Message::BlockBodies {
+                id: None,
+                bodies: vec![wrong],
+            },
+        )
+        .await;
+        assert!(node.is_aside(&supplier), "its body is not the header's");
+        assert_eq!(node.core.head().0, 0);
+        node.banned.clear();
+        node.pq_batch_sidecar_tick().await;
+        assert!(matches!(
+            node.inflights[&supplier].stage,
+            Stage::ProofBody(_)
+        ));
+        give(
+            &mut node,
+            supplier,
+            Message::BlockBodies {
+                id: None,
+                bodies: vec![chain[2].1.clone()],
+            },
+        )
+        .await;
+        // 4: the proof verifies; epoch 0 (blocks 0 and 1) is imported without block 1's sidecar
+        node.pq_batch_sidecar_tick().await;
+        assert!(node.sidecar_wait.proven.contains(&hash(0)));
+        assert_eq!(node.core.head(), (1, hash(0)));
+    }
+
+    /// With no block that commits to the proof within 4 epochs, the search ends and the batch is
+    /// dropped as before.
+    #[tokio::test]
+    async fn the_proof_search_ends_after_4_epochs() {
+        let (_f, mut node) = proof_fx();
+        let hdr = Header {
+            number: 1,
+            ..Header::default()
+        };
+        let mut batch = BodyBatch::new(vec![hdr.clone()], A);
+        batch.stopped = Some((hdr.hash(), Instant::now()));
+        node.batch = Some(batch);
+        node.sidecar_wait.unserved = Some((hdr.hash(), Instant::now()));
+        node.sidecar_wait.tail = Some(ProofTail {
+            stopped: hdr.hash(),
+            since: Instant::now().checked_sub(PROOF_SCAN_MAX).unwrap(),
+            until: 9,
+            headers: Vec::new(),
+            bodies: HashMap::new(),
+        });
+        let unserved = node.sidecar_wait.unserved.as_mut().unwrap();
+        unserved.1 = Instant::now().checked_sub(SIDECAR_PROOF_AFTER).unwrap();
+        age(&mut node, 16);
+        node.pq_batch_sidecar_tick().await;
+        assert!(node.batch.is_none() && node.sidecar_wait.tail.is_none());
+    }
+
+    /// A new batch does not inherit the deadline of the one before it: its own 16 s start when its
+    /// first filled slot lacks a sidecar.
+    #[tokio::test]
+    async fn a_new_batch_has_its_own_sidecar_deadline() {
+        let (_f, mut node, hdr, _) = world();
+        node.batch = Some(batch_of(A, &hdr, true));
+        node.import_ready(A).await;
+        age(&mut node, 16);
+        // an import error drops the batch of A, and B's headers start the next one before the tick
+        node.batch = Some(batch_of(B, &hdr, false));
+        node.pq_batch_sidecar_tick().await;
+        assert!(node.batch.is_some(), "dropped by the deadline of A");
+        assert!(!node.is_aside(&B));
+        assert!(stopped(&mut node).is_none(), "no body is here yet");
+
+        node.batch = Some(batch_of(B, &hdr, true));
+        node.import_ready(B).await;
+        assert!(stopped(&mut node).unwrap().1.elapsed() < Duration::from_secs(1));
+        age(&mut node, 16);
+        node.pq_batch_sidecar_tick().await;
+        assert!(node.batch.is_none() && node.is_aside(&B));
+    }
+
+    /// A supplier whose batches keep failing for want of a sidecar rests longer each time, up to
+    /// the normal ban, and starts again once a batch of it imports.
+    #[tokio::test]
+    async fn a_supplier_without_sidecars_rests_longer_each_time() {
+        let (_f, mut node, hdr, frame) = world();
+        for secs in [4, 8, 16, 32, 60, 60] {
+            node.banned.clear();
+            node.batch = Some(batch_of(A, &hdr, true));
+            node.import_ready(A).await;
+            age(&mut node, 16);
+            node.pq_batch_sidecar_tick().await;
+            let rest = node.banned[&A].duration_since(Instant::now());
+            assert!(about(rest, secs), "{rest:?}, not {secs} s");
+        }
+        // 10 minutes after the last failure the count starts again
+        let last = &mut node.sidecar_wait.failed.get_mut(&A).unwrap().1;
+        *last = last.checked_sub(Duration::from_secs(600)).unwrap();
+        node.banned.clear();
+        node.batch = Some(batch_of(A, &hdr, true));
+        node.import_ready(A).await;
+        age(&mut node, 16);
+        node.pq_batch_sidecar_tick().await;
+        let rest = node.banned[&A].duration_since(Instant::now());
+        assert!(about(rest, 4), "{rest:?} after 10 minutes");
+
+        node.banned.clear();
+        node.batch = Some(batch_of(A, &hdr, true));
+        give(&mut node, A, sidecar(&frame)).await;
+        assert_eq!(node.core.head().0, 1);
+        assert!(node.sidecar_wait.failed.is_empty());
+    }
+
+    /// The block and its sidecar arrive in either order; the block is imported and nobody is set aside.
+    #[tokio::test]
+    async fn a_peer_block_imports_with_its_sidecar_in_either_order() {
+        for sidecar_first in [true, false] {
+            let (_f, mut node, hdr, frame) = world();
+            let mut msgs = [new_block(&hdr), sidecar(&frame)];
+            if sidecar_first {
+                msgs.reverse();
+            }
+            for m in msgs {
+                give(&mut node, A, m).await;
+            }
+            assert!(!node.is_aside(&A), "sidecar_first={sidecar_first}");
+            assert_eq!(node.core.head().0, 1, "sidecar_first={sidecar_first}");
+            assert!(node.peers.pq_sidecar_cached(0, hdr.hash()));
+        }
+    }
+
+    /// A sidecar the header does not commit to neither blocks the real one nor counts against the peer
+    /// that sent the block.
+    #[tokio::test]
+    async fn a_wrong_sidecar_does_not_stop_the_block() {
+        for wrong_first in [true, false] {
+            let (_f, mut node, hdr, frame) = world();
+            let mut chunk = SidecarChunk::decode(&frame).unwrap();
+            chunk.payload = vec![0x5a; 64].into();
+            let wrong = sidecar(&chunk.encode().unwrap());
+            if wrong_first {
+                give(&mut node, B, wrong).await;
+                give(&mut node, A, new_block(&hdr)).await;
+            } else {
+                give(&mut node, A, new_block(&hdr)).await;
+                give(&mut node, B, wrong).await;
+            }
+            assert_eq!(node.core.head().0, 0);
+            give(&mut node, A, sidecar(&frame)).await;
+            assert!(!node.is_aside(&A), "wrong_first={wrong_first}");
+            assert_eq!(node.core.head().0, 1, "wrong_first={wrong_first}");
+        }
+    }
+
+    /// A body batch stops at a block without its sidecar, blames nobody, and goes on when it arrives.
+    #[tokio::test]
+    async fn a_body_batch_waits_for_a_sidecar() {
+        let (_f, mut node, hdr, frame) = world();
+        node.batch = Some(batch_of(A, &hdr, true));
+        node.import_ready(A).await;
+        assert!(!node.is_aside(&A));
+        assert!(node.batch.is_some());
+        give(&mut node, A, sidecar(&frame)).await;
+        assert_eq!(node.core.head().0, 1);
+        assert!(!node.is_aside(&A));
+    }
+
+    /// A batch whose sidecar never comes is dropped after the availability timeout. Its supplier rests
+    /// for a moment and is not banned.
+    #[tokio::test]
+    async fn a_body_batch_without_a_sidecar_is_dropped_in_the_end() {
+        let (_f, mut node, hdr, _) = world();
+        node.batch = Some(batch_of(A, &hdr, true));
+        node.import_ready(A).await;
+        age(&mut node, 15);
+        node.pq_batch_sidecar_tick().await;
+        assert!(node.batch.is_some());
+        age(&mut node, 16);
+        node.pq_batch_sidecar_tick().await;
+        assert!(node.batch.is_none());
+        let rest = node.banned[&A].duration_since(Instant::now());
+        assert!(about(rest, 4), "{rest:?}");
+    }
+
+    /// One peer cannot push out what another peer sent until the whole queue is full.
+    #[test]
+    fn waiting_blocks_and_chunks_are_bounded_per_peer() {
+        let mut w = SidecarWait::default();
+        let hash = |n: u64| B256::from(alloy_primitives::U256::from(n));
+        w.keep_early(B, hash(0), vec![0].into());
+        let Message::NewBlock(nb) = new_block(&Header::default()) else {
+            panic!("not a NewBlock");
+        };
+        w.hold(hash(0), B, nb.clone());
+        for n in 1..100 {
+            w.keep_early(A, hash(n), vec![1].into());
+            w.hold(hash(n), A, nb.clone());
+        }
+        assert_eq!(w.early.len(), 8 + 1);
+        assert_eq!(w.blocks.len(), 2 + 1);
+        assert!(w.block(hash(0)).is_some() && w.block(hash(99)).is_some());
+        for n in 100..200 {
+            let peer = PeerId::from_slice(&[u8::try_from(n).unwrap(); 64]);
+            w.keep_early(peer, hash(n), vec![1].into());
+            w.hold(hash(n), peer, nb.clone());
+        }
+        assert_eq!(w.early.len(), 32);
+        assert_eq!(w.blocks.len(), 16);
+    }
+
+    /// A certificate of round 5 over `payload`, signed by both masternodes of `f`.
+    fn both_sign(
+        f: &Fx,
+        domain: xone_primitives::Domain,
+        payload: &[u8],
+    ) -> Vec<alloy_primitives::Bytes> {
+        [(&f.k0, &f.p0), (&f.k1, &f.p1)]
+            .iter()
+            .map(|(k, p)| {
+                let (ec, pq) = v06_hybrid_sig(&f.core.spec, k, p, domain, payload);
+                alloy_primitives::Bytes::from([ec.as_ref(), pq.as_ref()].concat())
+            })
+            .collect()
+    }
+
+    /// The TC sidecar, the TC answer and the QC answer of round 5 and `gap`, as 0xe5 messages; with
+    /// `bad`, one signature byte is wrong.
+    fn certs(f: &Fx, gap: u64, bad: bool) -> [(&'static str, Message); 3] {
+        use alloy_primitives::Bytes;
+        use xone_consensus::v2::cert::{timeout_payload, vote_payload};
+        use xone_net::pq_sidecar::{CertByHashMsg, CertKind, TcSidecarPayload};
+        use xone_primitives::{BlockInfo, Domain, QuorumCert, TimeoutCert};
+        let round = 5;
+        let break_one = |mut sigs: Vec<Bytes>| {
+            if bad {
+                let mut b = sigs[0].to_vec();
+                *b.last_mut().unwrap() ^= 1;
+                sigs[0] = b.into();
+            }
+            sigs
+        };
+        let tc = TimeoutCert {
+            round,
+            signatures: break_one(both_sign(
+                f,
+                Domain::TimeoutV2,
+                &timeout_payload(round, gap),
+            )),
+            gap_number: gap,
+        };
+        let info = BlockInfo {
+            hash: B256::repeat_byte(5),
+            round,
+            number: 5,
+        };
+        let qc = QuorumCert {
+            signatures: break_one(both_sign(f, Domain::VoteV2, &vote_payload(&info, gap))),
+            proposed_block_info: info,
+            gap_number: gap,
+        };
+        let side = TcSidecarPayload {
+            round,
+            gap_number: gap,
+            tc_hash: xone_primitives::compute_tc_sigs_root(round, gap, &tc.signatures),
+            signer_bitmap: xone_primitives::encode_signer_bitmap(&[0, 1]).unwrap(),
+            tc_sigs: tc.signatures.clone(),
+        };
+        let answer = |kind, cert_hash, payload: Vec<u8>| {
+            let msg = CertByHashMsg {
+                request_id: 1,
+                kind,
+                cert_hash,
+                payload: Some(payload.into()),
+            };
+            sidecar(&msg.encode().unwrap())
+        };
+        let tc_hash = xone_primitives::timeout_cert_hash(&tc);
+        let qc_hash = xone_primitives::quorum_cert_hash(&qc);
+        [
+            ("TC sidecar", sidecar(&side.encode().unwrap())),
+            ("TC", answer(CertKind::Tc, tc_hash, alloy_rlp::encode(&tc))),
+            ("QC", answer(CertKind::Qc, qc_hash, alloy_rlp::encode(&qc))),
+        ]
+    }
+
+    /// Connects a peer with the key `key` to `node`. The peer stays while the first value is held.
+    async fn connect(node: &mut Follower, key: u8) -> (Peers, PeerId) {
+        let (sender, _events) = Peers::new(
+            xone_net::peers::Config::new("t", node.core.spec.chain_id, node.core.genesis),
+            secp256k1::SecretKey::from_secret_bytes([key; 32]).unwrap(),
+        );
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let to = node.peers.id();
+        let (peer, other) = tokio::join!(node.peers.attach(a, None), sender.attach(b, Some(to)));
+        other.unwrap();
+        (sender, peer.unwrap())
+    }
+
+    /// Whether `node` keeps a connected peer that sends it `msg`.
+    async fn keeps_the_sender(node: &mut Follower, msg: Message) -> bool {
+        let (_sender, peer) = connect(node, 9).await;
+        assert_eq!(node.peers.peer_count(), 1);
+        give(node, peer, msg).await;
+        node.peers.peer_count() == 1
+    }
+
+    /// A TC sidecar that was verified once is not verified again, whoever sends the copy.
+    #[tokio::test]
+    async fn a_repeated_tc_sidecar_is_verified_once() {
+        let f = fx();
+        let mut node = v06_test_follower(f.core.clone());
+        let [(_, msg), ..] = certs(&f, 0, false);
+        let Message::Opaque { item, .. } = msg else {
+            panic!("not a sidecar");
+        };
+        assert_eq!(node.pq_on_tc_sidecar(A, &item.0), Judged::Valid);
+        // without the keys a second check could not say Valid
+        f.core.hist.write().pq.by_gap.clear();
+        assert_eq!(node.pq_on_tc_sidecar(B, &item.0), Judged::Valid);
+    }
+
+    /// When a TC sidecar was already verified earlier (e.g. before the v0.6 fork or after
+    /// `pq_fetched_certs` evicted it), receiving the TC sidecar again must still re-hold the TC
+    /// and run `pq_try_apply_sync_refs` so a waiting `SyncInfoRef` is unblocked.
+    #[tokio::test]
+    async fn pq_v06_tc_sidecar_already_verified_still_unblocks_pending_sync_info_ref() {
+        let f = fx();
+        let mut node = v06_test_follower(f.core.clone());
+        node.peers.set_pq_v06_sync_info(true);
+        let [(_, msg), ..] = certs(&f, 0, false);
+        let Message::Opaque { item, .. } = msg else {
+            panic!("not a sidecar");
+        };
+        let decoded = xone_net::pq_sidecar::TcSidecarPayload::decode(&item.0).unwrap();
+        let tc = xone_primitives::TimeoutCert {
+            round: decoded.round,
+            signatures: decoded.tc_sigs,
+            gap_number: decoded.gap_number,
+        };
+        let tc_hash = xone_primitives::timeout_cert_hash(&tc);
+
+        // First arrival verifies and caches the TC sidecar.
+        assert_eq!(node.pq_on_tc_sidecar(A, &item.0), Judged::Valid);
+        // Simulate eviction from pq_fetched_certs while NodePqGossip still remembers the verified TC.
+        node.pq_fetched_certs.clear();
+        node.pq_fetched_cert_order.clear();
+
+        // A SyncInfoRef referencing this TC arrives and waits because pq_fetched_certs no longer holds it.
+        node.pq_remember_sync_ref(
+            A,
+            xone_primitives::SyncInfoRef {
+                highest_qc_round: 0,
+                highest_qc_hash: B256::ZERO,
+                highest_tc_round: tc.round,
+                highest_tc_hash: tc_hash,
+            },
+        );
+        assert_eq!(
+            node.pq_sync_refs.len(),
+            1,
+            "SyncInfoRef should be waiting for the TC"
+        );
+
+        // Re-receiving the already-verified TC sidecar must re-hold it and unblock the pending SyncInfoRef.
+        assert_eq!(node.pq_on_tc_sidecar(B, &item.0), Judged::Valid);
+        assert!(
+            node.pq_sync_refs.is_empty(),
+            "already-verified TC sidecar must still unblock a pending SyncInfoRef"
+        );
+    }
+
+    /// 3-validator regression test for the WP v0.6 SyncInfoRef consensus deadlock:
+    /// V3 misses TC(R) sidecar, drops its first GetCertByHash fetch (4 ticks evict pending
+    /// pq_sync_refs), and after REPEAT_AFTER (5 s) V1's periodic SyncInfoRef retry is accepted
+    /// by V3, fetches TC(R), and advances V3 to R+1.
+    #[tokio::test]
+    async fn pq_v06_three_validator_sync_info_ref_retry_recovers_lagging_validator_after_fetch_timeout(
+    ) {
+        use xone_consensus::v2::bft::{
+            Bft, Chain, Config as BftConfig, EpochFacts, Event as BftEvent, HeaderFacts,
+        };
+        use xone_consensus::v2::cert::{timeout_payload, Secp};
+        use xone_consensus::v2::safety::SafetyRecord;
+        use xone_consensus::v2::Error as BftError;
+        use xone_net::pq_sidecar::CertKind;
+        use xone_primitives::{BlockInfo, Domain, Durability, QuorumCert, SyncInfo, TimeoutCert};
+
+        // Build a 3-validator PQ devnet fixture (V1, V2, V3; cert_threshold = 2).
+        let f = fx();
+        let k2 = secp256k1::SecretKey::from_secret_bytes([0x33u8; 32]).unwrap();
+        let a2 = v06_ecdsa_address(&k2);
+
+        let round = 5u64;
+        let gap = 0u64;
+        // V1 and V2 (quorum 2 of 3) form TC(R = 5).
+        let tc = TimeoutCert {
+            round,
+            signatures: both_sign(&f, Domain::TimeoutV2, &timeout_payload(round, gap)),
+            gap_number: gap,
+        };
+        let blank_qc = QuorumCert {
+            proposed_block_info: BlockInfo {
+                hash: B256::ZERO,
+                round: 0,
+                number: 0,
+            },
+            signatures: Vec::new(),
+            gap_number: 0,
+        };
+        let sync_msg = xone_net::eth::BftMessage::SyncInfo(SyncInfo {
+            highest_quorum_cert: blank_qc.clone(),
+            highest_timeout_cert: tc.clone(),
+        });
+
+        // V3: real Follower + real Peers (eth/111) + real Bft channel.
+        let mut v3 = v06_test_follower(f.core.clone());
+        let mut v3_cfg = xone_net::peers::Config::new("v3", f.core.spec.chain_id, f.core.genesis);
+        v3_cfg.versions = xone_net::eth::with_pq_wire(v3_cfg.versions);
+        let (v3_peers, mut v3_ev) = Peers::new(v3_cfg, k2);
+        v3_peers.set_pq_v06_sync_info(true);
+        v3.peers = v3_peers;
+        let (bft_tx, bft_rx) = std::sync::mpsc::sync_channel(32);
+        v3.bft = Some(BftIntake::spawn(bft_tx));
+
+        // V1: real Peers (eth/111) connected to V3 over duplex.
+        let mut v1_cfg = xone_net::peers::Config::new("v1", f.core.spec.chain_id, f.core.genesis);
+        v1_cfg.versions = xone_net::eth::with_pq_wire(v1_cfg.versions);
+        let (v1_peers, _v1_ev) = Peers::new(v1_cfg, f.k0);
+        v1_peers.set_pq_v06_sync_info(true);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let v3_id = v3.peers.id();
+        let (v3_peer_of_v1, v1_peer_of_v3) =
+            tokio::join!(v3.peers.attach(a, None), v1_peers.attach(b, Some(v3_id)));
+        let _v1_id = v3_peer_of_v1.unwrap();
+        v1_peer_of_v3.unwrap();
+        // Drain V3's Connected event.
+        let _ = tokio::time::timeout(Duration::from_secs(2), v3_ev.recv()).await;
+
+        // V3's BFT engine starts at round R = 5 (lagging behind V1/V2 which moved to R+1 = 6).
+        let (masternodes, timeout_keys, head_hash) = {
+            let h = f.core.hist.read();
+            let w = h.switches.last().unwrap();
+            let mut mns = h.switch_masternodes(w);
+            if !mns.contains(&a2) {
+                mns.push(a2);
+            }
+            let keys = h
+                .pq_keys(xone_primitives::pq_registry::Role::Timeout, gap)
+                .unwrap()
+                .clone();
+            (mns, keys, h.tip().hash)
+        };
+        struct ThreeValChain {
+            spec: xone_chainspec::ChainSpec,
+            head: Arc<HeaderFacts>,
+            epoch: Arc<EpochFacts>,
+            keys: std::collections::BTreeMap<Address, alloy_primitives::Bytes>,
+        }
+        impl Chain for ThreeValChain {
+            fn header(&self, hash: &B256) -> Option<Arc<HeaderFacts>> {
+                (*hash == self.head.hash || hash.is_zero()).then(|| self.head.clone())
+            }
+            fn head(&self) -> Option<Arc<HeaderFacts>> {
+                Some(self.head.clone())
+            }
+            fn epoch(&self, _hash: &B256) -> Result<Arc<EpochFacts>, BftError> {
+                Ok(self.epoch.clone())
+            }
+            fn epoch_of_round(&self, _round: u64) -> Result<Arc<EpochFacts>, BftError> {
+                Ok(self.epoch.clone())
+            }
+            fn candidates(&self, _gap: u64) -> Option<Arc<[Address]>> {
+                Some(self.epoch.masternodes.clone().into())
+            }
+            fn timeout_gap(&self, _round: u64) -> Result<u64, BftError> {
+                Ok(0)
+            }
+            fn pq_keys(
+                &self,
+                _role: xone_primitives::pq_registry::Role,
+                _gap: u64,
+            ) -> Option<(
+                &xone_chainspec::ChainSpec,
+                &std::collections::BTreeMap<Address, alloy_primitives::Bytes>,
+            )> {
+                Some((&self.spec, &self.keys))
+            }
+            fn pq_spec(&self) -> Option<&xone_chainspec::ChainSpec> {
+                Some(&self.spec)
+            }
+        }
+        let chain_view = ThreeValChain {
+            spec: f.core.spec.clone(),
+            head: Arc::new(HeaderFacts {
+                number: f.core.spec.xdpos.v2.as_ref().unwrap().switch_block,
+                hash: head_hash,
+                parent: B256::ZERO,
+                round: 0,
+                qc: None,
+            }),
+            epoch: Arc::new(EpochFacts {
+                masternodes,
+                gap: 0,
+                switch: head_hash,
+            }),
+            keys: timeout_keys,
+        };
+        let mut v2 = f.core.spec.xdpos.v2.clone().unwrap();
+        for row in &mut v2.configs {
+            row.1.cert_threshold = 0.66;
+        }
+        let bft_cfg = BftConfig {
+            v2,
+            gap: f.core.spec.xdpos.gap,
+            me: Some(a2),
+        };
+        let mut v3_bft = Bft::new(bft_cfg, Secp, SafetyRecord::new(a2)).unwrap();
+        let _ = v3_bft.step(&chain_view, Durability::Durable, BftEvent::Synced);
+        assert!(
+            v3_bft.initialized(),
+            "V3 BFT machine must be seeded at V2 head"
+        );
+        assert!(v3_bft.round() < round + 1);
+        // V2: a second eth/111 peer whose session drops the first GetCertByHash request.
+        let (a2_io, b2_io) = tokio::io::duplex(1 << 20);
+        let (v2_attach, v2_conn) = tokio::join!(v3.peers.attach(a2_io, None), async {
+            let mut conn = xone_net::rlpx::Conn::connect(
+                b2_io,
+                f.k1,
+                v3_id,
+                &xone_net::rlpx::LocalHello {
+                    name: "v2".into(),
+                    caps: vec![xone_net::rlpx::Cap::eth(111)],
+                },
+            )
+            .await
+            .unwrap();
+            let v = conn.eth_version;
+            let status = alloy_rlp::encode(xone_net::eth::Status62 {
+                version: u32::try_from(v).unwrap(),
+                network_id: f.core.spec.chain_id,
+                td: alloy_primitives::U256::from(1),
+                head: f.core.genesis,
+                genesis: f.core.genesis,
+            });
+            conn.send(xone_net::eth::codes::STATUS, &status)
+                .await
+                .unwrap();
+            let (code, _) = conn.recv().await.unwrap();
+            assert_eq!(code, xone_net::eth::codes::STATUS);
+            conn
+        });
+        v2_attach.unwrap();
+        let mut v2_conn = v2_conn;
+        // Drain V2's Connected event on V3.
+        let _ = tokio::time::timeout(Duration::from_secs(2), v3_ev.recv()).await;
+
+        // Step 1: V2 sends the first SyncInfoRef over eth/111 (V3 missed TC(5) sidecar).
+        let sync_ref = xone_primitives::SyncInfoRef {
+            highest_qc_round: blank_qc.proposed_block_info.round,
+            highest_qc_hash: xone_primitives::quorum_cert_hash(&blank_qc),
+            highest_tc_round: tc.round,
+            highest_tc_hash: xone_primitives::timeout_cert_hash(&tc),
+        };
+        v2_conn
+            .send(
+                xone_net::eth::codes::SYNC_INFO,
+                &alloy_rlp::encode(sync_ref),
+            )
+            .await
+            .unwrap();
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), v3_ev.recv())
+            .await
+            .expect("V3 must receive first SyncInfoRef")
+            .unwrap();
+        v3.on_event(ev1).await;
+        assert_eq!(v3.pq_sync_refs.len(), 1, "V3 awaits TC(5) cert fetch");
+
+        // Step 2: V2 receives V3's GetCertByHash and drops it without answering; 4 ticks of
+        // pq_cert_fetch_tick expire the fetch and evict the pending SyncInfoRef from V3.
+        let (req_code, _) = tokio::time::timeout(Duration::from_secs(2), v2_conn.recv())
+            .await
+            .expect("V2 must receive V3's GetCertByHash")
+            .unwrap();
+        assert_eq!(req_code, xone_net::eth::codes::GET_SIDECAR);
+        for _ in 0..4 {
+            for (kind, hash) in v3.peers.pq_cert_fetch_tick() {
+                v3.pq_sync_refs.retain(|(_, r)| match kind {
+                    CertKind::Qc => r.highest_qc_hash != hash,
+                    CertKind::Tc => r.highest_tc_hash != hash,
+                });
+            }
+        }
+        assert!(
+            v3.pq_sync_refs.is_empty(),
+            "4 s fetch timeout must have evicted the pending SyncInfoRef"
+        );
+        assert!(
+            bft_rx.try_recv().is_err(),
+            "V3 must still be stuck before R+1"
+        );
+
+        // Step 3: After REPEAT_AFTER (5 s), V1 periodically retries SyncInfo via resend_bft.
+        tokio::time::sleep(xone_net::bft_gossip::REPEAT_AFTER + Duration::from_millis(150)).await;
+        assert_eq!(v1_peers.resend_bft(&sync_msg), 1);
+
+        // V3 accepts the retried SyncInfoRef, fetches TC(5) from V1, verifies it, and forwards
+        // the reconstructed SyncInfo to V3's Bft engine.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut forwarded = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok((_peer, msg)) = bft_rx.try_recv() {
+                forwarded = Some(msg);
+                break;
+            }
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(200), v3_ev.recv()).await
+            {
+                v3.on_event(ev).await;
+            }
+        }
+        let Some(xone_net::eth::BftMessage::SyncInfo(rebuilt)) = forwarded else {
+            panic!("V3 did not reconstruct and forward SyncInfo after periodic SyncInfoRef retry");
+        };
+        assert_eq!(rebuilt.highest_timeout_cert.round, round);
+        // Feed the verified SyncInfo into V3's Bft machine (as producer.rs does) -> V3 advances to R+1!
+        let _ = v3_bft.step(
+            &chain_view,
+            Durability::Durable,
+            BftEvent::SyncInfo(rebuilt, None),
+        );
+        assert_eq!(
+            v3_bft.round(),
+            round + 1,
+            "lagging validator V3 must advance to round {}",
+            round + 1
+        );
+    }
+
+    /// The 5051 round split: a `SyncInfoRef` that names this node's own highest QC resolves it
+    /// locally. Before, the QC was fetched from a peer, and a fetch that timed out dropped the
+    /// reference.
+    #[tokio::test]
+    async fn a_sync_info_ref_resolves_its_qc_from_the_local_highest_qc() {
+        use xone_net::pq_sidecar::CertKind;
+        let f = fx();
+        let mut node = v06_test_follower(f.core.clone());
+        node.peers.set_pq_v06_sync_info(true);
+        let [_, _, (_, qc_answer)] = certs(&f, 0, false);
+        let payload = |m: &Message| {
+            let Message::Opaque { item, .. } = m else {
+                panic!("not a sidecar")
+            };
+            xone_net::pq_sidecar::CertByHashMsg::decode(&item.0)
+                .unwrap()
+                .payload
+                .unwrap()
+        };
+        let qc = <xone_primitives::QuorumCert as alloy_rlp::Decodable>::decode(
+            &mut payload(&qc_answer).as_ref(),
+        )
+        .unwrap();
+        let qc_hash = xone_primitives::quorum_cert_hash(&qc);
+        let sync_ref = xone_primitives::SyncInfoRef {
+            highest_qc_round: 5,
+            highest_qc_hash: qc_hash,
+            highest_tc_round: 0,
+            highest_tc_hash: B256::ZERO,
+        };
+
+        // the QC is this node's own highest QC: no fetch, the reference applies
+        assert!(node.pq_held_cert(CertKind::Qc, qc_hash).is_none());
+        node.peers.note_local_qc(&qc);
+        assert!(node.pq_held_cert(CertKind::Qc, qc_hash).is_some());
+        node.pq_remember_sync_ref(A, sync_ref);
+        assert!(
+            node.pq_sync_refs.is_empty(),
+            "the local QC did not resolve it"
+        );
+    }
+
+    /// One peer has 8 TC sidecars a second checked. One over that is dropped unchecked and the peer
+    /// stays; another peer has its own 8.
+    #[tokio::test]
+    async fn one_peer_has_a_bounded_tc_check_rate() {
+        let f = fx();
+        {
+            let mut h = f.core.hist.write();
+            let next = h.pq.by_gap[&0].clone();
+            h.pq.by_gap.insert(450, next);
+        }
+        let mut node = v06_test_follower(f.core.clone());
+        let [(_, unknown), ..] = certs(&f, 450, true);
+        let [(_, bad), ..] = certs(&f, 0, true);
+        let (_first, a) = connect(&mut node, 9).await;
+        let (_second, b) = connect(&mut node, 10).await;
+        node.tc_rate.held = Some(Instant::now());
+        for _ in 0..8 {
+            give(&mut node, a, unknown.clone()).await;
+        }
+        give(&mut node, a, bad.clone()).await;
+        assert_eq!(node.peers.peer_count(), 2, "checked over the limit");
+        give(&mut node, b, bad).await;
+        assert_eq!(node.peers.peer_count(), 1, "the other peer was not checked");
+    }
+
+    /// A TC sidecar or a fetched certificate that this node cannot judge yet is dropped, and the
+    /// honest peer that sent it stays connected.
+    #[tokio::test]
+    async fn a_certificate_a_lagging_node_cannot_judge_keeps_its_sender() {
+        let mut lost = Vec::new();
+        for i in 0..3 {
+            // the keys of the certificate's gap block are not loaded
+            let f = fx();
+            f.core.hist.write().pq.by_gap.clear();
+            let mut node = v06_test_follower(f.core.clone());
+            let (what, msg) = certs(&f, 0, false)[i].clone();
+            if !keeps_the_sender(&mut node, msg).await {
+                lost.push((what, "no keys"));
+            }
+            assert!(node.pq_fetched_certs.is_empty(), "{what}: kept unverified");
+
+            // the keys of the next epoch are loaded, but its switch block is not imported: the
+            // masternodes known here are still the ones before it. A wrong signature stands for one
+            // of a masternode that is not known yet
+            let (f, g) = (fx(), fx());
+            {
+                let mut h = f.core.hist.write();
+                let next = h.pq.by_gap[&0].clone();
+                h.pq.by_gap.insert(450, next);
+                h.pq.by_gap.remove(&0);
+            }
+            let mut node = v06_test_follower(f.core.clone());
+            let (what, msg) = certs(&g, 450, true)[i].clone();
+            if !keeps_the_sender(&mut node, msg).await {
+                lost.push((what, "no switch"));
+            }
+            assert!(node.pq_fetched_certs.is_empty(), "{what}: kept unverified");
+        }
+        assert!(lost.is_empty(), "disconnected an honest sender: {lost:?}");
+    }
+
+    /// A timeout that opens an epoch carries the next gap number before the switch block exists. With
+    /// the keys of that gap here and signatures of masternodes known here, it is valid and used.
+    #[tokio::test]
+    async fn a_valid_certificate_of_the_next_gap_is_used_before_its_switch_block() {
+        for i in 0..3 {
+            let f = fx();
+            {
+                let mut h = f.core.hist.write();
+                let next = h.pq.by_gap[&0].clone();
+                h.pq.by_gap.insert(450, next);
+            }
+            let mut node = v06_test_follower(f.core.clone());
+            let (what, msg) = certs(&f, 450, false)[i].clone();
+            if let Message::Opaque { item, .. } = &msg {
+                if i == 0 {
+                    assert_eq!(node.pq_on_tc_sidecar(A, &item.0), Judged::Valid);
+                }
+            }
+            assert!(keeps_the_sender(&mut node, msg).await, "{what}");
+            assert_eq!(node.pq_fetched_certs.len(), usize::from(i > 0), "{what}");
+        }
+    }
+
+    /// A node that has the keys and the switch, but not the gap snapshot or not the masternodes of
+    /// the switch block, cannot judge a certificate either.
+    #[tokio::test]
+    async fn a_certificate_without_its_snapshot_or_masternodes_keeps_its_sender() {
+        let mut lost = Vec::new();
+        for i in 0..3 {
+            // block 1 opens the epoch; its gap snapshot is gone
+            let (f, mut node, hdr, frame) = world();
+            give(&mut node, A, new_block(&hdr)).await;
+            give(&mut node, A, sidecar(&frame)).await;
+            {
+                let mut h = f.core.hist.write();
+                let w = h.switches.last().unwrap().clone();
+                assert_eq!((w.number, h.switch_masternodes(&w).len()), (1, 2));
+                h.spec.xdpos.epoch = 1; // so that block 1 is not of the first epoch
+                h.gaps.clear();
+                assert!(h.pool(1).is_err());
+            }
+            let (what, msg) = certs(&f, 0, false)[i].clone();
+            if !keeps_the_sender(&mut node, msg).await {
+                lost.push((what, "no snapshot"));
+            }
+
+            // the switch is known by its row only, without the block that lists the masternodes
+            let f = fx();
+            {
+                let mut h = f.core.hist.write();
+                let next = h.pq.by_gap[&0].clone();
+                h.pq.by_gap.insert(450, next);
+                h.switches.push(crate::services::hist::Switch {
+                    number: 900,
+                    hash: B256::repeat_byte(9),
+                    round: 5,
+                    epoch: 1,
+                });
+            }
+            let mut node = v06_test_follower(f.core.clone());
+            let (what, msg) = certs(&f, 450, false)[i].clone();
+            if !keeps_the_sender(&mut node, msg).await {
+                lost.push((what, "no masternodes"));
+            }
+            assert!(node.pq_fetched_certs.is_empty(), "{what}: kept unverified");
+        }
+        assert!(lost.is_empty(), "disconnected an honest sender: {lost:?}");
+    }
+
+    /// The same messages are taken by a node that has the keys, and with a bad signature they still
+    /// disconnect the sender.
+    #[tokio::test]
+    async fn a_certificate_with_a_bad_signature_disconnects_its_sender() {
+        for bad in [false, true] {
+            for i in 0..3 {
+                let f = fx();
+                let mut node = v06_test_follower(f.core.clone());
+                let (what, msg) = certs(&f, 0, bad)[i].clone();
+                let kept = keeps_the_sender(&mut node, msg).await;
+                assert_eq!(kept, !bad, "{what}, bad={bad}");
+                let held = usize::from(!bad && i > 0);
+                assert_eq!(node.pq_fetched_certs.len(), held, "{what}, bad={bad}");
+            }
+        }
+    }
+
+    pub(super) fn v06_session_peers(f: &Fx, key: u8) -> (Peers, Receiver<Event>) {
+        let mut cfg = xone_net::peers::Config::new("t", f.core.spec.chain_id, f.core.genesis);
+        cfg.versions = xone_net::eth::with_pq_wire(cfg.versions);
+        cfg.pq_v06_sidecar_from = Some(1);
+        Peers::new(
+            cfg,
+            secp256k1::SecretKey::from_secret_bytes([key; 32]).unwrap(),
+        )
+    }
+
+    /// Sync past the serving cache's 256 entries using retained sidecars from the same peer.
+    #[tokio::test]
+    async fn a_follower_syncs_more_blocks_than_the_sidecar_cache_holds() {
+        let f = fx();
+        let mut node = v06_test_follower(f.core.clone());
+        let producer_core = fx();
+        let mut producer = v06_test_follower(producer_core.core.clone());
+        let (ours, mut events) = v06_session_peers(&f, 4);
+        let (theirs, mut producer_events) = v06_session_peers(&f, 5);
+        node.peers = ours;
+        producer.peers = theirs;
+
+        const BLOCKS: u64 = 257;
+        for number in 1..=BLOCKS {
+            let (header, payload) = v06_block(&producer_core);
+            let hash = header.hash();
+            producer.core.v06.push_local_sidecar(0, payload);
+            producer.pq_advance_head();
+            give(&mut producer, A, new_block(&header)).await;
+            assert_eq!(producer.core.head(), (number, hash));
+            assert!(producer.peers.pq_sidecar_cached(0, hash));
+        }
+        let head = producer.core.head();
+        // The cache drops its lowest key, so which block left it depends on the hashes.
+        let left: Vec<B256> = (1..=BLOCKS)
+            .map(|n| producer.core.chain.reader().canonical_hash(n).unwrap())
+            .filter(|&hash| !producer.peers.pq_sidecar_cached(0, hash))
+            .collect();
+        let [evicted] = left[..] else {
+            panic!("{} blocks left the cache", left.len());
+        };
+        assert!(producer
+            .pq
+            .as_ref()
+            .unwrap()
+            .gossip()
+            .sidecars()
+            .is_complete(0, evicted));
+
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (from, to) = (producer.peers.id(), node.peers.id());
+        let (x, y) = tokio::join!(
+            node.peers.attach(a, None),
+            producer.peers.attach(b, Some(to))
+        );
+        assert_eq!((x.unwrap(), y.unwrap()), (from, to));
+        // As in production, header and body requests go to a server and the rest to the follower.
+        let server = |f: &Follower| Server {
+            core: f.core.clone(),
+            peers: f.peers.clone(),
+            pool: f.pool.clone(),
+            serving: Arc::new(Semaphore::new(SERVING)),
+            jobs: ServeJobs::new(SERVING + SERVE_QUEUE),
+            budget: None,
+            serve_cells: false,
+        };
+        let mut sides = [(server(&node), node), (server(&producer), producer)];
+        timeout(Duration::from_secs(120), async {
+            while sides[0].1.core.head().0 < BLOCKS {
+                let (side, ev) = tokio::select! {
+                    ev = events.recv() => (0, ev.unwrap()),
+                    ev = producer_events.recv() => (1, ev.unwrap()),
+                };
+                let (server, follower) = &mut sides[side];
+                match ev {
+                    Event::Message { peer, msg, .. } if for_server(&msg) => {
+                        server.serve(&peer, &msg);
+                    }
+                    ev => follower.on_event(ev).await,
+                }
+                let [(_, node), (_, producer)] = &mut sides;
+                if node.sidecar_wait.asked.is_none() {
+                    continue;
+                }
+                // The next group is asked for once this one has arrived, not by the clock.
+                node.sidecar_wait.asked = Some(Instant::now());
+                if node.peers.pq_sidecar_pending_len() == 0 {
+                    producer.peers.pq_sidecar_tick();
+                    node.sidecar_wait.asked = Some(Instant::now() - SIDECAR_BATCH_EVERY);
+                    node.pq_batch_sidecar_tick().await;
+                }
+            }
+        })
+        .await
+        .expect("the follower caught up through the historical batch");
+        let [(_, node), (_, producer)] = &sides;
+        assert_eq!(node.core.head(), head);
+        assert!(!producer.peers.pq_sidecar_cached(0, evicted));
+    }
+
+    #[tokio::test]
+    async fn a_retained_sidecar_is_served_after_live_tip_pressure_and_a_restart() {
+        use xone_net::{pq_sidecar::SidecarStore, pq_sidecar_avail::SidecarRequest};
+
+        let f = fx();
+        let mut node = v06_test_follower(f.core.clone());
+        let (theirs, mut events) = v06_session_peers(&f, 4);
+        let tmp = tempfile::tempdir().unwrap();
+        const CAP: usize = 40 * 1024;
+        let open =
+            || SidecarStore::with_byte_budgets(10, 1024, CAP, CAP).with_archive_dir(tmp.path());
+        let pq = node.pq.as_mut().unwrap();
+        pq.set_v06_block(1);
+        pq.on_connected(A, 111);
+        *pq.gossip_mut().sidecars_mut() = open();
+
+        let mut wanted = Vec::new();
+        for number in 1..=12 {
+            let (header, payload) = v06_block(&f);
+            give(&mut node, A, new_block(&header)).await;
+            give(&mut node, A, sidecar(&sidecar_frame(&header, &payload))).await;
+            assert_eq!(
+                node.core.head(),
+                (number, header.hash()),
+                "live tip refused"
+            );
+            wanted.push((header.hash(), payload.encode().unwrap()));
+        }
+        node.pq_advance_head();
+        let store = node.pq.as_mut().unwrap().gossip_mut().sidecars_mut();
+        assert!(wanted.iter().map(|(_, raw)| raw.len()).sum::<usize>() > 2 * CAP);
+        assert!(store.total_bytes() <= CAP);
+        for (hash, raw) in &wanted {
+            assert_eq!(
+                store.get(0, *hash).as_ref(),
+                Some(raw),
+                "lost to the live tip"
+            );
+        }
+        *store = open();
+
+        let (ours, mut node_events) = v06_session_peers(&f, 5);
+        node.peers = ours;
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (to, from) = (node.peers.id(), theirs.id());
+        let (x, y) = tokio::join!(theirs.attach(a, None), node.peers.attach(b, Some(from)));
+        assert_eq!((x.unwrap(), y.unwrap()), (to, from));
+        let (hash, raw) = &wanted[0];
+        let item = Raw(SidecarRequest::new(0, *hash).encode().into());
+        let code = xone_net::eth::codes::GET_SIDECAR;
+        theirs.send(&to, Message::Opaque { code, item }).unwrap();
+        let chunk = timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    ev = node_events.recv() => node.on_event(ev.unwrap()).await,
+                    ev = events.recv() => if let Event::Message { msg: Message::Opaque { code: SIDECAR_CODE, item }, .. } = ev.unwrap() {
+                        break SidecarChunk::decode(&item.0).unwrap();
+                    },
+                }
+            }
+        })
+        .await
+        .expect("the retained sidecar was served");
+        assert_eq!((chunk.block_hash, &chunk.payload), (*hash, raw));
+    }
+
+    /// A relay imports a block of another sealer and must then answer `0xec` for its sidecar.
+    /// `sidecar_first`: the sealer pushes the 0xe5 chunks before NewBlock (go-ethereum's order).
+    async fn relay_serves_the_sidecar_of_a_block_it_imported(sidecar_first: bool) {
+        use xone_net::pq_sidecar_avail::SidecarRequest;
+
+        let (f, mut node, hdr, frame) = world();
+        node.pq.as_mut().unwrap().set_v06_block(1);
+        let (theirs, mut events) = v06_session_peers(&f, 4);
+        let (ours, mut node_events) = v06_session_peers(&f, 5);
+        node.peers = ours;
+        if sidecar_first {
+            give(&mut node, A, sidecar(&frame)).await;
+            give(&mut node, A, new_block(&hdr)).await;
+        } else {
+            give(&mut node, A, new_block(&hdr)).await;
+            give(&mut node, A, sidecar(&frame)).await;
+        }
+        assert_eq!(node.core.head(), (1, hdr.hash()), "block 1 not imported");
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (to, from) = (node.peers.id(), theirs.id());
+        let (x, y) = tokio::join!(theirs.attach(a, None), node.peers.attach(b, Some(from)));
+        assert_eq!((x.unwrap(), y.unwrap()), (to, from));
+        let item = Raw(SidecarRequest::new(0, hdr.hash()).encode().into());
+        let code = xone_net::eth::codes::GET_SIDECAR;
+        theirs.send(&to, Message::Opaque { code, item }).unwrap();
+        let chunk = timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    ev = node_events.recv() => node.on_event(ev.unwrap()).await,
+                    ev = events.recv() => if let Event::Message { msg: Message::Opaque { code: SIDECAR_CODE, item }, .. } = ev.unwrap() {
+                        break SidecarChunk::decode(&item.0).unwrap();
+                    },
+                }
+            }
+        })
+        .await
+        .expect("the relay served the sidecar");
+        assert_eq!(chunk.block_hash, hdr.hash());
+    }
+
+    #[tokio::test]
+    async fn a_relay_serves_a_sidecar_pushed_before_its_block() {
+        relay_serves_the_sidecar_of_a_block_it_imported(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_relay_serves_a_sidecar_pushed_after_its_block() {
+        relay_serves_the_sidecar_of_a_block_it_imported(false).await;
+    }
+
+    /// 5150, 27 Dec, block 92,891: a node holds a verified sidecar of a block it has not
+    /// imported (still waiting at the tip) and must answer 0xec for it, also when the chain loop
+    /// handles the request a tick after it came in (`late`).
+    async fn a_held_sidecar_of_a_waiting_block_is_served(late: bool) {
+        use xone_net::pq_sidecar_avail::SidecarRequest;
+
+        let (f, mut node, hdr, frame) = world();
+        node.pq.as_mut().unwrap().set_v06_block(1);
+        let (theirs, mut events) = v06_session_peers(&f, 4);
+        let (ours, mut node_events) = v06_session_peers(&f, 5);
+        node.peers = ours;
+        give(&mut node, A, new_block(&hdr)).await;
+        assert_eq!(node.core.head().0, 0, "block 1 waits for its sidecar");
+        let hash = hdr.hash();
+        let store = node.pq.as_mut().unwrap().gossip_mut().sidecars_mut();
+        store.insert(SidecarChunk::decode(&frame).unwrap()).unwrap();
+        assert!(!node.peers.pq_sidecar_cached(0, hash));
+
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (to, from) = (node.peers.id(), theirs.id());
+        let (x, y) = tokio::join!(theirs.attach(a, None), node.peers.attach(b, Some(from)));
+        assert_eq!((x.unwrap(), y.unwrap()), (to, from));
+        let item = Raw(SidecarRequest::new(0, hash).encode().into());
+        let code = xone_net::eth::codes::GET_SIDECAR;
+        theirs.send(&to, Message::Opaque { code, item }).unwrap();
+        let chunk = timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    ev = node_events.recv() => {
+                        let ev = ev.unwrap();
+                        if late && matches!(ev, Event::RetainedSidecarRequest { .. }) {
+                            node.peers.pq_sidecar_tick();
+                        }
+                        node.on_event(ev).await;
+                    }
+                    ev = events.recv() => if let Event::Message { msg: Message::Opaque { code: SIDECAR_CODE, item }, .. } = ev.unwrap() {
+                        break SidecarChunk::decode(&item.0).unwrap();
+                    },
+                }
+            }
+        })
+        .await
+        .expect("the held sidecar of the waiting block was served");
+        assert_eq!(chunk.block_hash, hash);
+    }
+
+    #[tokio::test]
+    async fn a_held_sidecar_of_a_waiting_tip_block_is_served() {
+        a_held_sidecar_of_a_waiting_block_is_served(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_held_sidecar_is_served_when_the_request_is_handled_a_tick_late() {
+        a_held_sidecar_of_a_waiting_block_is_served(true).await;
+    }
+
+    #[tokio::test]
+    async fn retained_sidecar_requests_require_an_imported_block() {
+        use xone_net::{eth::BlockAnnounce, pq_sidecar_avail::SidecarRequest};
+
+        let (f, mut producer, hdr, frame) = world();
+        let (requester, mut events) = v06_session_peers(&f, 4);
+        let (peers, mut producer_events) = v06_session_peers(&f, 5);
+        producer.peers = peers;
+
+        let hash = hdr.hash();
+        let chunk = SidecarChunk::decode(&frame).unwrap();
+        let store = producer.pq.as_mut().unwrap().gossip_mut().sidecars_mut();
+        store.insert(chunk).unwrap();
+        assert!(store.is_complete(0, hash));
+        assert!(!producer.peers.pq_sidecar_cached(0, hash));
+        assert_eq!(producer.core.head().0, 0);
+
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (from, to) = (producer.peers.id(), requester.id());
+        let (x, y) = tokio::join!(
+            requester.attach(a, None),
+            producer.peers.attach(b, Some(to))
+        );
+        assert_eq!((x.unwrap(), y.unwrap()), (from, to));
+        requester
+            .send(
+                &from,
+                Message::Opaque {
+                    code: xone_net::eth::codes::GET_SIDECAR,
+                    item: Raw(SidecarRequest::new(0, hash).encode().into()),
+                },
+            )
+            .unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = producer_events.recv().await.unwrap();
+                let requested = matches!(ev, Event::RetainedSidecarRequest { .. });
+                producer.on_event(ev).await;
+                if requested {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the request reached the retained lookup");
+
+        // A message on the same outbound queue marks the end of the request's response.
+        let marker = Message::NewBlockHashes(vec![BlockAnnounce {
+            hash: f.core.genesis,
+            number: 0,
+        }]);
+        producer.peers.send(&to, marker.clone()).unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if let Event::Message { msg, .. } = events.recv().await.unwrap() {
+                    assert_ne!(msg.code(), SIDECAR_CODE);
+                    if msg == marker {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the requester received the next message");
+    }
+
+    /// Two nodes over a real session. The producer sends the block alone, so the follower has to ask
+    /// for the sidecar (0xec) and import the block from the answer.
+    #[tokio::test]
+    async fn a_follower_fetches_the_sidecar_of_a_block_over_a_session() {
+        let (f, mut node, hdr, frame) = world();
+        let (ours, mut events) = v06_session_peers(&f, 4);
+        node.peers = ours;
+        let producer_core = fx();
+        let mut producer = v06_test_follower(producer_core.core.clone());
+        let (theirs, _producer_events) = v06_session_peers(&f, 5);
+        producer.peers = theirs;
+        // what the producer does with the sidecar of a block it sealed
+        let raw = SidecarChunk::decode(&frame).unwrap().payload;
+        let payload = ConsensusSidecarPayload::decode(&raw).unwrap();
+        producer.core.v06.push_local_sidecar(0, payload);
+        producer.pq_advance_head();
+
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (from, to) = (producer.peers.id(), node.peers.id());
+        let (x, y) = tokio::join!(
+            node.peers.attach(a, None),
+            producer.peers.attach(b, Some(to))
+        );
+        assert_eq!((x.unwrap(), y.unwrap()), (from, to));
+        producer.peers.send(&to, new_block(&hdr)).unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(20), async {
+            while node.core.head().0 == 0 {
+                let ev = events.recv().await.unwrap();
+                node.on_event(ev).await;
+            }
+        });
+        assert!(done.await.is_ok(), "block 1 was not imported");
+        assert!(!node.is_aside(&from));
+    }
+
+    /// A vote for block 1 by masternode `i`, signed hybrid; `broken` flips a byte of its
+    /// post-quantum half, so the ECDSA half still recovers the masternode.
+    fn hybrid_vote(f: &Fx, hdr: &Header, i: usize, broken: bool) -> BftMessage {
+        let info = xone_primitives::BlockInfo {
+            hash: hdr.hash(),
+            round: 2,
+            number: 1,
+        };
+        let payload = xone_consensus::v2::cert::vote_payload(&info, 0);
+        let (k, p) = [(&f.k0, &f.p0), (&f.k1, &f.p1)][i];
+        let (ec, pq) = v06_hybrid_sig(
+            &f.core.spec,
+            k,
+            p,
+            xone_primitives::Domain::VoteV2,
+            &payload,
+        );
+        let mut sig = [ec.as_ref(), pq.as_ref()].concat();
+        if broken {
+            let last = sig.len() - 1;
+            sig[last] ^= 1;
+        }
+        BftMessage::Vote(xone_primitives::Vote {
+            proposed_block_info: info,
+            signature: sig.into(),
+            gap_number: 0,
+        })
+    }
+
+    /// Hand `node` its session events until one for which `last` holds has been handled.
+    async fn pump_until(
+        node: &mut Follower,
+        events: &mut mpsc::Receiver<Event>,
+        last: impl Fn(&Event) -> bool,
+    ) {
+        let done = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                let stop = last(&ev);
+                node.on_event(ev).await;
+                if stop {
+                    break;
+                }
+            }
+        });
+        assert!(done.await.is_ok(), "the awaited event did not come");
+    }
+
+    fn is_code(code: u64) -> impl Fn(&Event) -> bool {
+        move |e| matches!(e, Event::Message { msg: Message::Opaque { code: c, .. }, .. } if *c == code)
+    }
+
+    fn announce(body: &[u8]) -> Message {
+        let a = xone_net::pq_vote_wire::announcement_of(xone_net::eth::codes::VOTE, body).unwrap();
+        Message::Opaque {
+            code: xone_net::eth::codes::VOTE_ANNOUNCE,
+            item: Raw(a.encode().into()),
+        }
+    }
+
+    fn intake(node: &Follower) -> Vec<(PeerId, BftMessage)> {
+        let mut q = node.bft.as_ref().unwrap().shared.queue.lock().unwrap();
+        std::iter::from_fn(|| q.pop()).collect()
+    }
+
+    /// Two nodes over one eth/111 session. Before the `pqV06SidecarBlock` row (the PQ fork is
+    /// already active) a vote goes whole and an announcement is not fetched. From the row an
+    /// announced vote is fetched once, reaches the driver's intake, and the driver verifies its
+    /// hybrid signature before it counts or is relayed; a second announcement is not fetched, and
+    /// a vote with a broken post-quantum half is fetched but refused.
+    #[tokio::test]
+    async fn an_announced_vote_is_fetched_verified_and_counted_from_the_v06_row() {
+        use xone_net::eth::codes::{VOTE, VOTE_ANNOUNCE, VOTE_BODY};
+        let (f, mut node, hdr, frame) = world();
+        let mut pq = crate::services::pq_gossip::NodePqGossip::new(0, f.core.spec.xdpos.epoch)
+            .with_sig_cache(f.core.v06.sig_cache().clone());
+        pq.on_connected(A, 111);
+        node.pq = Some(pq);
+        node.bft = Some(BftIntake::unpumped(BFT_QUEUE, BFT_PER_PEER_QUEUED));
+        let peers = |key: u8| {
+            let mut c = xone_net::peers::Config::new("t", f.core.spec.chain_id, f.core.genesis);
+            c.versions = xone_net::eth::with_pq_wire(c.versions);
+            c.pq_v06_sidecar_from = Some(1);
+            Peers::new(
+                c,
+                secp256k1::SecretKey::from_secret_bytes([key; 32]).unwrap(),
+            )
+        };
+        let (ours, mut events) = peers(4);
+        node.peers = ours;
+        let (sender, _sender_events) = peers(5);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (from, to) = (sender.id(), node.peers.id());
+        let (x, y) = tokio::join!(node.peers.attach(a, None), sender.attach(b, Some(to)));
+        assert_eq!((x.unwrap(), y.unwrap()), (from, to));
+        assert_eq!(node.peers.eth_version(&from), Some(111));
+        pump_until(&mut node, &mut events, |e| {
+            matches!(e, Event::Connected { .. })
+        })
+        .await;
+
+        // before the row: flooding, and an announcement is ignored
+        node.pq_advance_head();
+        assert!(node.pq.as_ref().unwrap().is_active());
+        assert!(!node.peers.pq_announce_fetch());
+        // classical size: this process keeps the classical caps on full 0xe0 bodies
+        let old = BftMessage::Vote(xone_primitives::Vote {
+            proposed_block_info: xone_primitives::BlockInfo {
+                hash: hdr.hash(),
+                round: 2,
+                number: 1,
+            },
+            signature: vec![1; 65].into(),
+            gap_number: 0,
+        });
+        assert_eq!(sender.broadcast_bft(&old), 1);
+        pump_until(&mut node, &mut events, |e| {
+            matches!(
+                e,
+                Event::Message {
+                    msg: Message::Bft(_),
+                    ..
+                }
+            )
+        })
+        .await;
+        assert_eq!(intake(&node), vec![(from, old)]);
+        let vote = hybrid_vote(&f, &hdr, 0, false);
+        let body = vote.encode_body();
+        sender.set_pq_announce_fetch(true);
+        assert!(sender.remember_bft_body(VOTE, &body));
+        sender.send(&to, announce(&body)).unwrap();
+        pump_until(&mut node, &mut events, is_code(VOTE_ANNOUNCE)).await;
+        let votes = |n: &Follower| n.pq.as_ref().unwrap().gossip().votes().inflight_len();
+        assert_eq!(votes(&node), 0, "not fetched before the row");
+        assert!(intake(&node).is_empty());
+
+        // the row: block 1 with its sidecar
+        give(&mut node, A, new_block(&hdr)).await;
+        give(&mut node, A, sidecar(&frame)).await;
+        assert_eq!(node.core.head().0, 1);
+        node.pq_advance_head();
+        assert!(node.peers.pq_announce_fetch());
+
+        // announced, fetched once, handed to the driver as a full vote from the sender
+        sender.send(&to, announce(&body)).unwrap();
+        pump_until(&mut node, &mut events, is_code(VOTE_BODY)).await;
+        assert_eq!(votes(&node), 0);
+        assert_eq!(intake(&node), vec![(from, vote.clone())]);
+        // the driver's machine, seeded on a chain at the V2 switch block with the same masternodes
+        // and gap 0 keys, verifies the fetched vote hybrid and pools it
+        let judge = fx();
+        let mut relay =
+            super::super::producer::Relay::new(&judge.core.spec, node.peers.clone()).unwrap();
+        assert!(
+            relay.handle(&judge.core, from, &vote),
+            "hybrid vote verified"
+        );
+
+        // a second announcement of a known body is not fetched
+        sender.send(&to, announce(&body)).unwrap();
+        pump_until(&mut node, &mut events, is_code(VOTE_ANNOUNCE)).await;
+        assert_eq!(votes(&node), 0);
+        assert!(intake(&node).is_empty());
+
+        // a broken post-quantum half: fetched (the digest matches), refused by the verifier
+        let bad = hybrid_vote(&f, &hdr, 1, true);
+        let bad_body = bad.encode_body();
+        assert!(sender.remember_bft_body(VOTE, &bad_body));
+        sender.send(&to, announce(&bad_body)).unwrap();
+        pump_until(&mut node, &mut events, is_code(VOTE_BODY)).await;
+        assert_eq!(intake(&node), vec![(from, bad.clone())]);
+        assert!(
+            !relay.handle(&f.core, from, &bad),
+            "broken hybrid vote refused"
+        );
+    }
+}
+
+/// WP v0.6 QC and seal signatures on the branch and sibling import paths.
+#[cfg(all(test, feature = "pq-devnet"))]
+mod v06_branch_sibling_sig_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::pooled_answer_tests::v06_test_follower;
+    use super::v06_peer_sidecar_tests::*;
+    use super::*;
+    use alloy_primitives::U256;
+    use xone_net::pq_sidecar::{ConsensusSidecarPayload, SidecarChunk};
+
+    const P: PeerId = PeerId::repeat_byte(0x79);
+
+    thread_local!(static CLOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+    /// A valid hybrid v0.6 block on `parent`, with `round`, and its sidecar.
+    pub(super) fn child(f: &Fx, parent: &Header, round: u64) -> (Header, ConsensusSidecarPayload) {
+        use super::pooled_answer_tests::v06_hybrid_sig;
+        use xone_primitives::Domain;
+        let spec = f.core.spec.clone();
+        let number = parent.number + 1;
+        let parent_round = if parent.number == 0 {
+            0
+        } else {
+            parent.extra_fields_v3().unwrap().round
+        };
+        let validators = if parent.number == 0 {
+            Bytes::from([f.a0.as_slice(), f.a1.as_slice()].concat())
+        } else {
+            Bytes::new()
+        };
+        let (coinbase, seal_key, seal_pq_key) = if round.is_multiple_of(2) {
+            (f.a0, &f.k0, &f.p0)
+        } else {
+            (f.a1, &f.k1, &f.p1)
+        };
+        let block_info = xone_primitives::BlockInfo {
+            hash: parent.hash(),
+            round: parent_round,
+            number: parent.number,
+        };
+        let vote_payload = xone_consensus::v2::cert::vote_payload(&block_info, 0);
+        let bitmap = xone_primitives::encode_signer_bitmap(&[0, 1]).unwrap();
+        let concat = |a: &Bytes, b: &Bytes| Bytes::from([a.as_ref(), b.as_ref()].concat());
+        let qc: Vec<Bytes> = [(&f.k0, &f.p0), (&f.k1, &f.p1)]
+            .iter()
+            .map(|(k, p)| {
+                let (ec, pq) = v06_hybrid_sig(&spec, k, p, Domain::VoteV2, &vote_payload);
+                concat(&ec, &pq)
+            })
+            .collect();
+        let make_header = |sigs_root: B256, validator: B256| Header {
+            parent_hash: parent.hash(),
+            coinbase,
+            number,
+            gas_limit: parent.gas_limit,
+            uncle_hash: keccak256([0xc0]),
+            tx_root: alloy_primitives::TxHash::from(alloy_primitives::hex!(
+                "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+            )),
+            receipt_root: alloy_primitives::TxHash::from(alloy_primitives::hex!(
+                "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+            )),
+            state_root: parent.state_root,
+            validators: validators.clone(),
+            difficulty: U256::from(1),
+            timestamp: parent.timestamp + 2,
+            base_fee: xone_builder::producer::gaslimit::base_fee(&f.core.spec, number)
+                .map(U256::from),
+            extra_data: xone_primitives::ExtraFieldsV3 {
+                round,
+                quorum_cert: xone_primitives::QuorumCertV3 {
+                    proposed_block_info: block_info.clone(),
+                    gap_number: 0,
+                    signer_bitmap: bitmap,
+                    sigs_root,
+                },
+            }
+            .encode_extra(),
+            validator: Bytes::copy_from_slice(validator.as_slice()),
+            epoch_proof_hash: Some(B256::ZERO),
+            ..Header::default()
+        };
+        let seal_msg = {
+            let mut v2 = make_header(B256::ZERO, B256::ZERO);
+            v2.extra_data = Bytes::from(
+                xone_primitives::ExtraFieldsV2 {
+                    round,
+                    quorum_cert: xone_primitives::QuorumCert {
+                        proposed_block_info: block_info.clone(),
+                        signatures: qc.clone(),
+                        gap_number: 0,
+                    },
+                }
+                .encode_extra(),
+            );
+            spec.v2_sig_hash(&v2)
+        };
+        let (seal_ec, seal_pq) = v06_hybrid_sig(
+            &spec,
+            seal_key,
+            seal_pq_key,
+            Domain::SealV2,
+            seal_msg.as_slice(),
+        );
+        let seal = concat(&seal_ec, &seal_pq);
+        let root = xone_primitives::compute_sigs_root(&qc, &seal);
+        let hdr = make_header(root, xone_primitives::compute_validator_seal_hash(&seal));
+        let sc = ConsensusSidecarPayload {
+            block_hash: hdr.hash(),
+            qc_sigs: qc,
+            seal_sig: seal,
+            ecdsa: None,
+        };
+        (hdr, sc)
+    }
+
+    /// The same block with one QC signature byte flipped; the header commits to the changed
+    /// sidecar, so only the signature check can refuse it.
+    fn forged(hdr: &Header, sc: &ConsensusSidecarPayload) -> (Header, ConsensusSidecarPayload) {
+        let mut bad = sc.clone();
+        let mut sig = bad.qc_sigs[1].to_vec();
+        let n = sig.len();
+        sig[n - 1] ^= 1;
+        bad.qc_sigs[1] = Bytes::from(sig);
+        let mut h = hdr.clone();
+        let mut extra = h.extra_fields_v3().unwrap();
+        extra.quorum_cert.sigs_root =
+            xone_primitives::compute_sigs_root(&bad.qc_sigs, &bad.seal_sig);
+        h.extra_data = extra.encode_extra();
+        bad.block_hash = h.hash();
+        (h, bad)
+    }
+
+    pub(super) fn store(node: &mut Follower, h: &Header, sc: &ConsensusSidecarPayload) {
+        let chunk = SidecarChunk {
+            epoch: 0,
+            block_hash: h.hash(),
+            scheme_id: 1,
+            chunk_index: 0,
+            chunk_count: 1,
+            payload: sc.encode().unwrap(),
+        };
+        node.pq.as_mut().unwrap().originate_sidecar(&chunk).unwrap();
+    }
+
+    fn body() -> Body {
+        Body {
+            transactions: Vec::new(),
+            uncles: Vec::new(),
+            withdrawals: None,
+            epoch_proof: None,
+        }
+    }
+
+    fn wire_body() -> BlockBody {
+        BlockBody {
+            transactions: Vec::new(),
+            uncles: Vec::new(),
+            withdrawals: None,
+            epoch_proof: None,
+        }
+    }
+
+    fn push(h: &Header) -> Box<xone_net::eth::NewBlock> {
+        Box::new(xone_net::eth::NewBlock {
+            block: xone_net::eth::Block {
+                header: h.clone(),
+                transactions: Vec::new(),
+                uncles: Vec::new(),
+                withdrawals: None,
+                epoch_proof: None,
+            },
+            td: U256::from(3),
+        })
+    }
+
+    fn stored(core: &Core, h: &Header) -> bool {
+        use xone_sync::chain::ChainRead;
+        core.chain.reader().header(h.hash()).is_some()
+    }
+
+    /// Control: a forged block that extends the head is refused.
+    #[tokio::test]
+    async fn a_forged_block_extending_the_head_is_refused() {
+        let f = fx_6689();
+        let genesis = f.core.hist.read().tip().header.clone();
+        let (h, sc) = child(&f, &genesis, 2);
+        let (h, sc) = forged(&h, &sc);
+        let mut node = v06_test_follower(f.core.clone());
+        store(&mut node, &h, &sc);
+        let err = node.import(vec![(h, body())]).await.unwrap_err();
+        assert!(err.0.contains("sidecar verification failed"), "{}", err.0);
+        assert_eq!(f.core.head().0, 0);
+    }
+
+    /// A forged sibling pushed as `NewBlock` is not executed or stored.
+    #[tokio::test]
+    async fn a_forged_sibling_new_block_is_refused() {
+        let f = fx_6689();
+        let genesis = f.core.hist.read().tip().header.clone();
+        let (head, head_sc) = child(&f, &genesis, 2);
+        f.core.import(head.clone(), body(), now()).unwrap();
+        let (sib, sib_sc) = child(&f, &genesis, 3);
+        assert!(f.core.hist.read().is_head_sibling(&sib));
+        let mut node = v06_test_follower(f.core.clone());
+        store(&mut node, &head, &head_sc);
+        for bad in [false, true] {
+            let (sib, sc) = if bad {
+                forged(&sib, &sib_sc)
+            } else {
+                (sib.clone(), sib_sc.clone())
+            };
+            store(&mut node, &sib, &sc);
+            node.on_new_block(P, push(&sib)).await;
+            assert_eq!(
+                stored(&f.core, &sib),
+                !bad,
+                "sibling stored={} with forged={bad}",
+                stored(&f.core, &sib)
+            );
+        }
+        assert_eq!(f.core.head().1, head.hash());
+    }
+
+    /// A forged sibling whose body is fetched after a vote is not executed or stored.
+    #[tokio::test]
+    async fn a_forged_sibling_body_answer_is_refused() {
+        let f = fx_6689();
+        let genesis = f.core.hist.read().tip().header.clone();
+        let (head, _) = child(&f, &genesis, 2);
+        f.core.import(head.clone(), body(), now()).unwrap();
+        let (sib, sib_sc) = child(&f, &genesis, 3);
+        let (sib, sc) = forged(&sib, &sib_sc);
+        let mut node = v06_test_follower(f.core.clone());
+        store(&mut node, &sib, &sc);
+        node.inflights.insert(
+            P,
+            Inflight {
+                peer: P,
+                id: 0,
+                stage: Stage::Sibling(Box::new(sib.clone())),
+                deadline: Instant::now() + REQUEST_TIMEOUT,
+                sent: Instant::now(),
+            },
+        );
+        node.on_bodies(P, vec![wire_body()]).await;
+        assert!(
+            !stored(&f.core, &sib),
+            "a sibling with no valid signature was stored"
+        );
+    }
+
+    /// A branch whose blocks have no valid signature is not adopted.
+    #[tokio::test]
+    async fn a_forged_branch_is_not_adopted() {
+        let f = fx_6689();
+        let genesis = f.core.hist.read().tip().header.clone();
+        let (head, _) = child(&f, &genesis, 2);
+        f.core.import(head.clone(), body(), now()).unwrap();
+        let (b1, s1) = child(&f, &genesis, 3);
+        let (b1, s1) = forged(&b1, &s1);
+        let (b2, s2) = child(&f, &b1, 4);
+        let (b2, s2) = forged(&b2, &s2);
+        let mut node = v06_test_follower(f.core.clone());
+        store(&mut node, &b1, &s1);
+        store(&mut node, &b2, &s2);
+        node.on_branch_bodies(
+            P,
+            vec![b1.clone(), b2.clone()],
+            Vec::new(),
+            vec![wire_body(), wire_body()],
+        )
+        .await;
+        assert_eq!(
+            f.core.head().1,
+            head.hash(),
+            "the node reorged to a branch with no valid signature"
+        );
+        assert!(!stored(&f.core, &b2));
+    }
+
+    #[tokio::test]
+    async fn an_early_signed_branch_waits_and_a_forged_one_is_refused() {
+        for bad in [false, true] {
+            let f = fx_6689();
+            let genesis = f.core.hist.read().tip().header.clone();
+            let (head, _) = child(&f, &genesis, 2);
+            f.core.import(head.clone(), body(), now()).unwrap();
+            let (b1, s1) = child(&f, &genesis, 3);
+            let (b1, s1) = if bad { forged(&b1, &s1) } else { (b1, s1) };
+            let (b2, s2) = child(&f, &b1, 4);
+            let mut node = v06_test_follower(f.core.clone());
+            node.clock = || CLOCK.get();
+            store(&mut node, &b1, &s1);
+            store(&mut node, &b2, &s2);
+            CLOCK.set(b2.timestamp - 1);
+            let bodies = vec![wire_body(), wire_body()];
+            node.on_branch_bodies(P, vec![b1, b2.clone()], Vec::new(), bodies)
+                .await;
+            assert_eq!(node.is_aside(&P), bad);
+            assert_eq!(f.core.head().1, head.hash());
+            CLOCK.set(b2.timestamp);
+            node.import_parked().await;
+            assert_eq!(node.is_aside(&P), bad);
+            let want = if bad { head.hash() } else { b2.hash() };
+            assert_eq!(f.core.head().1, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_parked_block_that_is_a_sibling_once_due_is_checked() {
+        let f = fx_6689();
+        let genesis = f.core.hist.read().tip().header.clone();
+        let (sib, sc) = child(&f, &genesis, 3);
+        for bad in [true, false] {
+            let (sib, sc) = if bad {
+                forged(&sib, &sc)
+            } else {
+                (sib.clone(), sc.clone())
+            };
+            let mut node = v06_test_follower(f.core.clone());
+            store(&mut node, &sib, &sc);
+            node.clock = || CLOCK.get();
+            CLOCK.set(sib.timestamp - 1);
+            node.park_early(vec![(sib.clone(), body(), P)], false);
+            assert_eq!(node.future.held.len(), 1);
+            CLOCK.set(sib.timestamp);
+            if bad {
+                let (head, _) = child(&f, &genesis, 2);
+                f.core.import(head, body(), now()).unwrap();
+            }
+            node.import_parked().await;
+            assert_eq!(stored(&f.core, &sib), !bad);
+            assert_eq!(node.is_aside(&P), bad);
+        }
+    }
+
+    /// A valid branch is still adopted, and a valid sibling is still stored.
+    #[tokio::test]
+    async fn a_valid_branch_is_adopted_and_a_valid_sibling_stored() {
+        let f = fx_6689();
+        let genesis = f.core.hist.read().tip().header.clone();
+        let (head, _) = child(&f, &genesis, 2);
+        f.core.import(head.clone(), body(), now()).unwrap();
+        let (sib, sib_sc) = child(&f, &genesis, 3);
+        let mut node = v06_test_follower(f.core.clone());
+        store(&mut node, &sib, &sib_sc);
+        node.on_new_block(P, push(&sib)).await;
+        assert!(stored(&f.core, &sib), "a valid sibling was not stored");
+
+        let f = fx_6689();
+        let genesis = f.core.hist.read().tip().header.clone();
+        let (head, _) = child(&f, &genesis, 2);
+        f.core.import(head.clone(), body(), now()).unwrap();
+        let (b1, s1) = child(&f, &genesis, 3);
+        let (b2, s2) = child(&f, &b1, 4);
+        let mut node = v06_test_follower(f.core.clone());
+        store(&mut node, &b1, &s1);
+        store(&mut node, &b2, &s2);
+        node.on_branch_bodies(
+            P,
+            vec![b1, b2.clone()],
+            Vec::new(),
+            vec![wire_body(), wire_body()],
+        )
+        .await;
+        assert_eq!(f.core.head().1, b2.hash(), "a valid branch was not adopted");
+    }
+
+    /// A valid WP v0.6 sibling NewBlock that arrives before its 0xe5 sidecar is parked in
+    /// `sidecar_wait` (without setting the sender aside) and imported once the sidecar arrives.
+    #[tokio::test]
+    async fn sibling_new_block_waits_for_sidecar_and_imports_on_arrival() {
+        let f = fx_6689();
+        let genesis = f.core.hist.read().tip().header.clone();
+        let (head, _) = child(&f, &genesis, 2);
+        f.core.import(head.clone(), body(), now()).unwrap();
+        let (sib, sib_sc) = child(&f, &genesis, 3);
+        assert!(f.core.hist.read().is_head_sibling(&sib));
+
+        let mut node = v06_test_follower(f.core.clone());
+        node.pq
+            .as_mut()
+            .unwrap()
+            .on_connected(P, xone_net::eth::codes::PQ_AF_WIRE_VERSION);
+
+        let nb = push(&sib);
+        node.pq_await_sidecar(&P, &nb);
+        node.on_new_block(P, nb).await;
+        assert!(
+            !node.is_aside(&P),
+            "peer must not be set aside while sibling waits for its sidecar"
+        );
+        assert!(
+            node.sidecar_wait.block(sib.hash()).is_some(),
+            "sibling NewBlock must be parked in sidecar_wait"
+        );
+        assert!(!stored(&f.core, &sib));
+
+        let frame = Bytes::from(
+            SidecarChunk {
+                epoch: 0,
+                block_hash: sib.hash(),
+                scheme_id: 1,
+                chunk_index: 0,
+                chunk_count: 1,
+                payload: sib_sc.encode().unwrap(),
+            }
+            .encode()
+            .unwrap(),
+        );
+        assert!(
+            node.pq_on_awaited_sidecar(P, xone_net::pq_sidecar::SIDECAR_CODE, &frame)
+                .await
+        );
+        assert!(
+            stored(&f.core, &sib),
+            "sibling must be imported once its 0xe5 sidecar arrives"
+        );
+        assert!(
+            node.pq
+                .as_ref()
+                .unwrap()
+                .gossip()
+                .sidecars()
+                .get(0, sib.hash())
+                .is_some(),
+            "sibling sidecar must be stored in SidecarStore"
+        );
+        assert!(node.sidecar_wait.block(sib.hash()).is_none());
+    }
+
+    /// A valid WP v0.6 sibling fetched via Stage::Sibling before its sidecar arrives is parked
+    /// in `sidecar_wait` and imported once the sidecar arrives.
+    #[tokio::test]
+    async fn sibling_body_answer_waits_for_sidecar_and_imports_on_arrival() {
+        let f = fx_6689();
+        let genesis = f.core.hist.read().tip().header.clone();
+        let (head, _) = child(&f, &genesis, 2);
+        f.core.import(head.clone(), body(), now()).unwrap();
+        let (sib, sib_sc) = child(&f, &genesis, 3);
+        assert!(f.core.hist.read().is_head_sibling(&sib));
+
+        let mut node = v06_test_follower(f.core.clone());
+        node.pq
+            .as_mut()
+            .unwrap()
+            .on_connected(P, xone_net::eth::codes::PQ_AF_WIRE_VERSION);
+        node.inflights.insert(
+            P,
+            Inflight {
+                peer: P,
+                id: 0,
+                stage: Stage::Sibling(Box::new(sib.clone())),
+                deadline: Instant::now() + REQUEST_TIMEOUT,
+                sent: Instant::now(),
+            },
+        );
+        node.on_bodies(P, vec![wire_body()]).await;
+        assert!(
+            !node.is_aside(&P),
+            "peer must not be set aside while Stage::Sibling waits for its sidecar"
+        );
+        assert!(
+            node.sidecar_wait.block(sib.hash()).is_some(),
+            "Stage::Sibling block must be parked in sidecar_wait"
+        );
+        assert!(!stored(&f.core, &sib));
+
+        let frame = Bytes::from(
+            SidecarChunk {
+                epoch: 0,
+                block_hash: sib.hash(),
+                scheme_id: 1,
+                chunk_index: 0,
+                chunk_count: 1,
+                payload: sib_sc.encode().unwrap(),
+            }
+            .encode()
+            .unwrap(),
+        );
+        assert!(
+            node.pq_on_awaited_sidecar(P, xone_net::pq_sidecar::SIDECAR_CODE, &frame)
+                .await
+        );
+        assert!(
+            stored(&f.core, &sib),
+            "Stage::Sibling block must be imported once its 0xe5 sidecar arrives"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_blocks_a_rewind_removed_come_back_with_their_kept_sidecars() {
+        for forge in [false, true] {
+            let f = fx_6689();
+            let sidecars = f._tmp.path().join("pq-sidecars");
+            let node_on = |core: &Arc<Core>| {
+                let mut node = v06_test_follower(core.clone());
+                node.pq.as_mut().unwrap().set_archive_dir(&sidecars);
+                node
+            };
+            let mut chain = vec![(f.core.hist.read().tip().header.clone(), None)];
+            for round in 2..8 {
+                let (h, sc) = child(&f, &chain.last().unwrap().0, round);
+                chain.push((h, Some(sc)));
+            }
+            let mut node = node_on(&f.core);
+            for (h, sc) in &chain[1..] {
+                store(&mut node, h, sc.as_ref().unwrap());
+                node.import(vec![(h.clone(), body())]).await.unwrap();
+            }
+            assert_eq!(f.core.chain.committed().unwrap().number, 3);
+            drop(node);
+
+            let Fx {
+                core,
+                k0,
+                k1,
+                p0,
+                p1,
+                a0,
+                a1,
+                more,
+                _tmp,
+            } = f;
+            let (spec, keys) = (core.spec.clone(), core.hist.read().pq.by_gap[&0].clone());
+            let (genesis, _) = crate::dev::chain_with_v2(
+                &[a0, a1],
+                2,
+                crate::dev::CHAIN_ID,
+                crate::dev::Upgrades::Devnet,
+            )
+            .unwrap();
+            let genesis = xone_chainspec::Genesis::from_json(&genesis).unwrap();
+            let core = Arc::try_unwrap(core).ok().expect("one owner");
+            let r = core.rewind_below_committed(1).unwrap();
+            assert_eq!((r.head.0, r.committed), (1, None));
+            let core = Core::open(spec, &genesis, &_tmp.path().join("xone"), 0).unwrap();
+            core.hist.write().pq.by_gap.insert(0, keys);
+            let f = Fx {
+                core: Arc::new(core),
+                k0,
+                k1,
+                p0,
+                p1,
+                a0,
+                a1,
+                more,
+                _tmp,
+            };
+
+            let (other, other_sc) = child(&f, &chain[1].0, 9);
+            let mut node = node_on(&f.core);
+            store(&mut node, &other, &other_sc);
+            node.import(vec![(other.clone(), body())]).await.unwrap();
+            assert_eq!(f.core.head(), (2, other.hash()));
+
+            let mut back: Vec<Header> = chain[2..].iter().map(|(h, _)| h.clone()).collect();
+            if forge {
+                let (h, sc) = chain.last().unwrap();
+                let (h, sc) = forged(h, sc.as_ref().unwrap());
+                store(&mut node, &h, &sc);
+                *back.last_mut().unwrap() = h;
+            }
+            let tip = back.last().unwrap().hash();
+            let bodies = back.iter().map(|_| wire_body()).collect();
+            node.on_branch_bodies(P, back, Vec::new(), bodies).await;
+            let want = if forge { (2, other.hash()) } else { (6, tip) };
+            assert_eq!(f.core.head(), want, "forged: {forge}");
+        }
+    }
+
+    fn fx_6689() -> Fx {
+        fx()
+    }
+}
+
+#[cfg(all(test, feature = "pq-devnet"))]
+mod v06_epoch_switch_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::pooled_answer_tests::{v06_ecdsa_address, v06_hybrid_sig, v06_test_follower};
+    use super::*;
+    use alloy_primitives::U256;
+    use xone_consensus::v2::{
+        epoch_switch::of_header_spec,
+        gap_snapshot::gap_number,
+        hybrid::{PqKey, ML_DSA_65},
+    };
+    use xone_net::pq_sidecar::{ConsensusSidecarPayload, SidecarChunk};
+    use xone_primitives::pq_registry::{writes, Role, RoleKey, PQ_ROLE_REGISTRY_ADDRESS};
+
+    mod epoch_proof_delivery;
+
+    const P: PeerId = PeerId::repeat_byte(0x79);
+    const N: usize = 3;
+    type Signed = (Header, ConsensusSidecarPayload);
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Next {
+        Same,
+        Rotated,
+        Revoked,
+    }
+
+    struct Net {
+        spec: xone_chainspec::ChainSpec,
+        genesis: xone_chainspec::Genesis,
+        keys: Vec<(secp256k1::SecretKey, PqKey, PqKey)>,
+        next: [Next; N],
+        dirs: std::cell::RefCell<Vec<tempfile::TempDir>>,
+    }
+
+    #[derive(Default, Clone)]
+    struct Tweak {
+        lists: Option<(Vec<Address>, Vec<Address>)>,
+        qc: Option<Vec<(usize, usize)>>,
+        repeat_first_vote: bool,
+        vote_epoch: Option<u64>,
+        vote_gap: Option<u64>,
+        seal_epoch: Option<u64>,
+        sealer: Option<usize>,
+        proof: Option<xone_net::pq_sidecar::BlockEpochProof>,
+    }
+
+    #[derive(Clone)]
+    struct Epoch {
+        switch: u64,
+        list: Vec<Address>,
+    }
+
+    impl Net {
+        fn new(first: usize, epoch: u64, next: [Next; N]) -> Self {
+            let keys: Vec<_> = (1..=3u8)
+                .map(|i| {
+                    (
+                        secp256k1::SecretKey::from_secret_bytes([0x11 * i; 32]).unwrap(),
+                        PqKey::from_seed(&[0x50 + i; 32]),
+                        PqKey::from_seed(&[0x70 + i; 32]),
+                    )
+                })
+                .collect();
+            let who: Vec<Address> = keys.iter().map(|k| v06_ecdsa_address(&k.0)).collect();
+            let mut slots = serde_json::Map::new();
+            for (i, (_, now, then)) in keys.iter().enumerate() {
+                for role in [Role::Seal, Role::Vote, Role::Timeout] {
+                    let key = |k: &PqKey, from, to| RoleKey {
+                        alg_id: ML_DSA_65,
+                        public_key: k.public_key(),
+                        valid_from_epoch: from,
+                        valid_to_epoch: to,
+                    };
+                    let end = u64::from(next[i] != Next::Same);
+                    let mut w = writes(who[i], role, 0, &key(now, 0, end));
+                    if next[i] == Next::Rotated {
+                        w.extend(writes(who[i], role, 1, &key(then, 1, 0)));
+                    }
+                    for (slot, v) in w {
+                        slots.insert(slot.to_string(), B256::from(v).to_string().into());
+                    }
+                }
+            }
+            let registry = serde_json::json!({
+                "balance": "0x0", "nonce": "0x1", "code": "0x00", "storage": slots
+            });
+            let extra = crate::dev::Fixture {
+                accounts: [(PQ_ROLE_REGISTRY_ADDRESS, registry)].into(),
+                digest: None,
+            };
+            let (genesis, table) = crate::dev::chain_supplied(
+                &who[..first],
+                2,
+                crate::dev::CHAIN_ID,
+                crate::dev::Upgrades::Devnet,
+                Some(0),
+                &extra,
+                &crate::dev::Supply::default(),
+            )
+            .unwrap();
+            let mut spec = xone_chainspec::load_custom(&table).unwrap();
+            spec.set_pq_devnet(true);
+            (spec.xdpos.epoch, spec.xdpos.gap) = (epoch, epoch / 2);
+            spec.eip1559 = xone_chainspec::ForkBlock::At(1);
+            spec.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(1);
+            Self {
+                spec,
+                genesis: xone_chainspec::Genesis::from_json(&genesis).unwrap(),
+                keys,
+                next,
+                dirs: Default::default(),
+            }
+        }
+
+        fn with_new_masternode(epoch: u64) -> Self {
+            let mut net = Self::new(3, epoch, [Next::Same; N]);
+            let mut extra = net.genesis.extra_data.to_vec();
+            let late = net.who(2);
+            let at = extra
+                .windows(20)
+                .position(|w| w == late.as_slice())
+                .unwrap();
+            extra.drain(at..at + 20);
+            net.genesis.extra_data = extra.into();
+            net
+        }
+
+        fn who(&self, i: usize) -> Address {
+            v06_ecdsa_address(&self.keys[i].0)
+        }
+
+        fn id(&self, who: Address) -> usize {
+            (0..N).find(|i| self.who(*i) == who).unwrap()
+        }
+
+        fn gap(&self, switch: u64) -> u64 {
+            gap_number(switch, self.spec.xdpos.epoch, self.spec.xdpos.gap).unwrap()
+        }
+
+        fn pq(&self, i: usize, epoch: u64) -> &PqKey {
+            if epoch > 0 && self.next[i] == Next::Rotated {
+                &self.keys[i].2
+            } else {
+                &self.keys[i].1
+            }
+        }
+
+        fn core(&self, blocks: &[Signed]) -> Arc<Core> {
+            let tmp = tempfile::Builder::new()
+                .prefix("xone-6722-")
+                .tempdir()
+                .unwrap();
+            let core = Core::open(self.spec.clone(), &self.genesis, &tmp.path().join("x"), 0);
+            let core = Arc::new(core.unwrap());
+            self.dirs.borrow_mut().push(tmp);
+            let keys: std::collections::BTreeMap<Address, Bytes> = (0..N)
+                .map(|i| (self.who(i), self.keys[i].1.public_key()))
+                .collect();
+            let hash = core.hist.read().hash_at(0).unwrap();
+            core.hist.write().pq.by_gap.insert(
+                0,
+                crate::services::hist::PqGap {
+                    member: None,
+                    hash,
+                    seal: keys.clone(),
+                    vote: keys.clone(),
+                    timeout: keys,
+                },
+            );
+            for (h, _) in blocks {
+                core.import(h.clone(), body(), now()).unwrap();
+            }
+            core
+        }
+
+        fn epoch_of(&self, core: &Core) -> Epoch {
+            let hist = core.hist.read();
+            let w = hist.switch_of(hist.tip_number()).unwrap();
+            Epoch {
+                switch: w.number,
+                list: hist.switch_masternodes(w),
+            }
+        }
+
+        fn next(&self, core: &Core, round: u64, t: &Tweak) -> Signed {
+            let parent = core.hist.read().tip().header.clone();
+            self.on(core, &parent, &self.epoch_of(core), round, t)
+        }
+
+        fn on(&self, core: &Core, parent: &Header, e: &Epoch, round: u64, t: &Tweak) -> Signed {
+            use xone_primitives::Domain;
+            let spec = &self.spec;
+            let number = parent.number + 1;
+            let info = xone_primitives::BlockInfo {
+                hash: parent.hash(),
+                round: parent.extra_fields_v3().map_or(0, |x| x.round),
+                number: parent.number,
+            };
+            let gap = t.vote_gap.unwrap_or_else(|| self.gap(e.switch));
+            let empty_root = B256::from(alloy_primitives::hex!(
+                "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+            ));
+            let proof_hash = t.proof.as_ref().map_or(B256::ZERO, |p| p.proof_hash());
+            let make =
+                |lists: &(Vec<Address>, Vec<Address>), coinbase, bitmap, root, seal: B256| {
+                    let join = |v: &[Address]| {
+                        Bytes::from(v.iter().flat_map(|a| a.0 .0).collect::<Vec<_>>())
+                    };
+                    Header {
+                        parent_hash: parent.hash(),
+                        coinbase,
+                        number,
+                        gas_limit: parent.gas_limit,
+                        uncle_hash: keccak256([0xc0]),
+                        tx_root: empty_root,
+                        receipt_root: empty_root,
+                        state_root: parent.state_root,
+                        validators: join(&lists.0),
+                        penalties: join(&lists.1),
+                        difficulty: U256::from(1),
+                        timestamp: parent.timestamp + 2,
+                        base_fee: xone_builder::producer::gaslimit::base_fee(spec, number)
+                            .map(U256::from),
+                        extra_data: xone_primitives::ExtraFieldsV3 {
+                            round,
+                            quorum_cert: xone_primitives::QuorumCertV3 {
+                                proposed_block_info: info.clone(),
+                                gap_number: gap,
+                                signer_bitmap: bitmap,
+                                sigs_root: root,
+                            },
+                        }
+                        .encode_extra(),
+                        validator: Bytes::copy_from_slice(seal.as_slice()),
+                        epoch_proof_hash: Some(proof_hash),
+                        ..Header::default()
+                    }
+                };
+            let votes = t.qc.clone().unwrap_or_else(|| {
+                (e.list.iter().enumerate())
+                    .map(|(slot, a)| (slot, self.id(*a)))
+                    .collect()
+            });
+            let slots: Vec<usize> = votes.iter().map(|v| v.0).collect();
+            let bitmap = xone_primitives::encode_signer_bitmap(&slots).unwrap();
+            let none = (vec![], vec![]);
+            let draft = make(&none, Address::ZERO, bitmap, B256::ZERO, B256::ZERO);
+            let opens = of_header_spec(spec, &draft).unwrap().0;
+            let lists = match (&t.lists, opens) {
+                (Some(l), _) => l.clone(),
+                (None, false) => none,
+                (None, true) => {
+                    let hist = core.hist.read();
+                    match hist.context(&draft, parent, None).unwrap() {
+                        xone_consensus::verify::Context::V2(c) => (c.masternodes, c.penalties),
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            let own = if opens { &lists.0 } else { &e.list };
+            let turn = usize::try_from(round % spec.xdpos.epoch).unwrap() % own.len();
+            let sealer = t.sealer.unwrap_or_else(|| self.id(own[turn]));
+            let hybrid = |i: usize, epoch: u64, domain: Domain, payload: &[u8]| {
+                let (ec, pq) =
+                    v06_hybrid_sig(spec, &self.keys[i].0, self.pq(i, epoch), domain, payload);
+                Bytes::from([ec.as_ref(), pq.as_ref()].concat())
+            };
+            let vote = xone_consensus::v2::cert::vote_payload(&info, gap);
+            let vote_epoch = t.vote_epoch.unwrap_or(u64::from(self.gap(e.switch) > 0));
+            let mut sigs: Vec<Bytes> = votes
+                .iter()
+                .map(|(_, i)| hybrid(*i, vote_epoch, Domain::VoteV2, &vote))
+                .collect();
+            if t.repeat_first_vote {
+                let first = sigs[0].clone();
+                sigs.fill(first);
+            }
+            let digest = {
+                let mut v2 = make(&lists, self.who(sealer), bitmap, B256::ZERO, B256::ZERO);
+                v2.extra_data = xone_primitives::ExtraFieldsV2 {
+                    round,
+                    quorum_cert: xone_primitives::QuorumCert {
+                        proposed_block_info: info.clone(),
+                        signatures: sigs.clone(),
+                        gap_number: gap,
+                    },
+                }
+                .encode_extra()
+                .into();
+                spec.v2_sig_hash(&v2)
+            };
+            let own_gap = self.gap(if opens { number } else { e.switch });
+            let seal_epoch = t.seal_epoch.unwrap_or(u64::from(own_gap > 0));
+            let seal = hybrid(sealer, seal_epoch, Domain::SealV2, digest.as_slice());
+            let h = make(
+                &lists,
+                self.who(sealer),
+                bitmap,
+                xone_primitives::compute_sigs_root(&sigs, &seal),
+                xone_primitives::compute_validator_seal_hash(&seal),
+            );
+            let sc = ConsensusSidecarPayload {
+                block_hash: h.hash(),
+                qc_sigs: sigs,
+                seal_sig: seal,
+                ecdsa: None,
+            };
+            (h, sc)
+        }
+
+        fn chain(&self, rounds: &[u64]) -> Vec<Signed> {
+            let core = self.core(&[]);
+            let mut out = Vec::new();
+            for r in rounds {
+                let b = self.next(&core, *r, &Tweak::default());
+                core.import(b.0.clone(), body(), now()).unwrap();
+                out.push(b);
+            }
+            out
+        }
+
+        fn node(&self, core: &Arc<Core>, held: &[Signed]) -> Follower {
+            let mut node = v06_test_follower(core.clone());
+            for (h, sc) in held {
+                let chunk = SidecarChunk {
+                    epoch: h.number / self.spec.xdpos.epoch,
+                    block_hash: h.hash(),
+                    scheme_id: 1,
+                    chunk_index: 0,
+                    chunk_count: 1,
+                    payload: sc.encode().unwrap(),
+                };
+                node.pq.as_mut().unwrap().originate_sidecar(&chunk).unwrap();
+            }
+            node
+        }
+    }
+
+    fn body() -> Body {
+        Body {
+            transactions: Vec::new(),
+            uncles: Vec::new(),
+            withdrawals: None,
+            epoch_proof: None,
+        }
+    }
+
+    fn wire_body() -> BlockBody {
+        BlockBody {
+            transactions: Vec::new(),
+            uncles: Vec::new(),
+            withdrawals: None,
+            epoch_proof: None,
+        }
+    }
+
+    fn headers(blocks: &[Signed]) -> Vec<Header> {
+        blocks.iter().map(|b| b.0.clone()).collect()
+    }
+
+    async fn sync(node: &mut Follower, blocks: &[Signed]) {
+        let mut batch = BodyBatch::new(headers(blocks), P);
+        let bodies = blocks.iter().map(|_| wire_body()).collect();
+        batch.fill(P, 0, blocks.len(), bodies).unwrap();
+        node.batch = Some(batch);
+        node.import_ready(P).await;
+    }
+
+    async fn branch(node: &mut Follower, blocks: &[Signed]) {
+        let bodies = blocks.iter().map(|_| wire_body()).collect();
+        node.on_branch_bodies(P, headers(blocks), Vec::new(), bodies)
+            .await;
+    }
+
+    fn list(core: &Core, n: u64) -> Vec<Address> {
+        let hist = core.hist.read();
+        hist.switch_masternodes(hist.switch_of(n).unwrap())
+    }
+
+    fn rest_left(node: &Follower) -> Duration {
+        node.banned.get(&P).map_or(Duration::ZERO, |t| {
+            t.saturating_duration_since(Instant::now())
+        })
+    }
+
+    /// The matching xOneGo change, ported to xOneRS: a node with a state window (`--gcmode full`) and an empty
+    /// epoch view (a fresh sync or a restart) records the roots of an epoch whose last block's
+    /// state is pruned, from `pqKeysRoot[epoch]` at the head, so a `BlockBody.epoch_proof` of that
+    /// epoch is checked instead of refused for want of roots (5051 blocks 16,200 and 16,732).
+    #[test]
+    fn a_pruned_epoch_end_state_still_records_the_epoch_roots() {
+        use xone_consensus::v2::pq_registry_a1::{
+            mapping_u64_slot, PQ_REGISTRY_A1_ADDRESS, SLOT_PQ_KEYS_ROOT,
+        };
+        let keys_root = B256::repeat_byte(0x5c);
+        let mut net = Net::new(3, 900, [Next::Same; N]);
+        net.genesis.alloc.insert(
+            PQ_REGISTRY_A1_ADDRESS,
+            xone_chainspec::GenesisAccount {
+                nonce: 1,
+                code: Bytes::from_static(&[0]),
+                storage: [(mapping_u64_slot(0, SLOT_PQ_KEYS_ROOT), keys_root)].into(),
+                ..Default::default()
+            },
+        );
+        let chain = net.chain(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let tmp = tempfile::tempdir().unwrap();
+        let open = || {
+            let o = super::super::core::Opts {
+                retention: 2,
+                ..Default::default()
+            };
+            Arc::new(
+                Core::open_opts(net.spec.clone(), &net.genesis, &tmp.path().join("x"), 1, o)
+                    .unwrap(),
+            )
+        };
+        let core = open();
+        for (h, _) in &chain {
+            core.import(h.clone(), body(), now()).unwrap();
+        }
+        // epoch 0 of a 2-block epoch: blocks 0 and 1; the window holds the last 2 blocks only
+        let last = chain[0].0.hash();
+        let record = |core: &Arc<Core>| {
+            assert!(core.owned_state(last).is_none(), "state of block 1 pruned");
+            assert!(core.owned_state(core.head().1).is_some());
+            let mut node = v06_test_follower(core.clone());
+            node.pq = Some(crate::services::pq_gossip::NodePqGossip::new(0, 2));
+            node.pq_record_completed_epoch(0);
+            node.pq
+                .as_ref()
+                .unwrap()
+                .epoch_view()
+                .get(0)
+                .map(|r| (r.last_block_hash, r.pq_keys_root))
+        };
+        assert_eq!(record(&core), Some((last, keys_root)));
+        // a restart: a new node with an empty epoch view on the same datadir
+        drop(core);
+        let core = open();
+        assert_eq!(core.head().0, 8);
+        assert_eq!(record(&core), Some((last, keys_root)));
+    }
+
+    fn penalised() -> (Net, Vec<Signed>) {
+        let net = Net::new(2, 900, [Next::Same; N]);
+        let chain = net.chain(&[2, 3, 5, 900, 901]);
+        let core = net.core(&chain);
+        assert_eq!(list(&core, 3), vec![net.who(0), net.who(1)]);
+        assert_eq!(list(&core, 4), vec![net.who(1)]);
+        (net, chain)
+    }
+
+    #[tokio::test]
+    async fn a_sync_batch_or_branch_across_a_first_masternode_penalty_imports() {
+        let (net, chain) = penalised();
+        let core = net.core(&chain[..3]);
+        let mut node = net.node(&core, &chain[3..]);
+        sync(&mut node, &chain[3..]).await;
+        assert!(
+            !node.is_aside(&P),
+            "the supplier of valid blocks was banned"
+        );
+        assert_eq!(core.head(), (5, chain[4].0.hash()));
+
+        let core = net.core(&chain[..3]);
+        let orphan = net.next(&core, 7, &Tweak::default());
+        core.import(orphan.0, body(), now()).unwrap();
+        let mut node = net.node(&core, &chain[3..]);
+        branch(&mut node, &chain[3..]).await;
+        assert!(!node.is_aside(&P), "the peer of a valid branch was banned");
+        assert_eq!(core.head(), (5, chain[4].0.hash()));
+    }
+
+    #[tokio::test]
+    async fn a_branch_of_the_old_epoch_replaces_our_own_switch_block() {
+        let (net, chain) = penalised();
+        let core = net.core(&chain[..3]);
+        let mut theirs = Vec::new();
+        for round in [7, 8] {
+            let b = net.next(&core, round, &Tweak::default());
+            core.import(b.0.clone(), body(), now()).unwrap();
+            theirs.push(b);
+        }
+        assert_eq!(list(&core, 5), vec![net.who(0), net.who(1)]);
+        let core = net.core(&chain[..4]);
+        let mut node = net.node(&core, &theirs);
+        branch(&mut node, &theirs).await;
+        assert!(!node.is_aside(&P), "the peer of a valid branch was banned");
+        assert_eq!(core.head(), (5, theirs[1].0.hash()));
+    }
+
+    #[tokio::test]
+    async fn the_seal_of_a_switch_block_is_checked_with_the_keys_of_its_own_epoch() {
+        for next in [Next::Same, Next::Rotated, Next::Revoked] {
+            let net = Net::new(2, 4, [next; N]);
+            let core = net.core(&net.chain(&[1, 2, 3]));
+            let new_key = net.next(&core, 4, &Tweak::default());
+            let old = Tweak {
+                seal_epoch: Some(0),
+                ..Tweak::default()
+            };
+            let old_key = net.next(&core, 4, &old);
+            for (b, valid) in [
+                (old_key, next == Next::Same),
+                (new_key, next != Next::Revoked),
+            ] {
+                let core = net.core(&net.chain(&[1, 2, 3]));
+                let mut node = net.node(&core, std::slice::from_ref(&b));
+                let r = node.import(vec![(b.0.clone(), body())]).await;
+                assert_eq!(r.is_ok(), valid, "{r:?}");
+                if let Err((why, fault)) = r {
+                    assert!(why.contains("proposer seal signature is invalid"), "{why}");
+                    assert_eq!(fault, Fault::Sender);
+                }
+                assert_eq!(core.head().0, if valid { 4 } else { 3 });
+            }
+        }
+    }
+
+    #[test]
+    fn a_cached_seal_does_not_vouch_for_the_key_that_replaced_it() {
+        let net = Net::new(2, 4, [Next::Rotated; N]);
+        let core = net.core(&net.chain(&[1, 2, 3]));
+        let old = Tweak {
+            seal_epoch: Some(0),
+            ..Tweak::default()
+        };
+        let (h, sc) = net.next(&core, 4, &old);
+        let raw = sc.encode().unwrap();
+        let check = || check_v06_sidecar(&core, &h, &[], Some(&raw[..]));
+        let real = core.hist.read().pq.by_gap[&2].clone();
+        let other = core.hist.read().pq.by_gap[&0].clone();
+        core.hist.write().pq.by_gap.insert(2, other);
+        assert_eq!(check(), Ok(true));
+        core.hist.write().pq.by_gap.insert(2, real);
+        assert_eq!(check().unwrap_err().1, Fault::Sender);
+    }
+
+    #[tokio::test]
+    async fn a_switch_block_sibling_is_checked_with_the_keys_of_its_own_epoch() {
+        let net = Net::new(2, 4, [Next::Rotated; N]);
+        let chain = net.chain(&[1, 2, 3]);
+        let core = net.core(&chain);
+        let head = net.next(&core, 4, &Tweak::default());
+        let old = Tweak {
+            seal_epoch: Some(0),
+            ..Tweak::default()
+        };
+        for (t, valid) in [(old, false), (Tweak::default(), true)] {
+            let core = net.core(&chain);
+            let sib = net.next(&core, 5, &t);
+            core.import(head.0.clone(), body(), now()).unwrap();
+            let mut node = net.node(&core, std::slice::from_ref(&sib));
+            let nb = xone_net::eth::NewBlock {
+                block: xone_net::eth::Block {
+                    header: sib.0.clone(),
+                    transactions: Vec::new(),
+                    uncles: Vec::new(),
+                    withdrawals: None,
+                    epoch_proof: None,
+                },
+                td: U256::from(3),
+            };
+            node.on_new_block(P, Box::new(nb)).await;
+            let stored = core.chain.reader().header(sib.0.hash()).is_some();
+            assert_eq!((stored, node.is_aside(&P)), (valid, !valid));
+            assert_eq!(core.head().1, head.0.hash());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_masternode_opens_the_epoch_and_signs_the_next_qc() {
+        let net = Net::with_new_masternode(4);
+        let before = net.chain(&[1, 2, 3]);
+        let core = net.core(&before);
+        let new = net.who(2);
+        assert!(!list(&core, 3).contains(&new));
+        let round = (4..7)
+            .find(|r| net.next(&core, *r, &Tweak::default()).0.coinbase == new)
+            .unwrap();
+        let chain = net.chain(&[1, 2, 3, round, round + 1]);
+        assert_eq!(chain[3].0.coinbase, new);
+        assert_eq!(chain[4].1.qc_sigs.len(), 3);
+        for one_by_one in [true, false] {
+            let core = net.core(&before);
+            let mut node = net.node(&core, &chain[3..]);
+            for part in chain[3..].chunks(if one_by_one { 1 } else { 2 }) {
+                sync(&mut node, part).await;
+            }
+            assert!(!node.is_aside(&P), "one by one: {one_by_one}");
+            assert_eq!(core.head(), (5, chain[4].0.hash()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sync_batch_or_branch_with_the_gap_block_the_switch_block_and_its_child_imports() {
+        let net = Net::new(2, 4, [Next::Rotated; N]);
+        let chain = net.chain(&[1, 2, 3, 4, 5]);
+        let core = net.core(&chain[..1]);
+        let mut node = net.node(&core, &chain[1..]);
+        sync(&mut node, &chain[1..]).await;
+        assert!(
+            !node.is_aside(&P),
+            "the supplier of valid blocks was banned"
+        );
+        assert_eq!(core.head(), (5, chain[4].0.hash()));
+
+        let core = net.core(&chain[..1]);
+        let orphan = net.next(&core, 3, &Tweak::default());
+        core.import(orphan.0, body(), now()).unwrap();
+        let mut node = net.node(&core, &chain[1..]);
+        branch(&mut node, &chain[1..]).await;
+        assert!(!node.is_aside(&P), "the peer of a valid branch was banned");
+        assert_eq!(core.head(), (5, chain[4].0.hash()));
+    }
+
+    #[tokio::test]
+    async fn a_forged_block_after_the_gap_block_of_its_group_is_refused() {
+        let net = Net::new(2, 4, [Next::Rotated; N]);
+        let chain = net.chain(&[1, 2, 3, 4]);
+        let source = net.core(&chain[..3]);
+        let old_seal = Tweak {
+            seal_epoch: Some(0),
+            ..Tweak::default()
+        };
+        let switch = net.next(&source, 4, &old_seal);
+        source.import(chain[3].0.clone(), body(), now()).unwrap();
+        let old_votes = Tweak {
+            vote_epoch: Some(0),
+            ..Tweak::default()
+        };
+        let child = net.next(&source, 5, &old_votes);
+        let long = |tail: &[Signed]| [&chain[1..3], tail].concat();
+        for blocks in [long(&[switch]), long(&[chain[3].clone(), child])] {
+            let core = net.core(&chain[..1]);
+            let mut node = net.node(&core, &blocks);
+            sync(&mut node, &blocks).await;
+            assert_eq!(core.head(), (3, chain[2].0.hash()));
+            assert!(rest_left(&node) > Duration::from_secs(50));
+
+            let core = net.core(&chain[..1]);
+            let orphan = net.next(&core, 3, &Tweak::default());
+            core.import(orphan.0.clone(), body(), now()).unwrap();
+            let mut node = net.node(&core, &blocks);
+            branch(&mut node, &blocks).await;
+            assert_eq!(
+                core.head(),
+                (2, orphan.0.hash()),
+                "a part of the branch stayed"
+            );
+            assert!(rest_left(&node) > Duration::from_secs(50));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_switch_block_with_a_false_list_moves_nothing() {
+        let net = Net::new(2, 900, [Next::Same; N]);
+        let chain = net.chain(&[2, 3, 5]);
+        let core = net.core(&chain);
+        let bad = net.who(1);
+        let lie = Tweak {
+            lists: Some((vec![bad], vec![net.who(0), net.who(2)])),
+            ..Tweak::default()
+        };
+        let s = net.next(&core, 900, &lie);
+        let alone = Epoch {
+            switch: 4,
+            list: vec![bad],
+        };
+        let child = net.on(&core, &s.0, &alone, 901, &Tweak::default());
+        let forged = [s, child];
+        let ctx = core
+            .hist
+            .read()
+            .sidecar_ctx(&forged[1].0, &[(forged[0].0.clone(), body())]);
+        assert_eq!(ctx.unwrap().unwrap().masternodes, vec![bad]);
+
+        let mut node = net.node(&core, &forged);
+        sync(&mut node, &forged).await;
+        assert_eq!(core.head(), (3, chain[2].0.hash()));
+        assert!(rest_left(&node) > Duration::from_secs(50));
+
+        let orphan = net.next(&core, 7, &Tweak::default());
+        core.import(orphan.0.clone(), body(), now()).unwrap();
+        let mut node = net.node(&core, &forged);
+        branch(&mut node, &forged).await;
+        assert_eq!(core.head(), (4, orphan.0.hash()));
+        assert!(rest_left(&node) > Duration::from_secs(50));
+    }
+
+    #[tokio::test]
+    async fn a_qc_not_signed_by_the_list_of_its_epoch_is_refused() {
+        let (net, chain) = penalised();
+        let core = net.core(&chain[..4]);
+        let old_list = Tweak {
+            qc: Some(vec![(0, 0), (1, 1)]),
+            ..Tweak::default()
+        };
+        let penalised_only = Tweak {
+            qc: Some(vec![(0, 0)]),
+            ..Tweak::default()
+        };
+        let unsigned = Tweak {
+            qc: Some(vec![]),
+            ..Tweak::default()
+        };
+        let other_gap = Tweak {
+            vote_gap: Some(450),
+            ..Tweak::default()
+        };
+        for t in [old_list, penalised_only, unsigned, other_gap] {
+            let child = net.next(&core, 901, &t);
+            for held in [3, 4] {
+                let blocks = [&chain[held..4], std::slice::from_ref(&child)].concat();
+                let core = net.core(&chain[..held]);
+                let mut node = net.node(&core, &blocks);
+                sync(&mut node, &blocks).await;
+                assert!(core.head().0 <= 4, "a QC of the wrong list was accepted");
+                assert!(rest_left(&node) > Duration::from_secs(50));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_vote_in_every_slot_is_not_a_qc() {
+        let net = Net::new(2, 900, [Next::Same; N]);
+        let core = net.core(&net.chain(&[2]));
+        let t = Tweak {
+            repeat_first_vote: true,
+            ..Tweak::default()
+        };
+        let forged = net.next(&core, 3, &t);
+        let mut node = net.node(&core, std::slice::from_ref(&forged));
+        let r = node.import(vec![(forged.0, body())]).await;
+        let (why, fault) = r.unwrap_err();
+        assert!(why.contains("signer slot 1 is invalid"), "{why}");
+        assert_eq!((fault, core.head().0), (Fault::Sender, 1));
+    }
+
+    #[tokio::test]
+    async fn a_supplier_is_only_rested_while_our_registry_keys_are_missing() {
+        let net = Net::new(2, 4, [Next::Rotated; N]);
+        let chain = net.chain(&[1, 2, 3, 4, 5]);
+        let core = net.core(&chain[..3]);
+        let keys = core.hist.write().pq.by_gap.remove(&2).unwrap();
+        let mut node = net.node(&core, &chain[3..]);
+        let mut last = Duration::ZERO;
+        for _ in 0..5 {
+            node.banned.clear();
+            sync(&mut node, &chain[3..]).await;
+            assert!(node.batch.is_none());
+            let rest = rest_left(&node);
+            assert!(rest > last || rest > Duration::from_secs(59), "{rest:?}");
+            assert!(last > Duration::ZERO || rest <= NOT_YET, "{rest:?}");
+            last = rest;
+        }
+        assert_eq!(core.head().0, 3, "a block passed without its keys");
+
+        core.hist.write().pq.by_gap.insert(2, keys);
+        node.banned.clear();
+        sync(&mut node, &chain[3..]).await;
+        assert_eq!(core.head(), (5, chain[4].0.hash()));
+    }
+}
+
+/// The sidecars asked for a branch are used when the asked peer answers.
+#[cfg(all(test, feature = "pq-devnet"))]
+mod branch_sidecar_answer_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::pooled_answer_tests::{v06_hybrid_sig, v06_test_follower};
+    use super::v06_peer_sidecar_tests::{fx, Fx};
+    use super::*;
+    use alloy_primitives::{Bytes, U256};
+    use xone_net::pq_sidecar::{ConsensusSidecarPayload, SidecarChunk};
+
+    const P: PeerId = PeerId::repeat_byte(0x79);
+
+    /// A valid hybrid v0.6 block on `parent`. `qc` is the (bitmap slot, fixture key) of each QC
+    /// signer in slot order, `sealer` the fixture key of the leader, `lists` the header's
+    /// `validators` and `penalties`, `proof` its `epoch_proof_hash`.
+    fn block(
+        f: &Fx,
+        parent: &Header,
+        round: u64,
+        qc: &[(usize, usize)],
+        sealer: usize,
+        lists: (Bytes, Bytes),
+        proof: B256,
+    ) -> (Header, ConsensusSidecarPayload) {
+        use xone_primitives::Domain;
+        let spec = f.core.spec.clone();
+        let keys = [(&f.k0, &f.p0), (&f.k1, &f.p1)];
+        let number = parent.number + 1;
+        let parent_round = if parent.number == 0 {
+            0
+        } else {
+            parent.extra_fields_v3().unwrap().round
+        };
+        let info = xone_primitives::BlockInfo {
+            hash: parent.hash(),
+            round: parent_round,
+            number: parent.number,
+        };
+        let hybrid = |key: usize, domain: Domain, payload: &[u8]| {
+            let (k, p) = keys[key];
+            let (ec, pq) = v06_hybrid_sig(&spec, k, p, domain, payload);
+            Bytes::from([ec.as_ref(), pq.as_ref()].concat())
+        };
+        let vote = xone_consensus::v2::cert::vote_payload(&info, 0);
+        let sigs: Vec<Bytes> = qc
+            .iter()
+            .map(|(_, key)| hybrid(*key, Domain::VoteV2, &vote))
+            .collect();
+        let slots: Vec<usize> = qc.iter().map(|(slot, _)| *slot).collect();
+        let bitmap = xone_primitives::encode_signer_bitmap(&slots).unwrap();
+        let empty_root = B256::from(alloy_primitives::hex!(
+            "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+        ));
+        let make = |sigs_root: B256, validator: B256| Header {
+            parent_hash: parent.hash(),
+            coinbase: [f.a0, f.a1][sealer],
+            number,
+            gas_limit: parent.gas_limit,
+            uncle_hash: keccak256([0xc0]),
+            tx_root: empty_root,
+            receipt_root: empty_root,
+            state_root: parent.state_root,
+            validators: lists.0.clone(),
+            penalties: lists.1.clone(),
+            difficulty: U256::from(1),
+            timestamp: parent.timestamp + 2,
+            base_fee: xone_builder::producer::gaslimit::base_fee(&f.core.spec, number)
+                .map(U256::from),
+            extra_data: xone_primitives::ExtraFieldsV3 {
+                round,
+                quorum_cert: xone_primitives::QuorumCertV3 {
+                    proposed_block_info: info.clone(),
+                    gap_number: 0,
+                    signer_bitmap: bitmap,
+                    sigs_root,
+                },
+            }
+            .encode_extra(),
+            validator: Bytes::copy_from_slice(validator.as_slice()),
+            epoch_proof_hash: Some(proof),
+            ..Header::default()
+        };
+        let digest = {
+            let mut v2 = make(B256::ZERO, B256::ZERO);
+            v2.extra_data = Bytes::from(
+                xone_primitives::ExtraFieldsV2 {
+                    round,
+                    quorum_cert: xone_primitives::QuorumCert {
+                        proposed_block_info: info.clone(),
+                        signatures: sigs.clone(),
+                        gap_number: 0,
+                    },
+                }
+                .encode_extra(),
+            );
+            spec.v2_sig_hash(&v2)
+        };
+        let seal = hybrid(sealer, Domain::SealV2, digest.as_slice());
+        let h = make(
+            xone_primitives::compute_sigs_root(&sigs, &seal),
+            xone_primitives::compute_validator_seal_hash(&seal),
+        );
+        let sc = ConsensusSidecarPayload {
+            block_hash: h.hash(),
+            qc_sigs: sigs,
+            seal_sig: seal,
+            ecdsa: None,
+        };
+        (h, sc)
+    }
+
+    /// The first V2 block: it opens the first epoch and lists both masternodes.
+    fn first_lists(f: &Fx) -> (Bytes, Bytes) {
+        let both = [f.a0.as_slice(), f.a1.as_slice()].concat();
+        (both.into(), Bytes::new())
+    }
+
+    fn no_lists() -> (Bytes, Bytes) {
+        (Bytes::new(), Bytes::new())
+    }
+
+    fn chunk(h: &Header, sc: &ConsensusSidecarPayload) -> SidecarChunk {
+        SidecarChunk {
+            epoch: 0,
+            block_hash: h.hash(),
+            scheme_id: 1,
+            chunk_index: 0,
+            chunk_count: 1,
+            payload: sc.encode().unwrap(),
+        }
+    }
+
+    fn body() -> Body {
+        Body {
+            transactions: Vec::new(),
+            uncles: Vec::new(),
+            withdrawals: None,
+            epoch_proof: None,
+        }
+    }
+
+    fn wire_body() -> BlockBody {
+        BlockBody {
+            transactions: Vec::new(),
+            uncles: Vec::new(),
+            withdrawals: None,
+            epoch_proof: None,
+        }
+    }
+
+    /// `on_branch_bodies` asks the peer for the missing sidecars and sets it aside for 4 s. Its
+    /// answer comes in that time and must not be lost. Control: the same frames from another peer.
+    #[tokio::test]
+    async fn the_sidecar_answer_of_the_branch_peer_is_kept() {
+        const Q: PeerId = PeerId::repeat_byte(0x7a);
+        for from in [Q, P] {
+            let f = fx();
+            let genesis = f.core.hist.read().tip().header.clone();
+            let both = [(0, 0), (1, 1)];
+            let (ours, _) = block(&f, &genesis, 2, &both, 0, first_lists(&f), B256::ZERO);
+            f.core.import(ours.clone(), body(), now()).unwrap();
+            let b1 = block(&f, &genesis, 3, &both, 1, first_lists(&f), B256::ZERO);
+            let b2 = block(&f, &b1.0, 4, &both, 0, no_lists(), B256::ZERO);
+            let headers = vec![b1.0.clone(), b2.0.clone()];
+
+            let mut node = v06_test_follower(f.core.clone());
+            for p in [P, Q] {
+                let pq = node.pq.as_mut().unwrap();
+                pq.on_connected(p, xone_net::eth::codes::PQ_AF_WIRE_VERSION);
+            }
+            let bodies = || vec![wire_body(), wire_body()];
+            node.on_branch_bodies(P, headers.clone(), Vec::new(), bodies())
+                .await;
+            assert_eq!(
+                f.core.head().1,
+                ours.hash(),
+                "the sidecars are not here yet"
+            );
+
+            // the 0xe5 answers to the requests of that call
+            for (h, sc) in [&b1, &b2] {
+                let frame = Bytes::from(chunk(h, sc).encode().unwrap());
+                let code = xone_net::pq_sidecar::SIDECAR_CODE;
+                node.pq_on_awaited_sidecar(from, code, &frame).await;
+            }
+            // the 4 s are over, and the next poll brings the branch again
+            node.banned.clear();
+            node.on_branch_bodies(P, headers, Vec::new(), bodies())
+                .await;
+            assert_eq!(
+                f.core.head().1,
+                b2.0.hash(),
+                "branch not adopted, sidecars from the branch peer itself: {}",
+                from == P
+            );
+        }
+    }
+    /// 5150, 24 Dec (rpc-0 at 56,329): the peer that served a branch's sidecar drops its session
+    /// before the next poll, as the sessions to the validators kept doing. Its answer, held for
+    /// that poll, must still complete the branch.
+    #[tokio::test]
+    async fn a_branch_sidecar_answer_outlives_its_session() {
+        const Q: PeerId = PeerId::repeat_byte(0x7a);
+        let f = fx();
+        let genesis = f.core.hist.read().tip().header.clone();
+        let both = [(0, 0), (1, 1)];
+        let (ours, _) = block(&f, &genesis, 2, &both, 0, first_lists(&f), B256::ZERO);
+        f.core.import(ours.clone(), body(), now()).unwrap();
+        let b1 = block(&f, &genesis, 3, &both, 1, first_lists(&f), B256::ZERO);
+        let b2 = block(&f, &b1.0, 4, &both, 0, no_lists(), B256::ZERO);
+        let headers = vec![b1.0.clone(), b2.0.clone()];
+        let mut node = v06_test_follower(f.core.clone());
+        for p in [P, Q] {
+            let pq = node.pq.as_mut().unwrap();
+            pq.on_connected(p, xone_net::eth::codes::PQ_AF_WIRE_VERSION);
+        }
+        let bodies = || vec![wire_body(), wire_body()];
+        node.on_branch_bodies(P, headers.clone(), Vec::new(), bodies())
+            .await;
+        for (h, sc) in [&b1, &b2] {
+            let frame = Bytes::from(chunk(h, sc).encode().unwrap());
+            let code = xone_net::pq_sidecar::SIDECAR_CODE;
+            node.pq_on_awaited_sidecar(Q, code, &frame).await;
+        }
+        let _ = node.pq.as_mut().unwrap().on_disconnected(&Q);
+        node.banned.clear();
+        node.on_branch_bodies(P, headers, Vec::new(), bodies())
+            .await;
+        assert_eq!(
+            f.core.head().1,
+            b2.0.hash(),
+            "the answer was lost with its session"
+        );
+    }
+
+    /// 5150, 24 Dec: the peer that answers a branch's sidecar request may be set aside meanwhile
+    /// (it supplied another branch, or timed out once); its answer is still kept.
+    #[tokio::test]
+    async fn the_sidecar_answer_of_a_set_aside_peer_is_kept() {
+        const Q: PeerId = PeerId::repeat_byte(0x7a);
+        let f = fx();
+        let genesis = f.core.hist.read().tip().header.clone();
+        let both = [(0, 0), (1, 1)];
+        let (ours, _) = block(&f, &genesis, 2, &both, 0, first_lists(&f), B256::ZERO);
+        f.core.import(ours.clone(), body(), now()).unwrap();
+        let b1 = block(&f, &genesis, 3, &both, 1, first_lists(&f), B256::ZERO);
+        let b2 = block(&f, &b1.0, 4, &both, 0, no_lists(), B256::ZERO);
+        let headers = vec![b1.0.clone(), b2.0.clone()];
+        let mut node = v06_test_follower(f.core.clone());
+        for p in [P, Q] {
+            let pq = node.pq.as_mut().unwrap();
+            pq.on_connected(p, xone_net::eth::codes::PQ_AF_WIRE_VERSION);
+        }
+        let bodies = || vec![wire_body(), wire_body()];
+        node.on_branch_bodies(P, headers.clone(), Vec::new(), bodies())
+            .await;
+        node.set_aside(Q, "request timed out", Duration::from_secs(60));
+        for (h, sc) in [&b1, &b2] {
+            let frame = Bytes::from(chunk(h, sc).encode().unwrap());
+            let code = xone_net::pq_sidecar::SIDECAR_CODE;
+            node.pq_on_awaited_sidecar(Q, code, &frame).await;
+        }
+        node.banned.clear();
+        node.on_branch_bodies(P, headers, Vec::new(), bodies())
+            .await;
+        assert_eq!(
+            f.core.head().1,
+            b2.0.hash(),
+            "the set-aside peer's answer was dropped"
+        );
+    }
+
+    /// 5150, 24 Dec: a node off on a sibling asks for the sidecars of the canonical branch, and
+    /// the answers wait in the early queue for the next poll. The 0xe5 pushes of the live tip
+    /// (blocks it cannot place yet) from its other peers must not push those answers out.
+    #[tokio::test]
+    async fn branch_sidecar_answers_outlive_the_tip_pushes() {
+        const Q: PeerId = PeerId::repeat_byte(0x7a);
+        const R: PeerId = PeerId::repeat_byte(0x7b);
+        let f = fx();
+        let genesis = f.core.hist.read().tip().header.clone();
+        let both = [(0, 0), (1, 1)];
+        let (ours, _) = block(&f, &genesis, 2, &both, 0, first_lists(&f), B256::ZERO);
+        f.core.import(ours.clone(), body(), now()).unwrap();
+        let b1 = block(&f, &genesis, 3, &both, 1, first_lists(&f), B256::ZERO);
+        let b2 = block(&f, &b1.0, 4, &both, 0, no_lists(), B256::ZERO);
+        let headers = vec![b1.0.clone(), b2.0.clone()];
+
+        let mut node = v06_test_follower(f.core.clone());
+        for p in [P, Q, R] {
+            let pq = node.pq.as_mut().unwrap();
+            pq.on_connected(p, xone_net::eth::codes::PQ_AF_WIRE_VERSION);
+        }
+        let bodies = || vec![wire_body(), wire_body()];
+        node.on_branch_bodies(P, headers.clone(), Vec::new(), bodies())
+            .await;
+        let code = xone_net::pq_sidecar::SIDECAR_CODE;
+        for (h, sc) in [&b1, &b2] {
+            let frame = Bytes::from(chunk(h, sc).encode().unwrap());
+            node.pq_on_awaited_sidecar(Q, code, &frame).await;
+        }
+        // the tip moves on: every peer pushes the sidecars of new blocks this node cannot place
+        for i in 0..64u64 {
+            let mut c = chunk(&b1.0, &b1.1);
+            c.block_hash = keccak256(i.to_be_bytes());
+            let frame = Bytes::from(c.encode().unwrap());
+            let from = if i % 2 == 0 {
+                R
+            } else {
+                PeerId::repeat_byte(0x80 + i as u8)
+            };
+            node.pq_on_awaited_sidecar(from, code, &frame).await;
+        }
+        node.banned.clear();
+        node.on_branch_bodies(P, headers, Vec::new(), bodies())
+            .await;
+        assert_eq!(
+            f.core.head().1,
+            b2.0.hash(),
+            "the branch's sidecar answers were pushed out"
+        );
+    }
+}
+
+/// From `pqV06SealProofBlock` a relayer without a key cannot make a second valid block out
+/// of a sealed one by stripping its epoch proof.
+#[cfg(all(test, feature = "pq-devnet"))]
+mod v06_seal_proof_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::pooled_answer_tests::{v06_hybrid_sig, v06_test_follower};
+    use super::v06_peer_sidecar_tests::{fx_with, Fx};
+    use super::*;
+    use alloy_primitives::{Bytes, U256};
+    use xone_net::pq_sidecar::{ConsensusSidecarPayload, SidecarChunk};
+
+    const P: PeerId = PeerId::repeat_byte(0x79);
+
+    /// A valid hybrid v0.6 block on `parent`. `qc` is the (bitmap slot, fixture key) of each QC
+    /// signer in slot order, `sealer` the fixture key of the leader, `lists` the header's
+    /// `validators` and `penalties`, `proof` its `epoch_proof_hash`.
+    fn block(
+        f: &Fx,
+        parent: &Header,
+        round: u64,
+        qc: &[(usize, usize)],
+        sealer: usize,
+        lists: (Bytes, Bytes),
+        proof: B256,
+    ) -> (Header, ConsensusSidecarPayload) {
+        use xone_primitives::Domain;
+        let spec = f.core.spec.clone();
+        let keys = [(&f.k0, &f.p0), (&f.k1, &f.p1)];
+        let number = parent.number + 1;
+        let parent_round = if parent.number == 0 {
+            0
+        } else {
+            parent.extra_fields_v3().unwrap().round
+        };
+        let info = xone_primitives::BlockInfo {
+            hash: parent.hash(),
+            round: parent_round,
+            number: parent.number,
+        };
+        let hybrid = |key: usize, domain: Domain, payload: &[u8]| {
+            let (k, p) = keys[key];
+            let (ec, pq) = v06_hybrid_sig(&spec, k, p, domain, payload);
+            Bytes::from([ec.as_ref(), pq.as_ref()].concat())
+        };
+        let vote = xone_consensus::v2::cert::vote_payload(&info, 0);
+        let sigs: Vec<Bytes> = qc
+            .iter()
+            .map(|(_, key)| hybrid(*key, Domain::VoteV2, &vote))
+            .collect();
+        let slots: Vec<usize> = qc.iter().map(|(slot, _)| *slot).collect();
+        let bitmap = xone_primitives::encode_signer_bitmap(&slots).unwrap();
+        let empty_root = B256::from(alloy_primitives::hex!(
+            "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+        ));
+        let make = |sigs_root: B256, validator: B256| Header {
+            parent_hash: parent.hash(),
+            coinbase: [f.a0, f.a1][sealer],
+            number,
+            gas_limit: parent.gas_limit,
+            uncle_hash: keccak256([0xc0]),
+            tx_root: empty_root,
+            receipt_root: empty_root,
+            state_root: parent.state_root,
+            validators: lists.0.clone(),
+            penalties: lists.1.clone(),
+            difficulty: U256::from(1),
+            timestamp: parent.timestamp + 2,
+            base_fee: xone_builder::producer::gaslimit::base_fee(&f.core.spec, number)
+                .map(U256::from),
+            extra_data: xone_primitives::ExtraFieldsV3 {
+                round,
+                quorum_cert: xone_primitives::QuorumCertV3 {
+                    proposed_block_info: info.clone(),
+                    gap_number: 0,
+                    signer_bitmap: bitmap,
+                    sigs_root,
+                },
+            }
+            .encode_extra(),
+            validator: Bytes::copy_from_slice(validator.as_slice()),
+            epoch_proof_hash: Some(proof),
+            ..Header::default()
+        };
+        let digest = {
+            let mut v2 = make(B256::ZERO, B256::ZERO);
+            v2.extra_data = Bytes::from(
+                xone_primitives::ExtraFieldsV2 {
+                    round,
+                    quorum_cert: xone_primitives::QuorumCert {
+                        proposed_block_info: info.clone(),
+                        signatures: sigs.clone(),
+                        gap_number: 0,
+                    },
+                }
+                .encode_extra(),
+            );
+            xone_net::pq_sidecar::v06_seal_binds_proof(&spec, &v2, spec.v2_sig_hash(&v2))
+        };
+        let seal = hybrid(sealer, Domain::SealV2, digest.as_slice());
+        let h = make(
+            xone_primitives::compute_sigs_root(&sigs, &seal),
+            xone_primitives::compute_validator_seal_hash(&seal),
+        );
+        let sc = ConsensusSidecarPayload {
+            block_hash: h.hash(),
+            qc_sigs: sigs,
+            seal_sig: seal,
+            ecdsa: None,
+        };
+        (h, sc)
+    }
+
+    /// The first V2 block: it opens the first epoch and lists both masternodes.
+    fn first_lists(f: &Fx) -> (Bytes, Bytes) {
+        let both = [f.a0.as_slice(), f.a1.as_slice()].concat();
+        (both.into(), Bytes::new())
+    }
+
+    fn chunk(h: &Header, sc: &ConsensusSidecarPayload) -> SidecarChunk {
+        SidecarChunk {
+            epoch: 0,
+            block_hash: h.hash(),
+            scheme_id: 1,
+            chunk_index: 0,
+            chunk_count: 1,
+            payload: sc.encode().unwrap(),
+        }
+    }
+
+    fn store(node: &mut Follower, h: &Header, sc: &ConsensusSidecarPayload) {
+        let pq = node.pq.as_mut().unwrap();
+        pq.originate_sidecar(&chunk(h, sc)).unwrap();
+    }
+
+    fn body() -> Body {
+        Body {
+            transactions: Vec::new(),
+            uncles: Vec::new(),
+            withdrawals: None,
+            epoch_proof: None,
+        }
+    }
+
+    /// Block B carries an epoch proof. A relayer drops the proof, sets `epoch_proof_hash` to
+    /// `Some(0)` and relabels the sidecar. The seal must not cover both blocks.
+    #[tokio::test]
+    async fn a_block_with_its_epoch_proof_stripped_is_refused() {
+        let f = fx_with(|s| s.pq_v06_seal_proof_block = xone_chainspec::ForkBlock::At(1));
+        let genesis = f.core.hist.read().tip().header.clone();
+        let proof = xone_net::pq_sidecar::BlockEpochProof {
+            epoch: 0,
+            proof_bytes: Bytes::from_static(&[0xe1; 32]),
+        };
+        let both = [(0, 0), (1, 1)];
+        let (b, sc) = block(
+            &f,
+            &genesis,
+            2,
+            &both,
+            0,
+            first_lists(&f),
+            proof.proof_hash(),
+        );
+
+        // control: the sealed block imports on a node that knows the proof
+        let mut one = v06_test_follower(f.core.clone());
+        let pq = one.pq.as_mut().unwrap();
+        pq.set_v06_block(1);
+        pq.on_head(1);
+        pq.publish_local_proof(xone_net::pq_epoch_proof::EpochProof {
+            epoch: 0,
+            circuit_version: 1,
+            last_block_hash: B256::ZERO,
+            headers_root: B256::ZERO,
+            pq_keys_root: B256::ZERO,
+            public_inputs_hash: None,
+            proof: proof.proof_bytes.clone(),
+        });
+        store(&mut one, &b, &sc);
+        let sealed = Body {
+            epoch_proof: Some(proof.encode_body_item()),
+            ..body()
+        };
+        let n = one.import(vec![(b.clone(), sealed)]).await;
+        assert_eq!(n.expect("control: the sealed block imports"), 1);
+
+        // the relayer's copy: no key was used
+        let mut twin = b.clone();
+        twin.epoch_proof_hash = Some(B256::ZERO);
+        let mut twin_sc = sc.clone();
+        twin_sc.block_hash = twin.hash();
+        assert_ne!(twin.hash(), b.hash());
+
+        // a second validator gets the copy first, from the relayer
+        let g = fx_with(|s| s.pq_v06_seal_proof_block = xone_chainspec::ForkBlock::At(1));
+        let mut two = v06_test_follower(g.core.clone());
+        two.pq.as_mut().unwrap().on_connected(P, 111);
+        let new_block = Message::NewBlock(Box::new(xone_net::eth::NewBlock {
+            block: xone_net::eth::Block {
+                header: twin.clone(),
+                transactions: Vec::new(),
+                uncles: Vec::new(),
+                withdrawals: None,
+                epoch_proof: None,
+            },
+            td: U256::from(3),
+        }));
+        let sidecar = Message::Opaque {
+            code: xone_net::pq_sidecar::SIDECAR_CODE,
+            item: Raw(chunk(&twin, &twin_sc).encode().unwrap().into()),
+        };
+        for msg in [new_block, sidecar] {
+            let held = Default::default();
+            two.on_event(Event::Message { peer: P, msg, held }).await;
+        }
+        assert_ne!(
+            g.core.head().1,
+            twin.hash(),
+            "the node made an unsealed twin of {} its head: same proposer and round, another hash",
+            b.hash()
+        );
     }
 }

@@ -56,10 +56,13 @@ pub fn registered(keys: &BTreeMap<Address, Bytes>, a: &Address) -> bool {
     registered_for(VOTE_ALG, keys, a)
 }
 
-/// [`registered`] for vote keys of PQ id `id` (a key of another size counts as no key).
+/// [`registered`] for vote keys of PQ id `id` (a key of another size counts as no key). The entry
+/// is the primary key, or the primary key followed by a backup key of the same scheme.
 pub fn registered_for(id: u16, keys: &BTreeMap<Address, Bytes>, a: &Address) -> bool {
-    let len = xone_primitives::pq_sizes(id).map(|s| s.public_key);
-    keys.get(a).is_some_and(|k| Some(k.len()) == len)
+    xone_primitives::pq_sizes(id).is_some()
+        && keys
+            .get(a)
+            .is_some_and(|k| super::pq_keys_root::split_candidate_keys(id, k)[0].is_some())
 }
 
 /// The gate at the epoch switch `switch` (the block `gap + XDPoS gap`), with the masternode count

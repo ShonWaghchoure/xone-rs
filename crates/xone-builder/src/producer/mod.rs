@@ -16,5 +16,6 @@ pub mod gaslimit;
 pub mod schedule;
 pub mod seal_v1;
 pub mod seal_v2;
+pub mod select_hook;
 pub mod signtx;
 pub mod timing;

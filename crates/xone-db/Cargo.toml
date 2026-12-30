@@ -14,6 +14,9 @@ xone-primitives.workspace = true
 zstd = "0.14"
 memmap2 = "0.9"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs", "io_uring", "mm", "param", "std"] }
+
 [features]
 # In-memory fault-injectable stores for tests. Must not be enabled in a release artifact.
 fault-injection = []

@@ -20,6 +20,8 @@
 //! let _ = Authorized { digest: &Default::default(), domain: xone_primitives::Domain::SealV2 };
 //! ```
 
+use std::collections::VecDeque;
+
 use alloy_primitives::{Address, B256};
 use xone_primitives::{CryptoError, Domain, Durability, SafetyStore, Signature, StoreError};
 use xone_signer::{
@@ -46,6 +48,10 @@ pub enum UnitError {
     NotInitialised,
     #[error("the safety store already holds a record")]
     NotEmpty,
+    #[error(
+        "the unit stopped signing after a verified double-sign of this validator's own key; restart only after checking for a second signer on the key"
+    )]
+    EquivocationHalt,
     #[error("the unit stopped after a store failure; restart the node")]
     Stopped,
     #[error("signer: {0}")]
@@ -146,6 +152,61 @@ impl<R: RemoteSigner> Backend for Fenced<R> {
     }
 }
 
+/// How one V2 vote, timeout or proposal is signed. The caller picks it for each message
+/// from that message's own epoch; the unit holds only keys, no mode, so a step that signs in two
+/// epochs signs each message with its own family.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SigningMode {
+    /// Today's ECDSA signature.
+    #[default]
+    Classical,
+    /// ECDSA and the ML-DSA role key (`pq-devnet`): the epoch's registry keys hold ours. A unit
+    /// without role keys signs classical, as before.
+    HybridPrimary,
+    /// Votes and timeouts in the SLH-DSA backup family (`pq-devnet`): the epoch's registry map
+    /// holds our backup commitment. A proposal stays [`Self::HybridPrimary`].
+    HybridBackup,
+    /// A bare leanSig `0x0017` signature at the leaf of its round from r0 (`pq-devnet`); without r0
+    /// or without a leanSig key nothing is signed.
+    LeanSig {
+        origin: Option<u64>,
+        /// The leanSig keys the epoch's registry entry holds for us (`leansig_key_ids`): the held
+        /// key that matches signs. `NO_KEY_IDS` (unknown) signs with the only key the unit holds.
+        keys: KeyIds,
+    },
+    /// A bare leanSig `0x0018` signature at the paper leaf `(round - r0') * 3 + type`
+    /// (`pqLeanSigP2ConsensusBlock`, `pq-devnet`), by the held `0x0018` key that the epoch's
+    /// registry entry names (`keys`: [`lean_key_ids`]); without r0' or such a key nothing is signed.
+    LeanSigP2 { origin: Option<u64>, keys: KeyIds },
+}
+
+/// Ids of up to two registry keys of one candidate (`leansig_key_ids`).
+pub type KeyIds = [Option<[u8; 20]>; 2];
+
+/// No registry entry is known: the unit signs with its only leanSig key.
+pub const NO_KEY_IDS: KeyIds = [None, None];
+
+/// The id of a leanSig public key: the last 20 bytes of its keccak256 (the leaf log's key id).
+pub fn leansig_key_id(pk: &[u8]) -> [u8; 20] {
+    let mut id = [0u8; 20];
+    id.copy_from_slice(&alloy_primitives::keccak256(pk)[12..]);
+    id
+}
+
+#[cfg(feature = "pq-devnet")]
+/// The ids of the leanSig keys in an epoch's registry `entry` of one candidate (one key, or two with
+/// the backup key). An empty or malformed entry has none: nothing matches it.
+pub fn leansig_key_ids(entry: &[u8]) -> KeyIds {
+    lean_key_ids(crate::v2::hybrid::Lean::V06, entry)
+}
+
+#[cfg(feature = "pq-devnet")]
+/// [`leansig_key_ids`] for the keys of the scheme `lane` (`0x0017` or `0x0018`).
+pub fn lean_key_ids(lane: crate::v2::hybrid::Lean, entry: &[u8]) -> KeyIds {
+    let [a, b] = crate::v2::pq_keys_root::split_candidate_keys(lane.id(), entry);
+    [a.map(leansig_key_id), b.map(leansig_key_id)]
+}
+
 /// What the producer may ask of the unit. `xone-builder` sees only this trait.
 pub trait Sealer {
     /// The address of the validator key.
@@ -165,13 +226,15 @@ pub trait Sealer {
     }
     /// A V2 vote, timeout or proposal with the bytes its digest is of: `keccak256(payload)` is
     /// `intent.digest` for a vote or timeout, `payload` is the digest for a proposal. `machine` as
-    /// in [`Self::sign_joined`]. Only a unit with PQ keys (`pq-devnet`) uses `payload`, to
-    /// sign hybrid; every other unit signs exactly what `sign` / `sign_joined` sign.
+    /// in [`Self::sign_joined`]. `mode` is the family of this message's epoch: only a unit with PQ
+    /// keys (`pq-devnet`) uses it and `payload`; every other unit signs exactly what `sign` /
+    /// `sign_joined` sign.
     fn sign_payload(
         &mut self,
         intent: Intent,
         _payload: &[u8],
         machine: Option<&SafetyRecord>,
+        _mode: SigningMode,
     ) -> Result<Signature, UnitError> {
         match machine {
             Some(m) => self.sign_joined(intent, m),
@@ -187,8 +250,9 @@ pub trait Sealer {
         _typed: &crate::v2::profile_sign::Typed,
         payload: &[u8],
         machine: Option<&SafetyRecord>,
+        mode: SigningMode,
     ) -> Result<Signature, UnitError> {
-        self.sign_payload(intent, payload, machine)
+        self.sign_payload(intent, payload, machine, mode)
     }
     /// The M2 co-signature of a V1 block (the same digest as M1, `Domain::ValidatorV1`).
     fn cosign_v1(&mut self, number: u64, digest: B256) -> Result<Signature, UnitError>;
@@ -197,6 +261,11 @@ pub trait Sealer {
     fn sign_tx(&mut self, digest: &B256) -> Result<Signature, UnitError>;
 }
 
+/// Maximum number of distinct timeout digests remembered in memory for the current timeout round.
+/// Keeps repeated own timeouts after gap changes from closing the signing fence without unbounded
+/// memory growth.
+pub const MAX_OWN_TIMEOUTS_PER_ROUND: usize = 32;
+
 pub struct SafetyUnit<St, B> {
     store: St,
     backend: B,
@@ -204,12 +273,23 @@ pub struct SafetyUnit<St, B> {
     dur: Durability,
     fence: Fence,
     stopped: bool,
+    /// Set once the live double-sign monitor verified a conflicting signature of this unit's own
+    /// key. While set, every consensus signature is refused before the safety record is written.
+    equivocation_halt: bool,
+    /// Timeout digests this process signed for the highest timeout round it signed, bounded to
+    /// [`MAX_OWN_TIMEOUTS_PER_ROUND`]. In-memory only: after a restart the fence starts closed.
+    own_timeouts: (u64, VecDeque<B256>),
     #[cfg(feature = "pq-devnet")]
     pq: Option<crate::v2::hybrid::PqKeys>,
-    /// Devnet only: the SLH-DSA backup key, and whether the next votes and timeouts are in the
-    /// backup family ([`Self::set_pq_backup_active`]).
+    /// Devnet only: the SLH-DSA backup key ([`SigningMode::HybridBackup`]).
     #[cfg(feature = "pq-devnet")]
-    backup: (Option<crate::v2::hybrid::BackupKey>, bool),
+    backup: Option<crate::v2::hybrid::BackupKey>,
+    /// Devnet only: the leanSig `0x0017` key with its chain id ([`SigningMode::LeanSig`]).
+    #[cfg(feature = "pq-devnet")]
+    leansig: Vec<crate::v2::hybrid::LeanSigKey>,
+    /// The chain id of the leanSig keys.
+    #[cfg(feature = "pq-devnet")]
+    leansig_chain: u64,
     #[cfg(feature = "pq-profiles-lab")]
     profile: Option<crate::v2::profile_sign::ProfileSigner>,
 }
@@ -233,10 +313,16 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
             dur: Durability::Durable,
             fence: Fence::start(quiet_ticks),
             stopped: false,
+            equivocation_halt: false,
+            own_timeouts: (0, VecDeque::new()),
             #[cfg(feature = "pq-devnet")]
             pq: None,
             #[cfg(feature = "pq-devnet")]
-            backup: (None, false),
+            backup: None,
+            #[cfg(feature = "pq-devnet")]
+            leansig: Vec::new(),
+            #[cfg(feature = "pq-devnet")]
+            leansig_chain: 0,
             #[cfg(feature = "pq-profiles-lab")]
             profile: None,
         })
@@ -273,7 +359,30 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
         self.rec = SafetyRecord::decode(&loaded.record)?;
         self.store = store;
         self.stopped = false;
+        self.own_timeouts = (0, VecDeque::new());
         Ok(())
+    }
+
+    /// Stops this unit from signing consensus messages: a verified inbound vote or seal
+    /// of this validator's own key conflicted with what this unit signed (a second signer on the
+    /// key). The halt is never cleared on a running unit.
+    pub fn halt_for_equivocation(&mut self) {
+        self.equivocation_halt = true;
+        #[cfg(feature = "pq-profiles-lab")]
+        if let Some(p) = self.profile.as_mut() {
+            p.set_equivocation_halt(true);
+        }
+    }
+
+    /// Whether [`Self::halt_for_equivocation`] stopped this unit.
+    pub fn equivocation_halted(&self) -> bool {
+        self.equivocation_halt
+    }
+
+    /// Lab only: the signature profile signer, for its leaf allowance status.
+    #[cfg(feature = "pq-profiles-lab")]
+    pub fn profile(&self) -> Option<&crate::v2::profile_sign::ProfileSigner> {
+        self.profile.as_ref()
     }
 
     pub fn record(&self) -> &SafetyRecord {
@@ -297,6 +406,12 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
     pub fn sight(&mut self, kind: Kind, round: u64, digest: B256) -> Result<bool, UnitError> {
         if self.stopped {
             return Err(UnitError::Stopped);
+        }
+        if kind == Kind::Timeout
+            && round == self.own_timeouts.0
+            && self.own_timeouts.1.contains(&digest)
+        {
+            return Ok(false);
         }
         let mut next = self.rec.clone();
         if !next.sight(kind, round, digest) {
@@ -331,31 +446,141 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
         self.pq.is_some()
     }
 
-    /// Devnet only: whether the next signatures are hybrid. A masternode signs hybrid only in an
-    /// epoch whose registry keys hold its own key (the verifiers check that epoch with the hybrid scheme);
-    /// in any other epoch it signs as today. No effect on a unit without PQ keys.
-    #[cfg(feature = "pq-devnet")]
-    pub fn set_pq_active(&mut self, on: bool) {
-        if let Some(k) = self.pq.as_mut() {
-            k.active = on;
+    /// Devnet tests only: the public key the unit signs the role of domain with
+    /// (VoteV2, TimeoutV2, SealV2), if it has role keys.
+    #[cfg(all(feature = "pq-devnet", any(test, feature = "testkit")))]
+    pub fn pq_role_public_key(
+        &self,
+        domain: xone_primitives::Domain,
+    ) -> Option<alloy_primitives::Bytes> {
+        let k = self.pq.as_ref()?;
+        match domain {
+            xone_primitives::Domain::VoteV2 => Some(k.vote.public_key()),
+            xone_primitives::Domain::TimeoutV2 => Some(k.timeout.public_key()),
+            xone_primitives::Domain::SealV2 => Some(k.seal.public_key()),
+            _ => None,
         }
     }
 
     /// Devnet only: the SLH-DSA-SHA2-128s backup key that signs votes and timeouts in a backup-family
-    /// epoch ([`Self::set_pq_backup_active`]). Needs the role keys ([`Self::set_pq_keys`]) too: their
+    /// epoch ([`SigningMode::HybridBackup`]). Needs the role keys ([`Self::set_pq_keys`]) too: their
     /// chain spec frames `M'`.
     #[cfg(feature = "pq-devnet")]
     pub fn set_pq_backup_key(&mut self, key: crate::v2::hybrid::BackupKey) {
-        self.backup.0 = Some(key);
+        self.backup = Some(key);
     }
 
-    /// Devnet only: whether the next votes and timeouts are in the backup family: the registry
-    /// map of their epoch holds our backup commitment, so the switch row is active
-    /// (`v2::hybrid::Family::Backup`). Never set before the switch epoch, so no backup item is
-    /// signed before it. Proposals stay ML-DSA-65. No effect without a backup key.
+    /// Devnet only: the leanSig `0x0017` key of chain `chain_id`. It signs only messages asked with
+    /// [`SigningMode::LeanSig`].
     #[cfg(feature = "pq-devnet")]
-    pub fn set_pq_backup_active(&mut self, on: bool) {
-        self.backup.1 = on;
+    pub fn set_leansig_key(&mut self, key: crate::v2::hybrid::LeanSigKey, chain_id: u64) {
+        self.leansig.clear();
+        self.leansig.push(key);
+        self.leansig_chain = chain_id;
+    }
+
+    /// Devnet only: one more leanSig key (the next key of a rotation, or the `0x0018` key of the
+    /// switch) beside the one of [`Self::set_leansig_key`]. A message is signed by the held key of the
+    /// epoch's scheme that the epoch's registry entry names ([`SigningMode::LeanSig`],
+    /// [`SigningMode::LeanSigP2`]); a key held twice is held once.
+    #[cfg(feature = "pq-devnet")]
+    pub fn add_leansig_key(&mut self, key: crate::v2::hybrid::LeanSigKey) {
+        if !self
+            .leansig
+            .iter()
+            .any(|k| k.public_key() == key.public_key())
+        {
+            self.leansig.push(key);
+        }
+    }
+
+    /// Devnet only: the 52-byte leanSig public keys the unit holds.
+    #[cfg(feature = "pq-devnet")]
+    pub fn leansig_public_keys(&self) -> Vec<alloy_primitives::Bytes> {
+        self.leansig
+            .iter()
+            .map(|k| k.public_key().clone())
+            .collect()
+    }
+
+    /// Devnet only: a leanSig signature of `(msg_type, digest)` at the leaf of `(round, r0)`, made
+    /// after the intent is written and synced. One leaf never signs two messages: the record refuses
+    /// a second digest at a signed round of a kind, including the second timeout digest of a round
+    /// that the other families allow (a later gap). Epoch attestations (type 3) use other leaves and
+    /// keep their own record (`EpochAttestationSigner`).
+    #[cfg(feature = "pq-devnet")]
+    fn sign_leansig(
+        &mut self,
+        intent: Intent,
+        machine: Option<&SafetyRecord>,
+        (lane, origin): (crate::v2::hybrid::Lean, Option<u64>),
+        keys: KeyIds,
+    ) -> Option<Result<Signature, UnitError>> {
+        use xone_evm::pq_leansig as ls;
+        let Some(origin) = origin else {
+            return Some(Err(UnitError::Sign(
+                "a leanSig epoch and no recorded r0: nothing is signed".into(),
+            )));
+        };
+        let msg_type = match intent.kind {
+            Kind::Propose => ls::MSG_SEAL,
+            Kind::Vote => ls::MSG_VOTE,
+            Kind::Timeout => ls::MSG_TIMEOUT,
+            Kind::SealV1 => return None,
+        };
+        if !self.leansig.iter().any(|k| k.lane() == lane) {
+            return Some(Err(UnitError::Sign(format!(
+                "a leanSig {:#06x} epoch and no key of that scheme",
+                lane.id()
+            ))));
+        }
+        // the key of the epoch's scheme that its registry entry names; with no entry known, the
+        // only key of that scheme held
+        let of_lane: Vec<usize> = (0..self.leansig.len())
+            .filter(|&i| self.leansig[i].lane() == lane)
+            .collect();
+        let held = if keys == NO_KEY_IDS {
+            (of_lane.len() == 1).then(|| of_lane[0])
+        } else {
+            of_lane
+                .into_iter()
+                .find(|&i| keys.contains(&Some(leansig_key_id(self.leansig[i].public_key()))))
+        };
+        let Some(held) = held else {
+            return Some(Err(UnitError::Sign(
+                "a leanSig epoch and no held leanSig key is the one the epoch's registry entry names: nothing is signed".into(),
+            )));
+        };
+        let t = self.rec.signed[1];
+        if intent.kind == Kind::Timeout && t.round == intent.round && t.digest != intent.digest {
+            return Some(Err(Refusal::Conflict {
+                kind: intent.kind,
+                round: intent.round,
+            }
+            .into()));
+        }
+        // the leaf, not the round, is what must never sign twice: r0 moves when the row block is
+        // reorged, so the leaf mark is written and synced with the intent
+        let Some(leaf) = lane.leaf(intent.round, origin, msg_type) else {
+            return Some(Err(UnitError::Sign(format!(
+                "no leanSig leaf for round {} from r0 {origin}",
+                intent.round
+            ))));
+        };
+        let key_id = leansig_key_id(self.leansig.get(held)?.public_key());
+        if let Err(e) = self.persist_marked(&intent, machine, Some((key_id, msg_type, leaf))) {
+            return Some(Err(e));
+        }
+        let chain_id = self.leansig_chain;
+        let key = self.leansig.get_mut(held)?;
+        Some(
+            key.sign_consensus(chain_id, msg_type, &intent.digest, (intent.round, origin))
+                .map(|b| Signature {
+                    algorithm: xone_primitives::AlgorithmId::Secp256k1Keccak,
+                    bytes: b.into(),
+                })
+                .map_err(UnitError::Sign),
+        )
     }
 
     /// Lab only: from now on every V2 vote, timeout and proposal is a hybrid item of the chain spec's
@@ -428,14 +653,44 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
         self.backend.sign(&auth)
     }
 
+    /// The checks of [`Self::persist_marked`] that write nothing: stopped, halted, fence, decide.
+    #[cfg(feature = "pq-profiles-lab")]
+    fn check(&self, intent: &Intent) -> Result<(), UnitError> {
+        if self.stopped {
+            return Err(UnitError::Stopped);
+        }
+        if self.equivocation_halt {
+            return Err(UnitError::EquivocationHalt);
+        }
+        if !self.fence.open() {
+            return Err(UnitError::FenceClosed);
+        }
+        decide(&self.rec, intent, self.dur)?;
+        Ok(())
+    }
+
     /// The record step of every signature: fence, decide, write and sync.
     fn persist(
         &mut self,
         intent: &Intent,
         machine: Option<&SafetyRecord>,
     ) -> Result<(), UnitError> {
+        self.persist_marked(intent, machine, None)
+    }
+
+    /// [`Self::persist`], with the leanSig leaf `(key id, message type, leaf)` the signature uses:
+    /// its mark is checked and written in the same record.
+    fn persist_marked(
+        &mut self,
+        intent: &Intent,
+        machine: Option<&SafetyRecord>,
+        leaf: Option<([u8; 20], u8, u32)>,
+    ) -> Result<(), UnitError> {
         if self.stopped {
             return Err(UnitError::Stopped);
+        }
+        if self.equivocation_halt {
+            return Err(UnitError::EquivocationHalt);
         }
         if !self.fence.open() {
             return Err(UnitError::FenceClosed);
@@ -443,6 +698,9 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
         let mut next = decide(&self.rec, intent, self.dur)?;
         if let Some(m) = machine {
             next = next.join(m);
+        }
+        if let Some((key, ty, leaf)) = leaf {
+            next.mark_leaf(key, ty, leaf, intent.digest)?;
         }
         if next != self.rec {
             // the write and the sync come first; the token below exists only after they returned
@@ -455,12 +713,30 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
             }
             self.rec = next;
         }
+        if intent.kind == Kind::Timeout {
+            self.remember_own_timeout(intent.round, intent.digest);
+        }
         Ok(())
+    }
+
+    fn remember_own_timeout(&mut self, round: u64, digest: B256) {
+        if round > self.own_timeouts.0 {
+            self.own_timeouts.0 = round;
+            self.own_timeouts.1.clear();
+            self.own_timeouts.1.push_back(digest);
+        } else if round == self.own_timeouts.0 {
+            if let Some(pos) = self.own_timeouts.1.iter().position(|d| *d == digest) {
+                self.own_timeouts.1.remove(pos);
+            } else if self.own_timeouts.1.len() >= MAX_OWN_TIMEOUTS_PER_ROUND {
+                self.own_timeouts.1.pop_front();
+            }
+            self.own_timeouts.1.push_back(digest);
+        }
     }
 
     /// Lab only: a hybrid item of the signature profile. The order is: the typed action is built and
     /// checked against the safety intent, the leaf log is checked against the safety record (nothing
-    /// is written yet), the classical safety record is written and synced, the leaf is reserved, the
+    /// is written yet), the leaf is reserved, the classical safety record is written and synced, the
     /// post-quantum signature is made and stored, and only then does the key behind the unit sign the
     /// ECDSA half. Any refusal withholds the message and falls back to nothing.
     #[cfg(feature = "pq-profiles-lab")]
@@ -484,6 +760,20 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
         let p = self.profile.as_ref().ok_or(ProfileSignError::NoProfile)?;
         let (typed_intent, keyset_version) = p.intent(typed)?;
         p.check_record(&self.rec)?;
+        if p.equivocation_halted() || self.equivocation_halt {
+            return Err(ProfileSignError::EquivocationHalt.into());
+        }
+        // the pre-exhaustion safety stop margin is checked before the safety record is written, so
+        // the record never names an intent that the margin then refused to sign
+        p.check_leaf_margin(keyset_version)?;
+        // The leaf is reserved in the log (synced) before the safety record is written, so no
+        // kill point leaves a record ahead of its log. The record's own checks run first, so a
+        // refused intent reserves nothing.
+        self.check(&intent)?;
+        self.profile
+            .as_mut()
+            .ok_or(ProfileSignError::NoProfile)?
+            .reserve(&typed_intent, keyset_version)?;
         // the classical record, exactly as for a classical signature
         self.persist(&intent, machine)?;
         let p = self.profile.as_mut().ok_or(ProfileSignError::NoProfile)?;
@@ -514,9 +804,8 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
             Kind::Timeout => Domain::TimeoutV2,
             Kind::Propose | Kind::SealV1 => return None,
         };
-        if !self.backup.1 || self.backup.0.is_none() {
-            return None;
-        }
+        // without a backup key the message is signed in the primary family, as before
+        self.backup.as_ref()?;
         let spec = &self.pq.as_ref()?.spec;
         if alloy_primitives::keccak256(payload) != intent.digest {
             return Some(Err(UnitError::Sign(
@@ -540,14 +829,26 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
             Ok(s) => s,
             Err(e) => return Some(Err(e)),
         };
-        let key = self.backup.0.as_ref()?;
+        let key = self.backup.as_ref()?;
         Some(match key.sign(&m) {
-            Ok(pq) => Ok(Signature {
+            Ok(pq) if key.verifies(&m, &pq) => Ok(Signature {
                 algorithm: ec.algorithm,
                 bytes: [ec.bytes.as_ref(), key.public_key().as_ref(), &pq]
                     .concat()
                     .into(),
             }),
+            Ok(_) => {
+                tracing::error!(
+                    target: "pq_signer",
+                    round = intent.round,
+                    kind = ?intent.kind,
+                    "backup post-quantum signature failed post-sign self-verification; refusing to broadcast"
+                );
+                crate::v2::pq_metrics::record_self_verify_failure();
+                Err(UnitError::Sign(
+                    "backup post-quantum signature failed post-sign self-verification".into(),
+                ))
+            }
             Err(e) => Err(UnitError::Sign(e)),
         })
     }
@@ -561,11 +862,11 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
         payload: &[u8],
         machine: Option<&SafetyRecord>,
     ) -> Option<Result<Signature, UnitError>> {
-        let (domain, m) = match self.pq.as_ref().filter(|k| k.active)?.prepare(
-            intent.kind,
-            &intent.digest,
-            payload,
-        )? {
+        let (domain, m) = match self
+            .pq
+            .as_ref()?
+            .prepare(intent.kind, &intent.digest, payload)?
+        {
             Ok(p) => p,
             Err(()) => {
                 return Some(Err(UnitError::Sign(
@@ -592,14 +893,33 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
             true => match self.backend.sign_pq(&auth, &m) {
                 Ok(pq) if key.verifies(&m, &pq) => pq,
                 Ok(_) => {
+                    tracing::error!(
+                        target: "pq_signer",
+                        round = intent.round,
+                        kind = ?intent.kind,
+                        "remote post-quantum signature failed post-sign self-verification; refusing to broadcast"
+                    );
+                    crate::v2::pq_metrics::record_self_verify_failure();
                     return Some(Err(UnitError::Sign(
                         "the remote ML-DSA-65 signature does not verify under the role key".into(),
-                    )))
+                    )));
                 }
                 Err(e) => return Some(Err(e)),
             },
             false => match key.sign(&m) {
-                Ok(pq) => pq,
+                Ok(pq) if key.verifies(&m, &pq) => pq,
+                Ok(_) => {
+                    tracing::error!(
+                        target: "pq_signer",
+                        round = intent.round,
+                        kind = ?intent.kind,
+                        "local post-quantum signature failed post-sign self-verification; refusing to broadcast"
+                    );
+                    crate::v2::pq_metrics::record_self_verify_failure();
+                    return Some(Err(UnitError::Sign(
+                        "local post-quantum signature failed post-sign self-verification".into(),
+                    )));
+                }
                 Err(e) => return Some(Err(UnitError::Sign(e))),
             },
         };
@@ -638,15 +958,31 @@ impl<St: SafetyStore, B: Backend> Sealer for SafetyUnit<St, B> {
         intent: Intent,
         _payload: &[u8],
         machine: Option<&SafetyRecord>,
+        mode: SigningMode,
     ) -> Result<Signature, UnitError> {
+        // a V1 seal, and a family whose key the unit does not hold, sign classical, as before
         #[cfg(feature = "pq-devnet")]
-        if let Some(r) = self.sign_backup(intent, _payload, machine) {
+        if let Some(r) = match mode {
+            SigningMode::Classical => None,
+            SigningMode::LeanSig { origin, keys } => self.sign_leansig(
+                intent,
+                machine,
+                (crate::v2::hybrid::Lean::V06, origin),
+                keys,
+            ),
+            SigningMode::LeanSigP2 { origin, keys } => {
+                self.sign_leansig(intent, machine, (crate::v2::hybrid::Lean::P2, origin), keys)
+            }
+            SigningMode::HybridBackup => self
+                .sign_backup(intent, _payload, machine)
+                .or_else(|| self.sign_hybrid(intent, _payload, machine)),
+            SigningMode::HybridPrimary => self.sign_hybrid(intent, _payload, machine),
+        } {
             return r;
         }
-        #[cfg(feature = "pq-devnet")]
-        if let Some(r) = self.sign_hybrid(intent, _payload, machine) {
-            return r;
-        }
+        // a build without pq-devnet holds no post-quantum key: every mode signs as before
+        #[cfg(not(feature = "pq-devnet"))]
+        let _ = mode;
         self.sign_with(intent, machine)
     }
     #[cfg(feature = "pq-profiles-lab")]
@@ -656,11 +992,12 @@ impl<St: SafetyStore, B: Backend> Sealer for SafetyUnit<St, B> {
         typed: &crate::v2::profile_sign::Typed,
         payload: &[u8],
         machine: Option<&SafetyRecord>,
+        mode: SigningMode,
     ) -> Result<Signature, UnitError> {
         if self.profile.is_some() {
             return self.sign_profiled(intent, typed, payload, machine);
         }
-        self.sign_payload(intent, payload, machine)
+        self.sign_payload(intent, payload, machine, mode)
     }
     fn cosign_v1(&mut self, number: u64, digest: B256) -> Result<Signature, UnitError> {
         self.persist_then_sign(

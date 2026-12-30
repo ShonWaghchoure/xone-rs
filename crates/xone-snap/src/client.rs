@@ -26,8 +26,9 @@ pub type StorageBatch = (B256, Vec<(B256, B256)>);
 /// (`None`: to the end), and the accounts with their storage roots.
 type StorageJob = (B256, Option<B256>, Vec<(B256, B256)>);
 
-/// A request of the storage phase: storage, or bytecodes fetched beside it.
+/// A request of the download pipeline: account range, storage range, or bytecodes fetched beside them.
 enum Work {
+    Account((B256, B256)),
     Storage(StorageJob),
     Codes(Vec<B256>),
 }
@@ -57,7 +58,10 @@ struct Chunked {
 /// each), the default of [`Config::chunk_early_slots`]. Past it the lowest open part is cut into
 /// narrow parts of about one answer each that the peers fetch at once; the other wide parts
 /// wait until those slots let them go.
-pub const CHUNK_EARLY_SLOTS: usize = 4_000_000;
+pub const CHUNK_EARLY_SLOTS: usize = 500_000;
+/// Target fill ratio of a narrow chunk relative to `request_bytes` (90%).
+const CHUNK_WIDTH_FILL_NUM: u64 = 9;
+const CHUNK_WIDTH_FILL_DEN: u64 = 10;
 
 impl Chunked {
     /// `[from, 2^256)` in `n` even chunks.
@@ -140,6 +144,58 @@ impl Chunked {
         m
     }
 
+    /// When fewer than `depth` open parts remain, cuts idle wide open parts into narrow parts
+    /// up to `depth` total open parts so the tail of a split account finishes in parallel.
+    fn refine_tail(&mut self, depth: usize) -> usize {
+        let mut open = self.parts.iter().filter(|p| p.0.is_some()).count();
+        if open >= depth {
+            return 0;
+        }
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.parts.len() && open < depth {
+            let want = depth - open;
+            let made = self.refine(i, want);
+            if made > 0 {
+                open += made;
+                total += made;
+                i += made + 1;
+            } else {
+                i += 1;
+            }
+        }
+        total
+    }
+
+    /// Cuts open idle wide parts at or immediately above the lowest open narrow run so up to
+    /// `depth` narrow parts can stay in flight even when the lowest open part is already in
+    /// flight or near its end.
+    fn refine_bounded(&mut self, depth: usize) -> usize {
+        let Some(lowest) = self.parts.iter().position(|p| p.0.is_some()) else {
+            return 0;
+        };
+        let mut narrow_open = 0usize;
+        let mut first_wide: Option<usize> = None;
+        for j in lowest..self.parts.len() {
+            if self.parts[j].0.is_none() {
+                continue;
+            }
+            if self.narrow(j) {
+                narrow_open += 1;
+                if narrow_open >= depth {
+                    return 0;
+                }
+            } else {
+                first_wide = Some(j);
+                break;
+            }
+        }
+        let Some(idx) = first_wide else {
+            return 0;
+        };
+        self.refine(idx, depth.saturating_sub(narrow_open))
+    }
+
     /// Which parts may be asked for now. Below the bound every open part; at it the lowest open part
     /// and the open narrow parts just above it, at most `depth` of them in all, so the slots
     /// held above the lowest part grow by at most `depth` answers past the bound.
@@ -190,12 +246,95 @@ impl Chunked {
         let mut out = Vec::new();
         for (p, e) in self.parts.iter().zip(self.early.iter_mut()) {
             self.held -= e.len();
-            out.append(e);
+            // `append` leaves the drained vector's capacity in place. Parts finish out of
+            // order, so that capacity would stay until the account ends and grow with every
+            // slot already handed to the store. Move the slots out and drop the buffer.
+            let mut drained = std::mem::take(e);
+            out.append(&mut drained);
             if p.0.is_some() {
                 break;
             }
         }
         out
+    }
+
+    /// Takes `slots` for the part ending at `limit`, updates its cursor to `next`, and returns
+    /// `slots` immediately without holding them in `early`. Used when the store reorders and
+    /// bounds slots on its own ([`Backend::streams_chunk_slots`]), so split accounts stay fully
+    /// pipelined with zero `early` memory.
+    fn take_streaming(
+        &mut self,
+        limit: B256,
+        next: Option<B256>,
+        slots: Vec<(B256, U256)>,
+    ) -> Vec<(B256, U256)> {
+        if let Some(i) = self.parts.iter().position(|p| p.1 == limit) {
+            self.parts[i].0 = next;
+            self.parts[i].2 = false;
+        }
+        slots
+    }
+
+    /// Updates [`Self::width`] from a chunk answer covering `[origin, last]` (when `more` is true)
+    /// or `[origin, limit]` (when `more` is false and the chunk finished below half the budget).
+    /// Scaling the observed key span to 90% of `request_bytes` prevents a rate-limited or partial
+    /// answer from poisoning `width` downward for fast peers, leaves headroom against key-density
+    /// variance so narrow chunks avoid tiny-tail round trips, and lets sparse regions widen back
+    /// up after a dense region.
+    fn observe_width(
+        &mut self,
+        origin: B256,
+        limit: B256,
+        last: Option<B256>,
+        more: bool,
+        slot_bytes: u64,
+        request_bytes: u64,
+    ) {
+        if slot_bytes == 0 || request_bytes == 0 {
+            return;
+        }
+        let target = request_bytes.saturating_mul(CHUNK_WIDTH_FILL_NUM) / CHUNK_WIDTH_FILL_DEN;
+        if target == 0 {
+            return;
+        }
+        let scale_span = |span: U256, bytes: u64| -> U256 {
+            let scaled = if bytes < target {
+                let ratio = target / bytes;
+                let rem = target % bytes;
+                let main = span.saturating_mul(U256::from(ratio));
+                let frac = (span / U256::from(bytes)).saturating_mul(U256::from(rem));
+                main.saturating_add(frac)
+            } else {
+                let q = span / U256::from(bytes);
+                let r = span % U256::from(bytes);
+                q.saturating_mul(U256::from(target))
+                    .saturating_add(r.saturating_mul(U256::from(target)) / U256::from(bytes))
+            };
+            scaled.max(U256::from(1u8))
+        };
+        if more {
+            let Some(l) = last else {
+                return;
+            };
+            let span = U256::from_be_bytes(l.0)
+                .saturating_sub(U256::from_be_bytes(origin.0))
+                .saturating_add(U256::from(1u8));
+            self.width = Some(scale_span(span, slot_bytes));
+        } else if slot_bytes < request_bytes / 2 {
+            let Some(prev) = self.width else {
+                return;
+            };
+            let chunk_span = U256::from_be_bytes(limit.0)
+                .saturating_sub(U256::from_be_bytes(origin.0))
+                .saturating_add(U256::from(1u8));
+            if chunk_span <= prev.saturating_mul(U256::from(2u8)) {
+                let est = scale_span(chunk_span, slot_bytes);
+                let capped = prev.saturating_mul(U256::from(2u8));
+                if est > prev {
+                    self.width = Some(est.min(capped));
+                }
+            }
+        }
     }
 
     /// The store's cursor of the account: the start of its lowest open part.
@@ -204,14 +343,27 @@ impl Chunked {
     }
 }
 
+/// A bulk storage request of the heal escalation: one run of an account from an origin, or one
+/// chunk `[origin, limit]` of a split account.
+#[derive(Clone, Copy, Debug)]
+enum HealBulkJob {
+    Run(B256, B256),
+    Chunk(B256, B256, B256),
+}
+
 /// A heal front: (account, trie path, node hash) per missing node.
 type HealFront = Vec<(Option<B256>, Nibbles, B256)>;
+
+/// One checked answer of an escalated account fetched as one run: its slots and the next
+/// origin (absent once the account is complete).
+type HealRunAnswer = (Vec<(B256, U256)>, Option<B256>);
 use xone_primitives::WideBalanceError;
 use xone_state::Account;
 
 use crate::{
     codec::{
-        GetAccountRange, GetByteCodes, GetStorageRanges, GetTrieNodes, Message, MAX_PROOF_NODES,
+        self, GetAccountRange, GetByteCodes, GetStorageRanges, GetTrieNodes, Message,
+        MAX_PROOF_NODES,
     },
     mpt::{self, compact, NodeError, Trie},
     proof::{verify_range, ProofError},
@@ -313,6 +465,11 @@ pub trait PeerSource {
     fn poll(&mut self) -> Option<(u64, Result<Message, PeerError>)> {
         None
     }
+    /// Non-blocking [`PeerSource::poll`]: dispatches queued requests and returns one finished
+    /// request if an answer is already ready. The default returns `None`.
+    fn try_poll(&mut self) -> Option<(u64, Result<Message, PeerError>)> {
+        None
+    }
     /// A bad answer to request `id` of [`PeerSource::submit`], for scoring the peer it came from.
     /// The default is [`PeerSource::report`].
     fn report_request(&mut self, _id: u64, fault: &Fault) {
@@ -321,6 +478,51 @@ pub trait PeerSource {
     /// Drops every request still queued or in flight (a phase ended or failed); late answers to
     /// them are ignored.
     fn cancel(&mut self) {}
+    /// Whether a connected peer shares xpre/3 state chunks. The default has none, so the
+    /// download is snap/1 only.
+    fn has_state_chunks(&self) -> bool {
+        false
+    }
+    /// Maximum concurrent xpre/3 chunk requests this source can keep in flight across peers.
+    /// Defaults to 1 when [`Self::has_state_chunks`] is true (serial [`Self::state_chunks`]).
+    fn chunk_depth(&self) -> usize {
+        usize::from(self.has_state_chunks())
+    }
+    /// One xpre/3 chunk exchange with a chunk peer that has not failed a chunk check in this
+    /// download. The default has no chunk peer.
+    fn state_chunks(
+        &mut self,
+        _req: &crate::chunks::GetStateChunks,
+    ) -> Result<crate::chunks::StateChunks, PeerError> {
+        Err(PeerError::Unavailable)
+    }
+    /// Queues one xpre/3 chunk request for parallel dispatch when [`Self::chunk_depth`] > 1.
+    fn submit_state_chunks(&mut self, _req: crate::chunks::GetStateChunks) {}
+    /// Returns the next completed parallel xpre/3 chunk request `(req_id, result)`, or `None`
+    /// when no chunk request is queued or in flight.
+    fn poll_state_chunks(
+        &mut self,
+    ) -> Option<(u64, Result<crate::chunks::StateChunks, PeerError>)> {
+        None
+    }
+    /// Drops any queued or in-flight parallel xpre/3 chunk requests (on completion or fallback).
+    fn cancel_state_chunks(&mut self) {}
+    /// Scores the peer that answered chunk request `id` with a bad chunk.
+    fn chunk_failed_request(&mut self, _id: u64, why: &str) {
+        self.chunk_failed(why);
+    }
+    /// The last chunk answer failed a check: the source gives that peer no further chunk.
+    fn chunk_failed(&mut self, _why: &str) {}
+    /// A state download attempt starts: the source forgets the chunk peers it set aside in an
+    /// earlier attempt, so a peer that was busy or outside its window then is asked again.
+    fn chunk_attempt(&mut self) {}
+    /// The last request id issued through this source. A driver keeps it for its lifetime,
+    /// across pivot moves and restarted downloads.
+    fn last_request_id(&self) -> u64 {
+        0
+    }
+    /// Retains the last request id for later calls on this source.
+    fn save_last_request_id(&mut self, _id: u64) {}
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -360,7 +562,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             request_bytes: 2 * 1024 * 1024,
-            storage_accounts: 128,
+            storage_accounts: 256,
             storage_chunks: 16,
             chunk_early_slots: CHUNK_EARLY_SLOTS,
             codes: 1024,
@@ -368,7 +570,7 @@ impl Default for Config {
             max_failures: 8,
             max_empty: 2,
             max_heal_rounds: 128,
-            range_workers: 4,
+            range_workers: 16,
         }
     }
 }
@@ -497,6 +699,20 @@ pub trait Backend {
     }
     /// The code hashes some account needs that the store lacks.
     fn missing_codes(&self) -> Result<Vec<B256>, StoreError>;
+    /// Rebuild the wanted-code set from the accounts the store holds now. A store that
+    /// scans accounts on every lookup can leave this as a no-op.
+    fn rebuild_wanted_codes(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// True when the wanted-code set already matches the accounts the store holds, so a
+    /// bytecode failure need not scan again. A store that scans on every lookup is exact.
+    fn wanted_codes_exact(&self) -> bool {
+        true
+    }
+    /// Which of `hashes` an effective account still names. The default keeps every hash.
+    fn codes_named_by_accounts(&self, hashes: &[B256]) -> Result<Vec<bool>, StoreError> {
+        Ok(vec![true; hashes.len()])
+    }
     /// Which of `hashes` the store holds.
     fn has_codes(&self, hashes: &[B256]) -> Result<Vec<bool>, StoreError>;
     /// Every downloaded account.
@@ -540,6 +756,12 @@ pub trait Backend {
     }
     /// The held rows hash to `root`.
     fn set_verified(&mut self, root: B256) -> Result<(), StoreError>;
+    /// True when the store reorders and bounds storage slots on its own (e.g. a key-order
+    /// buffer with sorted disk runs), so split-account chunk slots can stream immediately without
+    /// buffering in memory or stalling on the lowest open part.
+    fn streams_chunk_slots(&self) -> bool {
+        false
+    }
     /// Fill [`Progress::account_ranges`] from the remaining account cursor, splitting a fresh
     /// download into `n` disjoint shards.
     fn ensure_account_tasks(&mut self, n: usize) -> Result<(), StoreError> {
@@ -580,6 +802,11 @@ pub trait Backend {
     // ---- bounded heal (a store on disk): reconcile and heal top-down over the held leaves,
     // never the whole state in memory. A memory store keeps the walk of [`Syncer::heal_loop`].
 
+    /// Drops every downloaded row and cursor of this download and starts again at the same root.
+    /// Used when state that came from chunks does not hash to the pivot root. The default cannot.
+    fn discard_download(&mut self) -> Result<(), StoreError> {
+        Err(StoreError("discard: not supported by this store".into()))
+    }
     /// The store heals top-down with the methods below.
     fn bounded(&self) -> bool {
         false
@@ -589,6 +816,38 @@ pub trait Backend {
     fn leaf_root(&self, _acct: Option<B256>, _under: &Nibbles) -> Result<B256, StoreError> {
         Err(StoreError("bounded heal: not a disk store".into()))
     }
+    /// O(1) cached subtree hash for `(acct, under)` when already known without scanning flat rows.
+    fn cached_leaf_root(&self, _acct: Option<B256>, _under: &Nibbles) -> Option<B256> {
+        None
+    }
+    /// Batched [`Self::cached_leaf_root`] for one heal check round. A disk store overrides this
+    /// to reuse a single read transaction across the batch.
+    fn cached_leaf_roots(&self, paths: &[(Option<B256>, Nibbles)]) -> Vec<Option<B256>> {
+        paths
+            .iter()
+            .map(|(a, p)| self.cached_leaf_root(*a, p))
+            .collect()
+    }
+    /// Whether `account` already holds more than `limit` storage slots locally. Used during heal
+    /// to keep trie-node healing instead of wiping and re-downloading a large synced contract.
+    fn storage_exceeds_slots(&self, _account: &B256, _limit: usize) -> bool {
+        false
+    }
+    /// Drops held slots and storage cursor for `account` so bulk `GetStorageRanges` can
+    /// re-download its storage cleanly during heavy-storage heal escalation.
+    fn reset_storage_for_range_sync(&mut self, _account: &B256) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// Records that `account`'s held storage rows are complete and proven against `storage_root`.
+    fn mark_storage_verified(&mut self, _account: &B256, _storage_root: B256) {}
+    /// Whether bulk `GetStorageRanges` already downloaded `account` at `storage_root` in this
+    /// process. A later heal pass or pivot move then keeps trie-node healing and does not drop
+    /// and download that storage again.
+    fn bulk_storage_done(&self, _account: &B256, _storage_root: B256) -> bool {
+        false
+    }
+    /// Records a finished bulk storage download of `account` at `storage_root`.
+    fn note_bulk_storage_done(&mut self, _account: &B256, _storage_root: B256) {}
     /// A heal pass starts: a store drops what it kept from the checks of an earlier pass,
     /// since the leaves may have changed since.
     fn heal_pass_start(&self) {}
@@ -640,8 +899,23 @@ pub trait Backend {
     }
 }
 
-/// Trie levels the bounded heal fetches without comparing (16^3 nodes at most above it).
+/// Trie levels the bounded heal fetches without comparing for the account trie (16^3 nodes at
+/// most above it).
 const BLIND_DEPTH: usize = 4;
+/// Blind trie levels for storage tries: depths 1 and 2 are fetched without hashing (at most
+/// 16 + 256 nodes), and depth 3 subtrees are compared against local leaves before any heavy
+/// storage escalation decision.
+const STORAGE_BLIND_DEPTH: usize = 3;
+/// Pending storage heal paths for a single account at which top-down trie heal escalates that
+/// account to bulk `GetStorageRanges` sync instead of per-node `GetTrieNodes` requests.
+pub const HEAVY_STORAGE_HEAL_THRESHOLD: usize = 512;
+/// Ratio of locally held slots to differing heal paths above which trie-node healing beats
+/// wiping and re-downloading the whole storage trie via bulk `GetStorageRanges`.
+const BULK_REDOWNLOAD_SLOT_MULTIPLIER: usize = 32;
+/// Minimum local slot probe floor before skipping bulk re-download for a synced contract.
+const BULK_REDOWNLOAD_MIN_SLOTS: usize = 16_384;
+/// Upper bound on the local slot probe so the check stays O(1) ms even on huge contracts.
+const BULK_REDOWNLOAD_MAX_PROBE: usize = 65_536;
 
 /// The slots of one account that a storage response gave, and the cursor after them.
 pub type SlotSet = (B256, Vec<(B256, U256)>, Option<B256>);
@@ -658,6 +932,11 @@ pub type LeafSet = (
 impl Backend for StateStore {
     fn progress(&self) -> &Progress {
         &self.progress
+    }
+
+    fn discard_download(&mut self) -> Result<(), StoreError> {
+        *self = Self::new(self.progress.root);
+        Ok(())
     }
 
     fn summary(&self) -> String {
@@ -805,6 +1084,12 @@ impl Backend for StateStore {
             .get(account)
             .cloned()
             .unwrap_or_else(BTreeMap::new))
+    }
+
+    fn reset_storage_for_range_sync(&mut self, account: &B256) -> Result<(), StoreError> {
+        self.storage.remove(account);
+        self.progress.storage_next.remove(account);
+        Ok(())
     }
 
     fn reconcile(&mut self, new: BTreeMap<B256, Account>) -> Result<(), StoreError> {
@@ -970,6 +1255,18 @@ pub fn dec_heal_front(b: &[u8]) -> Option<(B256, HealFront)> {
     Some((root, out))
 }
 
+/// Paths in one `GetTrieNodes` request of `missing` paths: `nodes` paths, unless batches of
+/// that size would leave part of a pipeline of `depth` requests idle. Then the paths are split
+/// evenly into `depth` requests (one path at least), so every idle peer gets requests.
+fn node_step(missing: usize, nodes: usize, depth: usize) -> usize {
+    let nodes = nodes.max(1);
+    if missing == 0 || missing.div_ceil(nodes) >= depth.max(1) {
+        nodes
+    } else {
+        missing.div_ceil(depth.max(1)).clamp(1, nodes)
+    }
+}
+
 struct Syncer<'a, P, B> {
     store: &'a mut B,
     src: &'a mut P,
@@ -977,6 +1274,15 @@ struct Syncer<'a, P, B> {
     id: u64,
     /// Nodes fetched by the heal pass, by hash.
     healed: HashMap<B256, Bytes>,
+    /// Accounts in the next storage request: starts at the configured count and doubles, up to
+    /// the server lookup bound, after an answer whose accounts ended below the byte budget.
+    storage_accounts: usize,
+    /// `GetTrieNodes` requests sent, retries included, for the heal log.
+    node_reqs: u64,
+    /// Scan time, fetch time and missing-code count of the codes pass now running.
+    codes_split: std::cell::Cell<Option<(std::time::Duration, std::time::Duration, usize)>>,
+    /// Which codes pass is running: 1 after storage, 2 after heal.
+    codes_passes: u32,
 }
 
 /// Downloads the state at `store.progress.root` from `src`, heals it, and checks the root.
@@ -1019,41 +1325,115 @@ pub fn sync_with<P: PeerSource, B: Backend>(
     cfg: &Config,
     plan: Option<&AccessPlan>,
 ) -> Result<(), SyncError> {
+    // xpre/3: large compressed chunks from peers that share it, before the snap/1 phases. A
+    // chunk is not proven, so heal and the root check still run; a root that does not match
+    // discards the download and runs snap/1 again without chunks.
+    src.chunk_attempt();
+    let mut id = src.last_request_id();
+    let downloaded = crate::chunksync::download_sharded(store, src, &mut id, cfg.range_workers);
+    src.save_last_request_id(id);
+    let st = downloaded.map_err(SyncError::from)?;
+    let chunked = st.chunks > 0;
+    if chunked {
+        let suffix = if st.switched_to_snap1 {
+            let tenths = st.measured_bps.unwrap_or(0).saturating_mul(10) / (1024 * 1024);
+            format!(
+                ", switched to snap/1 ({}.{} MiB/s decoded)",
+                tenths / 10,
+                tenths % 10
+            )
+        } else if st.complete {
+            String::new()
+        } else {
+            ", the rest over snap/1".into()
+        };
+        eprintln!(
+            "snap: state chunks: {} chunks, {} bytes wire, {} bytes decoded, {} codes fetched, {} fallbacks to snap/1{suffix}",
+            st.chunks, st.wire, st.decoded, st.codes_fetched, st.fallbacks
+        );
+    } else {
+        let why = st
+            .skip_reason
+            .map_or("zero_chunks_downloaded", |r| r.as_str());
+        eprintln!(
+            "snap: state chunks: skipped ({why}, fallbacks={})",
+            st.fallbacks
+        );
+    }
+    let r = sync_phases(store, src, cfg, plan, &mut id);
+    if chunked && matches!(r, Err(SyncError::Root { .. })) && store.discard_download().is_ok() {
+        eprintln!("snap: state root differs after chunks; downloading again over snap/1");
+        return sync_phases(store, src, cfg, plan, &mut id);
+    }
+    r
+}
+
+fn sync_phases<P: PeerSource, B: Backend>(
+    store: &mut B,
+    src: &mut P,
+    cfg: &Config,
+    plan: Option<&AccessPlan>,
+    id: &mut u64,
+) -> Result<(), SyncError> {
     let mut s = Syncer {
         store,
         src,
         cfg,
-        id: 0,
+        // Continue the source counter so a late reply to a cancelled
+        // bytecode request cannot match a later request that reused its id.
+        id: *id,
         healed: HashMap::new(),
+        storage_accounts: cfg.storage_accounts,
+        node_reqs: 0,
+        codes_split: std::cell::Cell::new(None),
+        codes_passes: 0,
     };
-    if let Some(plan) = plan {
-        s.access_catch_up(plan)?;
-    }
-    crate::gauge::phase("accounts");
-    s.store.phase("accounts");
-    s.accounts()?;
-    crate::gauge::phase("reconcile");
-    s.store.phase("reconcile");
-    s.reconcile()?;
-    crate::gauge::phase("storage");
-    s.store.phase("storage");
-    s.storage()?;
-    crate::gauge::phase("codes");
-    s.store.phase("codes");
-    s.codes()?;
-    crate::gauge::phase("heal");
-    s.store.phase("heal");
-    s.heal()?;
-    crate::gauge::phase("codes after heal");
-    s.store.phase("codes after heal");
-    s.codes()?;
-    crate::gauge::phase("verify");
-    s.store.phase("verify");
-    let done = s.verify();
-    if done.is_ok() {
-        crate::gauge::idle();
-    }
-    done
+    let result = (|| -> Result<(), SyncError> {
+        if let Some(plan) = plan {
+            s.access_catch_up(plan)?;
+        }
+        let pipelined = s.depth() > 1 && !s.store.progress().stale;
+        crate::gauge::phase("accounts");
+        s.store.phase("accounts");
+        if pipelined {
+            s.download_pipelined()?;
+        } else {
+            s.accounts()?;
+        }
+        crate::gauge::phase("reconcile");
+        s.store.phase("reconcile");
+        s.reconcile()?;
+        crate::gauge::phase("storage");
+        s.store.phase("storage");
+        if !pipelined {
+            s.storage()?;
+        }
+        crate::gauge::phase("codes");
+        s.store.phase("codes");
+        s.codes()?;
+        crate::gauge::phase("heal");
+        s.store.phase("heal");
+        s.heal()?;
+        crate::gauge::phase("codes after heal");
+        s.store.phase("codes after heal");
+        s.codes()?;
+        crate::gauge::phase("verify");
+        s.store.phase("verify");
+        let done = s.verify();
+        if done.is_ok() {
+            crate::gauge::idle();
+        }
+        done
+    })();
+    *id = s.id;
+    s.src.save_last_request_id(s.id);
+    result
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the next root check on this test thread fail once, to exercise a discarded download.
+    pub(crate) static FAIL_VERIFY_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Slot hash to value.
@@ -1069,23 +1449,45 @@ pub fn account_at<P: PeerSource>(
     root: B256,
     hash: B256,
 ) -> Result<Option<(Account, Slots)>, SyncError> {
+    let mut id = src.last_request_id();
+    let result = account_at_with(src, cfg, root, hash, &mut id);
+    src.save_last_request_id(id);
+    result
+}
+
+fn account_at_with<P: PeerSource>(
+    src: &mut P,
+    cfg: &Config,
+    root: B256,
+    hash: B256,
+    counter: &mut u64,
+) -> Result<Option<(Account, Slots)>, SyncError> {
     let mut store = StateStore::new(root);
     store.progress.next_account = None;
+    let id = *counter;
     let mut s = Syncer {
         store: &mut store,
         src,
         cfg,
-        id: 0,
+        id,
         healed: HashMap::new(),
+        storage_accounts: cfg.storage_accounts,
+        node_reqs: 0,
+        codes_split: std::cell::Cell::new(None),
+        codes_passes: 0,
     };
     let mut found = None;
-    s.retry(|s| {
+    let retried = s.retry(|s| {
         found = s.one_account(hash)?;
         Ok(())
-    })?;
+    });
+    *counter = s.id;
+    retried?;
     let Some(acc) = found else { return Ok(None) };
     s.store.accounts.insert(hash, acc.clone());
-    s.storage()?;
+    let stored = s.storage();
+    *counter = s.id;
+    stored?;
     // no entry: the account has no storage; the root check below holds either way
     let slots: Slots = store.storage.remove(&hash).into_iter().flatten().collect();
     let got =
@@ -1105,9 +1507,9 @@ fn inc(h: B256) -> Option<B256> {
         .map(|v| B256::from(v.to_be_bytes::<32>()))
 }
 
-/// Even splits of the 256-bit account-hash space into at most 8 inclusive `[origin, limit]` ranges.
+/// Even splits of the 256-bit account-hash space into at most 32 inclusive `[origin, limit]` ranges.
 pub fn split_account_space(n: usize) -> Vec<(B256, B256)> {
-    let n = n.clamp(1, 8).next_power_of_two();
+    let n = n.clamp(1, 32).next_power_of_two();
     if n <= 1 {
         return vec![(B256::ZERO, B256::repeat_byte(0xff))];
     }
@@ -1214,7 +1616,7 @@ fn full_account(leaf: &[u8]) -> Result<Account, Fault> {
 }
 
 /// Most requests a pipeline keeps in flight.
-const MAX_DEPTH: usize = 32;
+const MAX_DEPTH: usize = 64;
 
 /// The requests of one phase that are out, by request id.
 struct Flight<J> {
@@ -1269,6 +1671,17 @@ impl Streak {
             });
         }
         Ok(())
+    }
+
+    /// Whether counting `fault` now would end the pass.
+    fn would_end(&self, fault: &Fault, cfg: &Config) -> bool {
+        let failures = self.failures + 1;
+        let empty = if matches!(fault, Fault::Peer(PeerError::Unavailable)) {
+            self.empty + 1
+        } else {
+            0
+        };
+        empty >= cfg.max_empty || failures >= cfg.max_failures
     }
 }
 
@@ -1469,7 +1882,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
                     Fault::Bad("response id does not match the request")
                 }
                 Ok(Message::AccountRange(r)) => match self.commit_account_range(origin, limit, r) {
-                    Ok(()) => {
+                    Ok(_) => {
                         ok += 1;
                         continue;
                     }
@@ -1513,7 +1926,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
         else {
             return Err(Fault::Bad("not an AccountRange"));
         };
-        self.commit_account_range(origin, limit, r)
+        self.commit_account_range(origin, limit, r).map(|_| ())
     }
 
     fn commit_account_range(
@@ -1521,7 +1934,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
         origin: B256,
         limit: B256,
         r: crate::codec::AccountRange,
-    ) -> Result<(), Fault> {
+    ) -> Result<Vec<B256>, Fault> {
         if r.accounts.is_empty() && r.proof.is_empty() {
             return Err(PeerError::Unavailable.into());
         }
@@ -1556,11 +1969,18 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
             .filter(|_| !done)
             .and_then(|k| inc(*k))
             .filter(|k| *k <= limit);
+        let mut code_hashes = Vec::new();
+        let mut seen_codes = HashSet::new();
+        for (_, a) in &accounts {
+            if a.code_hash != KECCAK256_EMPTY && seen_codes.insert(a.code_hash) {
+                code_hashes.push(a.code_hash);
+            }
+        }
         let count = accounts.len();
         self.store
             .put_account_range(accounts, origin, limit, next, done && !crossed)?;
         crate::gauge::add_accounts(count);
-        Ok(())
+        Ok(code_hashes)
     }
 
     /// The account at `hash` alone: a range from `hash` to `hash`, proven.
@@ -1601,9 +2021,16 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
 
     // ---- storage
 
+    fn download_pipelined(&mut self) -> Result<(), SyncError> {
+        let mut f = Flight::default();
+        let r = self.storage_flight(&mut f, true);
+        self.flush(&mut f);
+        r
+    }
+
     fn storage(&mut self) -> Result<(), SyncError> {
         let mut f = Flight::default();
-        let r = self.storage_flight(&mut f);
+        let r = self.storage_flight(&mut f, false);
         self.flush(&mut f);
         r
     }
@@ -1617,22 +2044,90 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
     /// Beside them, a quarter of the requests in flight (at least one) fetch the bytecodes, which the
     /// accounts already name (geth fetches both at once): the code phase after it only asks
     /// for what is still missing. A source with one request at a time keeps the phases apart.
-    fn storage_flight(&mut self, f: &mut Flight<Work>) -> Result<(), SyncError> {
+    fn storage_flight(
+        &mut self,
+        f: &mut Flight<Work>,
+        overlap_accounts: bool,
+    ) -> Result<(), SyncError> {
         let mut streak = Streak::default();
         let mut answers: HashMap<B256, u32> = HashMap::new();
         let mut chunked: BTreeMap<B256, Chunked> = BTreeMap::new();
+        let mut accounts_open = if overlap_accounts {
+            self.store
+                .ensure_account_tasks(self.cfg.range_workers)
+                .map_err(SyncError::from)?;
+            let open = !self.store.progress().account_ranges.is_empty()
+                || self.store.progress().next_account.is_some();
+            if !open {
+                let phase = "storage";
+                crate::gauge::phase(phase);
+                self.store.phase(phase);
+            }
+            open
+        } else {
+            false
+        };
         let mut codes: VecDeque<B256> = if self.depth() > 1 && self.cfg.codes > 0 {
             self.store.missing_codes()?.into()
         } else {
             VecDeque::new()
         };
+        let mut known_codes: HashSet<B256> = codes.iter().copied().collect();
         // bad code answers beside the storage: past the limit the code phase takes the rest
         let mut code_faults = 0u32;
         let mut storage_open = true;
         loop {
             let depth = self.depth();
             let bound = self.cfg.chunk_early_slots;
-            if storage_open && code_faults < self.cfg.max_failures {
+            if accounts_open {
+                if self.store.progress().account_ranges.is_empty()
+                    && self.store.progress().next_account.is_some()
+                {
+                    self.store
+                        .ensure_account_tasks(self.cfg.range_workers)
+                        .map_err(SyncError::from)?;
+                }
+                let held_accounts: HashSet<(B256, B256)> = f
+                    .jobs
+                    .values()
+                    .filter_map(|w| match w {
+                        Work::Account(r) => Some(*r),
+                        _ => None,
+                    })
+                    .collect();
+                let max_acct = self.cfg.range_workers.max(1);
+                let mut acct_out = held_accounts.len();
+                let root = self.store.progress().root;
+                let tasks = self.store.progress().account_ranges.clone();
+                for (origin, limit) in tasks {
+                    if acct_out >= max_acct || f.len() >= depth {
+                        break;
+                    }
+                    if held_accounts.contains(&(origin, limit)) {
+                        continue;
+                    }
+                    self.id += 1;
+                    let req = Message::GetAccountRange(GetAccountRange {
+                        id: self.id,
+                        root,
+                        origin,
+                        limit,
+                        bytes: self.cfg.request_bytes,
+                    });
+                    self.launch(f, req, Work::Account((origin, limit)));
+                    acct_out += 1;
+                }
+                if self.store.progress().account_ranges.is_empty()
+                    && self.store.progress().next_account.is_none()
+                    && acct_out == 0
+                {
+                    accounts_open = false;
+                    let phase = "storage";
+                    crate::gauge::phase(phase);
+                    self.store.phase(phase);
+                }
+            }
+            if (accounts_open || storage_open) && code_faults < self.cfg.max_failures {
                 let share = (depth / 4).max(1);
                 while f
                     .jobs
@@ -1657,20 +2152,21 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
             let mut room = depth.saturating_sub(f.len());
             let mut launched = false;
             // the chunks first: they are what the end of the phase waits for
+            let stream_chunks = self.store.streams_chunk_slots();
             for (acct, c) in &mut chunked {
-                // past the memory bound the lowest open part is cut into narrow parts that the
-                // peers fetch at once; the wide parts above it wait
-                if c.held >= bound {
-                    if let Some(lowest) = c.parts.iter().position(|p| p.0.is_some()) {
-                        let made = c.refine(lowest, depth);
-                        if made > 0 && !c.bounded {
-                            c.bounded = true;
-                            self.store.phase(&format!(
-                                "storage: account {acct}: {} slots held above its lowest open part (bound {bound}); \
-                                 the next {made} answers of it are fetched at once",
-                                c.held
-                            ));
-                        }
+                if stream_chunks {
+                    c.refine_tail(depth);
+                } else if c.held >= bound {
+                    // past the memory bound, cut open idle wide parts into narrow parts that the
+                    // peers fetch at once; the wide parts above them wait
+                    let made = c.refine_bounded(depth);
+                    if made > 0 && !c.bounded {
+                        c.bounded = true;
+                        self.store.phase(&format!(
+                            "storage: account {acct}: {} slots held above its lowest open part (bound {bound}); \
+                             the next {made} answers of it are fetched at once",
+                            c.held
+                        ));
                     }
                 }
                 let ok = c.window(bound, depth);
@@ -1697,32 +2193,62 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
                     .values()
                     .filter_map(|w| match w {
                         Work::Storage((_, _, b)) => Some(b.iter().map(|(a, _)| *a)),
-                        Work::Codes(_) => None,
+                        Work::Account(_) | Work::Codes(_) => None,
                     })
                     .flatten()
                     .collect();
                 held.extend(chunked.keys().copied());
                 for (origin, batch) in
                     self.store
-                        .storage_batches(self.cfg.storage_accounts, room, &held)?
+                        .storage_batches(self.storage_accounts, room, &held)?
                 {
                     let req = self.storage_request(origin, None, &batch);
                     self.launch(f, req, Work::Storage((origin, None, batch)));
                     launched = true;
                 }
             }
-            // the storage is done when nothing of it is out: the codes still out may land, no new
-            // ones are asked for
-            if !launched && !f.jobs.values().any(|w| matches!(w, Work::Storage(_))) {
+            // the storage is done when accounts are finished and nothing of storage is out: the
+            // codes still out may land, no new ones are asked for
+            if !accounts_open
+                && !launched
+                && !f.jobs.values().any(|w| matches!(w, Work::Storage(_)))
+            {
                 storage_open = false;
             }
-            if f.len() == 0 {
+            if !accounts_open && f.len() == 0 {
                 return Ok(());
             }
             let Some((id, work, reply)) = self.reap(f) else {
                 return Ok(());
             };
             let job = match work {
+                Work::Account((origin, limit)) => {
+                    let res = reply.and_then(|m| match m {
+                        Message::AccountRange(r) => self.commit_account_range(origin, limit, r),
+                        _ => Err(Fault::Bad("not an AccountRange")),
+                    });
+                    match res {
+                        Ok(new_codes) => {
+                            streak.ok();
+                            if self.cfg.codes > 0 && !new_codes.is_empty() {
+                                let unseen: Vec<B256> = new_codes
+                                    .into_iter()
+                                    .filter(|h| known_codes.insert(*h))
+                                    .collect();
+                                if !unseen.is_empty() {
+                                    let have = self.store.has_codes(&unseen)?;
+                                    for (h, has) in unseen.into_iter().zip(have) {
+                                        if !has {
+                                            codes.push_back(h);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(fault) => self.failed(id, fault, &mut streak)?,
+                    }
+                    continue;
+                }
                 Work::Storage(job) => job,
                 Work::Codes(chunk) => {
                     let got = reply.and_then(|m| self.check_codes(&chunk, m));
@@ -1750,12 +2276,34 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
                     continue;
                 }
             };
+            let grow_bytes = if job.1.is_none() {
+                match &reply {
+                    Ok(Message::StorageRanges(a))
+                        if self.accounts_ended_below_budget(job.0, job.2.len(), a) =>
+                    {
+                        Some(codec::storage_slot_bytes(a))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let r = reply.and_then(|m| match job.1 {
                 Some(limit) => self.commit_chunk(&job, limit, m, &mut chunked),
                 None => self.commit_storage(&job, m, &mut answers, &mut chunked),
             });
             match r {
-                Ok(()) => streak.ok(),
+                Ok(()) => {
+                    streak.ok();
+                    if let Some(slot_bytes) = grow_bytes {
+                        let cap = self.cfg.storage_accounts.max(codec::MAX_LOOKUPS);
+                        let factor =
+                            usize::try_from((self.cfg.request_bytes / slot_bytes.max(1)).max(2))
+                                .unwrap_or(usize::MAX);
+                        self.storage_accounts =
+                            self.storage_accounts.saturating_mul(factor).min(cap);
+                    }
+                }
                 Err(fault) => {
                     if let (Some(limit), Some((acct, _))) = (job.1, job.2.first()) {
                         if let Some(c) = chunked.get_mut(acct) {
@@ -1768,6 +2316,24 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
                 }
             }
         }
+    }
+
+    /// A batch that starts at the first slot and ends without a proof had every account it
+    /// returned served whole. When such an answer stays below the byte budget and returned as
+    /// many slot sets as the request named accounts, the accounts ended the answer, not the
+    /// budget: the next request names twice as many accounts, up to the lookup bound of the
+    /// server. A proof means the last range was cut or started late, and fewer sets than
+    /// accounts can mean accounts the budget left out, so neither grows the count.
+    fn accounts_ended_below_budget(
+        &self,
+        origin: B256,
+        accounts: usize,
+        answer: &codec::StorageRanges,
+    ) -> bool {
+        origin == B256::ZERO
+            && answer.proof.is_empty()
+            && answer.slots.len() == accounts
+            && codec::storage_end(answer, self.cfg.request_bytes) == codec::StorageEnd::AccountsDone
     }
 
     fn storage_request(
@@ -1893,12 +2459,20 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
         let Some(c) = chunked.get_mut(&acct) else {
             return Ok(());
         };
-        // a full answer (more to come) says how wide one answer of this account is
-        if let (true, Some(l)) = (more, keys.last()) {
-            let span = U256::from_be_bytes(l.0) - U256::from_be_bytes(origin.0) + U256::from(1u8);
-            c.width = Some(span);
-        }
-        let slots = c.take(limit, next, slots);
+        let slot_bytes = codec::storage_slot_bytes(&r);
+        c.observe_width(
+            origin,
+            limit,
+            keys.last().copied(),
+            more,
+            slot_bytes,
+            self.cfg.request_bytes,
+        );
+        let slots = if self.store.streams_chunk_slots() {
+            c.take_streaming(limit, next, slots)
+        } else {
+            c.take(limit, next, slots)
+        };
         let cursor = c.cursor();
         if cursor.is_none() {
             chunked.remove(&acct);
@@ -1913,19 +2487,44 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
 
     fn codes(&mut self) -> Result<(), SyncError> {
         let mut f = Flight::default();
+        self.codes_split.set(None);
+        self.codes_passes += 1;
+        let started = std::time::Instant::now();
         let r = self.codes_flight(&mut f);
+        let before_flush = started.elapsed();
+        if let Some((scan, _, missing)) = self.codes_split.get() {
+            self.codes_split
+                .set(Some((scan, before_flush.saturating_sub(scan), missing)));
+        }
         self.flush(&mut f);
+        if let Some((scan, fetch, missing)) = self.codes_split.get() {
+            let flush = started.elapsed().saturating_sub(before_flush);
+            eprintln!(
+                "snap: codes split: pass {}, scan {} ms, fetch {} ms, flush {} ms, missing {}",
+                self.codes_passes,
+                scan.as_millis(),
+                fetch.as_millis(),
+                flush.as_millis(),
+                missing
+            );
+        }
         r
     }
 
     /// Bytecode requests, up to one per idle peer at once. A request that failed, and the codes a
     /// peer left out of its answer, are asked for again, first.
     fn codes_flight(&mut self, f: &mut Flight<Vec<B256>>) -> Result<(), SyncError> {
+        let scan_started = std::time::Instant::now();
         let mut need: VecDeque<B256> = self.store.missing_codes()?.into();
+        let scan = scan_started.elapsed();
         // a phase that runs for hours says how far it is: held, still missing and the rate
         let (total, start) = (need.len(), std::time::Instant::now());
+        self.codes_split
+            .set(Some((scan, std::time::Duration::ZERO, total)));
         let mut said = start;
         let mut streak = Streak::default();
+        let mut wanted_rebuilt = false;
+        let mut dropped: HashSet<B256> = HashSet::new();
         loop {
             while f.len() < self.depth() && !need.is_empty() {
                 let n = need.len().min(self.cfg.codes);
@@ -1969,8 +2568,47 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
                     chunk.iter().map(|h| gave.contains(h)).collect()
                 }
                 Err(fault) => {
-                    self.failed(id, fault, &mut streak)?;
-                    vec![false; chunk.len()]
+                    let unavailable = matches!(fault, Fault::Peer(PeerError::Unavailable));
+                    if unavailable && wanted_rebuilt {
+                        need.retain(|h| !dropped.contains(h));
+                        let held: Vec<bool> = chunk.iter().map(|h| dropped.contains(h)).collect();
+                        if held.iter().all(|done| *done) {
+                            continue;
+                        }
+                        self.failed(id, fault, &mut streak)?;
+                        held
+                    } else if unavailable && streak.would_end(&fault, self.cfg) {
+                        // Earlier empty answers stay on the retry path. Rebuild only when
+                        // this failure would end the pass, and only when the cache may
+                        // still name a superseded hash.
+                        if !self.store.wanted_codes_exact() {
+                            let mut watch: HashSet<B256> = need.iter().copied().collect();
+                            watch.extend(chunk.iter().copied());
+                            for job in f.jobs.values() {
+                                watch.extend(job.iter().copied());
+                            }
+                            self.store.rebuild_wanted_codes()?;
+                            wanted_rebuilt = true;
+                            let watch: Vec<B256> = watch.into_iter().collect();
+                            let named = self.store.codes_named_by_accounts(&watch)?;
+                            for (h, named) in watch.into_iter().zip(named) {
+                                if !named {
+                                    dropped.insert(h);
+                                }
+                            }
+                            need.retain(|h| !dropped.contains(h));
+                            let held: Vec<bool> =
+                                chunk.iter().map(|h| dropped.contains(h)).collect();
+                            if held.iter().all(|done| *done) {
+                                continue;
+                            }
+                        }
+                        self.failed(id, fault, &mut streak)?;
+                        vec![false; chunk.len()]
+                    } else {
+                        self.failed(id, fault, &mut streak)?;
+                        vec![false; chunk.len()]
+                    }
                 }
             };
             for (h, _) in chunk
@@ -2090,7 +2728,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
         f: &mut Flight<(usize, usize)>,
         missing: &[(Option<B256>, Nibbles, B256)],
     ) -> Result<(), SyncError> {
-        let step = self.cfg.nodes.max(1);
+        let step = node_step(missing.len(), self.cfg.nodes, self.depth());
         let mut todo: VecDeque<(usize, usize)> = (0..missing.len())
             .step_by(step)
             .map(|at| (at, (at + step).min(missing.len())))
@@ -2102,6 +2740,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
                     break;
                 };
                 let req = self.nodes_request(&missing[from..to]);
+                self.node_reqs += 1;
                 self.launch(f, req, (from, to));
             }
             if f.len() == 0 {
@@ -2256,8 +2895,19 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
     /// leaves under it (the reconcile after a pivot move, where it differs).
     fn heal_top_down(&mut self, start: HealFront, blind_root: bool) -> Result<(), SyncError> {
         let is_blind = |acct: &Option<B256>, p: &Nibbles| {
-            (1..BLIND_DEPTH).contains(&p.len()) || (blind_root && acct.is_none() && p.is_empty())
+            let limit = if acct.is_some() {
+                STORAGE_BLIND_DEPTH
+            } else {
+                BLIND_DEPTH
+            };
+            (1..limit).contains(&p.len()) || (blind_root && acct.is_none() && p.is_empty())
         };
+        let storage_roots: HashMap<B256, B256> = start
+            .iter()
+            .filter_map(|(a, p, h)| (*a).filter(|_| p.is_empty()).map(|acct| (acct, *h)))
+            .collect();
+        let mut escalated: HashSet<B256> = HashSet::new();
+        let mut diff_counts: BTreeMap<B256, usize> = BTreeMap::new();
         self.store.heal_pass_start();
         let mut queue: std::collections::VecDeque<_> = start.into();
         let (mut checked, mut fetched, mut said) = (0u64, 0u64, std::time::Instant::now());
@@ -2268,6 +2918,9 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
             std::time::Duration::ZERO,
             std::time::Duration::ZERO,
         );
+        // the bulk storage fetch of escalated accounts, outside the three timers above
+        let mut t_bulk = std::time::Duration::ZERO;
+        let (reqs0, moves0) = (self.node_reqs, crate::gauge::snapshot().moves);
         while !queue.is_empty() {
             if said.elapsed().as_secs() >= 30 {
                 said = std::time::Instant::now();
@@ -2289,23 +2942,93 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
             let n = queue.len().min(self.cfg.nodes.max(1) * self.depth());
             let mut differ = Vec::new();
             let t = std::time::Instant::now();
-            // below the root, the top levels of a moved trie all differ: they are fetched
-            // without hashing the leaves under each (one pass over the state per level saved)
+            // Check O(1) cached upper subtree hashes first so unchanged subtrees are skipped
+            // without scanning flat rows or fetching nodes, and dirty cached subtrees go straight
+            // to node fetch without scanning flat rows.
             let batch: Vec<_> = queue.drain(queue.len() - n..).collect();
-            let look: Vec<(Option<B256>, Nibbles)> = batch
-                .iter()
-                .filter(|(a, p, _)| !is_blind(a, p))
-                .map(|(a, p, _)| (*a, *p))
-                .collect();
-            let mut roots = self.store.leaf_roots(&look)?.into_iter();
-            for (acct, path, h) in batch {
-                let blind = is_blind(&acct, &path);
-                if blind || roots.next() != Some(h) {
+            let batch_keys: Vec<(Option<B256>, Nibbles)> =
+                batch.iter().map(|(a, p, _)| (*a, *p)).collect();
+            let cached_roots = self.store.cached_leaf_roots(&batch_keys);
+            let mut resolved: Vec<Option<bool>> = Vec::with_capacity(batch.len());
+            let mut look: Vec<(Option<B256>, Nibbles)> = Vec::new();
+            for ((acct, path, h), cached) in batch.iter().zip(cached_roots) {
+                if let Some(cached) = cached {
+                    resolved.push(Some(cached != *h));
+                } else if is_blind(acct, path) {
+                    resolved.push(Some(true));
+                } else {
+                    resolved.push(None);
+                    look.push((*acct, *path));
+                }
+            }
+            let mut roots = if look.is_empty() {
+                Vec::new().into_iter()
+            } else {
+                self.store.leaf_roots(&look)?.into_iter()
+            };
+            for ((acct, path, h), state) in batch.into_iter().zip(resolved) {
+                let differs = match state {
+                    Some(d) => d,
+                    None => roots.next() != Some(h),
+                };
+                if differs {
                     differ.push((acct, path, h));
                 }
             }
             t_check += t.elapsed();
             checked += u64::try_from(n).unwrap_or(u64::MAX);
+            if !storage_roots.is_empty() && !differ.is_empty() {
+                for (acct, path, _) in &differ {
+                    if let Some(a) = acct {
+                        if !is_blind(acct, path)
+                            && storage_roots.contains_key(a)
+                            && !escalated.contains(a)
+                        {
+                            *diff_counts.entry(*a).or_default() += 1;
+                        }
+                    }
+                }
+                let heavy: Vec<(B256, usize)> = diff_counts
+                    .iter()
+                    .filter(|(a, c)| **c >= HEAVY_STORAGE_HEAL_THRESHOLD && !escalated.contains(*a))
+                    .map(|(a, c)| (*a, *c))
+                    .collect();
+                // Every heavy account of this round is escalated together: their bulk storage
+                // ranges share the request pipeline, so idle peers fetch different accounts and
+                // different chunks of one large account at once.
+                let mut bulk: Vec<(B256, B256)> = Vec::new();
+                for (acct, count) in heavy {
+                    escalated.insert(acct);
+                    if let Some(&sroot) = storage_roots.get(&acct) {
+                        // Already downloaded in bulk at this storage root, or the held slots
+                        // already hash to it: trie-node healing is cheaper than dropping the
+                        // slots and fetching the whole storage trie again.
+                        let slot_probe = count
+                            .saturating_mul(BULK_REDOWNLOAD_SLOT_MULTIPLIER)
+                            .clamp(BULK_REDOWNLOAD_MIN_SLOTS, BULK_REDOWNLOAD_MAX_PROBE);
+                        let keep_trie_heal = self.store.bulk_storage_done(&acct, sroot)
+                            || self.store.cached_leaf_root(Some(acct), &Nibbles::default())
+                                == Some(sroot)
+                            || self.store.storage_exceeds_slots(&acct, slot_probe);
+                        if keep_trie_heal {
+                            continue;
+                        }
+                    }
+                    differ.retain(|(a, _, _)| *a != Some(acct));
+                    queue.retain(|(a, _, _)| *a != Some(acct));
+                    if let Some(&sroot) = storage_roots.get(&acct) {
+                        self.store.phase(&format!(
+                            "heal: escalating heavy storage account {acct} ({count} differing paths) to bulk GetStorageRanges"
+                        ));
+                        bulk.push((acct, sroot));
+                    }
+                }
+                if !bulk.is_empty() {
+                    let t = std::time::Instant::now();
+                    self.heal_storage_ranges(&bulk)?;
+                    t_bulk += t.elapsed();
+                }
+            }
             if differ.is_empty() {
                 continue;
             }
@@ -2329,16 +3052,198 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
             t_apply += t.elapsed();
         }
         if checked > 0 {
+            let g = crate::gauge::snapshot();
             self.store.phase(&format!(
-                "heal pass done in {} s: {checked} paths checked ({} s), {fetched} nodes fetched ({} s), {} s applying{}",
+                "heal pass done in {} s: {checked} paths checked ({} ms), {fetched} nodes fetched ({} ms), {} ms applying, {} ms bulk storage; {} GetTrieNodes requests, pipeline depth {}, {} snap peers, {} pivot moves{}",
                 t0.elapsed().as_secs(),
-                t_check.as_secs(),
-                t_fetch.as_secs(),
-                t_apply.as_secs(),
+                t_check.as_millis(),
+                t_fetch.as_millis(),
+                t_apply.as_millis(),
+                t_bulk.as_millis(),
+                self.node_reqs - reqs0,
+                self.depth(),
+                g.peers,
+                g.moves.saturating_sub(moves0),
                 self.store.heal_check_note()
             ));
         }
         Ok(())
+    }
+
+    /// Downloads and verifies the full storage of every escalated account in `accounts`
+    /// (`(account, storage root)`) with bulk `GetStorageRanges` requests, up to one request per
+    /// idle peer at once.
+    ///
+    /// Each account starts as one run of answers from key 0. An account still part way after
+    /// [`CHUNK_AFTER`] answers is split into [`Config::storage_chunks`] chunks, as in the storage
+    /// phase, and its chunks are fetched at once, beside the other accounts. The slots of a split
+    /// account reach the store in key order ([`Chunked::take`]), and the store's cursor is the
+    /// start of its lowest open chunk. A source that answers one request at a time fetches them
+    /// one after another.
+    fn heal_storage_ranges(&mut self, accounts: &[(B256, B256)]) -> Result<(), SyncError> {
+        let mut f = Flight::default();
+        let r = self.heal_storage_flight(&mut f, accounts);
+        self.flush(&mut f);
+        r
+    }
+
+    fn heal_storage_flight(
+        &mut self,
+        f: &mut Flight<HealBulkJob>,
+        accounts: &[(B256, B256)],
+    ) -> Result<(), SyncError> {
+        for (acct, _) in accounts {
+            self.store.reset_storage_for_range_sync(acct)?;
+        }
+        // accounts still fetched as one run: (storage root, next origin, answers, in flight)
+        let mut runs: BTreeMap<B256, (B256, B256, u32, bool)> = BTreeMap::new();
+        for (acct, sroot) in accounts {
+            runs.entry(*acct).or_insert((*sroot, B256::ZERO, 0, false));
+        }
+        let mut chunked: BTreeMap<B256, Chunked> = BTreeMap::new();
+        let mut streak = Streak::default();
+        loop {
+            let depth = self.depth();
+            let bound = self.cfg.chunk_early_slots;
+            // the chunks first: they are what a large account waits for
+            for (acct, c) in &mut chunked {
+                if f.len() >= depth {
+                    break;
+                }
+                if c.held >= bound {
+                    if let Some(lowest) = c.parts.iter().position(|p| p.0.is_some()) {
+                        c.refine(lowest, depth);
+                    }
+                }
+                let ok = c.window(bound, depth);
+                for (i, (cursor, limit, held)) in c.parts.iter_mut().enumerate() {
+                    if f.len() >= depth {
+                        break;
+                    }
+                    if !ok[i] {
+                        continue;
+                    }
+                    if let (Some(o), false) = (*cursor, *held) {
+                        *held = true;
+                        let batch = vec![(*acct, c.root)];
+                        let req = self.storage_request(o, Some(*limit), &batch);
+                        self.launch(f, req, HealBulkJob::Chunk(*acct, o, *limit));
+                    }
+                }
+            }
+            for (acct, (sroot, origin, _, held)) in &mut runs {
+                if f.len() >= depth {
+                    break;
+                }
+                if *held {
+                    continue;
+                }
+                *held = true;
+                let batch = vec![(*acct, *sroot)];
+                let req = self.storage_request(*origin, None, &batch);
+                self.launch(f, req, HealBulkJob::Run(*acct, *origin));
+            }
+            if f.len() == 0 {
+                return Ok(());
+            }
+            let Some((id, job, reply)) = self.reap(f) else {
+                return Ok(());
+            };
+            match job {
+                HealBulkJob::Run(acct, origin) => {
+                    let Some(&(sroot, _, _, _)) = runs.get(&acct) else {
+                        continue;
+                    };
+                    match reply.and_then(|m| Self::heal_run_answer(sroot, origin, m)) {
+                        Ok((slots, next)) => {
+                            streak.ok();
+                            let stored = slots.len();
+                            self.store.put_slots(vec![(acct, slots, next)])?;
+                            crate::gauge::add_slots(stored);
+                            match next {
+                                None => {
+                                    runs.remove(&acct);
+                                    self.store.mark_storage_verified(&acct, sroot);
+                                    self.store.note_bulk_storage_done(&acct, sroot);
+                                }
+                                Some(n) => {
+                                    let mut split = false;
+                                    if let Some(run) = runs.get_mut(&acct) {
+                                        run.1 = n;
+                                        run.2 += 1;
+                                        run.3 = false;
+                                        split = run.2 >= CHUNK_AFTER && self.cfg.storage_chunks > 1;
+                                    }
+                                    if split {
+                                        let chunks = self.cfg.storage_chunks;
+                                        chunked.insert(acct, Chunked::split(sroot, n, chunks));
+                                        runs.remove(&acct);
+                                    }
+                                }
+                            }
+                        }
+                        Err(fault) => {
+                            if let Some(run) = runs.get_mut(&acct) {
+                                run.3 = false;
+                            }
+                            self.failed(id, fault, &mut streak)?;
+                        }
+                    }
+                }
+                HealBulkJob::Chunk(acct, origin, limit) => {
+                    let job: StorageJob = (origin, Some(limit), {
+                        let root = chunked.get(&acct).map_or(B256::ZERO, |c| c.root);
+                        vec![(acct, root)]
+                    });
+                    let r = reply.and_then(|m| self.commit_chunk(&job, limit, m, &mut chunked));
+                    match r {
+                        Ok(()) => {
+                            streak.ok();
+                            if !chunked.contains_key(&acct) {
+                                let sroot = job.2[0].1;
+                                self.store.mark_storage_verified(&acct, sroot);
+                                self.store.note_bulk_storage_done(&acct, sroot);
+                            }
+                        }
+                        Err(fault) => {
+                            if let Some(c) = chunked.get_mut(&acct) {
+                                for p in c.parts.iter_mut().filter(|p| p.1 == limit) {
+                                    p.2 = false;
+                                }
+                            }
+                            self.failed(id, fault, &mut streak)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// One answer of an account fetched as one run from `origin`: checked like the serial
+    /// download, giving its slots and the next origin (`None` once the account is complete).
+    fn heal_run_answer(sroot: B256, origin: B256, reply: Message) -> Result<HealRunAnswer, Fault> {
+        let Message::StorageRanges(r) = reply else {
+            return Err(Fault::Bad("not a StorageRanges"));
+        };
+        if r.slots.is_empty() && r.proof.is_empty() {
+            return Err(PeerError::Unavailable.into());
+        }
+        if r.slots.len() > 1 {
+            return Err(Fault::Bad("more slot sets than accounts"));
+        }
+        if r.proof.len() > MAX_PROOF_NODES {
+            return Err(Fault::Bad("too many proof nodes"));
+        }
+        let set = r.slots.first().map_or(&[][..], Vec::as_slice);
+        let keys: Vec<B256> = set.iter().map(|slot| slot.hash).collect();
+        let values: Vec<Bytes> = set.iter().map(|slot| slot.body.clone()).collect();
+        let slots = set
+            .iter()
+            .map(|slot| Ok((slot.hash, slot_value(&slot.body)?)))
+            .collect::<Result<Vec<_>, Fault>>()?;
+        let more = verify_range(sroot, origin, &keys, &values, &r.proof)?;
+        let next = more.then(|| keys.last().and_then(|k| inc(*k))).flatten();
+        Ok((slots, next))
     }
 
     fn apply_node(
@@ -2459,6 +3364,12 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
     fn verify(&mut self) -> Result<(), SyncError> {
         let want = self.store.progress().root;
         let got = self.store.finish_root()?;
+        #[cfg(test)]
+        let got = if FAIL_VERIFY_ONCE.with(|f| f.replace(false)) {
+            B256::ZERO
+        } else {
+            got
+        };
         if got != want {
             return Err(SyncError::Root { got, want });
         }
@@ -2654,6 +3565,131 @@ mod chunk_window {
         assert_eq!(c.take(key(3999), None, vec![slot(3001)]), vec![slot(3001)]);
         assert_eq!(c.cursor(), None);
     }
+
+    /// Slots held above the lowest open part are released in key order, and the buffers that
+    /// held them give their capacity back. Keeping that capacity lets a large account retain
+    /// every slot it has already handed to the store.
+    #[test]
+    fn drained_early_parts_release_their_slot_capacity() {
+        let mut c = Chunked::split(B256::ZERO, B256::ZERO, 4);
+        let slot = |v: u64| (key(v), U256::from(v + 1));
+        let held: Vec<_> = (2_000..6_096).map(slot).collect();
+        let limit1 = c.parts[1].1;
+        assert!(c.take(limit1, None, held).is_empty());
+        assert_eq!(c.held, 4_096);
+        assert!(c.early[1].capacity() >= 4_096);
+
+        let limit0 = c.parts[0].1;
+        let out = c.take(limit0, None, vec![slot(1)]);
+        assert_eq!(out.len(), 4_097);
+        assert_eq!(out[0], slot(1));
+        assert_eq!(out[1], slot(2_000));
+        assert_eq!(c.held, 0);
+        let kept: usize = c.early.iter().map(Vec::capacity).sum();
+        assert_eq!(
+            kept, 0,
+            "drained early parts kept capacity for {kept} slots"
+        );
+
+        // the next open part repeats the hold; released capacity must not accumulate
+        let limit3 = c.parts[3].1;
+        let held: Vec<_> = (8_000..12_096).map(slot).collect();
+        assert!(c.take(limit3, None, held).is_empty());
+        let limit2 = c.parts[2].1;
+        let out = c.take(limit2, None, vec![slot(7_000)]);
+        assert_eq!(out.len(), 4_097);
+        assert_eq!(c.held, 0);
+        let kept: usize = c.early.iter().map(Vec::capacity).sum();
+        assert_eq!(kept, 0, "a later drain kept capacity for {kept} slots");
+    }
+
+    #[test]
+    fn streaming_chunked_delivers_out_of_order_with_zero_held_and_refines_tail() {
+        let mut c = Chunked::split(B256::ZERO, B256::ZERO, 4);
+        let slot = |v: u64| (key(v), U256::from(v));
+        let lim3 = c.parts[3].1;
+        let lim2 = c.parts[2].1;
+        let lim1 = c.parts[1].1;
+        let out3 = c.take_streaming(lim3, None, vec![slot(300)]);
+        assert_eq!(out3, vec![slot(300)]);
+        assert_eq!(c.held, 0, "streaming never holds slots in early");
+        assert!(c.early.iter().all(Vec::is_empty));
+        assert_eq!(c.cursor(), Some(B256::ZERO));
+        let _ = c.take_streaming(lim2, None, vec![slot(200)]);
+        let _ = c.take_streaming(lim1, None, vec![slot(100)]);
+        // Only part 0 remains open; tail refinement cuts it up to depth
+        c.width = Some(U256::from_be_bytes(c.parts[0].1 .0) / U256::from(100u8));
+        let made = c.refine_tail(4);
+        assert_eq!(
+            made, 3,
+            "tail refinement opens up to depth total open parts"
+        );
+        assert_eq!(c.parts.iter().filter(|p| p.0.is_some()).count(), 4);
+    }
+
+    #[test]
+    fn refine_bounded_splits_next_idle_wide_part_when_lowest_is_in_flight() {
+        let mut c = Chunked::split(B256::ZERO, B256::ZERO, 4);
+        c.parts[0] = (Some(key(0)), key(999), true);
+        c.parts[1] = (Some(key(1000)), key(100_999), false);
+        c.width = Some(U256::from(1000u64));
+        c.held = 10;
+        let made = c.refine_bounded(4);
+        assert_eq!(made, 3, "refines the next idle wide part to fill depth");
+        let ok = c.window(10, 4);
+        assert_eq!(ok.iter().filter(|o| **o).count(), 4);
+    }
+
+    #[test]
+    fn split_account_space_scales_up_to_32_and_default_range_workers_is_16() {
+        assert_eq!(Config::default().range_workers, 16);
+        for n in [16usize, 32] {
+            let ranges = split_account_space(n);
+            assert_eq!(ranges.len(), n);
+            assert_eq!(ranges[0].0, B256::ZERO);
+            assert_eq!(ranges[n - 1].1, B256::repeat_byte(0xff));
+            for w in ranges.windows(2) {
+                let prev_hi = U256::from_be_bytes(w[0].1 .0);
+                let next_lo = U256::from_be_bytes(w[1].0 .0);
+                assert_eq!(prev_hi + U256::from(1u8), next_lo);
+            }
+        }
+    }
+
+    /// A rate-limited or partial chunk answer (`more == true` with slot_bytes << request_bytes)
+    /// scales its key span up to 90% of `request_bytes` instead of poisoning narrow chunk width
+    /// downward for fast peers; a sparse narrow chunk finishing below half the budget widens back.
+    #[test]
+    fn observe_width_normalizes_small_answers_and_widens_on_sparse_chunks() {
+        let mut c = Chunked::split(B256::ZERO, B256::ZERO, 2);
+        let budget = 2 * 1024 * 1024;
+        c.observe_width(
+            key(0),
+            key(100_000),
+            Some(key(999)),
+            true,
+            256 * 1024,
+            budget,
+        );
+        let w = c.width.expect("width recorded");
+        assert!(
+            w >= U256::from(7_000u64) && w <= U256::from(7_300u64),
+            "expected budget-normalized width ~7200, got {w}"
+        );
+
+        c.observe_width(key(0), key(100_000), Some(key(9_999)), true, budget, budget);
+        assert_eq!(c.width, Some(U256::from(8_999u64)));
+
+        c.observe_width(
+            key(0),
+            key(8_999),
+            Some(key(8_500)),
+            false,
+            128 * 1024,
+            budget,
+        );
+        assert_eq!(c.width, Some(U256::from(17_998u64)));
+    }
 }
 
 #[cfg(test)]
@@ -2672,5 +3708,35 @@ mod disk_lengths {
             dec_account_ranges(&ok),
             Some(vec![(B256::ZERO, B256::repeat_byte(0xff))])
         );
+    }
+}
+
+#[cfg(test)]
+mod node_batches {
+    use super::*;
+
+    /// Full batches already fill the pipeline: the batch size stays `nodes`.
+    #[test]
+    fn full_batches_that_fill_the_pipeline_keep_the_batch_size() {
+        assert_eq!(node_step(20_000, 1024, 16), 1024);
+        assert_eq!(node_step(16 * 1024, 1024, 16), 1024);
+        // a source that answers one request at a time
+        assert_eq!(node_step(500, 1024, 1), 1024);
+        assert_eq!(node_step(0, 1024, 1), 1024);
+    }
+
+    /// Fewer full batches than the pipeline holds: the paths are split so up to `depth`
+    /// requests go out, one per idle peer.
+    #[test]
+    fn few_batches_are_split_across_the_pipeline() {
+        let step = node_step(2_000, 1024, 16);
+        assert_eq!(step, 125);
+        assert_eq!(2_000usize.div_ceil(step), 16);
+        // one full batch over 8 slots
+        assert_eq!(node_step(1024, 1024, 8), 128);
+        // fewer paths than slots: one path per request
+        assert_eq!(node_step(5, 1024, 16), 1);
+        // never above `nodes`
+        assert!(node_step(3_000, 1024, 2) <= 1024);
     }
 }

@@ -112,6 +112,7 @@ fn run(gas_limit: u64) -> Result<BlockOutcome, ExecError> {
         transactions: vec![],
         uncles: vec![],
         withdrawals: Some(vec![]),
+        epoch_proof: None,
     };
     execute_unsealed(&spec(), &w, &header, header.coinbase, &body, &parent, &w)
 }
@@ -268,6 +269,7 @@ fn devnet1_full_dequeue_reads_the_stride_from_the_bytecode() {
         transactions: vec![],
         uncles: vec![],
         withdrawals: Some(vec![]),
+        epoch_proof: None,
     };
     let out = execute_unsealed(&spec(), &w, &header, header.coinbase, &body, &parent, &w)
         .expect("devnet-1 full dequeue fits at 60,000,000");

@@ -7,7 +7,7 @@ use xone_chainspec::{ChainSpec, V2};
 use xone_primitives::{ExtraFieldsV2, Header};
 
 use super::{
-    gap_snapshot::SnapshotV2,
+    gap_snapshot::{gap_number, SnapshotV2},
     masternodes::{first_v2_block, max_masternodes},
     readiness, Error,
 };
@@ -50,10 +50,26 @@ pub fn of_header(v2: &V2, epoch: u64, h: &Header) -> Result<(bool, u64), Error> 
     if h.number <= v2.switch_block {
         return is_epoch_switch(v2, epoch, h.number, None);
     }
-    let fields = h.extra_fields_v2().map_err(|_| Error::Missing {
-        what: "V2 extra fields",
-        number: h.number,
-    })?;
+    let fields = match h.extra_fields_v2() {
+        Ok(fields) => fields,
+        // WP v0.6: ExtraFieldsV3 carries the same round and QC `proposed_block_info`.
+        Err(_) => match h.extra_fields_v3() {
+            Ok(e3) => ExtraFieldsV2 {
+                round: e3.round,
+                quorum_cert: xone_primitives::QuorumCert {
+                    proposed_block_info: e3.quorum_cert.proposed_block_info,
+                    signatures: Vec::new(),
+                    gap_number: e3.quorum_cert.gap_number,
+                },
+            },
+            Err(_) => {
+                return Err(Error::Missing {
+                    what: "V2 extra fields",
+                    number: h.number,
+                })
+            }
+        },
+    };
     is_epoch_switch(v2, epoch, h.number, Some(&fields))
 }
 
@@ -69,6 +85,46 @@ pub fn of_header_spec(spec: &ChainSpec, h: &Header) -> Result<(bool, u64), Error
     }
     let v2 = spec.xdpos.v2.as_ref().ok_or(Error::NoV2)?;
     of_header(v2, spec.xdpos.epoch, h)
+}
+
+/// leanSig consensus, devnet only: r0 named by header `h` when it is an epoch-switch block at or
+/// above `pqLeanSigConsensusBlock`: the round of its quorum certificate (its parent) plus one. The first such block of a chain is the
+/// activation switch block; a caller that scans picks the first. `None` for any other header.
+pub fn leansig_switch_origin(spec: &ChainSpec, h: &Header) -> Option<u64> {
+    switch_origin_at(spec, spec.pq_leansig_consensus_block, h)
+}
+
+/// [`leansig_switch_origin`] for the leanSig `0x0018` row `pqLeanSigP2ConsensusBlock`: r0' of the
+/// paper leaf rule `(round - r0') * 3 + type`, named by the first epoch-switch block at or above
+/// that row (activation rule 2).
+pub fn leansig_p2_switch_origin(spec: &ChainSpec, h: &Header) -> Option<u64> {
+    switch_origin_at(spec, spec.pq_leansig_p2_consensus_block, h)
+}
+
+fn switch_origin_at(spec: &ChainSpec, row: xone_chainspec::ForkBlock, h: &Header) -> Option<u64> {
+    let xone_chainspec::ForkBlock::At(row) = row else {
+        return None;
+    };
+    // the V2 switch block is a switch by rule, but it is the last V1 block: it has no QC
+    let first_v2 = spec.xdpos.v2.as_ref().map_or(0, |v| v.switch_block + 1);
+    if h.number < row.max(first_v2) || !of_header_spec(spec, h).ok()?.0 {
+        return None;
+    }
+    let (_, parent, _) = h.v2_or_v3_qc_meta().ok()?;
+    parent.round.checked_add(1)
+}
+
+pub fn seal_switch(spec: &ChainSpec, h: &Header, parent_switch: u64) -> Result<u64, Error> {
+    Ok(if of_header_spec(spec, h)?.0 {
+        h.number
+    } else {
+        parent_switch
+    })
+}
+
+pub fn seal_gap(spec: &ChainSpec, h: &Header, parent_switch: u64) -> Result<u64, Error> {
+    let own = seal_switch(spec, h, parent_switch)?;
+    gap_number(own, spec.xdpos.epoch, spec.xdpos.gap)
 }
 
 /// geth `isEpochSwitchAtRound` (`engine_v2/timeout.go:505-526`): whether a block of `round` on this
@@ -159,7 +215,9 @@ pub fn lists(
 }
 
 /// v0.5 Deadline 1 (whitepaper section 6.5): an epoch switch after `deadline1Block` excludes
-/// candidates without a valid PQ vote key from the pool before the `maxMasternodes` cut, so keyed
+/// candidates without an effective PQ key from the pool before the `maxMasternodes` cut. `vote_keys`
+/// is the membership map (`hybrid::member_keys`): a key of any scheme counts, and a revoked key
+/// (empty) does not (spec `pq-v06-params.md` section 6.3). Keyed
 /// standby candidates fill the vacated seats. `deadline1Block == 0` disables it, as
 /// does a switch at the deadline itself. The penalties are not changed. When the filter would empty
 /// the derived set, the unfiltered derived set is kept. Without the loaded vote keys of the gap
@@ -177,11 +235,11 @@ fn deadline1_masternodes(
         what: "PQ vote keys of the gap block",
         number: gap,
     })?;
-    let id = xone_evm::fees::hybrid_pq_id(spec).unwrap_or(xone_evm::fees::NO_PQ_ID);
+    // membership never depends on the key scheme: a key of any scheme keeps the seat
     let kept: Vec<Address> = pool
         .iter()
         .copied()
-        .filter(|a| readiness::registered_for(id, keys, a))
+        .filter(|a| keys.get(a).is_some_and(|k| !k.is_empty()))
         .collect();
     if !kept.is_empty() {
         let filtered = readiness::masternodes(

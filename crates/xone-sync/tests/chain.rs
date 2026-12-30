@@ -679,7 +679,7 @@ fn a_block_the_executor_cannot_place_is_not_recorded_invalid() {
             header: &xone_primitives::Header,
             _: &xone_consensus::verify::Body,
         ) -> Result<xone_sync::executor::Execution, xone_sync::executor::ExecError> {
-            Err(xone_sync::executor::ExecError::Failed(format!(
+            Err(xone_sync::executor::ExecError::NoState(format!(
                 "block {} does not extend the tip 0: side branches are not executed yet",
                 header.number
             )))

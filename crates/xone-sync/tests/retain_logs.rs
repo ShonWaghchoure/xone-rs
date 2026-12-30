@@ -146,7 +146,8 @@ fn prune_keeps_windowed_addresses_and_getlogs_gate_follows() {
     );
     let mut s = chain_with_logs(&fresh("db"), a, b);
     // A for the whole range, B only from block 8, C never kept
-    s.set_retain_logs(vec![(a, Window::Full), (b, Window::Before(8))]);
+    s.set_retain_logs(vec![(a, Window::Full), (b, Window::Before(8))])
+        .unwrap();
     s.prune_parts(1, 1, 9).unwrap();
     for n in 1..=8 {
         assert!(row(&s, n, 0), "A is kept at {n}");
@@ -184,10 +185,12 @@ fn without_a_list_nothing_is_kept() {
 fn a_risen_window_floor_deletes_the_rows_it_passed() {
     let (a, b) = (Address::repeat_byte(0xaa), Address::repeat_byte(0xbb));
     let mut s = chain_with_logs(&fresh("rise"), a, b);
-    s.set_retain_logs(vec![(a, Window::Full), (b, Window::Before(8))]);
+    s.set_retain_logs(vec![(a, Window::Full), (b, Window::Before(8))])
+        .unwrap();
     s.prune_parts(1, 1, 9).unwrap();
     assert!(row(&s, 8, 1), "B is kept at 8 while its floor is 8");
-    s.set_retain_logs(vec![(a, Window::Full), (b, Window::Before(10))]);
+    s.set_retain_logs(vec![(a, Window::Full), (b, Window::Before(10))])
+        .unwrap();
     s.prune_parts(1, 1, 12).unwrap();
     assert!(!row(&s, 8, 1), "B's floor passed 8");
     assert!(row(&s, 10, 1), "B is kept at 10, its new floor");
@@ -213,7 +216,8 @@ fn rising_window_floors_leave_the_rows_of_the_latest_floor() {
         let mut s = chain_with_logs(&fresh(&format!("rise-prop-{seed}")), a, b);
         let (mut floor, mut to) = (2 + below(4), 2 + below(3));
         while to <= 12 {
-            s.set_retain_logs(vec![(a, Window::Full), (b, Window::Before(floor))]);
+            s.set_retain_logs(vec![(a, Window::Full), (b, Window::Before(floor))])
+                .unwrap();
             s.prune_parts(1, 1, to).unwrap();
             for n in 1..to {
                 assert!(row(&s, n, 0), "seed {seed}: A at {n}");
@@ -319,4 +323,36 @@ fn a_finished_log_index_rebuild_survives_a_restart() {
     let (blocks, cov) = s.log_index_hint(12, 12, &[a], &[]).unwrap();
     assert_eq!((blocks, cov), (vec![12], (0, 12)));
     assert_eq!(s.raw_get(T::Meta, b"logindex_rebuild").unwrap(), None);
+}
+
+/// A bitmap index with no coverage (as a datadir whose history came without index rows) is filled
+/// by the catch-up from the head down, and claims only what it has filled.
+#[test]
+fn the_log_index_catch_up_fills_from_the_head_down() {
+    let (a, b) = (Address::repeat_byte(0xaa), Address::repeat_byte(0xbb));
+    let want = chain_with_logs(&fresh("catch-want"), a, b);
+    let dir = fresh("catch");
+    let s = chain_with_logs(&dir, a, b);
+    assert_eq!(s.log_index_status().unwrap().version, 2);
+    let env = s.env();
+    drop(s);
+    let w = env.write().unwrap();
+    w.clear(T::LogBitmaps).unwrap();
+    w.put(T::LogBitmaps, &[0xff], &[1]).unwrap();
+    w.put(T::Meta, b"logindex2", &[2]).unwrap();
+    w.commit().unwrap();
+    drop(env);
+    let mut s = restarted(&dir);
+    assert_eq!(s.log_index_hint(1, 12, &[a], &[]), None);
+    for floor in [9, 5, 1] {
+        assert_eq!(s.backfill_log_index(4).unwrap(), 4);
+        for x in [a, b] {
+            let (got, cov) = s.log_index_hint(1, 12, &[x], &[]).unwrap();
+            assert_eq!(cov, (floor, 12));
+            assert_eq!(got, want.log_index_hint(floor, 12, &[x], &[]).unwrap().0);
+        }
+    }
+    assert_eq!(s.backfill_log_index(4).unwrap(), 1);
+    assert_eq!(s.backfill_log_index(4).unwrap(), 0);
+    assert_eq!(s.log_index_status().unwrap().coverage, Some((0, 12)));
 }

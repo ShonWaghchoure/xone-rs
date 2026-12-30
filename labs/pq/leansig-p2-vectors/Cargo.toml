@@ -1,0 +1,18 @@
+# Generator of the leanSig 0x0018 known-answer vectors (spec/pq/vectors/leansig_p2_v06.json): the WP v0.6
+# parameters as written, Poseidon2 over KoalaBear. Standalone: its own workspace and lock, not a member of the
+# xOneRS workspace. It runs upstream leanSig only, at the same pin as crates/xone-evm, so the vectors come from
+# upstream and not from the xOne verifier. Run: cargo run --release --locked > ../../../spec/pq/vectors/leansig_p2_v06.json
+[package]
+name = "leansig-p2-vectors"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+leansig = { git = "https://github.com/leanEthereum/leanSig", rev = "f47734844ed1a125d2eb22e693132701893ab400" }
+rand = "0.9"
+rand_chacha = "0.9"
+sha3 = "=0.10.8"
+hex = "0.4"

@@ -360,5 +360,120 @@ class NetworkIdentities(unittest.TestCase):
         self.assertIn("docs/plans/b.md:1: issue ref: P#3101", r.stdout)
 
 
+class JoinedReferences(unittest.TestCase):
+    def check(self, pages):
+        d, _ = tree(pages)
+        return run(d, "--full")
+
+    def test_python_rust_and_shell_joins_fail_in_full_mode(self):
+        repo = "xOneSH/xOneFixture"
+        pages = {
+            "labs/plus.py": 'repo = "xOne" + "SH/xOne" + "Fixture"\nref = "#" + "1234"\n',
+            "labs/implicit.py": 'repo = ("xOne"\n        "SH/xOneFixture")\n',
+            "labs/fstring.py": 'owner = "xOneSH"\nnumber = 1234\nrepo = f"{owner}/xOneFixture"\nref = f"#{number}"\n',
+            "labs/variable.py": 'owner = "XDCIndia"\nrepo = owner + "/xOneFixture"\n',
+            "labs/concat.rs": 'const REPO: &str = concat!("xOne",\n "SH/xOneFixture",);\nconst ID: &str = concat!("GAP", "-", "1234");\n',
+            "labs/format.rs": 'let repo = format!("{}/{}", "xOneSH", "xOneFixture");\n',
+            "labs/quoted.sh": 'repo="xOne""SH/xOneFixture"\nref=\'#\'\'1234\'\n',
+            "labs/shell.sh": 'owner=xOne\nrepo="${owner}SH/xOneFixture"\n',
+            "labs/script": '#!/bin/sh\nowner=xOneSH\necho "${owner}/xOneFixture"\n',
+        }
+        r = self.check(pages)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        for path, expected in (
+            ("labs/plus.py:1", "private repo: " + repo),
+            ("labs/plus.py:2", "issue ref: #1234"),
+            ("labs/implicit.py:1", "private repo: " + repo),
+            ("labs/fstring.py:3", "private repo: " + repo),
+            ("labs/fstring.py:4", "issue ref: #1234"),
+            ("labs/variable.py:2", "private repo: XDCIndia/xOneFixture"),
+            ("labs/concat.rs:1", "private repo: " + repo),
+            ("labs/concat.rs:3", "tracker id: GAP-1234"),
+            ("labs/format.rs:1", "private repo: " + repo),
+            ("labs/quoted.sh:1", "private repo: " + repo),
+            ("labs/quoted.sh:2", "issue ref: #1234"),
+            ("labs/shell.sh:2", "private repo: " + repo),
+            ("labs/script:3", "private repo: " + repo),
+        ):
+            self.assertIn(path + ": " + expected, r.stdout)
+
+    def test_joined_private_commits_fail_and_other_hex_passes(self):
+        d, sha = tree({})
+        short = next(sha[:n] for n in range(8, 41) if not sha[:n].isdigit() and not sha[:n].isalpha())
+        left, right = short[:4], short[4:]
+        (d / "a.py").write_text(f'commit = "{left}" + "{right}"\n')
+        (d / "b.rs").write_text(f'const C: &str = concat!("{left}", "{right}");\n')
+        (d / "c.sh").write_text(f'commit=$' + '{COMMIT:-/lab/build-' + f'{left}""{right}' + '}\n')
+        (d / "d.sh").write_text(f'a={left}\nb={right}\ncommit="$a$b"\n')
+        r = run(d, "--full")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        for name in ("a.py", "b.rs", "c.sh", "d.sh"):
+            self.assertIn(name + ":", r.stdout)
+        self.assertEqual(r.stdout.count("private commit: " + short), 4, r.stdout)
+        for name in ("a.py", "b.rs", "c.sh", "d.sh"):
+            (d / name).unlink()
+        (d / "a.py").write_text('digest = "ba5f" + "5fb7"\n')
+        self.assertEqual(run(d, "--full").returncode, 0)
+
+    def test_separate_strings_public_names_and_dynamic_values_pass(self):
+        r = self.check({
+            "labs/a.py": 'a = ["#", "1234"]\n'
+                         'repo = "xOneSH/" + "xone-rs"\n'
+                         'show(f"#{dynamic}")\n'
+                         'value = 1234\nvalue = get_value()\nshow(f"#{value}")\n'
+                         'number = "block #" + "1234"\n',
+            "labs/b.rs": 'let a = ["GAP-", "1234"];\n'
+                         'let public = concat!("xOneSH/", "xone-rs");\n',
+            "labs/c.sh": 'echo "#" "1234"\n'
+                         'owner=xOneSH\n'
+                         "echo '$owner/xOneFixture'\n"
+                         'owner=$(get_owner)\necho "$owner/xOneFixture"\n'
+                         'echo "xOneSH/""xone-rs"\n',
+        })
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "check-public-ids: ok"), r.stdout + r.stderr)
+
+    def test_original_hits_remain_and_same_hit_is_not_duplicated(self):
+        r = self.check({
+            "labs/a.py": 'a = "#1234"; b = "#" + "5678"\n',
+            "labs/b.py": 'text = ("first line xOneSH/xOneFixture "\n'
+                         '        "second line #4321")\n',
+        })
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        for expected in ("labs/a.py:1: issue ref: #1234", "labs/a.py:1: issue ref: #5678",
+                         "labs/b.py:1: private repo: xOneSH/xOneFixture", "labs/b.py:2: issue ref: #4321"):
+            self.assertEqual(r.stdout.splitlines().count(expected), 1, r.stdout)
+        self.assertEqual(len(r.stdout.splitlines()), 4, r.stdout)
+
+    def test_release_export_synthetic_fixtures_are_allowed_only_in_their_file(self):
+        path = "ci/tests/test_check_public_export.py"
+        source = (ROOT / path).read_text()
+        r = self.check({path: source})
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "check-public-ids: ok"), r.stdout + r.stderr)
+
+        r = self.check({"ci/tests/test_other_export.py": source})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(len(r.stdout.splitlines()), 6, r.stdout)
+
+    def test_other_references_in_release_export_test_are_still_reported(self):
+        path = "ci/tests/test_check_public_export.py"
+        fixture = '        self.write("README.md", "Private " + "#" + "4321\\n")'
+        cases = [
+            (fixture.replace("4321", "4322"), "issue ref: #4322"),
+            ('# direct #4321', "issue ref: #4321"),
+            (fixture + '  # #4321', "issue ref: #4321"),
+            (fixture + '; other = "#" + "1234"', "issue ref: #1234"),
+            ('repo = "xOne" + "SH/xOneFixture"', "private repo: xOneSH/xOneFixture"),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                r = self.check({path: line + "\n"})
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(path + ":1: " + expected, r.stdout)
+
+    def test_default_mode_does_not_normalize_joins(self):
+        d, _ = tree({"docs/a.md": '"#" + "1234"\n'})
+        self.assertEqual(run(d).returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

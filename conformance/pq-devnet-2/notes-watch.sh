@@ -3,7 +3,7 @@
 # Read the ethPandaOps notes listing, fetch the raw text of the notes that matter to us (slug pq-* or
 # daisugi-*, "onboard" or "schedule" in the title or slug, and every note that last returned HTTP 403),
 # take a sha256 of each, compare with notes-state.json and write a dated record to records/notes-<UTC stamp>.md.
-# The record lists new notes, changed notes and notes that went from 403 to text (and the reverse).
+# The record lists new notes, changed text and changes between HTTP 200, 403 and manifest-only 404.
 # Read-only towards the remote: plain GET, no login, no cookies. Nothing is sent anywhere else.
 # It does NOT schedule itself. The owner decides when it runs.
 # Limits: at most one run per hour (a timestamp in the state file), and a stop after three failed fetches in a row.
@@ -87,7 +87,7 @@ if [ -f "$manifest" ]; then
   while read -r slug; do
     [ -n "$slug" ] || continue
     manifest_slug["$slug"]=1
-    grep -q "^${slug}"$'\t' "$work/wanted.tsv" && continue
+    cut -f1 "$work/wanted.tsv" | grep -Fx -- "$slug" >/dev/null && continue
     title=$(NOTES_MANIFEST="$manifest" "$here/manifest.py" note "$slug" name 2>/dev/null || echo "$slug")
     printf '%s\t%s\t\n' "$slug" "$title" >> "$work/wanted.tsv"
   done < <(NOTES_MANIFEST="$manifest" "$here/manifest.py" notes 2>/dev/null || true)
@@ -118,6 +118,8 @@ while IFS=$'\t' read -r slug title last; do
     opened+=("$line, sha256 \`${sha:0:16}\`")
   elif [ "$prev_status" = 200 ] && [ "$code" = 403 ]; then
     blocked+=("$line, was sha256 \`${prev_sha:0:16}\`")
+  elif [ "$prev_status" != "$code" ]; then
+    changed+=("$line, HTTP $prev_status -> $code${sha:+, sha256 \`${sha:0:16}\`}")
   elif [ "$code" = 200 ] && [ "$sha" != "$prev_sha" ]; then
     changed+=("$line, sha256 \`${prev_sha:0:16}\` -> \`${sha:0:16}\`")
   fi

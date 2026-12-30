@@ -266,6 +266,7 @@ impl World {
                 access_list_hash: None,
                 requests_hash: None,
                 aux: Default::default(),
+                codes: Default::default(),
                 roots: None,
                 tx_diffs: None,
                 bal: None,

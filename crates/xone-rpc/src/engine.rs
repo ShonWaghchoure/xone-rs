@@ -1128,6 +1128,7 @@ pub fn parse_payload(p: &crate::types::Params, version: u8) -> Result<EngineNewP
         block_access_list_hash: block_access_list.as_ref().map(keccak256),
         slot_number,
         next_validators: Bytes::new(),
+        epoch_proof_hash: None,
     };
     // Recompute the tx root from the provided transactions so hash checks use the body.
     header.tx_root = tx_root(&transactions);

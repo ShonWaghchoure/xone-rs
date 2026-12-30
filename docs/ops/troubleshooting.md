@@ -38,3 +38,50 @@ length), then `summary`. Exit 0: identical; 1: differences (or an error); 3: `in
 and merged by key, so memory does not grow with the table. Each side is read in one MDBX read
 transaction (a coherent snapshot); on a running node that holds back page reuse for the length
 of the run, so prefer a stopped node or a copy. The same database cannot be both sides.
+
+## Rewind below the committed block
+
+`xone db unwind --to N` refuses an `N` below the committed block, which on XDPoS V2 is usually the
+head less 3. For offline recovery, `--below-committed` allows it:
+
+```bash
+systemctl stop xone@<instance>
+xone db unwind --datadir <dir> --network <net> --to N --below-committed
+```
+
+**Warning: this can undo blocks the network committed.** Use it only when the blocks above `N` are
+wrong on this node. On one validator of a healthy network it only makes that node sync the blocks
+again. Copy the datadir first:
+the removed blocks are deleted and come back only from peers or a file.
+
+- The node must be stopped; a running one holds the datadir lock and the command refuses.
+- Everything is checked before anything is written: the headers, bodies, receipts, state history and
+  candidate pools that `N` needs, the state root of `N` and, in a `pq-devnet` build, the post-quantum
+  keys of its epoch. If one is missing, the command names it and the lowest block this datadir can be
+  rewound to, and changes nothing. `N` below the XDPoS V2
+  switch block is refused.
+- The head, the committed block and the finalized block move together. The new committed block is the
+  one the chain up to `N` commits, usually `N` less 3. The summary prints the old and new values and
+  the number of blocks removed.
+- If the command is killed, the next start opens at the old head or at `N`, never between them.
+- The signing safety record is kept, so a rewound validator may sign nothing for a while. See
+  [slashing-protection.md](slashing-protection.md#after-a-rewind-below-the-committed-block).
+- The QC a validator stored before the rewind (`producer/syncinfo.rlp`) names a removed block. The start
+  does not use it until that block is back. The stored TC names no block: if it verifies, the validator
+  starts in the round after it. The file keeps both until the node gets newer ones. On a WP v0.6 chain the
+  header of `N` has a QC without signatures. The validator takes them from the sidecar of `N` if that
+  file is still there; if not, it seals nothing until a peer sends a signed QC. Such a QC does not
+  let it sign in an old round: the safety record is checked before each signature.
+- In a `pq-devnet` build the epoch proof index is built again from the chain at start, so an epoch
+  whose proof was in a removed block is unproven again. The files in `<datadir>/xone/pq-sidecars` are
+  not changed. One of a removed block is used only if that same block comes back. At the next start a
+  non-archive node deletes the files more than one epoch above the new head, and the size limit of the
+  store covers the rest; an archive node keeps all. Sidecars already pruned are not restored.
+
+**This recovers one node, not a halted network.** It is for a node that follows a network which still
+has the blocks, or whose own copy of them is bad. A halted network goes on from `N` only if a quorum of
+the committee of block `N + 1` has signed nothing past the round of `N`; it then replaces blocks that
+were committed. Otherwise it stays halted until the removed blocks return. Check this first: see
+[slashing-protection.md](slashing-protection.md#after-a-rewind-below-the-committed-block).
+
+Peers cannot do this: a reorg below the committed block is refused as before.

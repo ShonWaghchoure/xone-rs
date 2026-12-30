@@ -153,3 +153,25 @@ fn kill9_mid_overlap_on_memory_state_restarts_and_finishes() {
 fn kill9_mid_overlap_on_disk_state_restarts_and_finishes() {
     kill_rounds(true);
 }
+
+#[test]
+fn disk_state_overlap_import_preserves_store_before_history_order() {
+    let dir = tempfile::Builder::new()
+        .prefix("overlap-lock-order-")
+        .tempdir()
+        .unwrap();
+    let core = open(dir.path(), true);
+    core.chain.set_overlap(true);
+    let blocks = vectors(100);
+    for run in blocks[1..].chunks(RUN) {
+        let n = core
+            .import_run(run.iter().map(parts).collect(), now())
+            .unwrap();
+        assert_eq!(n, run.len());
+    }
+    assert_eq!(core.head(), (100, blocks[100].header.hash()));
+    assert_eq!(core.hist.read().tip_number(), 100);
+    let (overlapped, reruns) = core.chain.overlap_stats();
+    assert!(overlapped > 0, "expected overlapped disk-state executions");
+    assert_eq!(reruns, 0, "no overlapped block ran again");
+}

@@ -17,7 +17,7 @@ use xone_builder::txpool::{
     special::{Authority, SIGN_SELECTOR},
     Config, Error, Pool, PoolTx, Status,
 };
-use xone_chainspec::{ForkBlock, Network};
+use xone_chainspec::{ForkBlock, Network, QNET_CHAIN_ID};
 use xone_executor::tx::Tx;
 use xone_state::testkit::MemState;
 
@@ -677,6 +677,112 @@ fn ethereum_rules_skip_the_xdc_min_gas_price_floor() {
     );
 }
 
+fn eth_pool(cfg: &Config) -> Pool {
+    Pool::new(eth_spec(), cfg, Authority::Syncing, 60, 50_000_000).unwrap()
+}
+
+fn setter_data() -> Vec<u8> {
+    vec![0x34, 0xd3, 0x86, 0x00]
+}
+
+/// go-ethereum has no rule for 0x89 and 0x90: on Ethereum rules a transfer to one is ordinary.
+#[test]
+fn ethereum_rules_admit_a_transfer_to_0x89_and_0x90() {
+    let from = who(1);
+    let s = rich(&[from]);
+    for to in [SIGNERS, Address::with_last_byte(0x90)] {
+        let mut eth = eth_pool(&Config::default());
+        let t = tx(from, 0, to, 1_000_000_000, vec![]);
+        assert_eq!(one(&mut eth, &s, &t), Ok(()), "{to}");
+        assert_eq!(eth.status(&t.hash), Status::Pending, "{to}");
+        let mut xdc = pool(&Config::default(), &[]);
+        let t = tx(from, 0, to, TIER, vec![]);
+        assert_eq!(
+            one(&mut xdc, &s, &t),
+            Err(Error::SpecialTxNotFromSigner(from)),
+            "{to}"
+        );
+    }
+}
+
+/// On Ethereum rules the calldata of an XDC system call buys no exemption: the minimum tip, the
+/// operator's gas cap, the packer's tip filter and the price bump hold as for any other target.
+#[test]
+fn ethereum_rules_exempt_no_transaction_to_0x89_or_0x90_from_the_price_and_size_rules() {
+    let from = who(1);
+    let s = rich(&[from]);
+    for (to, data) in [
+        (SIGNERS, sign_data(1)),
+        (Address::with_last_byte(0x90), setter_data()),
+    ] {
+        let mut eth = eth_pool(&Config::default());
+        let free = tx(from, 0, to, 0, data.clone());
+        assert!(
+            matches!(
+                one(&mut eth, &s, &free),
+                Err(Error::GasPriceTooLow { tip: 0, .. })
+            ),
+            "{to}"
+        );
+
+        let mut capped = eth_pool(&Config {
+            max_tx_gas: 100_000,
+            ..Config::default()
+        });
+        assert_eq!(
+            one(&mut capped, &s, &tx(from, 0, to, 100, data.clone())),
+            Err(Error::OperatorGasCap {
+                cap: 100_000,
+                gas: 200_000
+            }),
+            "{to}"
+        );
+
+        let plain = tx(from, 0, who(9), 100, vec![]);
+        assert_eq!(one(&mut eth, &s, &plain), Ok(()));
+        assert_eq!(
+            one(&mut eth, &s, &tx(from, 0, to, 99, data.clone())),
+            Err(Error::ReplaceUnderpriced),
+            "{to}"
+        );
+        let call = tx(from, 0, to, 110, data.clone());
+        assert_eq!(one(&mut eth, &s, &call), Ok(()), "{to}");
+        assert!(eth.pending(Some(110), 0, None).contains_key(&from), "{to}");
+        assert!(eth.pending(Some(111), 0, None).is_empty(), "{to}");
+        let back = tx(from, 0, who(9), 121, vec![]);
+        assert_eq!(one(&mut eth, &s, &back), Ok(()), "{to}");
+        assert_eq!(eth.status(&call.hash), Status::Unknown, "{to}");
+
+        let gapped = tx(from, 5, who(9), 100, vec![]);
+        assert_eq!(one(&mut eth, &s, &gapped), Ok(()));
+        assert_eq!(eth.status(&gapped.hash), Status::Queued);
+        assert_eq!(
+            one(&mut eth, &s, &tx(from, 5, to, 99, data)),
+            Err(Error::ReplaceUnderpriced),
+            "{to}"
+        );
+    }
+}
+
+/// Nor does an authority that names the sender: the fast path, which replaces an expired sign
+/// transaction at any price, is an XDC rule.
+#[test]
+fn ethereum_rules_take_no_fast_path_for_a_named_signer() {
+    let from = who(1);
+    let s = rich(&[from]);
+    for (spec, price, want) in [
+        (eth_spec(), 100, Err(Error::ReplaceUnderpriced)),
+        (Network::Apothem.spec(), TIER, Ok(())),
+    ] {
+        let named = Authority::Candidates([from].into_iter().collect());
+        let mut p = Pool::new(spec, &Config::default(), named, 5_000, 50_000_000).unwrap();
+        let old = tx(from, 0, SIGNERS, price, sign_data(1));
+        assert_eq!(one(&mut p, &s, &old), Ok(()));
+        let new = tx(from, 0, SIGNERS, price + 1, sign_data(2));
+        assert_eq!(one(&mut p, &s, &new), want);
+    }
+}
+
 /// GETH-AUDIT-1983: the zero-tip exemption needs known special calldata, not only a 0x89 target.
 #[test]
 fn audit_1983_junk_calldata_to_the_signer_contract_pays_the_minimum_tip() {
@@ -715,6 +821,7 @@ fn audit_2489_an_included_empty_route_tx_is_not_built_into_the_next_block() {
             soft_gas_cap: 0,
             base_fee: Some(TIER),
             max_sign_txs: 4,
+            ethereum_rules: false,
             fifo: false,
             priority: Default::default(),
         };
@@ -786,32 +893,40 @@ proptest::proptest! {
     }
 }
 
-/// canonical `runReorg` `dropWhere(gas-limit-cap)`: a head that crosses Osaka drops every
-/// held transaction above the EIP-7825 cap, which admission only checks after the fork.
+fn qnet_pool(head: u64) -> Pool {
+    Pool::new(
+        Network::Qnet.spec(),
+        &Config::default(),
+        Authority::candidates([]),
+        head,
+        50_000_000,
+    )
+    .unwrap()
+}
+
+fn qnet_call(from: Address, gas: u64, data: Vec<u8>) -> Arc<PoolTx> {
+    let mut call = tx(from, 0, who(9), TIER, data);
+    let t = &mut Arc::make_mut(&mut call).tx;
+    t.chain_id = Some(QNET_CHAIN_ID);
+    t.gas = gas;
+    call
+}
+
+/// At Osaka the pool drops a held transaction one gas over the cap and keeps one at it.
 #[test]
 fn crossing_osaka_drops_the_transactions_above_the_gas_cap() {
     let (a, b) = (who(1), who(2));
     let s = rich(&[a, b]);
-    let mut spec = Network::Apothem.spec();
-    spec.osaka = ForkBlock::At(HEAD + 10);
-    let mut p = Pool::new(
-        spec,
-        &Config::default(),
-        Authority::candidates([]),
-        HEAD,
-        50_000_000,
-    )
-    .unwrap();
-    let mut big = tx(a, 0, who(9), TIER, vec![]);
-    Arc::make_mut(&mut big).tx.gas = validate::MAX_TX_GAS + 1;
-    let small = tx(b, 0, who(9), TIER, vec![]);
+    let mut p = qnet_pool(3_598);
+    let big = qnet_call(a, (1 << 24) + 1, vec![]);
+    let at_cap = qnet_call(b, 1 << 24, vec![]);
     assert_eq!(one(&mut p, &s, &big), Ok(()));
-    assert_eq!(one(&mut p, &s, &small), Ok(()));
-    p.reset(&s, NOW, HEAD + 9, 50_000_000).unwrap();
+    assert_eq!(one(&mut p, &s, &at_cap), Ok(()));
+    p.reset(&s, NOW, 3_599, 50_000_000).unwrap();
     assert_eq!(p.status(&big.hash), Status::Pending);
-    p.reset(&s, NOW, HEAD + 10, 50_000_000).unwrap();
+    p.reset(&s, NOW, 3_600, 50_000_000).unwrap();
     assert_eq!(p.status(&big.hash), Status::Unknown);
-    assert_eq!(p.status(&small.hash), Status::Pending);
+    assert_eq!(p.status(&at_cap.hash), Status::Pending);
     assert_eq!(p.nonce(&s, a), 0);
 }
 
@@ -867,44 +982,76 @@ fn operator_caps_refuse_regular_transactions_and_skip_special_ones() {
     );
 }
 
-/// A pool whose head is Osaka-only (`amsterdam: false`) or Amsterdam-active, on Apothem's rows.
-fn osaka_or_amsterdam_pool(amsterdam: bool) -> Pool {
-    let mut spec = Network::Apothem.spec();
-    spec.osaka = ForkBlock::At(HEAD);
-    spec.amsterdam = if amsterdam {
-        ForkBlock::At(HEAD)
-    } else {
-        ForkBlock::Never
-    };
-    Pool::new(
-        spec,
-        &Config::default(),
-        Authority::candidates([]),
-        HEAD,
-        50_000_000,
-    )
-    .unwrap()
-}
-
-/// XDPoSChain #3136 txpool site (`core/txpool/validation.go`): admission refuses gas above
-/// EIP-7825's 2^24 on an Osaka-only head and accepts it under Amsterdam, whose cap is the
-/// EIP-8037 total.
+/// XDPoSChain #3136: QNet applies EIP-7825 at Osaka and the EIP-8037 total at Amsterdam.
+/// The block gas limit still applies when the transaction fits the protocol cap.
 #[test]
 fn pool_admission_applies_the_7825_cap_on_osaka_only_and_not_from_amsterdam() {
-    let a = who(1);
-    let s = rich(&[a]);
-    let mut big = tx(a, 0, who(9), TIER, vec![]);
-    Arc::make_mut(&mut big).tx.gas = validate::MAX_TX_GAS + 1;
-    let mut osaka = osaka_or_amsterdam_pool(false);
-    assert_eq!(
-        one(&mut osaka, &s, &big),
+    let sender = who(1);
+    let state = rich(&[sender]);
+    let over = (1 << 24) + 1;
+    let refused = || {
         Err(Error::GasLimitTooHigh {
-            cap: validate::MAX_TX_GAS,
-            gas: validate::MAX_TX_GAS + 1
+            cap: 1 << 24,
+            gas: over,
         })
-    );
-    let mut amsterdam = osaka_or_amsterdam_pool(true);
-    assert_eq!(one(&mut amsterdam, &s, &big), Ok(()));
+    };
+    for (head, gas, expected) in [
+        (3_599, over, Ok(())),
+        (3_600, 1 << 24, Ok(())),
+        (3_600, over, refused()),
+        (4_499, over, refused()),
+        (4_500, over, Ok(())),
+        (4_500, 50_000_001, Err(Error::GasLimit)),
+        (
+            4_500,
+            1 << 32,
+            Err(Error::GasLimitTooHigh {
+                cap: u64::from(u32::MAX),
+                gas: 1 << 32,
+            }),
+        ),
+    ] {
+        let call = qnet_call(sender, gas, vec![]);
+        assert_eq!(
+            one(&mut qnet_pool(head), &state, &call),
+            expected,
+            "head {head}, gas {gas}"
+        );
+    }
+}
+
+/// EIP-7976. For a zero-value call to another account, Amsterdam changes both
+/// the base (21,000 to 15,000) and the floor per byte (10 or 40 to 64).
+#[test]
+fn qnet_calldata_floor_gates_pool_admission_at_amsterdam() {
+    let sender = who(1);
+    let state = rich(&[sender]);
+    for (head, byte, count, value, floor) in [
+        (4_499, 0, 1_000, 0u64, 31_000u64),
+        (4_499, 1, 1_000, 0, 61_000),
+        (4_500, 0, 1_000, 0, 79_000),
+        (4_500, 1, 1_000, 0, 79_000),
+        // XDPoSChain TestValidateTransactionCalldataFloor sends one unit, so the base stays 21,000.
+        (4_500, 0xff, 100, 1, 27_400),
+    ] {
+        let mut call = qnet_call(sender, floor - 1, vec![byte; count]);
+        Arc::make_mut(&mut call).tx.value = U256::from(value);
+        let mut pool = qnet_pool(head);
+        assert_eq!(
+            one(&mut pool, &state, &call),
+            Err(Error::FloorDataGas {
+                gas: floor - 1,
+                need: floor,
+            }),
+            "head {head}, byte {byte}"
+        );
+        Arc::make_mut(&mut call).tx.gas = floor;
+        assert_eq!(
+            one(&mut pool, &state, &call),
+            Ok(()),
+            "head {head}, byte {byte}"
+        );
+    }
 }
 
 /// XDPoSChain #3136 miner site (`pendingFilterForHeader`): the packer's pending cap is
@@ -914,22 +1061,12 @@ fn pool_admission_applies_the_7825_cap_on_osaka_only_and_not_from_amsterdam() {
 fn the_packer_pending_filter_drops_the_7825_cap_from_amsterdam() {
     let a = who(1);
     let s = rich(&[a]);
-    let mut big = tx(a, 0, who(9), TIER, vec![]);
-    Arc::make_mut(&mut big).tx.gas = validate::MAX_TX_GAS + 1;
-    // admitted on a pre-Osaka head, where no cap applies
-    let mut p = pool(&Config::default(), &[]);
+    let big = qnet_call(a, (1 << 24) + 1, vec![]);
+    let mut p = qnet_pool(3_599);
     assert_eq!(one(&mut p, &s, &big), Ok(()));
-    for (amsterdam, packed) in [(false, false), (true, true)] {
-        let mut spec = Network::Apothem.spec();
-        spec.osaka = ForkBlock::At(HEAD);
-        if amsterdam {
-            spec.amsterdam = ForkBlock::At(HEAD);
-        }
-        let cap = validate::gas_cap(&spec, HEAD, NOW);
-        assert_eq!(
-            !p.pending(None, 0, cap).is_empty(),
-            packed,
-            "amsterdam {amsterdam}"
-        );
+    let spec = Network::Qnet.spec();
+    for (head, packed) in [(3_599, true), (3_600, false), (4_499, false), (4_500, true)] {
+        let cap = validate::gas_cap(&spec, head, NOW);
+        assert_eq!(!p.pending(None, 0, cap).is_empty(), packed, "head {head}");
     }
 }

@@ -204,6 +204,7 @@ mod tests {
             transactions: vec![],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         (
             header,

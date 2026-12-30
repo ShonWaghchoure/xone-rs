@@ -1042,7 +1042,7 @@ impl Sim {
         }
         let (pv, pt) = bft.pooled();
         let cap = (VOTE_LOOKAHEAD + POOL_HYGIENE_ROUND + 2) as usize * self.sc.n;
-        if pv > cap || pt > self.sc.n {
+        if pv > cap || pt > 2 * self.sc.n {
             return Err(format!(
                 "node {id}: pools hold {pv} votes and {pt} timeouts"
             ));

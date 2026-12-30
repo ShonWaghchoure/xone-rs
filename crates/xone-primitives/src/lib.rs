@@ -43,5 +43,10 @@ pub use seal::{
 };
 pub use store::{Ack, Cause, Durability, Loaded, SafetyStore, StoreError};
 pub use v2::{
-    BlockInfo, ExtraFieldsV2, ExtraV2Error, QuorumCert, SyncInfo, Timeout, TimeoutCert, Vote,
+    compute_sigs_root, compute_sigs_root_hybrid, compute_tc_sigs_root, compute_validator_seal_hash,
+    compute_validator_seal_hash_hybrid, encode_signer_bitmap, quorum_cert_hash,
+    signer_bitmap_count, timeout_cert_hash, validate_signer_bitmap, BlockInfo, ExtraFieldsV2,
+    ExtraFieldsV3, ExtraV2Error, ExtraV3Error, QuorumCert, QuorumCertV3, SyncInfo, SyncInfoRef,
+    Timeout, TimeoutCert, Vote, EXTRA_V3_VERSION, MAX_SIGNER_SLOTS, MAX_V3_EXTRA_SIZE,
+    SIGNER_BITMAP_BYTES, SIGNER_BITMAP_UNUSED_MASK,
 };

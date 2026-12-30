@@ -43,6 +43,7 @@ fn path_slots(c: &mut Config) -> Vec<(&'static str, &mut Option<PathBuf>)> {
         ("p2p.permissions_nodes", &mut c.p2p.permissions_nodes),
         ("permissions_accounts", &mut c.permissions_accounts),
         ("builder_disallow", &mut c.builder_disallow),
+        ("rpc_method_filter", &mut c.rpc_method_filter),
         ("rpc_send_policy", &mut c.rpc_send_policy),
         ("rpc_send_policy_journal", &mut c.rpc_send_policy_journal),
         ("p2p.peers_file", &mut c.p2p.peers_file),

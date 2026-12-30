@@ -19,6 +19,7 @@ Generated index of the served methods. The currency tests in `crates/xone-rpc/te
 - [`xdpos`](xdpos.md): XDPoS consensus state (`XDPoS_` methods)
 - [`ots`](ots.md): Otterscan methods (never enabled by default)
 - [`overlay`](overlay.md): Erigon and Nethermind `overlay_*`: past blocks re-run with replaced contract code, never stored (never enabled by default)
+- [`logindex`](logindex.md): `logIndex_*` diagnostics: what the log index covers and the blocks it names for a filter (never enabled by default)
 - [`erigon`](erigon.md): Erigon extension methods explorers call: headers, blocks by timestamp, logs, receipts, balance changes, forks, node info (never enabled by default)
 - [`proof`](proof.md): Nethermind `proof_*`: transactions, receipts, calls and account proofs with their Merkle-Patricia proofs
 - [`flashbots`](flashbots.md): Reth relay block validation `flashbots_validateBuilderSubmissionV*`: a builder's block executed on its parent state, never stored (never enabled by default)

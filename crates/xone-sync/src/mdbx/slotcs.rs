@@ -111,7 +111,7 @@ mod tests {
     const TOOL_DIRS: &[&str] = &["bin/xone/", "crates/xone-db/"];
 
     /// Files outside them that hold a generic tool: the `db_get` debug RPC and compaction after
-    /// import.
+    /// import. Their unit tests open scratch databases, so [`TOOL_PATTERNS`] count only above them.
     const TOOL_ALLOW: &[&str] = &[
         "crates/xone-node/src/services/rpc.rs",
         "crates/xone-node/src/autocompact.rs",
@@ -124,6 +124,22 @@ mod tests {
     /// `(path from the workspace root, pattern, occurrences)`. Update only with a review of the
     /// new site: it must go through this module, or handle the table generically by logical key.
     const KNOWN: &[(&str, &str, usize)] = &include!("slotcs_sites.in");
+
+    /// The part of a source file above its `mod tests`.
+    fn without_unit_tests(text: &str) -> &str {
+        text.split_once("\nmod tests {")
+            .map_or(text, |(code, _)| code)
+    }
+
+    #[test]
+    fn only_the_unit_tests_of_a_file_are_left_out() {
+        let code = "fn a() { Env::open(x) }\n";
+        let tests = "#[cfg(test)]\nmod tests {\n    fn b() { Env::open(y) }\n}\n";
+        let both = format!("{code}{tests}");
+        assert_eq!(both.matches("Env::open(").count(), 2);
+        assert_eq!(without_unit_tests(&both).matches("Env::open(").count(), 1);
+        assert_eq!(without_unit_tests(code), code);
+    }
 
     fn workspace_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -176,8 +192,13 @@ mod tests {
             } else {
                 &[]
             };
-            for &p in PATTERNS.iter().chain(tool) {
-                let n = text.matches(p).count();
+            let code = if TOOL_ALLOW.contains(&rel.as_str()) {
+                without_unit_tests(&text)
+            } else {
+                &text
+            };
+            let counts = PATTERNS.iter().map(|p| (*p, text.matches(p).count()));
+            for (p, n) in counts.chain(tool.iter().map(|p| (*p, code.matches(p).count()))) {
                 if n > 0 {
                     found.insert((rel.clone(), p), n);
                 }

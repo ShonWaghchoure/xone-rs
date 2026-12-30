@@ -919,7 +919,7 @@ fn pinned_vault_and_registry_bytecode_match_propose_build() {
     let reg = pq_registry_a1_runtime_bytes().unwrap();
     assert_eq!(PQ_OWNER_VAULT_INIT_BYTES_LEN, 6208);
     assert_eq!(PQ_OWNER_VAULT_RUNTIME_BYTES_LEN, 5929);
-    assert_eq!(PQ_REGISTRY_A1_RUNTIME_BYTES_LEN, 19102);
+    assert_eq!(PQ_REGISTRY_A1_RUNTIME_BYTES_LEN, 22267);
     assert_eq!(init.len(), PQ_OWNER_VAULT_INIT_BYTES_LEN);
     assert_eq!(rt.len(), PQ_OWNER_VAULT_RUNTIME_BYTES_LEN);
     assert_eq!(reg.len(), PQ_REGISTRY_A1_RUNTIME_BYTES_LEN);
@@ -937,7 +937,7 @@ fn pinned_vault_and_registry_bytecode_match_propose_build() {
     );
     assert_eq!(
         keccak256(&reg),
-        "0xeca256fd298e5f67bf718b914477cc3bb6e9a6acb440ed768e69a9bce928e263"
+        "0xbe312cedfc41afc81ac6a5f9ec5103663f338fb2f95f24d1a327021ba3c3ef7e"
             .parse::<B256>()
             .unwrap()
     );

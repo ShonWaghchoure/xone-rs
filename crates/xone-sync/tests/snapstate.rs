@@ -1462,6 +1462,71 @@ fn storage_tries_built_during_the_download_are_the_rows_of_the_whole_build() {
     }
 }
 
+/// The account trie is written while storage is still downloading: after the accounts, before
+/// verify, `TrieNodes` already holds account-trie rows, and the finished rows match the whole build.
+#[test]
+fn account_trie_rows_are_written_during_storage_before_verify() {
+    let (flat, codes) = flat_state(2_000);
+    let want = flat_root(&flat);
+    let d = dir("acctpre");
+    let env = env(&d);
+    let mut disk = SnapState::open_with_prebuild(env.clone(), want).unwrap();
+    let mut accounts: Vec<(B256, xone_state::Account)> = flat
+        .hashed_accounts()
+        .map(|(h, mut a)| {
+            let slots: Vec<_> = flat.hashed_slots(h).collect();
+            a.storage_root = if slots.is_empty() {
+                alloy_trie::EMPTY_ROOT_HASH
+            } else {
+                xone_state::trie::storage_root_sorted(slots)
+            };
+            (h, a)
+        })
+        .collect();
+    accounts.sort_by_key(|(h, _)| *h);
+    disk.phase("accounts");
+    disk.put_accounts(accounts, None).unwrap();
+    disk.finish_accounts().unwrap();
+    disk.phase("reconcile");
+    disk.phase("storage");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let account_rows = |env: &Env| {
+        env.read()
+            .unwrap()
+            .range(T::TrieNodes, &[0u8], Some(&[1u8]))
+            .unwrap()
+            .len()
+    };
+    while account_rows(&env) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "account trie rows were not written during storage"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut sets = Vec::new();
+    for (h, _) in flat.hashed_accounts() {
+        let slots: Vec<_> = flat.hashed_slots(h).collect();
+        if !slots.is_empty() {
+            sets.push((h, slots, None));
+        }
+    }
+    disk.put_slots(sets).unwrap();
+    disk.phase("codes");
+    let code_rows: Vec<_> = codes.into_iter().collect();
+    disk.put_codes(code_rows).unwrap();
+    disk.phase("heal");
+    disk.phase("verify");
+    let got = disk.finish_root().unwrap();
+    assert_eq!(got, want);
+    disk.set_verified(want).unwrap();
+    let built = trie_rows(&env);
+    let (root, whole) = rebuilt_rows(&env);
+    assert_eq!(root, want);
+    assert!(built == whole, "the rows differ");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A pivot that moves while storage tries are being built: the slots that change void what was built
 /// of their accounts, and the verify step gives the rows and the root of the new state.
 #[test]
@@ -1744,5 +1809,104 @@ fn an_extension_keeps_its_subtree_and_drops_the_rest_under_its_path() {
         assert_eq!(after.contains_key(k), nib(k, 0) == 0xf, "account {k}");
     }
     drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `SnapState::state_root_of` and `SnapState::state_root_of_rd` read all pages of `HashedAccounts`
+/// and `HashedStorages` from a single MDBX read transaction so concurrent commits never produce a
+/// torn cross-block state root.
+#[test]
+fn state_root_of_reads_single_snapshot_under_concurrent_writes() {
+    use alloy_rlp::Encodable;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use xone_state::Account;
+
+    let d = dir("single-snapshot");
+    let e = env(&d);
+
+    let key_low = B256::with_last_byte(1);
+    let key_high = B256::repeat_byte(0xff);
+    let enc_acct = |nonce: u64| {
+        let mut buf = Vec::new();
+        Account {
+            nonce,
+            ..Account::default()
+        }
+        .encode(&mut buf);
+        buf
+    };
+
+    // Populate >20,000 accounts so scanning crosses the internal 20,000-row page boundary.
+    {
+        let wr = e.write().unwrap();
+        let zero = enc_acct(0);
+        wr.put(T::HashedAccounts, key_low.as_slice(), &zero)
+            .unwrap();
+        for i in 2u32..21_002 {
+            let mut k = [0u8; 32];
+            k[28..32].copy_from_slice(&i.to_be_bytes());
+            wr.put(T::HashedAccounts, &k, &zero).unwrap();
+        }
+        wr.put(T::HashedAccounts, key_high.as_slice(), &zero)
+            .unwrap();
+        wr.commit().unwrap();
+    }
+    let root_0 = SnapState::state_root_of(&e).unwrap();
+
+    {
+        let wr = e.write().unwrap();
+        let one = enc_acct(1);
+        wr.put(T::HashedAccounts, key_low.as_slice(), &one).unwrap();
+        wr.put(T::HashedAccounts, key_high.as_slice(), &one)
+            .unwrap();
+        wr.commit().unwrap();
+    }
+    let root_1 = SnapState::state_root_of(&e).unwrap();
+    assert_ne!(root_0, root_1);
+
+    // Deterministic single-Rd check: pin rd at state 1, commit state 0, verify rd still sees root_1.
+    {
+        let rd = e.read().unwrap();
+        let wr = e.write().unwrap();
+        let zero = enc_acct(0);
+        wr.put(T::HashedAccounts, key_low.as_slice(), &zero)
+            .unwrap();
+        wr.put(T::HashedAccounts, key_high.as_slice(), &zero)
+            .unwrap();
+        wr.commit().unwrap();
+        assert_eq!(SnapState::state_root_of_rd(&rd).unwrap(), root_1);
+    }
+
+    // Concurrent multi-page check: toggle both boundary accounts atomically in a tight loop while
+    // `state_root_of` scans across the 20,000-row page boundary. Per-page read transactions tear
+    // across versions and produce a root equal to neither `root_0` nor `root_1`.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&stop);
+    let e_w = Arc::clone(&e);
+    let writer = std::thread::spawn(move || {
+        let mut v = 0u64;
+        while !stop_w.load(Ordering::Relaxed) {
+            v ^= 1;
+            let bytes = enc_acct(v);
+            let wr = e_w.write().unwrap();
+            wr.put(T::HashedAccounts, key_low.as_slice(), &bytes)
+                .unwrap();
+            wr.put(T::HashedAccounts, key_high.as_slice(), &bytes)
+                .unwrap();
+            wr.commit().unwrap();
+        }
+    });
+
+    for i in 0..16 {
+        let got = SnapState::state_root_of(&e).unwrap();
+        assert!(
+            got == root_0 || got == root_1,
+            "iteration {i}: torn state root {got:#x} matched neither {root_0:#x} nor {root_1:#x}"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    drop(e);
     let _ = std::fs::remove_dir_all(&d);
 }

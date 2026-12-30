@@ -60,6 +60,7 @@ pub struct XdcRules {
     pub header_has_basefee: bool,
     /// The transaction fee goes to the coinbase owner (TRC21 routing), not to the coinbase.
     pub fee_to_owner: bool,
+    pub owner_tip_only: bool,
     /// A transaction to 0x89 is a sign transaction: no EVM (geth `IsTIPSigning`, `>=`).
     pub sign_tx_route: bool,
     /// A transaction to 0x91 to 0x94 is an empty transaction (geth `IsTIPXDCXReceiver`).
@@ -99,22 +100,34 @@ pub struct XdcRules {
     /// devnet row `ChainSpec::pq_fixed_verify_block` under XDC rules, on top of [`Self::pq_tx`]. Off, the
     /// gas is the scheme table's `verify_base_gas` and the addresses are plain accounts.
     pub pq_fixed_verify: bool,
+    /// Devnet only: measured WP v0.5 gas schedule active from `pqMeasuredGasBlock`.
+    pub pq_measured_gas: bool,
+    /// Devnet only: measured gas of the seven extended SLH-DSA sets active from
+    /// `pqExtendedMeasuredGasBlock`.
+    pub pq_extended_measured_gas: bool,
     /// Devnet only: generic `PQ_VERIFY` precompile at 0x0101 (`ChainSpec::pq_verify_block`).
     /// False on every built-in network except QNet (`pq-devnet`).
     pub pq_verify: bool,
     /// Devnet only: extended `0x0101` `PQ_VERIFY` (`0x0009..=0x0015` and 64 KiB input cap),
     /// active from `ChainSpec::pq_verify_extended_block`.
     pub pq_verify_extended: bool,
+    /// Devnet only: leanSig `0x0017` on extended `0x0101` `PQ_VERIFY`, from
+    /// `ChainSpec::pq_leansig_v06_block` (which needs `pqVerifyExtendedBlock` at or before it).
+    pub pq_leansig_v06: bool,
+    /// Devnet only: leanSig `0x0018` (WP v0.6 as written, Poseidon2) on `0x0101` as well, from
+    /// `ChainSpec::pq_leansig_p2_block` (which needs `pqLeanSigV06Block` at or before it).
+    pub pq_leansig_p2: bool,
     /// The account scheme ids of the chain PQ policy (`ChainSpec::pq_policy`), one bit per id; a
     /// type `0x50` naming another id is refused in the pool and in a block, from the policy's
     /// `registration` height ([`pq_account_mask_at`]). `None` without a policy row and below that
     /// height: the scheme table decides. Never set on a built-in network.
     pub pq_account_mask: Option<u64>,
-    /// Devnet only (candidate rule P2): a type `0x00`-`0x04` transaction is refused from
-    /// every sender, in an `xone-executor` built with `pq-devnet`. [`rules`] never sets it, so no
-    /// chain spec row has it (`docs/plans/decisions/4225.md`).
+    /// Devnet only: v0.5 Stage 3/4 ECDSA freeze ([`ecdsa_freeze_at`]). The txpool refuses classical
+    /// ECDSA transactions from it; block validation refuses them only from
+    /// [`ecdsa_freeze_block_at`].
     pub ecdsa_freeze: bool,
-    /// Devnet only: EIP-8151 restricted ECRECOVER under XDC rules, from the row
+    pub frame_ecdsa_freeze: bool,
+    /// EIP-8151 restricted ECRECOVER under XDC rules, from the row
     /// `ChainSpec::restricted_ecrecover` (never on a built-in network). As on Bogota, but the
     /// recovered account is priced with the EIP-2929 cold access (2,600), as XDC has no EIP-8038.
     pub restricted_ecrecover: bool,
@@ -133,6 +146,10 @@ pub struct XdcRules {
     /// The leanSPHINCS set of the frame profile (`ChainSpec::lean_sphincs_160`): the 160-bit set
     /// ([`crate::frame::Profile::Hegota0Lean160`]) when true, else devnet-0's.
     pub lean_sphincs_160: bool,
+    /// Devnet only: the `hegota-devnet-1` EIP-8141 frame profile (`ChainSpec::hegota_devnet1_time`,
+    /// Ethereum rules with Bogota active): selects [`crate::frame::Profile::Hegota1`]. Never on a
+    /// built-in network or under XDC rules.
+    pub hegota_devnet1: bool,
     /// Devnet only: the EIP-8151 ECRECOVER base is 2,800 (`ChainSpec::eip8151_base_2800_time`,
     /// Ethereum rules with Bogota active; ethereum/EIPs#12854): 5,900 with a cold recovered account
     /// and 3,000 with a warm one. Without it Bogota charges the 3,000 base `hegota-devnet-0` runs.
@@ -169,12 +186,15 @@ fn active_after(f: ForkBlock, n: u64) -> bool {
 /// [`crate::frame::Profile::Hegota0`], or [`crate::frame::Profile::Hegota0Lean160`] on a genesis that
 /// selects the 160-bit leanSPHINCS set ([`xone_chainspec::LEAN_SPHINCS_SET_KEY`]). Whether a type-6
 /// transaction is allowed at all is a rule of the caller (Bogota), not a profile.
-pub fn frame_profile(spec: &ChainSpec, _n: u64, _time: u64) -> crate::frame::Profile {
-    profile_of(spec.lean_sphincs_160)
+pub fn frame_profile(spec: &ChainSpec, _n: u64, time: u64) -> crate::frame::Profile {
+    let hegota1 = spec.ethereum_rules && spec.hegota_devnet1_time.is_some_and(|t| time >= t);
+    profile_of(spec.lean_sphincs_160, hegota1)
 }
 
-fn profile_of(lean_sphincs_160: bool) -> crate::frame::Profile {
-    if lean_sphincs_160 {
+fn profile_of(lean_sphincs_160: bool, hegota_devnet1: bool) -> crate::frame::Profile {
+    if hegota_devnet1 {
+        crate::frame::Profile::Hegota1
+    } else if lean_sphincs_160 {
         crate::frame::Profile::Hegota0Lean160
     } else {
         crate::frame::Profile::Hegota0
@@ -184,7 +204,7 @@ fn profile_of(lean_sphincs_160: bool) -> crate::frame::Profile {
 impl XdcRules {
     /// The frame-transaction [`crate::frame::Profile`] these rules decode and execute.
     pub fn frame_profile(&self) -> crate::frame::Profile {
-        profile_of(self.lean_sphincs_160)
+        profile_of(self.lean_sphincs_160, self.hegota_devnet1)
     }
 
     /// Whether a type `0x50` may name scheme `id` under the chain PQ policy
@@ -217,6 +237,18 @@ pub fn pq_fixed_verify_at(spec: &ChainSpec, n: u64) -> bool {
     !spec.ethereum_rules && spec.pq_fixed_verify_block.is_active(n)
 }
 
+/// Whether a block at `n` activates the measured WP v0.5 verify gas schedule
+/// ([`XdcRules::pq_measured_gas`]): the devnet row `pqMeasuredGasBlock` under XDC rules.
+pub fn pq_measured_gas_at(spec: &ChainSpec, n: u64) -> bool {
+    !spec.ethereum_rules && spec.pq_measured_gas_block.is_active(n)
+}
+
+/// Whether a block at `n` activates the measured gas of the seven extended SLH-DSA sets
+/// ([`XdcRules::pq_extended_measured_gas`]): the devnet row `pqExtendedMeasuredGasBlock` under XDC rules.
+pub fn pq_extended_measured_gas_at(spec: &ChainSpec, n: u64) -> bool {
+    !spec.ethereum_rules && spec.pq_extended_measured_gas_block.is_active(n)
+}
+
 /// Devnet-only generic `PQ_VERIFY` precompile at 0x0101 ([`XdcRules::pq_verify`]).
 pub fn pq_verify_at(spec: &ChainSpec, n: u64) -> bool {
     !spec.ethereum_rules && spec.pq_verify_block.is_active(n)
@@ -225,6 +257,37 @@ pub fn pq_verify_at(spec: &ChainSpec, n: u64) -> bool {
 /// Devnet-only extended `0x0101` `PQ_VERIFY` ([`XdcRules::pq_verify_extended`]).
 pub fn pq_verify_extended_at(spec: &ChainSpec, n: u64) -> bool {
     !spec.ethereum_rules && spec.pq_verify_extended_block.is_active(n)
+}
+
+/// Devnet-only leanSig `0x0017` on `0x0101` ([`XdcRules::pq_leansig_v06`]).
+pub fn pq_leansig_v06_at(spec: &ChainSpec, n: u64) -> bool {
+    !spec.ethereum_rules && spec.pq_leansig_v06_block.is_active(n)
+}
+
+/// Devnet-only leanSig `0x0018` on `0x0101` ([`XdcRules::pq_leansig_p2`]).
+pub fn pq_leansig_p2_at(spec: &ChainSpec, n: u64) -> bool {
+    !spec.ethereum_rules && spec.pq_leansig_p2_block.is_active(n)
+}
+
+/// Whether a block at `n` freezes classical ECDSA transactions ([`XdcRules::ecdsa_freeze`]):
+/// XDC rules from v0.5 Stage 3 (`pqV05Stage3Block`) or Stage 4 (`pqV05Stage4Block`).
+/// Always `false` on Ethereum rules and on chains without v0.5 stage blocks (including chains
+/// 50 and 51, and non-`pq-devnet` builds where those rows are `ForkBlock::Never`).
+pub fn ecdsa_freeze_at(spec: &ChainSpec, n: u64) -> bool {
+    !spec.ethereum_rules
+        && (spec.pq_v05_stage3_block.is_active(n) || spec.pq_v05_stage4_block.is_active(n))
+}
+
+/// Whether block validation at `n` refuses classical ECDSA transactions: [`ecdsa_freeze_at`] and
+/// the `pqEcdsaFreezeBlock` row. The txpool refuses them from [`ecdsa_freeze_at`] alone; the block
+/// rule waits for its own row, so blocks of a live chain that carried such transactions after
+/// Stage 3 stay valid.
+pub fn ecdsa_freeze_block_at(spec: &ChainSpec, n: u64) -> bool {
+    ecdsa_freeze_at(spec, n) && spec.pq_ecdsa_freeze_block.is_active(n)
+}
+
+pub fn frame_ecdsa_freeze_at(spec: &ChainSpec, n: u64) -> bool {
+    ecdsa_freeze_at(spec, n) && spec.pq_frame_ecdsa_freeze_block.is_active(n)
 }
 
 /// geth `Rules` plus `core/vm/evm.go:182-226` (instruction set choice), per block number.
@@ -311,6 +374,7 @@ pub fn rules_at(
         prevrandao_is_number_hash: london,
         header_has_basefee: bundle,
         fee_to_owner: active_after(spec.effective.tip_trc21_fee, n),
+        owner_tip_only: bundle && spec.tip_base_fee_burn.is_active(n),
         sign_tx_route: spec.effective.tip_signing.is_active(n),
         xdcx_empty_route: spec.is_tip_xdcx_receiver(n),
         omit_balance_mask: false,
@@ -325,15 +389,21 @@ pub fn rules_at(
         amsterdam_port: spec.amsterdam.is_active(n),
         pq_tx: pq_tx_at(spec, n),
         pq_fixed_verify: pq_fixed_verify_at(spec, n),
+        pq_measured_gas: pq_measured_gas_at(spec, n),
+        pq_extended_measured_gas: pq_extended_measured_gas_at(spec, n),
         pq_verify: pq_verify_at(spec, n),
         pq_verify_extended: pq_verify_extended_at(spec, n),
+        pq_leansig_v06: pq_leansig_v06_at(spec, n),
+        pq_leansig_p2: pq_leansig_p2_at(spec, n),
         pq_account_mask: pq_account_mask_at(spec, n),
-        ecdsa_freeze: false,
+        ecdsa_freeze: ecdsa_freeze_at(spec, n),
+        frame_ecdsa_freeze: frame_ecdsa_freeze_at(spec, n),
         restricted_ecrecover: spec.restricted_ecrecover.is_active(n),
         // Bogota's CALL runs the frame rules through the EIP-7851 wrappers (`handler.rs`)
         set_self_delegate: spec.set_self_delegate.is_active(n) || bogota,
         frame_fee_burn: spec.frame_fee_burn,
         lean_sphincs_160: spec.lean_sphincs_160,
+        hegota_devnet1: false,
         // an Ethereum-rules devnet row; xone-chainspec refuses it on an XDC genesis
         eip8131: false,
         // an Ethereum-rules devnet row; xone-chainspec refuses it on an XDC genesis
@@ -403,8 +473,10 @@ fn ethereum_rules(spec: &ChainSpec, n: u64, time: u64, difficulty: U256) -> XdcR
         header_has_basefee: spec.london.is_active(n),
         eip8151_base_2800: spec.ethereum_rules
             && spec.is_bogota_at(n, time)
-            && spec.eip8151_base_2800_time.is_some_and(|t| time >= t),
+            && (spec.eip8151_base_2800_time.is_some_and(|t| time >= t)
+                || spec.hegota_devnet1_time.is_some_and(|t| time >= t)),
         fee_to_owner: false,
+        owner_tip_only: false,
         sign_tx_route: false,
         xdcx_empty_route: false,
         omit_balance_mask: false,
@@ -421,15 +493,23 @@ fn ethereum_rules(spec: &ChainSpec, n: u64, time: u64, difficulty: U256) -> XdcR
         amsterdam_port: false,
         pq_tx: false,
         pq_fixed_verify: false,
+        pq_measured_gas: false,
+        pq_extended_measured_gas: false,
         pq_verify: false,
         pq_verify_extended: false,
+        pq_leansig_v06: false,
+        pq_leansig_p2: false,
         pq_account_mask: None,
         ecdsa_freeze: false,
+        frame_ecdsa_freeze: false,
         restricted_ecrecover: false,
         // EIP-7851: Bogota's 0xA7 is SETSELFDELEGATE (EELS 58942c65 `bogota/vm/instructions`)
         set_self_delegate: spec.is_bogota_at(n, time),
         frame_fee_burn: true,
         lean_sphincs_160: spec.lean_sphincs_160,
+        hegota_devnet1: spec.ethereum_rules
+            && spec.is_bogota_at(n, time)
+            && spec.hegota_devnet1_time.is_some_and(|t| time >= t),
         eip8131: spec.ethereum_rules
             && spec_id >= SpecId::AMSTERDAM
             && spec.eip8131_time.is_some_and(|t| time >= t),
@@ -801,6 +881,31 @@ mod ethereum_rules_tests {
                 "{bad}"
             );
         }
+        // hegotaDevnet1Time selects Profile::Hegota1 on an Ethereum devnet at and after its timestamp
+        let devnet = format!(
+            r#"{{"config":{{"chainId":1337,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,
+            "eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,
+            "istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,
+            "terminalTotalDifficulty":0,"shanghaiTime":0,"cancunTime":0,"pragueTime":0,
+            "osakaTime":0,"amsterdamTime":0,"bogotaTime":0,"hegotaDevnet1Time":100}},
+            "nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x1c9c380",
+            "difficulty":"0x0","mixHash":"0x{z}","coinbase":"0x{a}","alloc":{{}},
+            "baseFeePerGas":"0x7"}}"#,
+            z = "0".repeat(64),
+            a = "0".repeat(40),
+        );
+        let h1 = xone_chainspec::ChainSpec::from_genesis_json(&devnet).unwrap();
+        let before = rules_at(&h1, 1, 99, U256::ZERO).unwrap();
+        assert!(!before.hegota_devnet1);
+        assert_eq!(before.frame_profile(), Profile::Hegota0);
+        assert_eq!(frame_profile(&h1, 1, 99), Profile::Hegota0);
+        let at = rules_at(&h1, 1, 100, U256::ZERO).unwrap();
+        assert!(at.hegota_devnet1);
+        assert_eq!(at.frame_profile(), Profile::Hegota1);
+        assert_eq!(frame_profile(&h1, 1, 100), Profile::Hegota1);
+        assert_eq!(Profile::Hegota1.lean_sphincs().signature_len, 6_772);
+        assert!(Profile::Hegota1.length_prefixed_claims());
+        assert!(!Profile::Hegota0.length_prefixed_claims());
     }
 
     #[test]

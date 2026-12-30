@@ -11,7 +11,8 @@ use std::{
     path::Path,
 };
 
-use alloy_primitives::keccak256;
+use alloy_primitives::{keccak256, B256};
+use xone_consensus::v2::safety::SafetyRecord;
 use xone_db::safety::{Ack, Loaded, SafetyStore, StoreError};
 
 const SLOT: usize = 1024;
@@ -32,6 +33,44 @@ pub fn peek_record(dir: &Path) -> Option<Vec<u8>> {
         .filter_map(parse)
         .max_by_key(|(seq, _)| *seq)
         .map(|(_, l)| l.record)
+}
+
+pub fn held_records(datadir: &Path) -> Vec<SafetyRecord> {
+    let base = dir(datadir);
+    let swapped = std::fs::read_dir(base.join("identities"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path());
+    std::iter::once(base.clone())
+        .chain(swapped)
+        .filter_map(|d| SafetyRecord::decode(&peek_record(&d)?).ok())
+        .collect()
+}
+
+/// Binds the safety record in `dir`, and every `identities/` record under it, to one chain:
+/// `<dir>/chain` holds `chain_id <n>` and `genesis <hash>`. The first open on a chain writes it
+/// (durably); a later open on another chain is refused with both chains named. A record kept from
+/// another chain would refuse every round it signed there, so it is never adopted. Nothing here
+/// removes the file or the record.
+pub fn bind_chain(dir: &Path, chain_id: u64, genesis: B256) -> Result<(), String> {
+    let path = dir.join("chain");
+    let want = format!("chain_id {chain_id}\ngenesis {genesis:#x}\n");
+    match std::fs::read_to_string(&path) {
+        Ok(have) if have == want => Ok(()),
+        Ok(have) => Err(format!(
+            "safety record {} is bound to another chain ({}); this node runs chain_id {chain_id} genesis {genesis:#x}. A record kept from another chain refuses every round it signed there. If this key signs only on this chain from now on, move {} aside by hand and start again; the node never deletes a record",
+            dir.display(),
+            have.trim().replace('\n', ", "),
+            dir.display()
+        )),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)
+                .and_then(|()| crate::fsutil::write_durable(&path, want.as_bytes()))
+                .map_err(|e| format!("safety record chain binding {}: {e}", path.display()))
+        }
+        Err(e) => Err(format!("safety record chain binding {}: {e}", path.display())),
+    }
 }
 
 pub struct FileSafety {
@@ -180,6 +219,24 @@ mod tests {
         let d = std::env::temp_dir().join(format!("xone-safety-{n}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    /// A record kept from another chain (another genesis or chain id) is refused at open,
+    /// naming both chains; the same chain opens again, and nothing is removed.
+    #[test]
+    fn a_safety_record_of_another_chain_is_refused() {
+        let d = dir("chain-bind");
+        let (a, b) = (B256::repeat_byte(0x0a), B256::repeat_byte(0x0b));
+        bind_chain(&d, 5151, a).unwrap_or_else(|e| panic!("{e}"));
+        bind_chain(&d, 5151, a).unwrap_or_else(|e| panic!("{e}"));
+        let e = bind_chain(&d, 5151, b).err().unwrap_or_default();
+        assert!(
+            e.contains(&format!("{a:#x}")) && e.contains(&format!("{b:#x}")),
+            "{e}"
+        );
+        assert!(bind_chain(&d, 5152, a).is_err());
+        assert!(d.join("chain").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A stop between the create and the `set_len` of the first start leaves an empty file: it is

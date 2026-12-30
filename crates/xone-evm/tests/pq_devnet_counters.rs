@@ -63,6 +63,8 @@ fn devnet() -> PrecompileRow {
     PrecompileRow {
         pq_devnet: true,
         pq_fixed_verify: true,
+        pq_measured_gas: true,
+        pq_extended_measured_gas: false,
         pq_verify: true,
         ..row(&spec, &rules(&spec, 19_800).unwrap(), 19_800)
     }
@@ -122,13 +124,21 @@ fn each_verify_outcome_moves_only_its_own_counter() {
         .spawn(|| {
             assert_eq!(
                 c::PRECOMPILES,
-                ["mldsa65", "slhdsa", "mldsa87", "mldsa44", "pq_verify_0101"]
+                [
+                    "mldsa65",
+                    "slhdsa",
+                    "mldsa87",
+                    "mldsa44",
+                    "pq_verify_0101",
+                    "slhdsa_sha2_192s",
+                    "slhdsa_sha2_256s"
+                ]
             );
             assert_eq!(c::OUTCOMES, ["valid", "invalid", "malformed", "out_of_gas"]);
             let r = devnet();
             for (p, addr, tsv, fixed, base) in [
-                (0, MLDSA, MLDSA_TSV, 1952 + 3309, 16_000u64),
-                (1, SLH, SLH_TSV, 32 + 7_856, 60_000),
+                (0, MLDSA, MLDSA_TSV, 1952 + 3309, 20_000u64),
+                (1, SLH, SLH_TSV, 32 + 7_856, 105_000),
             ] {
                 let ok = valid_row(tsv);
                 let msg_gas = 6 * u64::try_from(ok.len() - fixed).unwrap().div_ceil(32);
@@ -184,7 +194,7 @@ fn each_verify_outcome_moves_only_its_own_counter() {
             // 0x0101 generic PQ_VERIFY (index 4): ML-DSA-65 (scheme 0x0002)
             let [pk65, m65, s65] = wycheproof_32("65");
             let ok0101 = encode_pq_verify(0x0002, &pk65, &m65, &s65);
-            let gas0101 = 16_000u64 + 6; // 32-byte message => 1 word
+            let gas0101 = 20_000u64 + 6; // 32-byte message => 1 word
             let (d, g, o) = delta(&r, 4, &PQ_VERIFY, &ok0101, 1 << 30);
             assert_eq!((d, g), ([1, 0, 0, 0], gas0101), "0x0101 valid");
             assert_eq!(word(&o), (gas0101, 1));

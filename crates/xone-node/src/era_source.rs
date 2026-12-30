@@ -123,8 +123,10 @@ pub struct EraSource {
     origin: Origin,
     files: BTreeMap<u64, String>,
     mainnet: bool,
+    pq_v06_from: Option<u64>,
     loaded: Option<(u64, Loaded)>,
     failed: HashSet<u64>,
+    failures: &'static AtomicU64,
 }
 
 impl EraSource {
@@ -177,9 +179,17 @@ impl EraSource {
             origin,
             files,
             mainnet: genesis == MAINNET_GENESIS,
+            pq_v06_from: None,
             loaded: None,
             failed: HashSet::new(),
+            failures: &FAILURES,
         }
+    }
+
+    /// Enable fork-aware WP v0.6 header decoding for blocks at or after `pq_v06_from`.
+    pub fn with_pq_v06_from(mut self, pq_v06_from: Option<u64>) -> Self {
+        self.pq_v06_from = pq_v06_from;
+        self
     }
 
     /// The highest block number an epoch file of this source may hold.
@@ -200,7 +210,7 @@ impl EraSource {
                 match self.load(ep) {
                     Ok(m) => self.loaded = Some((ep, m)),
                     Err(e) => {
-                        FAILURES.fetch_add(1, Relaxed);
+                        self.failures.fetch_add(1, Relaxed);
                         self.failed.insert(ep);
                         self.loaded = None;
                         eprintln!("engine-sync: era epoch {ep}: {e}; its blocks come from peers");
@@ -253,9 +263,9 @@ impl EraSource {
             }
         };
         let blocks = if is_era1(name) {
-            verified_era1(&raw, name, self.mainnet)?
+            verified_era1(&raw, name, self.mainnet, self.pq_v06_from)?
         } else {
-            verified_erae(&raw, name, sums.as_deref())?
+            verified_erae(&raw, name, sums.as_deref(), self.pq_v06_from)?
         };
         let mut m = HashMap::new();
         for (header, body) in blocks {
@@ -275,21 +285,31 @@ type Parts = Vec<(xone_primitives::Header, Body)>;
 
 /// The checks of `xone import-era`: layout, links, total difficulty, the accumulator root
 /// against the name and, for a full mainnet epoch, the built-in roots.
-fn verified_era1(raw: &[u8], name: &str, mainnet: bool) -> Result<Parts, String> {
-    let e = era1::read(raw).map_err(|e| format!("{name}: {e}"))?;
+fn verified_era1(
+    raw: &[u8],
+    name: &str,
+    mainnet: bool,
+    pq_v06_from: Option<u64>,
+) -> Result<Parts, String> {
+    let e = era1::read_pq_v06(raw, pq_v06_from).map_err(|e| format!("{name}: {e}"))?;
     era1::verify(&e).map_err(|e| format!("{name}: {e}"))?;
     let full = u64::try_from(e.blocks.len()).is_ok_and(|n| n == ERA);
     let builtin = (mainnet && full).then(era1::mainnet_accumulators);
     era1::check_known(&e, name, builtin.as_deref()).map_err(|e| format!("{name}: {e}"))?;
     e.blocks
         .iter()
-        .map(|b| era1::parts_of(b).map_err(|e| format!("{name}: {e}")))
+        .map(|b| era1::parts_of_pq_v06(b, pq_v06_from).map_err(|e| format!("{name}: {e}")))
         .collect()
 }
 
 /// The checks of `xone import-erae`: sha256 against the directory's list when it has one, layout,
 /// links, and total difficulty and accumulator when present.
-fn verified_erae(raw: &[u8], name: &str, sums: Option<&str>) -> Result<Parts, String> {
+fn verified_erae(
+    raw: &[u8],
+    name: &str,
+    sums: Option<&str>,
+    pq_v06_from: Option<u64>,
+) -> Result<Parts, String> {
     if let Some(sums) = sums {
         let want = erae::checksum_for(sums, name)
             .ok_or_else(|| format!("{name}: no checksum in the list"))?;
@@ -298,11 +318,11 @@ fn verified_erae(raw: &[u8], name: &str, sums: Option<&str>) -> Result<Parts, St
             return Err(format!("{name}: checksum {got} does not match {want}"));
         }
     }
-    let e = erae::read(raw).map_err(|e| format!("{name}: {e}"))?;
+    let e = erae::read_pq_v06(raw, pq_v06_from).map_err(|e| format!("{name}: {e}"))?;
     erae::verify(&e).map_err(|e| format!("{name}: {e}"))?;
     e.blocks
         .iter()
-        .map(|b| erae::parts_of(b).map_err(|e| format!("{name}: {e}")))
+        .map(|b| erae::parts_of_pq_v06(b, pq_v06_from).map_err(|e| format!("{name}: {e}")))
         .collect()
 }
 
@@ -383,10 +403,12 @@ mod tests {
         let name = erae::file_name("hoodi", 1, blocks[2].header.hash());
         fs::write(dir.join(&name), erae::write(&blocks).unwrap()).unwrap();
         let mut src = EraSource::dir(&dir, B256::ZERO).unwrap();
-        let before = failures();
+        assert!(std::ptr::eq(src.failures, &FAILURES));
+        static REFUSED: AtomicU64 = AtomicU64::new(0);
+        src.failures = &REFUSED;
         assert!(src.bodies(&wanted(&blocks)).is_empty());
         assert!(src.bodies(&wanted(&blocks)).is_empty());
-        assert_eq!(failures() - before, 1);
+        assert_eq!(REFUSED.load(Relaxed), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -463,5 +485,37 @@ mod tests {
         let left = fs::read_dir(&cache).map_or(0, Iterator::count);
         assert_eq!(left, 0);
         let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn era_source_decodes_v06_slot_9_headers_only_from_fork_block() {
+        let dir = scratch("v06-erae");
+        let mut c = chain(0, 2);
+        c[1].header.layout = xone_primitives::HeaderLayout::Xdc;
+        c[1].header.extra_data = alloy_primitives::Bytes::from_static(&[0xaa; 97]);
+        c[1].header.validator = alloy_primitives::Bytes::from_static(&[0xbb; 65]);
+        c[1].header.epoch_proof_hash = Some(B256::ZERO);
+        c[1].header_rlp = alloy_rlp::encode(&c[1].header);
+        let raw = erae::write(&c).unwrap();
+        let name = erae::file_name("xone", 0, c[1].header.hash());
+        fs::write(dir.join(&name), &raw).unwrap();
+
+        let want = wanted(&c);
+        // Without pq_v06_from, slot 9 is rejected.
+        let mut pre = EraSource::dir(&dir, B256::ZERO).unwrap();
+        assert!(pre.bodies(&want).is_empty());
+
+        // With fork block above block 1, slot 9 is still rejected.
+        let mut late = EraSource::dir(&dir, B256::ZERO)
+            .unwrap()
+            .with_pq_v06_from(Some(2));
+        assert!(late.bodies(&want).is_empty());
+
+        // With fork block at block 1, EraSource decodes and serves both blocks.
+        let mut active = EraSource::dir(&dir, B256::ZERO)
+            .unwrap()
+            .with_pq_v06_from(Some(1));
+        assert_eq!(active.bodies(&want).len(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -171,6 +171,7 @@ fn run(raw: Vec<u8>, number: u64) -> Result<(), ExecError> {
         transactions: vec![raw.into()],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     execute_unsealed(&spec, &w, &header, Address::ZERO, &body, &parent, &w).map(|_| ())
 }

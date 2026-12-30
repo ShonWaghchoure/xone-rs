@@ -36,6 +36,10 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: ci/check-features.sh   # clippy -D warnings on each optional feature
       - run: cargo test --locked
+      # The profile crate is outside default-members and absent from public snapshots.
+      - name: Consensus signing determinism vectors
+        if: hashFiles('crates/xone-pq-profile/Cargo.toml') != ''
+        run: cargo test --locked -p xone-pq-profile --test determinism_vectors
       - run: python3 -I -m unittest discover -s ci/tests -p 'test_*.py'
       - run: python3 -I -m unittest discover -s conformance/pq-sig -p 'differential_test.py'
       - run: python3 -I ci/test-devnet-liveness.py
@@ -69,6 +73,7 @@ jobs:
       - run: python3 -I ci/check-operator-book.py   # the operator book's SUMMARY is current and its links resolve
       - run: python3 -I ci/check-upstream.py   # every upstream a gate pins or fetches has a row in conformance/UPSTREAM.md that matches its pin
       - run: python3 -I ci/check-public-ids.py   # public docs and help output name no private tracker id or private commit (docs/assurance/README.md)
+      - run: python3 -I ci/check-public-export.py   # every file of the release export is free of private references
       - run: ci/test-check-commits.sh   # failing fixtures of the commit rules
       - name: Commit identity and trailers
         if: github.event_name == 'pull_request'
@@ -102,9 +107,7 @@ jobs:
       - run: ci/test-check-workflows.sh   # failing fixture of the workflow check
       - run: ci/check-layering.sh --fixtures
       - name: Unsafe and FFI table matches the tree
-        run: |
-          ci/unsafe-audit.sh > "$RUNNER_TEMP/unsafe-audit.md"
-          python3 -I ci/unsafe-audit-drift.py "$RUNNER_TEMP/unsafe-audit.md" docs/assurance/unsafe-ffi-audit-2026-11-11.md
+        run: ci/unsafe-audit.sh --check
       - run: command -v cargo-deny || cargo install cargo-deny --locked --version 0.20.2
       - run: command -v cargo-audit || cargo install cargo-audit --locked --version 0.23.0
       - run: python3 -I ci/check-advisory-review-dates.py
@@ -161,9 +164,8 @@ jobs:
       - run: cargo test --locked --release -p pq-lab --test pq_keystore_pair slh_dsa_pair_is_checked_by_recomputing_the_root -- --ignored --exact
       - run: cargo test --locked --release -p pq-lab --bin pqkey tests::slh_dsa_round_trips -- --ignored --exact
 
-  # The rebuild plan R3 rule 5, primitives part. Nightly is pinned to the date verified locally;
-  # raise it deliberately. Unit tests only (--lib): the integration tests read vector files, which
-  # miri isolation refuses, and they are untested under miri (about 14 min for --lib locally).
+  # The primitives integration tests read files at runtime, which Miri isolation refuses.
+  # The snap vector test embeds its fixture at compile time.
   # Not a PR check: it runs nightly and on demand, bounded to 60 minutes.
   miri:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -175,6 +177,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install nightly-2026-08-21 --profile minimal --component miri,rust-src
       - run: cargo +nightly-2026-08-21 miri test -p xone-primitives --lib
+      - run: cargo +nightly-2026-08-21 miri test --locked -p xone-snap --test vectors
 
   # EEST gate, nightly and on demand: the pinned execution-spec fixtures (conformance/eest/PIN),
   # state_tests, blockchain_tests and transaction_tests of every fork and transition under --state.eth. Fails below the pass counts in
@@ -212,6 +215,25 @@ jobs:
           EEST_PIN: hegota
           FETCH_FORKS: bogota amsterdamtobogotaattime15k bogotabpodecrease bogotabpoincrease bogotatobpodecreaseattime15k bogotatobpoincreaseattime15k
       - run: python3 conformance/eest/ci.py target/release/xone --baseline conformance/eest/baseline-hegota.json --fixtures conformance/eest/hegota/fixtures --jobs "$(nproc)"
+
+  # Hegota devnet-1 EEST gate, nightly and on demand: tests-hegota-devnet@v1.0.0 (conformance/eest/PIN-hegota-devnet1).
+  # As eest-hegota, with --state.hegota-devnet1 from the `args` of conformance/eest/baseline-hegota-devnet1.json.
+  # A job of its own: both releases name their archive alike, so one checkout cannot hold both.
+  eest-hegota-devnet1:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo build --release --locked -p xone
+      - run: conformance/eest/fetch.sh
+        env:
+          EEST_PIN: hegota-devnet1
+          FETCH_FORKS: bogota amsterdamtobogotaattime15k bogotabpodecrease bogotabpoincrease bogotatobpodecreaseattime15k bogotatobpoincreaseattime15k
+      - run: python3 conformance/eest/ci.py target/release/xone --baseline conformance/eest/baseline-hegota-devnet1.json --fixtures conformance/eest/hegota-devnet1/fixtures --jobs "$(nproc)"
 
   # ethereum/tests gate, nightly and on demand: BlockchainTests and LegacyTests
   # (Constantinople, Cancun) at conformance/ethtests/PIN. Fails below conformance/ethtests/baseline.json.

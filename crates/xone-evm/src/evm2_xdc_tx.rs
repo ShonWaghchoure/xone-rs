@@ -63,14 +63,18 @@ pub struct XdcExt {
     pub(crate) defer_fee: bool,
     /// EIP-8141 (`XdcRules::proof_frames`): the profile whose protocol verifiers are
     /// claim-only. evm2 has no claim-only verifier (revm `XdcPrecompiles::with_claim_only`), so
-    /// a CALL opcode that reaches one sets `verifier_call` and the transaction runs on revm.
+    /// a CALL opcode that reaches one sets `handover` and the transaction runs on revm.
     pub(crate) claim_only: Option<crate::frame::Profile>,
-    /// A CALL opcode reached a claim-only verifier: evm2's result is dropped. Shared, so that the
-    /// caller reads it once the transaction no longer borrows the EVM.
-    pub(crate) verifier_call: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Set by an instruction evm2 cannot run as revm does, with the reason: the whole transaction
+    /// then runs on revm.
+    pub(crate) handover: std::rc::Rc<std::cell::Cell<Option<&'static str>>>,
+    /// hegota-devnet-1: the precompiles and protocol verifiers, a delegation to which runs no
+    /// code. Empty on other rows.
+    pub(crate) devnet1_system: Vec<Address>,
     /// EIP-8131 (devnet row): the floor added for the transaction's authorizations and blob
     /// versioned hashes ([`crate::gas::eip8131_floor_extra`]); 0 without the row.
     pub(crate) floor_extra: u64,
+    pub(crate) vouches: Option<crate::vouch::Vouches>,
 }
 
 /// The fee value one transaction's hooks moved, outside the EVM's own transfers.

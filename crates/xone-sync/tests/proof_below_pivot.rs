@@ -88,6 +88,7 @@ fn record(h: &Header, diff: StateDiff) -> Record {
         receipts: vec![],
         diff,
         aux: Default::default(),
+        codes: Default::default(),
     }
 }
 
@@ -231,4 +232,33 @@ fn a_memory_proof_below_the_snap_pivot_is_not_held() {
     }
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_proof_job_runs_without_the_store_and_asks_again_when_the_head_moves() {
+    let dir = fresh("proof-job");
+    let (mut s, mut hs) = snap_synced(&dir, true);
+    let target = [(Address::repeat_byte(0x11), vec![])];
+    let job = s.proof_job();
+    let h = at(&hs, P + 1).clone();
+    // the job holds no borrow of the store: the head can move while it exists
+    let n = P + ABOVE + 1;
+    let next = header(n, hs.last().unwrap());
+    let mut diff = StateDiff::default();
+    let (a, acc) = accounts(n).swap_remove(0);
+    diff.accounts.insert(a, Some(acc));
+    s.commit_block(&record(&next, diff), None).unwrap();
+    hs.push(next);
+    let moved = job
+        .prove(h.number, h.state_root, &target, &Default::default())
+        .unwrap();
+    assert!(matches!(moved, xone_sync::mdbx::Proved::Moved));
+    let fresh_job = s.proof_job();
+    match fresh_job
+        .prove(h.number, h.state_root, &target, &Default::default())
+        .unwrap()
+    {
+        xone_sync::mdbx::Proved::Done(Some((p, _))) => assert_eq!(p.len(), 1),
+        _ => panic!("a job taken at the new head proves block {}", h.number),
+    }
 }

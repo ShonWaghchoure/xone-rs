@@ -22,7 +22,9 @@ use alloy_primitives::{Address, Bytes, B256, U256};
 use xone_chainspec::ChainSpec;
 use xone_evm::backend::{
     context::{result::EVMError, ContextSetters, TxEnv},
-    context_interface::result::{ExecutionResult, HaltReason, InvalidTransaction, Output},
+    context_interface::result::{
+        ExecutionResult, HaltReason, InvalidTransaction, Output, ResultGas,
+    },
     context_interface::JournalTr,
     handler::Handler,
     inspector::{Inspector, InspectorHandler, NoOpInspector},
@@ -184,6 +186,7 @@ pub struct CallResult {
     pub status: CallStatus,
     /// Logs emitted by the message, including EIP-7708 transfer logs on Amsterdam.
     pub logs: Vec<alloy_primitives::Log>,
+    pub gas_dims: Option<(u64, u64)>,
 }
 
 impl CallResult {
@@ -982,7 +985,7 @@ pub fn call_traced<V: StateRead, E: Env>(
         let trace = match pre {
             Some(t) => t,
             None => tracer
-                .finish(m.gas, r.gas_used, r.failed(), r.output.clone())
+                .finish(m.gas, r.gas_used, r.gas_dims, r.failed(), r.output.clone())
                 .ok_or_else(|| CallError::Invalid("a call trace without a frame".to_owned()))?,
         };
         return Ok((r, trace));
@@ -998,7 +1001,13 @@ pub fn call_traced<V: StateRead, E: Env>(
         | TraceKind::Keccak
         | TraceKind::Erc7562(_) => evm
             .inspector
-            .finish(m.gas, res.gas_used, res.failed(), res.output.clone())
+            .finish(
+                m.gas,
+                res.gas_used,
+                res.gas_dims,
+                res.failed(),
+                res.output.clone(),
+            )
             .ok_or_else(|| CallError::Invalid("a call trace without a frame".to_owned()))?,
         TraceKind::Prestate(cfg) => {
             let state = evm.ctx.journaled_state.finalize();
@@ -1043,7 +1052,13 @@ pub fn call_traced_with_state<V: StateRead, E: Env>(
         | TraceKind::Keccak
         | TraceKind::Erc7562(_) => evm
             .inspector
-            .finish(m.gas, res.gas_used, res.failed(), res.output.clone())
+            .finish(
+                m.gas,
+                res.gas_used,
+                res.gas_dims,
+                res.failed(),
+                res.output.clone(),
+            )
             .ok_or_else(|| CallError::Invalid("a call trace without a frame".to_owned()))?,
         TraceKind::Prestate(cfg) => {
             let state = evm.ctx.journaled_state.finalize();
@@ -1232,6 +1247,7 @@ fn msg_on_evm2<V: StateRead, E: Env, R>(
         return Ok(None);
     }
     let s = msg_setup(spec, view, header, m)?;
+    let amsterdam = spec.is_amsterdam_at(s.header.number, s.header.timestamp);
     if CALL_MEMORY_LIMIT.load(Ordering::Relaxed) > 0 {
         // the memory cap is enforced on revm only
         on_revm("a traced message under --rpc.evm-memory-limit");
@@ -1329,6 +1345,7 @@ fn msg_on_evm2<V: StateRead, E: Env, R>(
                     None => CallStatus::Revert,
                 },
                 logs: r.result.logs.clone(),
+                gas_dims: amsterdam.then_some((r.result.execution_gas, r.result.state_gas)),
             };
             let extra = then(&mut overlay, &r, &res, block.beneficiary, pre, tracer)?;
             Some((res, extra))
@@ -1638,6 +1655,15 @@ where
     } = msg_setup(spec, view, header, m)?;
     let header = &header;
     let m = &m;
+    let amsterdam = spec.is_amsterdam_at(header.number, header.timestamp);
+    let gas_dims = |gas: &ResultGas| {
+        amsterdam.then(|| {
+            (
+                gas.block_regular_gas_used() + list_gas,
+                gas.block_state_gas_used(),
+            )
+        })
+    };
     let mut overlay = Overlay::new(view, env);
     overlay.hash_limit = given.number;
     overlay.pre_prague = !r
@@ -1724,6 +1750,7 @@ where
             max_used: gas.total_gas_spent() + list_gas,
             status: CallStatus::Success,
             logs,
+            gas_dims: gas_dims(&gas),
         },
         ExecutionResult::Revert { gas, output, .. } => CallResult {
             output,
@@ -1731,6 +1758,7 @@ where
             max_used: gas.total_gas_spent() + list_gas,
             status: CallStatus::Revert,
             logs: vec![],
+            gas_dims: gas_dims(&gas),
         },
         ExecutionResult::Halt { gas, reason, .. } => {
             // the rare halt whose text names the step: run the message again to see it
@@ -1747,6 +1775,7 @@ where
                 max_used: gas.total_gas_spent() + list_gas,
                 status: CallStatus::Halt(halt_status_text(&reason, step, m)),
                 logs: vec![],
+                gas_dims: gas_dims(&gas),
             }
         }
     };
@@ -1893,6 +1922,11 @@ struct EstimateOpts {
     ratio_num: u128,
 }
 
+#[cfg(test)]
+thread_local! {
+    static ESTIMATE_EVM_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn estimate_over<V: StateRead, E: Env>(
     spec: &ChainSpec,
     view: &V,
@@ -1943,6 +1977,8 @@ fn estimate_over<V: StateRead, E: Env>(
         if cancel.load(Ordering::Relaxed) {
             return Err(EstimateError::Failed("request cancelled".to_owned()));
         }
+        #[cfg(test)]
+        ESTIMATE_EVM_RUNS.with(|c| c.set(c.get() + 1));
         let msg = CallMsg { gas, ..m.clone() };
         match call_cancellable(spec, view, header, env, &msg, cancel) {
             Ok(res) => Ok((res.failed(), Some(res))),
@@ -1994,12 +2030,54 @@ fn estimate_over<V: StateRead, E: Env>(
         0
     };
     let mut lo = res.gas_used.saturating_sub(1 + pq_slack);
+    let done = |lo: u64, hi: u64| {
+        lo + 1 >= hi || u128::from(hi - lo) * ERROR_RATIO_DEN < u128::from(hi) * ratio_num
+    };
+    // Probe max_used directly before adding call-stipend / 63/64 headroom, skipping any
+    // extra probe once [lo, hi] is already within the stop ratio:
+    // - without sub-call forwarding or SSTORE stipend slack, this collapses hi to
+    //   the exact execution cost in a single extra run;
+    // - with refunds (gas_used < max_used), a failing probe raises lo across the
+    //   refund gap immediately, and a succeeding probe checks max_used - 1 - pq_slack
+    //   only when [lo, hi] is still wider than the stop ratio.
+    if !done(lo, hi) && res.max_used > lo && res.max_used < hi {
+        if run(res.max_used)?.0 {
+            lo = res.max_used;
+        } else {
+            hi = res.max_used;
+            let below = res.max_used.saturating_sub(1 + pq_slack);
+            if !done(lo, hi) && below > lo && below < hi {
+                if run(below)?.0 {
+                    lo = below;
+                } else {
+                    hi = below;
+                }
+            }
+        }
+    }
+    let mut optimistic_failed = false;
     let optimistic = (res.max_used + CALL_STIPEND) * 64 / 63;
-    if optimistic > lo && optimistic < hi {
+    if !done(lo, hi) && optimistic > lo && optimistic < hi {
         if run(optimistic)?.0 {
             lo = optimistic;
+            optimistic_failed = true;
         } else {
             hi = optimistic;
+        }
+    }
+    // Multi-level nested calls forward 63/64 per frame, so a single-level
+    // optimistic probe can fail even when the true limit is only slightly higher.
+    // Try a tighter +12.5% upper probe only when hi is still well above lo (+25%).
+    if optimistic_failed && !done(lo, hi) {
+        let tight = lo
+            .saturating_add(lo / 8)
+            .max(lo.saturating_add(CALL_STIPEND));
+        if tight > lo && hi > lo.saturating_add(lo / 4) && tight < hi {
+            if run(tight)?.0 {
+                lo = tight;
+            } else {
+                hi = tight;
+            }
         }
     }
     while lo + 1 < hi {
@@ -2056,6 +2134,7 @@ mod tests {
             max_used: 0,
             status: CallStatus::Success,
             logs: vec![],
+            gas_dims: None,
         };
         let of = |m: &CallMsg| live_outcome(&spec, m, &h, &res, Address::ZERO).intrinsic_gas;
         assert!(of(&m) > 21_000);
@@ -4031,5 +4110,140 @@ mod tests {
                 proptest::prop_assert_eq!(r.gas_used, 21_000);
             }
         }
+    }
+    #[test]
+    fn estimate_gas_tight_probes_cut_evm_runs_and_stay_exact() {
+        let (spec, mut m, h) = setup();
+        let no = AtomicBool::new(false);
+
+        let a_cold = address!("000000000000000000000000000000000000c01d");
+        let a_refund = address!("000000000000000000000000000000000000ef01");
+        let a_leaf = address!("0000000000000000000000000000000000001eaf");
+        let a_mid = address!("0000000000000000000000000000000000002222");
+        let a_top = address!("0000000000000000000000000000000000003333");
+        let a_hash = address!("0000000000000000000000000000000000004444");
+
+        // 1) Cold SSTORE: slot = calldata[0..32], val = 1
+        m.contract(a_cold, &[0x60, 0x01, 0x60, 0x00, 0x35, 0x55, 0x00]);
+        // 2) Refunding SSTORE: clear pre-populated slot to 0
+        m.contract(a_refund, &[0x60, 0x00, 0x60, 0x00, 0x35, 0x55, 0x00]);
+        for i in 0u64..10 {
+            let mut k = [0u8; 32];
+            k[24..].copy_from_slice(&i.to_be_bytes());
+            m.slots.insert((a_refund, B256::from(k)), U256::from(1u64));
+        }
+        // 3) Nested 3-level CALL chain forwarding 63/64 per hop
+        m.contract(a_leaf, &[0x60, 0x01, 0x60, 0x00, 0x55, 0x00]);
+        let make_caller = |callee: Address| -> Vec<u8> {
+            let mut c = vec![
+                0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73,
+            ];
+            c.extend_from_slice(callee.as_slice());
+            c.extend_from_slice(&[
+                0x5a, 0xf1, 0x15, 0x60, 0x26, 0x57, 0x00, 0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd,
+            ]);
+            c
+        };
+        m.contract(a_mid, &make_caller(a_leaf));
+        m.contract(a_top, &make_caller(a_mid));
+        // 4) Pure compute KECCAK256 loop
+        m.contract(
+            a_hash,
+            &[
+                0x60, 0x00, 0x35, 0x5b, 0x80, 0x15, 0x60, 0x18, 0x57, 0x60, 0x20, 0x60, 0x00, 0x20,
+                0x60, 0x00, 0x52, 0x60, 0x01, 0x90, 0x03, 0x60, 0x03, 0x56, 0x5b, 0x50, 0x00,
+            ],
+        );
+
+        let measure_one = |cm: &CallMsg| -> (u64, u64, u64) {
+            ESTIMATE_EVM_RUNS.with(|c| c.set(0));
+            let est = estimate_gas(&spec, &m, &h, &m, cm, 30_000_000, &no).unwrap();
+            let runs = ESTIMATE_EVM_RUNS.with(|c| c.get());
+            let exact = estimate_gas_exact(&spec, &m, &h, &m, cm, 30_000_000, &no).unwrap();
+            // Estimated gas must succeed when executed and stay within 1.5% above exact.
+            let exec = call(
+                &spec,
+                &m,
+                &h,
+                &m,
+                &CallMsg {
+                    gas: est,
+                    ..cm.clone()
+                },
+            )
+            .unwrap();
+            assert!(!exec.failed(), "estimate {est} failed for {cm:?}");
+            assert!(
+                est >= exact && u128::from(est - exact) * 1000 <= u128::from(est) * 15 + 1000,
+                "estimate {est} out of 1.5% tolerance above exact {exact}"
+            );
+            (runs, est, exact)
+        };
+
+        let mut data = [0u8; 32];
+        data[31] = 1;
+        let (runs_cold, _, _) = measure_one(&CallMsg {
+            from: RICH,
+            to: Some(a_cold),
+            gas: 0,
+            data: Bytes::copy_from_slice(&data),
+            ..Default::default()
+        });
+        assert!(
+            runs_cold <= 2,
+            "cold SSTORE should finish in <= 2 runs, got {runs_cold}"
+        );
+
+        let (runs_refund, _, _) = measure_one(&CallMsg {
+            from: RICH,
+            to: Some(a_refund),
+            gas: 0,
+            data: Bytes::copy_from_slice(&data),
+            ..Default::default()
+        });
+        assert!(
+            runs_refund <= 3,
+            "refunding SSTORE should finish in <= 3 runs, got {runs_refund}"
+        );
+
+        let (runs_nested, _, _) = measure_one(&CallMsg {
+            from: RICH,
+            to: Some(a_top),
+            gas: 0,
+            ..Default::default()
+        });
+        assert!(
+            runs_nested <= 7,
+            "3-level nested CALL should finish in <= 7 runs, got {runs_nested}"
+        );
+
+        data[31] = 16;
+        let (runs_hash, _, _) = measure_one(&CallMsg {
+            from: RICH,
+            to: Some(a_hash),
+            gas: 0,
+            data: Bytes::copy_from_slice(&data),
+            ..Default::default()
+        });
+        assert!(
+            runs_hash <= 2,
+            "compute loop should finish in <= 2 runs, got {runs_hash}"
+        );
+
+        let initcode = Bytes::from(vec![
+            0x60, 0x04, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x04, 0x60, 0x00, 0xf3, 0x60, 0x2a,
+            0x60, 0x00,
+        ]);
+        let (runs_create, _, _) = measure_one(&CallMsg {
+            from: RICH,
+            to: None,
+            gas: 0,
+            data: initcode,
+            ..Default::default()
+        });
+        assert!(
+            runs_create <= 2,
+            "CREATE deploy should finish in <= 2 runs, got {runs_create}"
+        );
     }
 }

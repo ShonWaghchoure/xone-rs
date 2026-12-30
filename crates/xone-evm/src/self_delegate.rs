@@ -26,8 +26,8 @@ use revm::{
         gas::GasTracker,
         interpreter::EthInterpreter,
         interpreter_types::{InputsTr, LoopControl, RuntimeFlag},
-        CallValue, FrameInput, Host, InstructionContext, InstructionExecResult, InstructionResult,
-        InterpreterAction,
+        CallInputs, CallValue, FrameInput, Host, InstructionContext, InstructionExecResult,
+        InstructionResult, InterpreterAction,
     },
 };
 
@@ -98,15 +98,19 @@ pub fn setselfdelegate<DB: Database + StorageProbe>(cx: Cx<'_, DB>) -> Instructi
     };
     // a not-delegated account, or a delegated one running another account's frame code: the
     // check is on the running account's raw code
-    if delegate_of(&raw).is_none() || delegate.is_zero() {
+    let pending_differs = current(j, me, &raw) != indicator(delegate);
+    // hegota-devnet-1: an account without code that is running code is being created
+    let being_created = raw.is_empty() && cx.host.chain().rules.hegota_devnet1;
+    if (delegate_of(&raw).is_none() && !being_created) || delegate.is_zero() {
         return Err(InstructionResult::InvalidFEOpcode);
     }
-    if current(j, me, &raw) != indicator(delegate)
-        && !cx.interpreter.gas.record_regular_cost(WRITE_GAS)
-    {
+    if !being_created && pending_differs && !cx.interpreter.gas.record_regular_cost(WRITE_GAS) {
         return Err(InstructionResult::OutOfGas);
     }
-    j.pending_delegations.push((me, delegate));
+    cx.host
+        .journal_mut()
+        .pending_delegations
+        .push((me, delegate));
     cx.interpreter
         .bytecode
         .set_action(InterpreterAction::new_return(
@@ -114,7 +118,96 @@ pub fn setselfdelegate<DB: Database + StorageProbe>(cx: Cx<'_, DB>) -> Instructi
             Bytes::new(),
             cx.interpreter.gas,
         ));
-    Err(InstructionResult::Return)
+    end_initcode(cx, InstructionResult::Return)
+}
+
+/// The length of an indicator, which a creation pays to deposit.
+const INDICATOR_LEN: usize = 23;
+
+/// hegota-devnet-1: initcode that recorded a delegation deposits the indicator in place of its
+/// return data, which must be empty. `0xEF` code cannot be returned, so zeros of the indicator's
+/// length are deposited at its price and [`deposit_created`] writes the indicator over them.
+fn end_initcode<DB: Database + StorageProbe>(
+    cx: Cx<'_, DB>,
+    stop: InstructionResult,
+) -> InstructionExecResult {
+    let input = &cx.interpreter.input;
+    let me = input.target_address();
+    if input.bytecode_address().is_some()
+        || !cx
+            .host
+            .journal_mut()
+            .pending_delegations
+            .iter()
+            .any(|(a, _)| *a == me)
+    {
+        return Err(stop);
+    }
+    let empty = match &cx.interpreter.bytecode.action {
+        Some(InterpreterAction::Return(r)) => r.output.is_empty(),
+        _ => true,
+    };
+    let (result, output) = if empty {
+        (stop, Bytes::from_static(&[0; INDICATOR_LEN]))
+    } else {
+        (InstructionResult::InvalidFEOpcode, Bytes::new())
+    };
+    let action = InterpreterAction::new_return(result, output, cx.interpreter.gas);
+    if cx.interpreter.bytecode.action.is_some() {
+        cx.interpreter.bytecode.action = Some(action);
+    } else {
+        cx.interpreter.bytecode.set_action(action);
+    }
+    Err(result)
+}
+
+/// `STOP`, `RETURN` and `SELFDESTRUCT` on hegota-devnet-1: the stock instruction, then
+/// [`end_initcode`] when it ends the frame.
+pub fn ending<const OP: u8, DB: Database + StorageProbe>(cx: Cx<'_, DB>) -> InstructionExecResult {
+    use revm::bytecode::opcode::{RETURN, STOP};
+    let inner = InstructionContext {
+        interpreter: &mut *cx.interpreter,
+        host: &mut *cx.host,
+    };
+    let r = match OP {
+        STOP => revm::interpreter::instructions::control::stop::<EthInterpreter, XdcCtx<DB>>(inner),
+        RETURN => {
+            revm::interpreter::instructions::control::ret::<EthInterpreter, XdcCtx<DB>>(inner)
+        }
+        _ => {
+            revm::interpreter::instructions::host::selfdestruct::<EthInterpreter, XdcCtx<DB>>(inner)
+        }
+    };
+    match r {
+        Err(
+            stop @ (InstructionResult::Stop
+            | InstructionResult::Return
+            | InstructionResult::SelfDestruct),
+        ) => end_initcode(cx, stop),
+        other => other,
+    }
+}
+
+/// After a creation: write the delegation its initcode recorded as the new account's code.
+pub(crate) fn deposit_created<DB: Database + StorageProbe>(
+    j: &mut WideJournal<DB>,
+    result: &mut FrameResult,
+) {
+    let FrameResult::Create(outcome) = result else {
+        return;
+    };
+    let (true, Some(made)) = (outcome.result.result.is_ok(), outcome.address) else {
+        return;
+    };
+    let Some(&(_, delegate)) = j.pending_delegations.iter().rfind(|(a, _)| *a == made) else {
+        return;
+    };
+    j.pending_delegations.retain(|(a, _)| *a != made);
+    let code = indicator(delegate);
+    let hash = keccak256(&code);
+    counters::wrote();
+    j.set_code_with_hash(made, crate::code::Code::analyse(code).into_revm(), hash);
+    outcome.result.output = Bytes::new();
 }
 
 /// Write the pending indicators of a transaction whose frame ended with `r`, the last one of
@@ -206,6 +299,7 @@ pub fn call<const KIND: u8, DB: Database + StorageProbe>(cx: Cx<'_, DB>) -> Inst
         .and_then(|a| a.info.code.as_ref())
         .and_then(|c| retired_delegate(c.original_byte_slice()));
     let Some(delegate) = own else {
+        run_no_system_code(cx.host, &mut inputs);
         cx.interpreter.bytecode.action =
             Some(InterpreterAction::NewFrame(FrameInput::Call(inputs)));
         return r;
@@ -253,8 +347,30 @@ pub fn call<const KIND: u8, DB: Database + StorageProbe>(cx: Cx<'_, DB>) -> Inst
     }
     inputs.gas_limit = limit + stipend;
     inputs.known_bytecode = known;
+    run_no_system_code(cx.host, &mut inputs);
     cx.interpreter.bytecode.action = Some(InterpreterAction::NewFrame(FrameInput::Call(inputs)));
     r
+}
+
+fn run_no_system_code<DB: Database + StorageProbe>(ctx: &mut XdcCtx<DB>, inputs: &mut CallInputs) {
+    if !ctx.chain().rules.hegota_devnet1 {
+        return;
+    }
+    let j = ctx.journal_mut();
+    let delegate = j
+        .inner
+        .state
+        .get(&inputs.bytecode_address)
+        .and_then(|a| a.info.code.as_ref())
+        .and_then(|c| delegate_of(c.original_byte_slice()));
+    let Some(delegate) = delegate else {
+        return;
+    };
+    if j.precompile_addresses().contains(&delegate)
+        || crate::frame_claim::is_protocol_verifier_on(crate::frame::Profile::Hegota1, delegate)
+    {
+        inputs.known_bytecode = (revm::primitives::KECCAK_EMPTY, Default::default());
+    }
 }
 
 /// Under Bogota, when the callee on the stack is a protocol verifier holding code, empty its
@@ -338,6 +454,16 @@ pub fn resolve_first_frame<DB: Database + StorageProbe>(
     let FrameInput::Call(inputs) = input else {
         return Ok(true);
     };
+    let resolved = resolve_retired(ctx, inputs, gas)?;
+    run_no_system_code(ctx, inputs);
+    Ok(resolved)
+}
+
+fn resolve_retired<DB: Database + StorageProbe>(
+    ctx: &mut XdcCtx<DB>,
+    inputs: &mut CallInputs,
+    gas: &mut GasTracker,
+) -> Result<bool, DB::Error> {
     // the recipient's own code: `known_bytecode` is already its 0xef0100 delegate's, which is not
     // followed again
     let own = ctx

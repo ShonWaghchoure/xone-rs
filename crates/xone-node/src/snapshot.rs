@@ -12,6 +12,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use alloy_primitives::{keccak256, Bytes, B256, U256};
@@ -364,6 +365,76 @@ pub fn export_datadir(
 /// next run (in `staging` when given, named for the datadir, so that a large download buffer can sit
 /// on another filesystem; the install itself never reads it again).
 /// next run. `max_age_cap` is the verifier's limit on the age of a manifest.
+/// Bootstrap mode identifier for snapshot import. Always disclosed separately from cold snap sync.
+pub const BOOTSTRAP_MODE: &str = "snapshot-import";
+
+/// Wall-clock phase breakdown for a snapshot import.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImportPhaseTimings {
+    /// Time spent fetching or checksum-verifying the input archive before import.
+    pub download_secs: f64,
+    /// Time spent verifying manifest/pins, chunk checksums, and decoding state into tables.
+    pub verify_secs: f64,
+    /// Time spent writing codes, installing the checkpoint/anchor/head, and cleaning staging.
+    pub install_secs: f64,
+    /// Total wall-clock time across all phases.
+    pub total_secs: f64,
+}
+
+/// Disclosed bootstrap report returned by import_datadir_timed.
+/// Snapshot import uses a pinned trust root and is always reported separately from cold snap sync.
+pub struct ImportReport {
+    pub imported: Imported,
+    pub timings: ImportPhaseTimings,
+    pub pinned_trust_root: bool,
+}
+
+/// Formats an ImportReport as machine-readable JSON with explicit trust-mode disclosure and
+/// per-phase timings (download, verify, install, total).
+pub fn format_import_json(
+    report: &ImportReport,
+    pins_file: Option<&Path>,
+    download_secs: f64,
+    total_secs: f64,
+) -> String {
+    let d = &report.imported;
+    let st = &d.stats;
+    let trust_mode = if report.pinned_trust_root {
+        "pinned-anchor"
+    } else {
+        "unpinned-local"
+    };
+    serde_json::json!({
+        "bootstrap_mode": BOOTSTRAP_MODE,
+        "separate_from_cold_snap_sync": true,
+        "trust_mode": trust_mode,
+        "trust_root": {
+            "pinned": report.pinned_trust_root,
+            "pins_file": pins_file.map(|p| p.display().to_string()),
+            "anchor_block": d.anchor.number,
+            "anchor_hash": format!("{:#x}", d.anchor.hash),
+            "state_root": format!("{:#x}", d.anchor.state_root),
+        },
+        "phases_secs": {
+            "download": download_secs,
+            "verify": report.timings.verify_secs,
+            "install": report.timings.install_secs,
+            "total": total_secs,
+        },
+        "stats": {
+            "accounts": st.accounts,
+            "slots": st.slots,
+            "codes": st.codes,
+            "headers": st.headers,
+            "bodies": st.bodies,
+            "chunks": st.chunks,
+            "bytes": st.bytes,
+            "resumed_from": st.resumed_from,
+        },
+    })
+    .to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn import_datadir(
     spec: &ChainSpec,
@@ -374,6 +445,23 @@ pub fn import_datadir(
     max_age_cap: u64,
     staging: Option<&Path>,
 ) -> Result<Imported, ImportDatadirError> {
+    import_datadir_timed(spec, datadir, input, pins_file, now, max_age_cap, staging)
+        .map(|r| r.imported)
+}
+
+/// Like import_datadir, but also records wall-clock verify and install phase timings and
+/// whether a pinned trust root was supplied.
+#[allow(clippy::too_many_arguments)]
+pub fn import_datadir_timed(
+    spec: &ChainSpec,
+    datadir: &Path,
+    input: &Path,
+    pins_file: Option<&Path>,
+    now: u64,
+    max_age_cap: u64,
+    staging: Option<&Path>,
+) -> Result<ImportReport, ImportDatadirError> {
+    let t_total = Instant::now();
     let dir = datadir.join("xone");
     let pins = match pins_file {
         Some(p) => parse_pins(
@@ -419,7 +507,10 @@ pub fn import_datadir(
             s.join(format!("snapshot-{}.part", &id.to_string()[2..14]))
         }
     });
+    let t_verify = Instant::now();
     let v = import_into_tables(&cfg, &mut file, &mut stage, &store.env())?;
+    let verify_secs = t_verify.elapsed().as_secs_f64();
+    let t_install = Instant::now();
     if !v.side.codes.is_empty() {
         store
             .put_codes(v.side.codes.iter().map(|(h, c)| (*h, c.clone())))
@@ -441,10 +532,20 @@ pub fn import_datadir(
     stage
         .truncate(0)
         .map_err(|e| ImportDatadirError::Io(e.to_string()))?;
-    Ok(Imported {
-        anchor: v.anchor,
-        side: v.side,
-        stats: v.stats,
+    let install_secs = t_install.elapsed().as_secs_f64();
+    Ok(ImportReport {
+        imported: Imported {
+            anchor: v.anchor,
+            side: v.side,
+            stats: v.stats,
+        },
+        timings: ImportPhaseTimings {
+            download_secs: 0.0,
+            verify_secs,
+            install_secs,
+            total_secs: t_total.elapsed().as_secs_f64(),
+        },
+        pinned_trust_root: pins_file.is_some(),
     })
 }
 
@@ -740,5 +841,86 @@ mod seed_cleanup_tests {
         assert!(!d.join("xone-chain.json").exists());
         assert!(!d.join("xone").exists());
         let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod w21_7524_tests {
+    use super::*;
+    use xone_sync::bootstrap::{
+        anchor::{Anchor, Provenance},
+        import::{Imported, Stats},
+        manifest::Side,
+    };
+
+    fn sample_report(pinned: bool) -> ImportReport {
+        ImportReport {
+            imported: Imported {
+                anchor: Anchor {
+                    version: 1,
+                    chain_id: 50,
+                    genesis_hash: B256::repeat_byte(0x11),
+                    number: 900,
+                    hash: B256::repeat_byte(0xaa),
+                    state_root: B256::repeat_byte(0xbb),
+                    created_at: 1_700_000_000,
+                    max_age: 86_400,
+                    provenance: Provenance {
+                        switch_number: 900,
+                        switch_hash: B256::repeat_byte(0xaa),
+                        validators: Vec::new(),
+                    },
+                    headers: Vec::new(),
+                },
+                side: Side::default(),
+                stats: Stats {
+                    accounts: 12,
+                    slots: 34,
+                    codes: 5,
+                    headers: 901,
+                    bodies: 901,
+                    chunks: 2,
+                    bytes: 4096,
+                    resumed_from: None,
+                },
+            },
+            timings: ImportPhaseTimings {
+                download_secs: 0.0,
+                verify_secs: 1.25,
+                install_secs: 0.50,
+                total_secs: 1.75,
+            },
+            pinned_trust_root: pinned,
+        }
+    }
+
+    #[test]
+    fn import_json_discloses_separate_pinned_mode_and_phase_timings() {
+        let rep = sample_report(true);
+        let raw = format_import_json(&rep, Some(Path::new("/tmp/mainnet.pins")), 3.5, 5.25);
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(v["bootstrap_mode"], BOOTSTRAP_MODE);
+        assert_eq!(v["separate_from_cold_snap_sync"], true);
+        assert_eq!(v["trust_mode"], "pinned-anchor");
+        assert_eq!(v["trust_root"]["pinned"], true);
+        assert_eq!(v["trust_root"]["pins_file"], "/tmp/mainnet.pins");
+        assert_eq!(v["trust_root"]["anchor_block"], 900);
+        assert_eq!(v["phases_secs"]["download"], 3.5);
+        assert_eq!(v["phases_secs"]["verify"], 1.25);
+        assert_eq!(v["phases_secs"]["install"], 0.50);
+        assert_eq!(v["phases_secs"]["total"], 5.25);
+        assert_eq!(v["stats"]["accounts"], 12);
+    }
+
+    #[test]
+    fn import_json_discloses_unpinned_local_mode() {
+        let rep = sample_report(false);
+        let raw = format_import_json(&rep, None, 0.0, 1.75);
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(v["bootstrap_mode"], BOOTSTRAP_MODE);
+        assert_eq!(v["separate_from_cold_snap_sync"], true);
+        assert_eq!(v["trust_mode"], "unpinned-local");
+        assert_eq!(v["trust_root"]["pinned"], false);
+        assert!(v["trust_root"]["pins_file"].is_null());
     }
 }

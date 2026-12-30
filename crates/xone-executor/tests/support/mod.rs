@@ -65,8 +65,8 @@ impl Env for World {
             None
         }
     }
-    fn hash_of(&self, _: u64) -> Option<B256> {
-        None
+    fn hash_of(&self, _: u64) -> Result<Option<B256>, xone_executor::ReadError> {
+        Ok(None)
     }
     fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
         None
@@ -78,8 +78,8 @@ impl Env for World {
             .map(|(k, a)| (*k, a.balance.clone()))
             .collect()
     }
-    fn code(&self, h: B256) -> Option<Bytes> {
-        self.codes.get(&h).cloned()
+    fn code(&self, h: B256) -> Result<Option<Bytes>, xone_executor::ReadError> {
+        Ok(self.codes.get(&h).cloned())
     }
     fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
         None

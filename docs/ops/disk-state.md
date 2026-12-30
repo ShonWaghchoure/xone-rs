@@ -31,7 +31,7 @@ kept-changeset base); snap serving pays the upload budget. No `--state.disk=fals
 ## Part 1 (this flag)
 
 - `DiskFlat` (`crates/xone-sync/src/mdbx/diskflat.rs`) answers `account` and `storage` from the
-  MDBX tables behind two caches (sized by `--cache`: 5 % of it, so 100,000 accounts and 500,000 slots per generation at the default 4096 MB, so at most
+  MDBX tables behind two caches (sized by `--cache`: 5 % of it, so 25,000 accounts and 125,000 slots per generation at the default 1024 MB, so at most
   twice that), and scans the tables in pages of 20,000 rows.
 - The store writes the tables in the block's own transaction, as before. After the commit the
   block's diff (and, for a deleted account, the slots of its changeset) is written through to the
@@ -76,6 +76,23 @@ With `--state.disk` the account trie and the storage tries are not in memory eit
   (store): rows after blocks and an unwind equal a rebuild's; a missing or wrong marker or a damaged
   row is rebuilt.
 
+
+## Absent-slot filter (`--state.slot-filter-mb`)
+
+A read of a slot that was never written searches the `HashedStorages` tree before the cache can
+remember the answer. The filter holds one entry of 8 bits per stored slot key in 64-byte blocks
+and answers "not there" from memory. It never says so for a slot that is there; it can pass a
+read to the table that finds nothing. Deleted slots stay in it until a rebuild.
+
+- Off by default. `--state.slot-filter-mb 64` uses 64 MiB, on top of `--cache`. About 10 bits per
+  stored slot (64 MiB for 50 million slots) keep the false positives near 1 %.
+- A new datadir starts with an empty filter and a snap sync builds it from the installed rows.
+- It is saved to `<datadir>/xone/slot-filter.bin` at a clean stop, with a checksum and the database
+  transaction and head it was taken at. A start uses it only when all of that matches.
+- After a crash, a kill, a changed size, or any write by a command or an older build, one warning
+  is logged and every read goes to the tables. Stop the node and run
+  `xone db build-slot-filter --datadir <dir> --state.slot-filter-mb <n>` to use it again.
+- Deleting the file is always safe.
 
 ## Check
 
@@ -190,3 +207,12 @@ identity stay the same.
 Closed XSEG chunks below the committed floor may be rewritten as zstd-compressed version-2 files (ADR-005 section 6.5). Readers accept v1 and v2 side by side. `xone db compact-history` freezes a stopped datadir. Size comparisons against a live network belong with the Apothem datadir size issue.
 
 `--chain mainnet --syncmode snap` with `--state.disk=false` is refused at config check: the mainnet state does not fit in memory.
+
+## Table layout (schema 8)
+
+A datadir that had no state when it was first opened is marked schema 8: `TrieNodes` holds the branch
+and extension rows, and only the leaf rows that `HashedAccounts` and `HashedStorages` do not give byte
+for byte. A missing leaf is made from the flat row when it is read, which costs up to two short range
+reads in the flat table per leaf. A datadir of schema 5 or 6 stays at 6, and a retired datadir stays at 7, with all its leaf rows; there
+is no in-place conversion. A build that reads up to schema 7 refuses a schema 8 datadir, so to go back
+to such a build, sync a new datadir with it.

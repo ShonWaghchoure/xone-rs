@@ -1,0 +1,4 @@
+[env]
+# Test threads get 2 MiB; the full `xone` clap command tree needs more in unoptimised builds
+# (`cmd::db` tests overflowed after a stack-size change). Shipped binaries are unaffected.
+RUST_MIN_STACK = "16777216"

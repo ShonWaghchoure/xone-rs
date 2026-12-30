@@ -94,6 +94,61 @@ fn zero_price_special_txs_are_accepted_and_credit_no_fee() {
     }
 }
 
+/// On Ethereum rules 0x89 and 0x90 are ordinary addresses (go-ethereum v1.17.12
+/// `core/state_transition.go`, `preCheck` and `execute`, know no special target): a price below the
+/// base fee is refused and the coinbase gets the tip.
+#[test]
+fn ethereum_rules_hold_0x89_and_0x90_to_the_floor_and_credit_the_tip() {
+    let mut spec = Network::Apothem.spec().with_ethereum_rules();
+    spec.london = ForkBlock::At(0);
+    let n = 100;
+    let sender = Address::repeat_byte(0xf1);
+    let coinbase = Address::repeat_byte(0xc0);
+    let block = XdcBlock {
+        number: n,
+        gas_limit: 30_000_000,
+        difficulty: U256::from(1),
+        base_fee: Some(1_000),
+        beneficiary: coinbase,
+        ..Default::default()
+    };
+    let run = |to: Address, price: u128| {
+        let mut db = CacheDB::new(EmptyDB::default());
+        db.insert_account_info(
+            sender,
+            AccountInfo {
+                balance: U256::from(10).pow(U256::from(20)),
+                ..Default::default()
+            },
+        );
+        let rules = xone_evm::spec::rules(&spec, n).unwrap();
+        assert!(rules.ethereum_rules && rules.header_has_basefee);
+        let mut evm = xone_evm::handler::build_evm_with_rules(db, &spec, rules, &block, None);
+        evm.ctx.tx = TxEnv {
+            caller: sender,
+            kind: TxKind::Call(to),
+            gas_limit: 100_000,
+            gas_price: price,
+            chain_id: None,
+            ..Default::default()
+        };
+        match XdcHandler::default().run(&mut evm) {
+            Ok(_) => Ok(evm
+                .ctx
+                .journaled_state
+                .finalize()
+                .get(&coinbase)
+                .map_or(U256::ZERO, |a| a.info.balance)),
+            Err(e) => Err(format!("{e}")),
+        }
+    };
+    for to in [BLOCK_SIGNERS, RANDOMIZE, Address::repeat_byte(0x77)] {
+        assert_eq!(run(to, 1_003), Ok(U256::from(3 * 21_000)), "{to}");
+        let e = run(to, 999).unwrap_err();
+        assert!(e.contains("less than basefee"), "{to}: {e}");
+    }
+}
+
 /// Named mutant: the floor applies to special transactions. The same call to an ordinary address
 /// shows what that rule would do.
 #[test]

@@ -56,7 +56,8 @@ cmd_install() {
   [ -f "$pub" ] || die "pinned primary public key missing ($pub); nothing installed"
   [ -f "$from/SHA256SUMS" ] && [ -f "$from/SHA256SUMS.minisig" ] || die "SHA256SUMS or SHA256SUMS.minisig missing in $from"
   local ok=0 k
-  for k in "$pub" "$repo/keys/xone-release-2026-v1.minisign.pub"; do
+  for k in "$pub" "$repo/keys/xone-release-2026-v1.minisign.pub" "$repo/keys/xone-release-2026-v2.minisign.pub" \
+    "$repo/keys/xone-release-2026-v3.minisign.pub"; do
     [ -f "$k" ] || continue
     if minisign -V -q -p "$k" -m "$from/SHA256SUMS" -x "$from/SHA256SUMS.minisig" >/dev/null 2>&1; then ok=1; break; fi
   done

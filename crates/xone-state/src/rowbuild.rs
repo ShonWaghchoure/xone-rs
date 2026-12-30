@@ -31,48 +31,97 @@ pub fn subtrie_rows(
     leaves: &[(Nibbles, Vec<u8>)],
     out: &mut Vec<Row>,
 ) -> Option<RlpNode> {
+    subtrie_rows_min_leaves(prefix, at, leaves, 0, out)
+}
+
+/// Like [`subtrie_rows`], but skips emitting rows for any node whose subtree holds fewer than
+/// `min_leaves` leaves. The returned [`RlpNode`] is identical.
+pub fn subtrie_rows_min_leaves(
+    prefix: &[u8],
+    at: &Nibbles,
+    leaves: &[(Nibbles, Vec<u8>)],
+    min_leaves: usize,
+    out: &mut Vec<Row>,
+) -> Option<RlpNode> {
     if leaves.is_empty() {
         return None;
     }
     let from = out.len();
-    let r = node(prefix, at.len(), leaves, out);
+    let r = node(prefix, at.len(), leaves, min_leaves, out);
     // nodes are encoded bottom up; their rows go in position order (preorder)
     out[from..].sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Some(r)
 }
 
-/// The node at depth `d` over `leaves` (which share their first `d` nibbles).
-fn node(prefix: &[u8], d: usize, leaves: &[(Nibbles, Vec<u8>)], out: &mut Vec<Row>) -> RlpNode {
+/// Encodes the single trie node at depth `d` over non-empty sorted `leaves` (which share their
+/// first `d` nibbles), returning its RLP bytes without allocating any row vector.
+pub fn encode_node_at(d: usize, leaves: &[(Nibbles, Vec<u8>)]) -> Vec<u8> {
+    debug_assert!(!leaves.is_empty());
     let (first, v) = &leaves[0];
     let mut buf = Vec::new();
     if leaves.len() == 1 {
         LeafNodeRef::new(&first.slice(d..), v).rlp(&mut buf);
-        return emit(prefix, &first.slice(..d), buf, out);
+        return buf;
     }
     let last = &leaves[leaves.len() - 1].0;
     let cp = first.common_prefix_length(last);
     if cp > d {
-        let child = node(prefix, cp, leaves, out);
+        let child = RlpNode::from_rlp(&encode_node_at(cp, leaves));
         ExtensionNodeRef::new(&first.slice(d..cp), child.as_slice()).rlp(&mut buf);
-        return emit(prefix, &first.slice(..d), buf, out);
+        return buf;
     }
     let (mut stack, mut mask) = (Vec::new(), TrieMask::default());
     let mut rest = leaves;
     while let Some((k, _)) = rest.first() {
         let nib = k.get_unchecked(d);
         let n = rest.partition_point(|(x, _)| x.get_unchecked(d) == nib);
-        stack.push(node(prefix, d + 1, &rest[..n], out));
+        stack.push(RlpNode::from_rlp(&encode_node_at(d + 1, &rest[..n])));
         mask.set_bit(nib);
         rest = &rest[n..];
     }
     BranchNodeRef::new(&stack, mask).rlp(&mut buf);
-    emit(prefix, &first.slice(..d), buf, out)
+    buf
+}
+
+/// The node at depth `d` over `leaves` (which share their first `d` nibbles).
+fn node(
+    prefix: &[u8],
+    d: usize,
+    leaves: &[(Nibbles, Vec<u8>)],
+    min_leaves: usize,
+    out: &mut Vec<Row>,
+) -> RlpNode {
+    let (first, v) = &leaves[0];
+    let mut buf = Vec::new();
+    let store = leaves.len() >= min_leaves;
+    if leaves.len() == 1 {
+        LeafNodeRef::new(&first.slice(d..), v).rlp(&mut buf);
+        return emit(prefix, &first.slice(..d), buf, store, out);
+    }
+    let last = &leaves[leaves.len() - 1].0;
+    let cp = first.common_prefix_length(last);
+    if cp > d {
+        let child = node(prefix, cp, leaves, min_leaves, out);
+        ExtensionNodeRef::new(&first.slice(d..cp), child.as_slice()).rlp(&mut buf);
+        return emit(prefix, &first.slice(..d), buf, store, out);
+    }
+    let (mut stack, mut mask) = (Vec::new(), TrieMask::default());
+    let mut rest = leaves;
+    while let Some((k, _)) = rest.first() {
+        let nib = k.get_unchecked(d);
+        let n = rest.partition_point(|(x, _)| x.get_unchecked(d) == nib);
+        stack.push(node(prefix, d + 1, &rest[..n], min_leaves, out));
+        mask.set_bit(nib);
+        rest = &rest[n..];
+    }
+    BranchNodeRef::new(&stack, mask).rlp(&mut buf);
+    emit(prefix, &first.slice(..d), buf, store, out)
 }
 
 /// The reference of the encoded node `rlp` at `pos`, and its row when it has one.
-fn emit(prefix: &[u8], pos: &Nibbles, rlp: Vec<u8>, out: &mut Vec<Row>) -> RlpNode {
+fn emit(prefix: &[u8], pos: &Nibbles, rlp: Vec<u8>, store: bool, out: &mut Vec<Row>) -> RlpNode {
     let r = RlpNode::from_rlp(&rlp);
-    if r.is_hash() {
+    if store && r.is_hash() {
         out.push((pathpack::pack_key(prefix, pos), rlp));
     }
     r
@@ -99,13 +148,22 @@ pub fn branch_rows(
     }
     let mut buf = Vec::new();
     BranchNodeRef::new(&stack, mask).rlp(&mut buf);
-    Some(emit(prefix, at, buf, out))
+    Some(emit(prefix, at, buf, true, out))
 }
 
 /// The root and the rows (in key order) of the trie of `leaves` (full keys, ascending, distinct),
 /// built in 16 parts by first nibble on scoped threads and joined; a trie whose root is not a branch
 /// is built whole. The rows are those of [`subtrie_rows`] at the root.
 pub fn trie_rows_parallel(prefix: &[u8], leaves: &[(Nibbles, Vec<u8>)]) -> (B256, Vec<Row>) {
+    trie_rows_parallel_min_leaves(prefix, leaves, 0)
+}
+
+/// Like [`trie_rows_parallel`], omitting rows whose subtree holds fewer than `min_leaves` leaves.
+pub fn trie_rows_parallel_min_leaves(
+    prefix: &[u8],
+    leaves: &[(Nibbles, Vec<u8>)],
+    min_leaves: usize,
+) -> (B256, Vec<Row>) {
     let mut parts: Vec<&[(Nibbles, Vec<u8>)]> = Vec::with_capacity(16);
     let mut rest = leaves;
     for nib in 0..16u8 {
@@ -121,7 +179,7 @@ pub fn trie_rows_parallel(prefix: &[u8], leaves: &[(Nibbles, Vec<u8>)]) -> (B256
                 s.spawn(move || {
                     let mut rows = Vec::new();
                     let at = Nibbles::from_nibbles([u8::try_from(nib).unwrap_or(0)]);
-                    let r = subtrie_rows(prefix, &at, part, &mut rows);
+                    let r = subtrie_rows_min_leaves(prefix, &at, part, min_leaves, &mut rows);
                     (r, rows)
                 })
             })
@@ -134,11 +192,15 @@ pub fn trie_rows_parallel(prefix: &[u8], leaves: &[(Nibbles, Vec<u8>)]) -> (B256
     let mut rows = Vec::new();
     match branch_rows(prefix, &Nibbles::default(), &refs, &mut rows) {
         Some(root) => {
+            if leaves.len() < min_leaves {
+                rows.clear();
+            }
             rows.extend(built.into_iter().flat_map(|(_, r)| r));
             (root_of(Some(&root)), rows)
         }
         None => {
-            let r = subtrie_rows(prefix, &Nibbles::default(), leaves, &mut rows);
+            let r =
+                subtrie_rows_min_leaves(prefix, &Nibbles::default(), leaves, min_leaves, &mut rows);
             (root_of(r.as_ref()), rows)
         }
     }

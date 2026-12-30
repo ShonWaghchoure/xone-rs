@@ -1,6 +1,6 @@
 # PQ votes, timeouts, QC and TC: byte layouts, domains and strict decode (DRAFT)
 
-**DRAFT. Fork rows: none assigned; not active on any network.** No chain spec row names a PQ rule, the shipping rule `never_active` refuses every PQ algorithm id, and the code that implements this page is a lab model plus a default-off devnet feature (`pq-devnet`, chain spec flag `pq_devnet`, which no named network sets). Nothing here is a claim about performance or security. Every number is arithmetic on FIPS sizes unless it says "lab".
+**Draft for the lab and the default-off `pq-devnet` feature.** The [QNet schedule](../../docs/pq/README.md#qnet-schedule) sets `pqConsensusBlock` for hybrid seals, votes and timeouts. That setting alone does not establish which proposed rules below are implemented. Nothing here is a claim about performance or security. Every number is arithmetic on FIPS sizes unless it says "lab".
 
 This page is a client-neutral extraction of design documents. It carries the rules a second client needs; the design reasons stay in the sources.
 
@@ -144,7 +144,7 @@ A certificate is exactly one RLP value. Trailing bytes, a missing or extra eleme
 
 ## 7. MUST rules
 
-1. A node MUST NOT build, accept or count a hybrid signature unless a fork row of the chain activates the PQ gate. Today no row does, and `never_active` refuses it.
+1. A node MUST NOT build, accept or count a hybrid signature unless a fork row of the chain activates the PQ gate.
 2. The total signature bytes of a QC or TC MUST be at most the byte cap. This MUST be checked first, before any signature is parsed or verified (V-B7). The devnet slice sets the cap to `108 * 3,374 = 364,392` bytes (arithmetic). The value for an activation is **not decided** (qc-format.md section 5).
 3. A node MUST also keep the existing peer-message cap of 150 signatures (`TooManySignatures`); the count cap does not replace the byte cap.
 4. Each signature MUST recover an address by the classical rules of [v2-certificates](v2-certificates.md) (recovery, low-S, member of the epoch's masternodes). For a signer with a registered key, the PQ part MUST then verify against that signer's registered key for the role, over `M'` of the message's domain.
@@ -242,7 +242,7 @@ The sender is recovered before the account-dependent checks because they need th
 
 ### 7a.5 Devnet flood scenario (defined on paper, not run)
 
-No harness implements this scenario and no run exists. It needs a devnet where `pq_devnet` is set; no named network sets it.
+No harness implements this scenario and no run exists. It needs a devnet where `pq_devnet` is set.
 
 | Item | Definition |
 | --- | --- |

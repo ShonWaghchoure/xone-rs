@@ -1,5 +1,5 @@
-//! `qnet-verify` offline, on a QNet block captured with `qnet-verify --capture` (read-only RPC):
-//! the captured block passes, and one flipped bit in the ML-DSA-65 half of the seal or of a QC
+//! `qnet-verify` offline, on QNet blocks captured with `qnet-verify --capture` (read-only RPC):
+//! both captures pass, and one flipped bit in the ML-DSA-65 half of the seal or of a QC
 //! signature fails with a message that names that half.
 
 #[allow(dead_code)]
@@ -136,4 +136,98 @@ fn extra_data_trailing_byte_is_refused() {
     assert!(verify::decode_extra(&extra)
         .unwrap_err()
         .contains("trailing"));
+}
+
+#[test]
+fn reset_capture_needs_the_candidate_registry() {
+    let json = include_str!("../testdata/qnet-verify/reset-20953.json");
+    let mut f = Fixture::from_json(&serde_json::from_str(json).unwrap()).unwrap();
+    assert!(!verify::live_chain(f.chain_id, f.genesis_hash));
+    let report = f.verify().unwrap();
+    assert!(report.passed(), "{}", report.render());
+    assert_eq!((report.pq_ok, report.pq_total), (4, 4));
+
+    // Keep the same signed block but remove the candidate records.
+    f.storage
+        .values_mut()
+        .for_each(|word| *word = Default::default());
+    let report = f.verify().unwrap();
+    assert!(!report.passed());
+    assert_eq!(report.pq_ok, 0);
+}
+
+#[test]
+fn live_pins_match_qnet() {
+    let net = xone_chainspec::Network::Qnet;
+    let config = &serde_json::from_str::<Value>(net.genesis_json()).unwrap()["config"];
+    assert_eq!(verify::GENESIS_HASH, net.spec().genesis_hash);
+    assert_eq!(verify::CHAIN_ID, config["chainId"].as_u64().unwrap());
+    assert_eq!(
+        verify::PQ_CONSENSUS_BLOCK,
+        config["pqConsensusBlock"].as_u64().unwrap()
+    );
+}
+
+#[test]
+fn only_the_current_qnet_genesis_is_live() {
+    let mut f = fixture();
+    assert!(!verify::live_chain(f.chain_id, f.genesis_hash));
+    assert!(verify::live_chain(f.chain_id, verify::GENESIS_HASH));
+    assert!(!verify::live_chain(50, verify::GENESIS_HASH));
+    f.genesis_hash = alloy_primitives::B256::ZERO;
+    assert!(!verify::live_chain(f.chain_id, f.genesis_hash));
+    let report = f.verify().unwrap();
+    assert!(report.checks.iter().any(|c| c.name == "chain" && !c.ok));
+    f.seal_epoch.switch_block = 6299;
+    assert!(!f.seal_epoch.hybrid(verify::GENESIS_HASH));
+    f.seal_epoch.switch_block = 6300;
+    assert!(f.seal_epoch.hybrid(verify::GENESIS_HASH));
+}
+
+#[test]
+fn candidate_key_follows_rotation_and_retirement_at_the_gap() {
+    use alloy_primitives::{B256, U256};
+    use verify::Key;
+    use xone_consensus::v2::pq_registry_a1 as a1;
+
+    assert_eq!(verify::REGISTRY, a1::PQ_REGISTRY_A1_ADDRESS);
+    let mut f = fixture();
+    let who = f.seal_epoch.masternodes[0];
+    let gap = f.seal_epoch.gap_block();
+    let active = vec![1; 1952];
+    let pending = vec![2; 1952];
+    let read = |f: &Fixture, epoch| verify::candidate_key(f, gap, who, epoch);
+    assert_eq!(read(&f, 7).unwrap(), Key::Unregistered);
+    let base = a1::mapping_address_slot(who, a1::SLOT_CANDIDATE_RECORD);
+    let slot = |i| a1::struct_field_slot(base, i);
+    let mut writes = a1::candidate_genesis_writes(who, 2, 7, &active);
+    writes.push((slot(2), U256::from(2 + (9u64 << 16))));
+    writes.push((slot(3), U256::from_be_bytes(a1::key_hash(2, &pending).0)));
+    writes.extend(a1::solidity_bytes_writes(slot(5), &pending));
+    for (key, value) in writes {
+        f.storage
+            .insert((gap, key), B256::from(value.to_be_bytes::<32>()));
+    }
+    assert_eq!(read(&f, 6).unwrap(), Key::Unregistered);
+    assert_eq!(
+        read(&f, 8).unwrap(),
+        Key::Active {
+            alg_id: 2,
+            public_key: active
+        }
+    );
+    assert_eq!(
+        read(&f, 9).unwrap(),
+        Key::Active {
+            alg_id: 2,
+            public_key: pending
+        }
+    );
+    f.storage.insert((gap, slot(5)), B256::repeat_byte(0xff));
+    assert!(read(&f, 9).unwrap_err().contains("length"));
+    f.storage.insert(
+        (gap, base),
+        B256::from((U256::from(1) << 80usize).to_be_bytes::<32>()),
+    );
+    assert_eq!(read(&f, 9).unwrap(), Key::Revoked);
 }

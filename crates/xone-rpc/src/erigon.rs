@@ -300,7 +300,9 @@ fn forks(c: &Ctx, _p: &Params) -> R {
         let mut h: Vec<u64> = spec
             .fork_rows()
             .into_iter()
-            .filter_map(|(_, f)| match f {
+            .map(|(_, f)| f)
+            .chain(spec.optional_fork_rows().map(|(_, _, f)| f))
+            .filter_map(|f| match f {
                 ForkBlock::At(n) if n > 0 => Some(n),
                 _ => None,
             })

@@ -54,6 +54,27 @@ pub const PQ_WIRE_VERSION: u64 = 110;
 pub const PQ_WIRE_MESSAGE_COUNT: u64 = 0xe9;
 /// Cap of an epoch-proof message body (0xe6..=0xe8): 512 KiB (design paper v0.5, section 5.8).
 pub const MAX_EPOCH_PROOF_MESSAGE: usize = 512 * 1024;
+/// Local devnet eth version that adds announce-and-fetch vote gossip (design paper v0.6, section
+/// 5.7) on top of [`PQ_WIRE_VERSION`]. It is offered above 110, so two nodes that both offer it
+/// negotiate it; a node that offers only 110 (or less) negotiates 110 or its own version and never
+/// sees the new codes. Offered only by a `pq-devnet` build on a `pq_devnet` chain spec.
+pub const PQ_AF_WIRE_VERSION: u64 = 111;
+/// 0xe9: announce a PQ vote or timeout by its digest.
+pub const VOTE_ANNOUNCE: u64 = 0xe9;
+/// 0xea: request the body of an announced PQ vote or timeout.
+pub const GET_VOTE: u64 = 0xea;
+/// 0xeb: deliver the body of a requested PQ vote or timeout.
+pub const VOTE_BODY: u64 = 0xeb;
+/// 0xec: request the consensus sidecar of a block by reference (v0.6 sidecar availability).
+pub const GET_SIDECAR: u64 = 0xec;
+/// Message-code length of [`PQ_AF_WIRE_VERSION`]: 0x00..=0xec, so the next capability starts at 237.
+pub const PQ_AF_WIRE_MESSAGE_COUNT: u64 = 0xed;
+/// The announce-and-fetch and sidecar request codes of [`PQ_AF_WIRE_VERSION`].
+pub const PQ_AF_CODES: core::ops::RangeInclusive<u64> = 0xe9..=0xec;
+/// Cap of a vote announce, vote request or vote body message.
+pub const MAX_VOTE_GOSSIP_MESSAGE: usize = 16 * 1024 + 128;
+/// Cap of a sidecar request message.
+pub const MAX_SIDECAR_REQUEST_MESSAGE: usize = 128;
 
 /// Full reserved PQ wire range of the XDPoS PQ consensus design paper (v0.5): 0xe5 (sidecar) and
 /// 0xe6..=0xe8 (epoch proofs).
@@ -70,6 +91,7 @@ pub fn message_count(version: u64) -> u64 {
         // eth/73 (EIP-8408) and the EIP-8077 devnet version add no message code to eth/72
         72 | 73 | super::sender_announce::VERSION => 22,
         PQ_WIRE_VERSION => PQ_WIRE_MESSAGE_COUNT,
+        PQ_AF_WIRE_VERSION => PQ_AF_WIRE_MESSAGE_COUNT,
         71 => 20,
         69 | 70 => 18,
         66..=68 => 17,
@@ -118,11 +140,50 @@ pub fn max_size_for(version: u64, code: u64) -> usize {
     max_size(code)
 }
 
+/// [`max_size_for`] plus the codes of [`PQ_AF_WIRE_VERSION`]: 0xe9..=0xeb are capped at
+/// [`MAX_VOTE_GOSSIP_MESSAGE`] and 0xec at [`MAX_SIDECAR_REQUEST_MESSAGE`], checked before the body
+/// is read. On every other version these codes keep the cap [`max_size_for`] gives them.
+pub fn max_size_af(version: u64, code: u64) -> usize {
+    if version == PQ_AF_WIRE_VERSION {
+        match code {
+            SIDECAR_RESERVED => return MAX_SIDECAR_FRAME_BYTES,
+            c if EPOCH_PROOF_RESERVED.contains(&c) => return MAX_EPOCH_PROOF_MESSAGE,
+            VOTE_ANNOUNCE | GET_VOTE | VOTE_BODY => return MAX_VOTE_GOSSIP_MESSAGE,
+            GET_SIDECAR => return MAX_SIDECAR_REQUEST_MESSAGE,
+            _ => {}
+        }
+    }
+    max_size_for(version, code)
+}
+
 /// One sidecar frame: a 128 KiB chunk plus RLP framing headroom.
 const MAX_SIDECAR_FRAME_BYTES: usize = 128 * 1024 + 128;
 
 pub fn is_bft(code: u64) -> bool {
     matches!(code, VOTE | TIMEOUT | SYNC_INFO)
+}
+
+/// Outbound write priority for eth wire messages (WP v0.6 section 5.8).
+///
+/// Epoch proof gossip (`0xe6..=0xe8`, 300-512 KiB) travels on a lower-priority lane so bulk proof
+/// transfers never head-of-line block 2-second consensus rounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboundPriority {
+    High,
+    Low,
+}
+
+/// Classify an eth message code into its outbound write queue priority.
+///
+/// High priority covers BFT consensus traffic (`0xe0..=0xe2`, `0xe9..=0xeb` announce/fetch,
+/// `0xec` sidecar fetches) and standard protocol messages; low priority covers bulk epoch proof
+/// gossip (`0xe6..=0xe8`).
+pub fn outbound_priority(code: u64) -> OutboundPriority {
+    if EPOCH_PROOF_RESERVED.contains(&code) {
+        OutboundPriority::Low
+    } else {
+        OutboundPriority::High
+    }
 }
 
 #[cfg(test)]
@@ -204,6 +265,27 @@ mod tests {
         // the other caps are unchanged under the hybrid limits
         for code in [STATUS, BLOCK_HEADERS, NEW_BLOCK] {
             assert_eq!(max_size_with(code, Some(&l)), max_size_with(code, None));
+        }
+    }
+
+    #[test]
+    fn outbound_priority_separates_epoch_proofs_from_bft() {
+        for code in EPOCH_PROOF_RESERVED {
+            assert_eq!(outbound_priority(code), OutboundPriority::Low, "{code:#x}");
+        }
+        for code in [
+            VOTE,
+            TIMEOUT,
+            SYNC_INFO,
+            SIDECAR_RESERVED,
+            VOTE_ANNOUNCE,
+            GET_VOTE,
+            VOTE_BODY,
+            GET_SIDECAR,
+            STATUS,
+            NEW_BLOCK,
+        ] {
+            assert_eq!(outbound_priority(code), OutboundPriority::High, "{code:#x}");
         }
     }
 }

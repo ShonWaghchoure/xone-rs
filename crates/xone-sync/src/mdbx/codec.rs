@@ -16,6 +16,7 @@ struct BodyFrame {
     txs: Vec<Bytes>,
     uncles: Vec<Header>,
     withdrawals: Option<Vec<Bytes>>,
+    epoch_proof: Option<Bytes>,
 }
 
 /// The block RLP of the journal: header, transactions, uncles.
@@ -35,6 +36,7 @@ pub fn body_rlp(b: &Body) -> Vec<u8> {
         txs: b.transactions.clone(),
         uncles: b.uncles.clone(),
         withdrawals: b.withdrawals.clone(),
+        epoch_proof: b.epoch_proof.clone(),
     })
 }
 
@@ -160,10 +162,17 @@ pub fn block_rlp(b: &Block) -> Vec<u8> {
 }
 
 pub fn dec_header(b: &[u8]) -> Option<Header> {
+    dec_header_pq_v06(b, None)
+}
+
+/// Fork-aware header decoder for MDBX and segment storage: accepts WP v0.6 slot 9
+/// (`epoch_proof_hash`) and Extra v3 layout only when `pq_v06_from` is `Some(fork)` and the
+/// header number is at or after `fork`.
+pub fn dec_header_pq_v06(b: &[u8], pq_v06_from: Option<u64>) -> Option<Header> {
     // Mainnet and Ethereum headers always take the first path. A subnet
     // header fails that path (lists vs packed strings) and is then decoded
-    // with the official layout. Default `Header::decode` is unchanged.
-    Header::decode(&mut &b[..])
+    // with the official layout.
+    Header::decode_pq_v06(&mut &b[..], pq_v06_from)
         .ok()
         .or_else(|| Header::decode_as(&mut &b[..], HeaderLayout::XdcSubnet).ok())
 }
@@ -174,6 +183,7 @@ pub fn dec_body(b: &[u8]) -> Option<Body> {
         transactions: f.txs,
         uncles: f.uncles,
         withdrawals: f.withdrawals,
+        epoch_proof: f.epoch_proof,
     })
 }
 
@@ -408,7 +418,8 @@ pub fn dec_account(b: &[u8]) -> Option<Account> {
     Account::decode(&mut &b[..]).ok()
 }
 
-/// A record as a side block keeps it: header, body, receipts, diff, aux.
+/// A record as a side block keeps it: header, body, receipts, diff, aux. Its codes are rows of
+/// `Bytecodes`.
 pub fn enc_record(r: &Record) -> Vec<u8> {
     let mut v = Vec::new();
     put(&mut v, &header_rlp(&r.block.header));
@@ -420,8 +431,12 @@ pub fn enc_record(r: &Record) -> Vec<u8> {
 }
 
 pub fn dec_record(b: &[u8]) -> Option<Record> {
+    dec_record_pq_v06(b, None)
+}
+
+pub fn dec_record_pq_v06(b: &[u8], pq_v06_from: Option<u64>) -> Option<Record> {
     let mut c = Cur(b);
-    let header = dec_header(c.field()?)?;
+    let header = dec_header_pq_v06(c.field()?, pq_v06_from)?;
     let body = dec_body(c.field()?)?;
     let receipts = dec_receipts(c.field()?)?;
     let diff = dec_diff(c.field()?)?;
@@ -431,6 +446,7 @@ pub fn dec_record(b: &[u8]) -> Option<Record> {
         receipts,
         diff,
         aux,
+        codes: Vec::new(),
     })
 }
 
@@ -443,8 +459,12 @@ pub fn enc_block(b: &Block) -> Vec<u8> {
 }
 
 pub fn dec_block(b: &[u8]) -> Option<Block> {
+    dec_block_pq_v06(b, None)
+}
+
+pub fn dec_block_pq_v06(b: &[u8], pq_v06_from: Option<u64>) -> Option<Block> {
     let mut c = Cur(b);
-    let header = dec_header(c.field()?)?;
+    let header = dec_header_pq_v06(c.field()?, pq_v06_from)?;
     let body = dec_body(c.field()?)?;
     c.0.is_empty().then(|| Block::new(header, body))
 }
@@ -561,6 +581,7 @@ mod tests {
             transactions: vec![Bytes::from_static(&[0x01, 0x02, 0x03])],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         }
     }
 
@@ -605,6 +626,7 @@ mod tests {
             ])],
             diff: fixture_diff(),
             aux: Bytes::from_static(b"aux"),
+            codes: Default::default(),
         };
         let rows: [(&str, Vec<u8>, &str); 9] = [
             ("header", header_rlp(&fixture_header()), "f901fea00000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000940000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000b901000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001018401c9c380825208846553f10084786f6e65a00000000000000000000000000000000000000000000000000000000000000000880000000000000000808080"),
@@ -631,6 +653,25 @@ mod tests {
         let _ = rec;
         // every pinned payload still decodes
         assert!(dec_header(&header_rlp(&fixture_header())).is_some());
+
+        // WP v0.6 fork-aware storage header & body round-trip.
+        let mut v06_h = fixture_header();
+        v06_h.number = 900;
+        v06_h.epoch_proof_hash = Some(B256::repeat_byte(0x77));
+        let v06_raw = header_rlp(&v06_h);
+        assert!(dec_header(&v06_raw).is_none());
+        assert!(dec_header_pq_v06(&v06_raw, Some(901)).is_none());
+        let decoded_h = dec_header_pq_v06(&v06_raw, Some(900)).expect("v06 header");
+        assert_eq!(decoded_h.epoch_proof_hash, Some(B256::repeat_byte(0x77)));
+        assert_eq!(decoded_h.hash(), v06_h.hash());
+
+        let mut v06_b = fixture_body();
+        v06_b.epoch_proof = Some(xone_consensus::verify::encode_body_epoch_proof(
+            3,
+            b"stored-epoch-3-proof",
+        ));
+        let back_b = dec_body(&body_rlp(&v06_b)).expect("v06 body");
+        assert_eq!(back_b.epoch_proof, v06_b.epoch_proof);
         assert!(dec_body(&body_rlp(&fixture_body())).is_some());
         assert!(dec_diff(&enc_diff(&fixture_diff())).is_some());
         assert!(dec_account(&alloy_rlp::encode(fixture_account())).is_some());
@@ -651,6 +692,7 @@ mod tests {
             ])],
             diff: fixture_diff(),
             aux: Bytes::from_static(b"aux"),
+            codes: Default::default(),
         };
         let encoded = enc_record(&rec);
         for n in 0..encoded.len() {

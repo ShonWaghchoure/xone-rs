@@ -154,6 +154,7 @@ fn cold_reads_with_a_moving_head() {
             receipts: vec![],
             diff: diff(n, rows),
             aux: Default::default(),
+            codes: Default::default(),
         };
         let t = Instant::now();
         s.commit_block(&rec, None).unwrap();

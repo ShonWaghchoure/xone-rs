@@ -399,6 +399,55 @@ fn start_engine_ipc(dir: &std::path::Path) -> (Config, services::Built, std::pat
     (c, built, engine)
 }
 
+#[test]
+fn a_method_filter_that_denies_everything_leaves_ipc_and_the_engine_api_open() {
+    let dir = scratch("methodfilter");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("rules.txt");
+    std::fs::write(&rules, "deny *\n").unwrap();
+    let mut c = eth_cfg(&dir);
+    c.set("authrpc.ipc", "true").unwrap();
+    c.set("rpc.method-filter", rules.to_str().unwrap()).unwrap();
+    c.http.enabled = true;
+    c.http.port = free_port();
+    c.graphql = true;
+    let extra = free_port();
+    c.rpc_endpoints = vec![xone_node::config::Endpoint {
+        kind: "http".into(),
+        addr: "127.0.0.1".into(),
+        port: extra,
+        api: vec!["eth".into()],
+        ..Default::default()
+    }];
+    let (marker, spec, genesis) = datadir::prepare_chain(&c).unwrap();
+    let mut built = services::build(&c, &marker, spec, &genesis, STAMP).unwrap();
+    built.node.start().unwrap();
+
+    for port in [c.http.port, extra] {
+        let out = post(port, "");
+        assert!(out.contains("-32601"), "{port}: {out}");
+    }
+    let secret = std::fs::read_to_string(dir.join("jwt.hex")).unwrap();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&alloy_primitives::hex::decode(secret.trim()).unwrap());
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        xone_rpc::policy::sign_jwt(&key, services::core::now())
+    );
+    let engine = r#"{"jsonrpc":"2.0","id":1,"method":"engine_exchangeCapabilities","params":[[]]}"#;
+    let out = post_json(c.authrpc.port, &auth, engine);
+    assert!(out.contains("engine_newPayload"), "{out}");
+    let out = post(c.authrpc.port, &auth);
+    assert!(out.contains("\"result\""), "eth on the engine port: {out}");
+    let ipc = wait_ipc(&dir);
+    assert!(ipc_call(&ipc, "eth_chainId", json!([]))["result"].is_string());
+    let out = ipc_once(&dir.join("engine.ipc"), engine).unwrap();
+    assert!(out.contains("engine_newPayload"), "{out}");
+    built.node.stop().unwrap();
+    drop(built);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// One request on a fresh IPC connection: the reply line, or `None` when the node closes it.
 fn ipc_once(path: &std::path::Path, body: &str) -> Option<String> {
     use std::io::BufRead;

@@ -515,6 +515,7 @@ fn node(pool_head: u64) -> Node {
         transactions: txs.iter().cloned().map(Bytes::from).collect(),
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     let out = execute_unsealed(
         &spec,
@@ -897,6 +898,18 @@ fn the_pq_views_show_the_row_and_the_registry() {
             "pqStrictBlock": null,
             "pqTxBlock": q(P),
             "pqFixedVerifyBlock": null,
+            // rows added to the view by the later view-row changes; unscheduled here
+            "pqMeasuredGasBlock": null,
+            "pqExtendedMeasuredGasBlock": null,
+            "pqV06SidecarBlock": null,
+            "pqV06SealProofBlock": null,
+            "pqEcdsaFreezeBlock": null,
+            "pqFrameEcdsaFreezeBlock": null,
+            "pqPostFreezeOnboardingBlock": null,
+            "pqDevnetTreasuryFundBlock": null,
+            "pqDevnetTreasuryFund": null,
+            "pqDevnetTreasuryFunds": [],
+            "pqLeanSigV06Block": null,
             "pqDevnetBuild": true,
             "head": q(P),
             "pqTxActiveNext": true,

@@ -1,6 +1,6 @@
 //! Devnet-only SLH-DSA-SHA2-128s verify at 0x0115 (feature `pq-devnet`): live only in a row that
 //! sets `pq_devnet`, which `row()` sets from the chain-spec `pqBlock` (never on a named network
-//! but QNet, chain 5051, where it is block 1). Vectors: the Bor subset in
+//! but QNet, chain 5051, where it is block 5,400). Vectors: the Bor subset in
 //! `labs/pq/testdata/bor-2516` (`pk ++ sig ++ msg`, empty context). The rule crates may not read
 //! the environment, so the full Bor file (76 rows without the ACVP ones) runs by pointing `VECTORS`
 //! at a TSV made by `subset.py --all`. Run with `--features pq-devnet`.
@@ -59,7 +59,7 @@ fn rows() -> Vec<(String, bool, Vec<u8>)> {
 }
 
 /// QNet's `pqBlock` (chain 5051 genesis), a literal so a change to its row fails the test.
-const QNET_PQ_BLOCK: u64 = 1;
+const QNET_PQ_BLOCK: u64 = 5_400;
 
 #[test]
 fn absent_in_every_network_row_and_without_the_flag() {
@@ -72,6 +72,7 @@ fn absent_in_every_network_row_and_without_the_flag() {
             1,
             QNET_PQ_BLOCK - 1,
             QNET_PQ_BLOCK,
+            QNET_PQ_BLOCK + 1,
             18_000,
             19_800,
             1 << 40,

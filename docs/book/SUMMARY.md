@@ -47,6 +47,19 @@
 - [V2 forensics: two conflicting QCs](spec/consensus/v2-forensics.md)
 - [PQ votes, QC and TC (DRAFT)](spec/consensus/pq-votes-qc-tc.md)
 - [PQ role-key registry (DRAFT)](spec/consensus/pq-registry.md)
+- [PQ v0.5 devnet parameters (DRAFT)](spec/consensus/pq-v05-params.md)
+- [PQ v0.5 devnet execution wiring](spec/consensus/pq-v05-devnet-wiring.md)
+- [PQ v0.5 standalone registry, option A1 (DRAFT)](spec/consensus/pq-registry-a1.md)
+- [PQ v0.5 consensus sidecar, retention and pruning (DRAFT)](spec/consensus/pq-sidecar-e5.md)
+- [PQ v0.5 epoch prover for non-masternode full nodes (DRAFT)](spec/consensus/pq-epoch-prover-hook.md)
+- [PQ v0.6 alignment with the white paper](spec/consensus/pq-v06-normative-alignment.md)
+- [PQ v0.6 scheme parameters and comparison (DRAFT)](spec/consensus/pq-v06-params.md)
+- [PQ v0.6 compact blocks, sidecars and epoch proofs](spec/consensus/pq-v06-block-format.md)
+- [PQ v0.6 announce-and-fetch vote gossip (DRAFT)](spec/consensus/pq-vote-announce-fetch.md)
+- [PQ v0.6 timeout certificate sidecar and SyncInfo](spec/consensus/pq-v06-tc-syncinfo.md)
+- [PQ v0.6 leanSig from the first XDPoS v2 block](spec/consensus/pq-v06-first-v2-epoch.md)
+- [PQ v0.6 sidecar availability (DRAFT)](spec/consensus/pq-v06-sidecar-availability.md)
+- [PQ v0.6 external verification for light clients, bridges and subnets (DRAFT)](spec/consensus/pq-v06-external-verification.md)
 - [Post-quantum signing profile (DRAFT)](spec/pq/signing-profile.md)
 - [Post-quantum shared vector file format (DRAFT)](spec/pq/vectors/README.md)
 - [V2 masternodes of an epoch and the leader of a round](spec/consensus/v2-masternodes-and-leader.md)
@@ -119,6 +132,7 @@
 - [Snap sync in the node: the pivot rule](spec/snap/pivot.md)
 - [xpre/1: preimages for an address-keyed state](spec/snap/preimages.md)
 - [snap/1 range proofs: what a range must prove, and when it is refused](spec/snap/range-proofs.md)
+- [xpre/3: compressed, hash-checked bulk state chunks](spec/snap/state-chunks.md)
 
 # state
 

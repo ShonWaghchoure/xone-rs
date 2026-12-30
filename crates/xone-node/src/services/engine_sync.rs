@@ -36,7 +36,7 @@ use xone_primitives::Header;
 
 use super::{
     chain::to_body,
-    core::Core,
+    core::{Core, Refusal},
     engine_journal::{Entry, Journal, Resumed},
 };
 use crate::lifecycle::{Service, ServiceError};
@@ -82,12 +82,17 @@ type SharedEra = std::sync::Arc<std::sync::Mutex<crate::era_source::EraSource>>;
 
 fn open_era(core: &Core, origin: &EraOrigin) -> Option<SharedEra> {
     let genesis = core.spec.genesis_hash;
+    let pq_v06_from = match core.spec.pq_v06_sidecar_block {
+        xone_chainspec::ForkBlock::At(n) => Some(n),
+        _ => None,
+    };
     let src = match origin {
         EraOrigin::Path(p) => crate::era_source::EraSource::dir(p, genesis),
         EraOrigin::Url(u) => {
             crate::era_source::EraSource::url(u, &core.dir.join("era-cache"), genesis)
         }
-    };
+    }
+    .map(|s| s.with_pq_v06_from(pq_v06_from));
     match src {
         Ok(s) => {
             eprintln!(
@@ -516,10 +521,12 @@ fn note(known: &mut HashMap<PeerId, Peer>, ev: Event) {
         Event::Connected { peer, version, .. } => {
             known.insert(peer, Peer::new(version));
         }
-        Event::Disconnected { peer } => {
+        Event::Disconnected { peer, .. } => {
             known.remove(&peer);
         }
         Event::Message { .. } => {}
+        #[cfg(feature = "pq-devnet")]
+        Event::RetainedSidecarRequest { .. } => {}
     }
 }
 
@@ -1062,6 +1069,8 @@ fn execute_ready(core: &Core, job: &mut Job, journal: &Journal) -> Result<usize,
                 break;
             };
             let parent = header.parent_hash;
+            let number = header.number;
+            let spare = fetched.then(|| body.clone());
             let r = if core.head().1 == header.parent_hash {
                 core.import(header, body, now).map(|_| ())
             } else {
@@ -1079,8 +1088,12 @@ fn execute_ready(core: &Core, job: &mut Job, journal: &Journal) -> Result<usize,
                     core.engine_note_refused(*h, parent, &e);
                 }
                 job.path = None;
-                if fetched {
-                    job.refused = Some(hash);
+                if let Some(body) = spare {
+                    if core.refusal(&e, &[(number, hash)]) == Refusal::Block {
+                        job.refused = Some(hash);
+                    } else {
+                        job.bodies.insert(hash, body);
+                    }
                 }
                 return Err(format!("execute {hash}: {e}"));
             }
@@ -1489,6 +1502,10 @@ impl BackfillForTest {
 
     pub(crate) fn executed(&self) -> u64 {
         self.job.as_ref().map_or(0, |j| j.executed)
+    }
+
+    pub(crate) fn refused(&self) -> Option<B256> {
+        self.job.as_ref().and_then(|j| j.refused)
     }
 }
 
@@ -2287,6 +2304,7 @@ mod tests {
                 receipts: vec![],
                 diff: Default::default(),
                 aux: Bytes::new(),
+                codes: Default::default(),
             })
             .collect();
         let anchor = crate::eth_install::eth_anchor(&spec, &pivot_hdr, 0);

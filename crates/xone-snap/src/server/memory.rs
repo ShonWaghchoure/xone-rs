@@ -6,15 +6,18 @@
 //! No I/O and no clock: `now_ms` is an argument.
 
 use alloy_primitives::{Bytes, B256, B512, U256};
+use alloy_rlp::Decodable;
 use alloy_trie::EMPTY_ROOT_HASH;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
+    ops::Bound,
     time::Duration,
 };
 use xone_state::{flat::FlatRead, Account};
 
 use super::{bound, byte_codes_from, dedup, hard_limit, Admission, Handled, Limits, Reject};
 use crate::{
+    chunks::{ChunkAccount, ChunkBody, GetStateChunks, StateChunks, MAX_CHUNK},
     codec::{
         AccessLists, AccountData, AccountRange, ByteCodes, GetAccountRange, GetByteCodes,
         GetStorageRanges, GetTrieNodes, Message, StorageData, StorageRanges, TrieNodes,
@@ -129,6 +132,80 @@ impl Snapshot {
     /// Nodes of the account trie that are hashed (not embedded in their parent).
     pub fn account_node_count(&self) -> usize {
         self.account_trie.nodes_by_hash().count()
+    }
+
+    /// xpre/3: accounts and their slots in key order from `start` (and slot `from_slot` of it),
+    /// through account `end`, up to about `budget` uncompressed bytes. `None` when this snapshot
+    /// is not the state at `root`.
+    pub fn state_chunk(
+        &self,
+        root: B256,
+        start: B256,
+        from_slot: Option<B256>,
+        end: B256,
+        budget: usize,
+    ) -> Option<ChunkBody> {
+        if root != self.root {
+            return None;
+        }
+        let mut body = ChunkBody::default();
+        let mut used = 0usize;
+        let mut first = true;
+        let mut cut = None;
+        let mut iter = self.accounts.range(start..=end).peekable();
+        while let Some((h, acc)) = iter.next() {
+            let resume = if first && *h == start {
+                from_slot
+            } else {
+                None
+            };
+            first = false;
+            let mut row = ChunkAccount {
+                hash: *h,
+                account: acc.clone(),
+                slots_done: true,
+                slots: Vec::new(),
+            };
+            used += 48 + acc.slim_rlp().len();
+            if let Some(slots) = self.storage.get(h) {
+                let lo = resume.map_or(Bound::Unbounded, Bound::Included);
+                for (k, raw) in slots.values.range((lo, Bound::Unbounded)) {
+                    if used > budget && !row.slots.is_empty() {
+                        row.slots_done = false;
+                        cut = Some((*h, Some(*k)));
+                        break;
+                    }
+                    let mut p = raw.as_ref();
+                    let Ok(v) = U256::decode(&mut p) else {
+                        continue;
+                    };
+                    used += 72;
+                    row.slots.push((*k, v));
+                }
+            }
+            let unfinished = !row.slots_done;
+            body.accounts.push(row);
+            if unfinished {
+                break;
+            }
+            if used > budget {
+                if let Some((n, _)) = iter.peek() {
+                    cut = Some((**n, None));
+                }
+                break;
+            }
+        }
+        match cut {
+            Some((a, sl)) => {
+                body.next_account = a;
+                body.next_slot = sl;
+            }
+            None => {
+                body.done = true;
+                body.next_account = end;
+            }
+        }
+        Some(body)
     }
 }
 
@@ -301,6 +378,12 @@ fn trie_nodes(s: &Snapshot, req: &GetTrieNodes) -> Result<TrieNodes, BadRequest>
 pub struct Server {
     snap: Snapshot,
     admission: Admission,
+    chunk_admission: Admission,
+    /// Tickets of sessions opened by [`Self::admit`], oldest first, so [`Self::release`] can
+    /// close them in admit order.
+    tickets: HashMap<B512, VecDeque<u64>>,
+    /// Serving time charged on every answer. Tests of a loaded host set this above 250 ms.
+    serve_took: Duration,
 }
 
 impl Server {
@@ -308,7 +391,21 @@ impl Server {
         Self {
             snap,
             admission: Admission::new(limits),
+            chunk_admission: Admission::new(Limits::chunks()),
+            tickets: HashMap::new(),
+            serve_took: Duration::ZERO,
         }
+    }
+
+    /// Charges `took` of serving time on every answer, as a loaded host would.
+    pub fn with_serve_took(mut self, took: Duration) -> Self {
+        self.serve_took = took;
+        self
+    }
+
+    /// Serving time charged on every answer.
+    pub fn serve_took(&self) -> Duration {
+        self.serve_took
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -331,13 +428,23 @@ impl Server {
 
     /// Opens a session for `peer` ([`Admission::admit`]).
     pub fn admit(&mut self, peer: B512, now_ms: u64) -> Result<(), Reject> {
-        self.admission.admit(peer, now_ms)
+        self.admission.admit(peer, now_ms)?;
+        self.tickets
+            .entry(peer)
+            .or_default()
+            .push_back(self.admission.ticket());
+        Ok(())
     }
 
-    /// Closes the session of `peer` and charges the bytes that were sent (no clock here, so no
-    /// serving time).
+    /// Closes the session of `peer` and charges the bytes that were sent.
     pub fn release(&mut self, peer: B512, sent: usize) {
-        self.admission.release(peer, sent, Duration::ZERO);
+        let ticket = self
+            .tickets
+            .get_mut(&peer)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_else(|| self.admission.ticket());
+        self.admission
+            .release_ok(peer, ticket, sent, self.serve_took);
     }
 
     /// The answer to a request, with no admission. `Err` is a request to drop the peer for.
@@ -360,15 +467,106 @@ impl Server {
         if let Some(h) = self.admission.check(peer, now_ms, msg) {
             return h;
         }
+        let ticket = self.admission.ticket();
         match self.respond(msg) {
             Ok(reply) => {
-                self.release(peer, reply.encode().len());
+                let sent = reply.encode().len();
+                if reply.is_no_data() {
+                    self.admission.release(peer, ticket, sent, self.serve_took);
+                } else {
+                    self.admission
+                        .release_ok(peer, ticket, sent, self.serve_took);
+                }
                 Handled::Reply(reply)
             }
             Err(_) => {
-                self.release(peer, 0);
+                self.admission.release(peer, ticket, 0, self.serve_took);
                 Handled::Disconnect
             }
         }
+    }
+
+    fn chunk_budget(req: &GetStateChunks) -> usize {
+        usize::try_from(req.bytes)
+            .unwrap_or(MAX_CHUNK)
+            .clamp(64 * 1024, MAX_CHUNK)
+    }
+
+    fn answer_chunk(&self, req: &GetStateChunks) -> Option<(StateChunks, usize, usize)> {
+        let (start, from_slot) = req.start_key().ok()?;
+        if start > req.end {
+            return None;
+        }
+        let body =
+            self.snap
+                .state_chunk(req.root, start, from_slot, req.end, Self::chunk_budget(req))?;
+        let ans = StateChunks::seal(req.id, &body, &req.codecs);
+        let raw = usize::try_from(ans.len).unwrap_or(usize::MAX);
+        let sent = ans.payload.len().max(raw);
+        Some((ans, sent, raw))
+    }
+
+    /// xpre/3 `GetStateChunks` with the node's chunk admission and [`Admission::release_chunk`].
+    pub fn handle_chunk(&mut self, peer: B512, now_ms: u64, req: &GetStateChunks) -> StateChunks {
+        if self.chunk_admission.admit(peer, now_ms).is_err() {
+            return StateChunks::empty(req.id);
+        }
+        let ticket = self.chunk_admission.ticket();
+        match self.answer_chunk(req) {
+            Some((ans, sent, raw)) => {
+                self.chunk_admission
+                    .release_chunk(peer, ticket, sent, raw, self.serve_took);
+                ans
+            }
+            None => {
+                self.chunk_admission
+                    .release(peer, ticket, 0, self.serve_took);
+                StateChunks::empty(req.id)
+            }
+        }
+    }
+
+    /// Admits every request at `now_ms`, then answers and charges them, as concurrent
+    /// `serve_chunk` tasks of one peer do.
+    pub fn handle_chunks_concurrent(
+        &mut self,
+        peer: B512,
+        now_ms: u64,
+        reqs: &[GetStateChunks],
+    ) -> Vec<StateChunks> {
+        let admitted: Vec<Option<u64>> = reqs
+            .iter()
+            .map(|_| {
+                self.chunk_admission
+                    .admit(peer, now_ms)
+                    .ok()
+                    .map(|()| self.chunk_admission.ticket())
+            })
+            .collect();
+        reqs.iter()
+            .zip(admitted)
+            .map(|(req, ticket)| {
+                let Some(ticket) = ticket else {
+                    return StateChunks::empty(req.id);
+                };
+                match self.answer_chunk(req) {
+                    Some((ans, sent, raw)) => {
+                        self.chunk_admission.release_chunk(
+                            peer,
+                            ticket,
+                            sent,
+                            raw,
+                            self.serve_took,
+                        );
+                        ans
+                    }
+                    None => {
+                        self.chunk_admission
+                            .release(peer, ticket, 0, self.serve_took);
+                        StateChunks::empty(req.id)
+                    }
+                }
+            })
+            .collect()
     }
 }

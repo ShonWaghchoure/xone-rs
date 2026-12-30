@@ -216,8 +216,38 @@ impl PqAggregate {
     /// block: the measured ML-DSA-87 and ML-DSA-44 base from it, the placeholder before it, as for
     /// `0x0026`, `0x0101` and type `0x50`.
     pub fn verify_gas(&self, fixed: bool) -> Option<u64> {
+        self.verify_gas_for(fixed, false)
+    }
+
+    /// As [`Self::verify_gas`], with `measured` (`XdcRules::pq_measured_gas`) activating the
+    /// benchmarked WP v0.5 schedule for ML-DSA-65 and SLH-DSA-SHA2-128s.
+    pub fn verify_gas_for(&self, fixed: bool, measured: bool) -> Option<u64> {
         self.entries.iter().try_fold(0u64, |sum, e| {
-            Some(sum.saturating_add(scheme(e.scheme)?.verify_gas_at(e.message.len(), fixed)?))
+            Some(sum.saturating_add(scheme(e.scheme)?.verify_gas_for(
+                e.message.len(),
+                fixed,
+                measured,
+            )?))
+        })
+    }
+
+    /// As [`Self::verify_gas_for`], with `extended_measured` (`pqExtendedMeasuredGasBlock`)
+    /// pricing the seven SLH-DSA sets that were still placeholders.
+    pub fn verify_gas_with_extended(
+        &self,
+        fixed: bool,
+        measured: bool,
+        extended_measured: bool,
+    ) -> Option<u64> {
+        self.entries.iter().try_fold(0u64, |sum, e| {
+            Some(
+                sum.saturating_add(scheme(e.scheme)?.verify_gas_with_extended(
+                    e.message.len(),
+                    fixed,
+                    measured,
+                    extended_measured,
+                )?),
+            )
         })
     }
 }
@@ -479,10 +509,15 @@ mod tests {
         let agg = mixed();
         // ML-DSA-65 twice (2-byte messages), ML-DSA-44 (empty), Falcon-512 (2 bytes)
         assert_eq!(agg.verify_gas(false), Some(16_006 * 2 + 12_000 + 16_006));
-        // from pqFixedVerifyBlock ML-DSA-44 is 13,000; the others do not move
+        // pqFixedVerifyBlock moves ML-DSA-44 to 13,000; ML-DSA-65 stays 16,000 until pqMeasuredGasBlock
         assert_eq!(agg.verify_gas(true), Some(16_006 * 2 + 13_000 + 16_006));
+        assert_eq!(
+            agg.verify_gas_for(true, true),
+            Some(20_006 * 2 + 13_000 + 16_006)
+        );
         let lean = PqAggregate::new(vec![entry(LEAN_XMSS_2L16.id, 1, b"x")]).unwrap();
         assert_eq!(lean.verify_gas(false), None);
         assert_eq!(lean.verify_gas(true), None);
+        assert_eq!(lean.verify_gas_for(true, true), None);
     }
 }

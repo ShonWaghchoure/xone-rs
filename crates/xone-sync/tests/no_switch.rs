@@ -127,8 +127,20 @@ fn body_and_receipt_verification_is_unconditional_in_the_import_path() {
         .split("fn insert_locked")
         .next()
         .unwrap();
-    assert!(insert.contains(".check(&self.reader(), &block.header, &parent, now)?;"));
-    assert!(insert.find(".check(").unwrap() < insert.find("lock_import").unwrap());
+    let call = insert.find("self.check_header(&block, &parent, now)?;");
+    assert!(call.unwrap() < insert.find("lock_import").unwrap());
+    let body_of = |name: &str| {
+        let f = INSERT.split(name).nth(1).unwrap();
+        f[..f.find("\n    }\n").unwrap()].to_owned()
+    };
+    let check = body_of("fn check_header(");
+    assert!(check.contains(".check(&self.reader(), &block.header, parent, now);"));
+    assert!(check.contains("self.read_since(before, checked.map_err(InsertError::from))"));
+    for word in ["if ", "match ", "return", "?", "cfg"] {
+        assert!(!check.contains(word), "`{word}` in the header check");
+    }
+    let kept = body_of("fn read_since<T>(");
+    assert!(kept.contains("r.map_err(|e| match e {") && !kept.contains("Ok("));
 }
 
 #[test]
@@ -158,9 +170,9 @@ fn nothing_in_the_crate_can_switch_a_check_off() {
             assert!(!code.contains(w), "{file}: `{w}`");
         }
     }
-    // The one Cargo feature is `testkit`: empty, it adds the in-memory store, the test
-    // executor and the XDC executor, and no check is behind it. Any other feature, or `testkit` with
-    // dependencies or a different body, could switch a check and fails here.
+    // `testkit` is empty: it adds the in-memory store, the test executor and the XDC executor, and no
+    // check is behind it. `pq-devnet` adds the post-quantum anchor checks; a build without it refuses
+    // such an anchor (below). Any other feature, or a different body, could switch a check and fails here.
     let manifest = SOURCES[SOURCES.len() - 1].1;
     assert_eq!(manifest.matches("[features]").count(), 1);
     let features: Vec<&str> = manifest
@@ -175,7 +187,10 @@ fn nothing_in_the_crate_can_switch_a_check_off() {
         .collect();
     assert_eq!(
         features,
-        ["testkit = []"],
+        [
+            "testkit = []",
+            r#"pq-devnet = ["xone-consensus/pq-devnet", "xone-primitives/pq-devnet"]"#
+        ],
         "a Cargo feature could switch a check"
     );
     // ...and the feature gates only the two modules named for it, in `lib.rs`.
@@ -193,6 +208,30 @@ fn nothing_in_the_crate_can_switch_a_check_off() {
         [("lib.rs", 2)],
         "`feature =` outside the two testkit modules"
     );
+    let pq = "feature = \"pq-devnet\"";
+    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut gated = vec![];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if std::fs::read_to_string(&p).unwrap().contains(pq) {
+                gated.push(p);
+            }
+        }
+    }
+    assert_eq!(gated.len(), 1, "{gated:?}");
+    assert!(gated[0].ends_with("bootstrap/anchor.rs"));
+    let anchor = include_str!("../src/bootstrap/anchor.rs");
+    let off: Vec<&str> = anchor
+        .split("#[cfg(not(feature = \"pq-devnet\"))]")
+        .collect();
+    assert_eq!((anchor.matches(pq).count(), off.len()), (4, 3));
+    for arm in &off[1..] {
+        let arm = &arm[..arm.find("\n    }\n").unwrap()];
+        assert!(arm.contains("Err(AnchorError::PqDevnetOff)"), "{arm}");
+    }
     let lib = SOURCES[0].1;
     for module in ["testkit", "xdc"] {
         let gated = format!("#[cfg(any(test, feature = \"testkit\"))]\npub mod {module};");

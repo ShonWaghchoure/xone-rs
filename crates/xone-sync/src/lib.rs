@@ -34,6 +34,8 @@ pub mod export;
 pub mod import;
 pub mod light;
 pub mod mdbx;
+#[cfg(feature = "monad")]
+pub mod monad_history;
 pub mod proofs;
 pub mod seal;
 pub mod stages;

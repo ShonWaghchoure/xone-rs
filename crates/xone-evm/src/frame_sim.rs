@@ -5,6 +5,7 @@
 use crate::frame::{Mode, EXPIRY_VERIFIER};
 use crate::handler::XdcCtx;
 use crate::journal::StorageProbe;
+use crate::self_delegate::SETSELFDELEGATE;
 use alloy_primitives::{Address, B256, U256};
 use revm::{
     bytecode::opcode,
@@ -161,6 +162,11 @@ impl<DB: Database + StorageProbe> Inspector<XdcCtx<DB>, EthInterpreter> for Pref
             | opcode::SELFDESTRUCT
             | opcode::BALANCE
             | opcode::SELFBALANCE => self.fail(format!("banned opcode 0x{op:02x}")),
+            // EIP-7851: only while the deploy frame creates the sender. A sender without code runs
+            // code at no other time.
+            SETSELFDELEGATE if storage != self.sender || self.sender_code(c) => {
+                self.fail(format!("banned opcode 0x{op:02x}"));
+            }
             opcode::TIMESTAMP if !self.in_expiry => self.fail("banned opcode TIMESTAMP"),
             opcode::CREATE | opcode::CREATE2 | SETDELEGATE if !self.in_deploy => {
                 self.fail(format!("opcode 0x{op:02x} outside the deploy frame"));

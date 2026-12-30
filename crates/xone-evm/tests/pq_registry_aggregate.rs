@@ -626,9 +626,8 @@ fn the_qualified_slh_dsa_sets_map_to_0x0115_or_to_no_address() {
     assert_eq!(pq_devnet_verify_aggregate(&wire, false), (want, true));
 }
 
-/// The aggregate prices ML-DSA-87 and ML-DSA-44 like `0x0026`, `0x0114` and type `0x50`: the
-/// placeholder 24,000 and 12,000 before `pqFixedVerifyBlock` or without it, the measured 30,000 and
-/// 13,000 from it, with the block's rule (`XdcRules::pq_fixed_verify`). ML-DSA-65 does not move.
+/// The aggregate prices ML-DSA-87 and ML-DSA-44 from `pqFixedVerifyBlock` (24k->30k, 12k->13k)
+/// and ML-DSA-65 from `pqMeasuredGasBlock` (16k->20k).
 #[test]
 fn the_aggregate_prices_ml_dsa_87_and_44_from_the_fixed_verify_block() {
     use xone_chainspec::{ChainSpec, ForkBlock};
@@ -641,9 +640,20 @@ fn the_aggregate_prices_ml_dsa_87_and_44_from_the_fixed_verify_block() {
     let b = agg.encode().unwrap();
     let words = u64::try_from(b.len().div_ceil(32)).unwrap();
     // each 4-byte message is one word: 6 gas on top of each base
-    let total = |b44: u64, b87: u64| PQ_AGGREGATE_BASE_GAS + 6 * words + b44 + b87 + 16_000 + 3 * 6;
-    let (old, new) = (total(12_000, 24_000), total(13_000, 30_000));
+    let total =
+        |b44: u64, b65: u64, b87: u64| PQ_AGGREGATE_BASE_GAS + 6 * words + b44 + b65 + b87 + 3 * 6;
+    let (old, new) = (total(12_000, 16_000, 24_000), total(13_000, 16_000, 30_000));
     assert_eq!(new - old, 7_000);
+    let measured = total(13_000, 20_000, 30_000);
+    assert_eq!(measured - new, 4_000);
+    assert_eq!(
+        xone_evm::precompiles::pq_devnet_aggregate_gas_for(&b, true, true),
+        measured
+    );
+    assert_eq!(
+        xone_evm::precompiles::pq_devnet_verify_aggregate_for(&b, true, true),
+        (measured, true)
+    );
     let spec = |fixed: ForkBlock| {
         let mut s = Network::Net2040.spec();
         s.pq_block = ForkBlock::At(1801);

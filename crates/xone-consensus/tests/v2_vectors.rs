@@ -275,6 +275,44 @@ fn epoch_switch_detection_equals_geth_is_epoch_switch() {
     println!("epoch vectors: {}", o.headers.len() + o.at_round.len());
 }
 
+#[test]
+fn the_seal_gap_is_that_of_the_headers_own_epoch_at_a_switch_for_both_extra_layouts() {
+    let o: EpochOut = read("epoch.json");
+    let spec = spec_of(&o.cfg);
+    let parent_switch = o.cfg.switch_block;
+    let gap = |n| gap_snapshot::gap_number(n, o.cfg.epoch, o.cfg.gap).unwrap();
+    let mut moved = 0;
+    for c in o.headers.iter().filter(|c| c.error.is_none()) {
+        let v2 = fields(c.round, c.qc_round, c.qc_number);
+        let v3 = xone_primitives::ExtraFieldsV3 {
+            round: v2.round,
+            quorum_cert: xone_primitives::QuorumCertV3 {
+                proposed_block_info: v2.quorum_cert.proposed_block_info.clone(),
+                gap_number: 0,
+                signer_bitmap: Default::default(),
+                sigs_root: B256::ZERO,
+            },
+        };
+        let want = gap(if c.is_switch { c.number } else { parent_switch });
+        moved += u64::from(want != gap(parent_switch));
+        for extra_data in [Bytes::from(v2.encode_extra()), v3.encode_extra()] {
+            let h = xone_primitives::Header {
+                number: c.number,
+                extra_data,
+                ..Default::default()
+            };
+            assert_eq!(
+                epoch_switch::seal_gap(&spec, &h, parent_switch),
+                Ok(want),
+                "{} r{}",
+                c.number,
+                c.round
+            );
+        }
+    }
+    assert!(moved > 0);
+}
+
 // ---------------------------------------------------------------- QC, TC and SyncInfo
 
 #[derive(Deserialize)]

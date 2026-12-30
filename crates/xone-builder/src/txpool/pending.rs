@@ -222,7 +222,8 @@ impl Pool {
             .get_mut(&from)
             .filter(|l| l.contains(tx.tx.nonce))
         {
-            let Add::Inserted(old) = list.add(tx, self.cfg.price_bump) else {
+            let Add::Inserted(old) = list.add(tx, self.cfg.price_bump, !self.spec.ethereum_rules)
+            else {
                 return Err(Error::ReplaceUnderpriced);
             };
             if let Some(o) = &old {
@@ -259,7 +260,8 @@ impl Pool {
     /// `promoteTx`, `legacypool.go:1182-1215`.
     pub(crate) fn promote_tx(&mut self, addr: Address, tx: &Tx) -> bool {
         let list = self.pending.entry(addr).or_insert_with(|| List::new(true));
-        let Add::Inserted(old) = list.add(tx, self.cfg.price_bump) else {
+        let Add::Inserted(old) = list.add(tx, self.cfg.price_bump, !self.spec.ethereum_rules)
+        else {
             self.all.remove(&tx.hash);
             self.priced.removed(1, &self.all);
             return false;
@@ -328,6 +330,7 @@ impl Pool {
         self.forward_events(state);
         self.sweep_gas_cap(state, old);
         self.sweep_underpriced(state, old.0);
+        self.sweep_ecdsa_frozen(state);
         self.sweep_hybrid(state, None);
         self.sweep_retired(state, None);
         let all = self.queue.addresses();
@@ -380,6 +383,25 @@ impl Pool {
     /// are dropped, pending and queued ([`validate::refused_as_hybrid`]); the next block would
     /// refuse them. `senders` limits the sweep to the accounts a block touched (a registration
     /// touches its sender); `None` checks every held transaction.
+    /// v0.5 Stage 3/4 ECDSA freeze: once the next block is at or past `pqV05Stage3Block` /
+    /// `pqV05Stage4Block`, drop held classical transactions that the next block would refuse.
+    fn sweep_ecdsa_frozen<S: StateRead>(&mut self, state: &S) {
+        if !xone_evm::spec::ecdsa_freeze_at(&self.spec, self.head.number.saturating_add(1)) {
+            return;
+        }
+        let drop: Vec<B256> = self
+            .all
+            .values()
+            .filter(|t| validate::refused_as_ecdsa_frozen(self, state, t))
+            .map(|t| t.hash)
+            .collect();
+        for h in &drop {
+            self.remove_tx(state, *h, false);
+            self.emit(super::lifecycle::Event::Evicted(*h));
+        }
+        self.priced.removed(drop.len(), &self.all);
+    }
+
     fn sweep_hybrid<S: StateRead>(&mut self, state: &S, senders: Option<&BTreeSet<Address>>) {
         if !xone_evm::spec::pq_tx_at(&self.spec, self.head.number.saturating_add(1)) {
             return;
@@ -500,6 +522,7 @@ impl Pool {
             self.nonces.forget(*a);
         }
         self.forward_events(state);
+        self.sweep_ecdsa_frozen(state);
         self.sweep_hybrid(state, Some(touched));
         self.sweep_retired(state, Some(touched));
         let promoted = self.promote_executables(state, &accounts);
@@ -586,6 +609,25 @@ impl Pool {
                 spammers.push((l.len(), *a));
             }
         }
+        if self.cfg.account_share_pct > 0 {
+            let share = (global * usize::from(self.cfg.account_share_pct) / 100).max(1);
+            let over: Vec<Address> = self
+                .pending
+                .iter()
+                .filter(|(a, l)| {
+                    l.len() > share
+                        && !self.locals.contains(*a)
+                        && !l.flatten().iter().any(|t| self.is_special(t))
+                })
+                .map(|(a, _)| *a)
+                .collect();
+            for a in over {
+                while self.pending.get(&a).map_or(0, List::len) > share {
+                    self.cap_one(state, a);
+                    pending = pending.saturating_sub(1);
+                }
+            }
+        }
         if pending <= global {
             return;
         }
@@ -657,7 +699,7 @@ impl Pool {
             let mut txs = l.flatten();
             for (i, t) in txs.iter().enumerate() {
                 let low = min_tip.is_some_and(|m| {
-                    !t.is_unpriced() && t.effective_tip(base_fee).is_none_or(|tip| tip < m)
+                    !self.is_unpriced(t) && t.effective_tip(base_fee).is_none_or(|tip| tip < m)
                 });
                 if low || gas_cap.is_some_and(|c| t.tx.gas > c) {
                     txs.truncate(i);
@@ -738,7 +780,7 @@ mod tests {
         }
         // A special transaction queued at nonce 1, beside the pending one.
         let s1 = tx(a, 1, Address::with_last_byte(0x89), 0);
-        pool.queue.add(&s1, 10, 1_700_000_000).unwrap();
+        pool.queue.add(&s1, 10, true, 1_700_000_000).unwrap();
         pool.all.add(&s1);
         // r0 no longer affordable: r0 dropped, r1 demoted into a queue that refuses it.
         let poor = acct(U256::from(10u64).pow(U256::from(18)));

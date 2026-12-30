@@ -60,9 +60,9 @@ fn finish(mut m: StateDiff) -> StateDiff {
 }
 
 /// The base state with one merged diff on top; a segment's own root is not computed.
-pub(crate) struct Over<'a, B: StateRead + ?Sized> {
-    pub(crate) base: &'a B,
-    pub(crate) diff: &'a StateDiff,
+pub struct Over<'a, B: StateRead + ?Sized> {
+    pub base: &'a B,
+    pub diff: &'a StateDiff,
 }
 
 impl<B: StateRead + ?Sized> StateRead for Over<'_, B> {

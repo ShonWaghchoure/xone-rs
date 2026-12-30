@@ -149,3 +149,96 @@ fn walk(root: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+/// A pins file with history lines bootstraps retired history through the CLI: the history files
+/// and retired.row land in the datadir.
+#[test]
+fn seed_import_with_history_pins_lands_retired_history() {
+    use xone_db::{
+        mdbx::{Env, T},
+        segments::{history, OsDir, SegDir},
+    };
+    let dir = scratch("history");
+    let src = dir.join("seed");
+    std::fs::create_dir_all(src.join("static/history")).unwrap_or_else(|e| panic!("{e}"));
+    let sdir = OsDir::open(&src).unwrap_or_else(|e| panic!("{e}"));
+    let mut files = Vec::new();
+    for i in 0..2u64 {
+        let name = history::path(i * 10);
+        let mut w = history::Writer::new(
+            sdir.create(&name).unwrap_or_else(|e| panic!("{e}")),
+            i * 10,
+            i * 10 + 10,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        w.push(1, &[i as u8 + 1; 64], 3 + i * 10, &[2; 32])
+            .unwrap_or_else(|e| panic!("{e}"));
+        files.push(w.finish().unwrap_or_else(|e| panic!("{e}")));
+    }
+    let row = history::Retired {
+        width: 10,
+        end: 20,
+        files,
+    }
+    .encode();
+    let env = Env::open(&src.join("chain.mdbx"), &["Meta"]).unwrap_or_else(|e| panic!("{e}"));
+    let tx = env.write().unwrap_or_else(|e| panic!("{e}"));
+    tx.put(T::Meta, b"hist_retired", &row)
+        .unwrap_or_else(|e| panic!("{e}"));
+    tx.commit().unwrap_or_else(|e| panic!("{e}"));
+    drop(env);
+    let root = src.join("static");
+    let pin = xone_node::history_seed::PinRef {
+        number: 900,
+        hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
+            .parse()
+            .unwrap_or_else(|e| panic!("{e}")),
+    };
+    let m = xone_node::history_seed::build_manifest(&root, pin).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(m.history.len(), 2);
+    let pins = dir.join("pins");
+    std::fs::write(
+        &pins,
+        format!(
+            "900 0x1111111111111111111111111111111111111111111111111111111111111111\n{}",
+            xone_node::history_seed::chunk_pin_lines(&m)
+        ),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(std::fs::read_to_string(&pins)
+        .unwrap_or_default()
+        .contains("\nhistory "));
+    let (_svc, url) =
+        xone_node::history_seed::serve_dir(root.clone(), m.pin.clone(), "127.0.0.1:0")
+            .unwrap_or_else(|e| panic!("{e}"));
+    let data = dir.join("data");
+    let o = xone(&[
+        "snapshot",
+        "import",
+        "--datadir",
+        data.to_str().unwrap_or_default(),
+        "--network",
+        "apothem",
+        "--seed",
+        &url,
+        "--pins",
+        pins.to_str().unwrap_or_default(),
+    ]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "seed failed: {} {out}", err(&o));
+    assert!(out.contains("seeded 2 retired history file(s)"), "{out}");
+    let tree =
+        xone_db::segments::static_root_of(&data.join("xone")).unwrap_or_else(|e| panic!("{e}"));
+    for i in 0..2u64 {
+        let name = format!("history/{:010}.hist", i * 10);
+        assert_eq!(
+            std::fs::read(root.join(&name)).unwrap_or_default(),
+            std::fs::read(tree.join(&name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+        );
+    }
+    assert_eq!(
+        std::fs::read(tree.join("history/retired.row")).unwrap_or_default(),
+        row
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

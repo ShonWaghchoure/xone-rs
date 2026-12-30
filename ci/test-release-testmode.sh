@@ -31,7 +31,7 @@ echo "test-mode work dir $W; target dir $CARGO_TARGET_DIR"
 G="git -c user.name=t -c user.email=t@example.invalid"
 unset XONE_PUBLIC_SHA XONE_PUBLISH_KEY_ID XONE_UNSIGNED XONE_DRY_RUN XONE_SIGN XONE_MINISIGN_SECRET XONE_MINISIGN_PUBKEY \
   XONE_MINISIGN_BACKUP_PUBKEY XONE_RELEASE_KEY XONE_DIST XONE_GIT_SHA XONE_PUBLIC_REPO_URL XONE_PUBLISH_SELFTEST XONE_RELEASE_TEST_MODE
-priv=xOne""RS
+priv=example-private
 
 # throwaway keys (no password): a is pinned in the publish copy, b is "another key"
 K=$W/keys; mkdir -m700 "$K"
@@ -53,7 +53,7 @@ rel() { (cd "$W/a" && env XONE_TARGETS=x86_64-unknown-linux-musl XONE_BUILD_IMAG
 git remote remove origin
 out=$(rel XONE_UNSIGNED=1 XONE_PUBLIC_SHA="$HEAD" XONE_DIST="$W/x1"); [[ "$out" == *"has no remote"* ]] || fail "no remote was not refused: $out"
 ok "release.sh refuses a checkout with no remote"
-git remote add origin "https://github.com/xOneSH/$priv.git"
+git remote add origin "https://github.com/example-org/$priv.git"
 out=$(rel XONE_UNSIGNED=1 XONE_PUBLIC_SHA="$HEAD" XONE_DIST="$W/x1"); [[ "$out" == *"does not resolve to the public repository"* ]] || fail "private remote was not refused: $out"
 ok "release.sh refuses a private remote"
 [ ! -e "$W/x1" ] || fail "a refused run wrote its output directory"

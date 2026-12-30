@@ -1,6 +1,6 @@
 # Hybrid signatures: interface and size impact
 
-Active on QNet (chain 5051, devnet) from block 2700, for ML-DSA-65 only: hybrid votes, timeouts and seals use this signature encoding from `pqConsensusBlock` 2700 (`crates/xone-consensus/src/v2/hybrid.rs`). Not active on any other network. Not active on any network, including QNet: ML-DSA-87, SLH-DSA-SHA2-128s and `leanXMSS-Keccak256-2L16` as signature ids, and `verify_hybrid` behind the `never_active` rule below. No consensus, wire or storage byte changes on XDC, Apothem or Ethereum.
+The [QNet schedule](README.md#qnet-schedule) starts the ECDSA and ML-DSA-65 path at `pqConsensusBlock`. The [consensus implementation](../../crates/xone-consensus/src/v2/hybrid.rs) handles hybrid votes, timeouts and seals. At `pqV06SidecarBlock` the header switches to a seal hash. The `verify_hybrid` interface below still rejects every PQ id when its caller supplies `never_active`.
 
 ## Interface
 

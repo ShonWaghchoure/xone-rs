@@ -90,6 +90,11 @@ pub fn header_json(h: &Header, hash: B256) -> Map<String, Value> {
     if let Some(v) = h.slot_number {
         put("slotNumber", q(v));
     }
+    // WP v0.6: only a post-fork header carries the epoch proof commitment, so pre-fork
+    // responses keep their exact shape.
+    if let Some(v) = h.epoch_proof_hash {
+        put("epochProofHash", h256(v));
+    }
     m
 }
 
@@ -130,6 +135,12 @@ pub fn block_json(
     let mut m = header_json(&b.header, b.hash);
     // geth-XDC (v1.17.x) leaves `totalDifficulty` out of every block object (live mainnet);
     // `b.td` stays for GraphQL, which has the field in its schema.
+    // Monad (10143, 143) is the reverse on both points: `totalDifficulty` "0x0" and no `withdrawals` list
+    // (public RPC, blocks with an empty withdrawals root).
+    let monad = matches!(spec.chain_id, 143 | 10143);
+    if monad {
+        m.insert("totalDifficulty".into(), q(0));
+    }
     m.insert(
         "size".into(),
         q(u64::try_from(b.raw.len()).unwrap_or(u64::MAX)),
@@ -158,7 +169,7 @@ pub fn block_json(
     m.insert("uncles".into(), uncle_hashes(b));
     // A post-Shanghai block carries a withdrawals list. XDC blocks are empty (net2040:
     // 47 of 47 `"withdrawals": []`). Ethereum-rules / Hive blocks may contain EIP-4895 items.
-    if b.header.withdrawals_hash.is_some() {
+    if b.header.withdrawals_hash.is_some() && !monad {
         let list = match &b.withdrawals {
             Some(items) => Value::Array(
                 items
@@ -1487,6 +1498,29 @@ mod tests {
             let v = block_json(&b, full, &xone_chainspec::apothem()).unwrap();
             assert!(v.get("totalDifficulty").is_none(), "{v}");
         }
+    }
+
+    #[test]
+    fn block_json_has_the_monad_shape() {
+        let header = xone_primitives::Header {
+            withdrawals_hash: Some(alloy_trie::EMPTY_ROOT_HASH),
+            ..Default::default()
+        };
+        let b = BlockView {
+            hash: header.hash(),
+            header,
+            txs: vec![],
+            uncles: vec![],
+            raw: alloy_primitives::Bytes::from_static(&[0xc0]),
+            td: None,
+            withdrawals: Some(vec![]),
+        };
+        let mut spec = xone_chainspec::apothem();
+        spec.chain_id = 10143;
+        let v = block_json(&b, false, &spec).unwrap();
+        assert_eq!(v["totalDifficulty"], "0x0", "{v}");
+        assert!(v.get("withdrawals").is_none(), "{v}");
+        assert!(v.get("withdrawalsRoot").is_some(), "{v}");
     }
 
     /// the blob fee uses the update fraction of the fork active at the block time.

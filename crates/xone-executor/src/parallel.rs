@@ -12,7 +12,9 @@
 //! exhaustion, or an ineligible block also falls back. No throughput or
 //! resource measurement is claimed here.
 
-use super::{check_denylist, evm_error, tx_env, Env, ExecError, Overlay, Tx};
+use super::{
+    check_denylist, evm_error, tx_env, Env, ExecError, Overlay, OverlayError, ReadError, Tx,
+};
 use crate::bal::Bal;
 use alloy_primitives::{Address, Bytes, B256, U256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -49,24 +51,25 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-struct SpecTx {
+pub(crate) struct SpecTx {
     /// Each account read from the parent view, with the value read.
-    reads_accounts: BTreeMap<Address, Option<Account>>,
-    reads_slots: BTreeSet<(Address, B256)>,
-    writes_accounts: BTreeSet<Address>,
-    writes_slots: BTreeSet<(Address, B256)>,
-    wiped: BTreeSet<Address>,
-    diff: StateDiff,
-    codes: BTreeMap<B256, Bytes>,
-    gas: u64,
-    success: bool,
-    logs: Vec<alloy_primitives::Log>,
+    pub(crate) reads_accounts: BTreeMap<Address, Option<Account>>,
+    /// Each slot read from the parent view, with the value read.
+    pub(crate) reads_slots: BTreeMap<(Address, B256), U256>,
+    pub(crate) writes_accounts: BTreeSet<Address>,
+    pub(crate) writes_slots: BTreeSet<(Address, B256)>,
+    pub(crate) wiped: BTreeSet<Address>,
+    pub(crate) diff: StateDiff,
+    pub(crate) codes: BTreeMap<B256, Bytes>,
+    pub(crate) gas: u64,
+    pub(crate) success: bool,
+    pub(crate) logs: Vec<alloy_primitives::Log>,
     /// Return data, halt text and gas spent before refunds, as the serial loop records them.
-    output: Bytes,
-    halt: Option<String>,
-    max_used: u64,
+    pub(crate) output: Bytes,
+    pub(crate) halt: Option<String>,
+    pub(crate) max_used: u64,
     /// The fee credit held back from the block author, applied in block order.
-    fee: Option<(Address, U256)>,
+    pub(crate) fee: Option<(Address, U256)>,
     /// Wall time of the speculation (`--debug.logslowblock.tx`).
     took: std::time::Duration,
 }
@@ -106,7 +109,7 @@ fn conflicts(s: &SpecTx, w: &WriteSet, skip: Option<Address>) -> bool {
     let hit = |a: &Address| (w.accounts.contains(a) && Some(*a) != skip) || w.wiped.contains(a);
     s.reads_accounts.keys().any(hit)
         || s.reads_slots
-            .iter()
+            .keys()
             .any(|k| w.slots.contains(k) || w.wiped.contains(&k.0))
         || s.writes_accounts.iter().any(hit)
         || s.writes_slots
@@ -134,8 +137,8 @@ pub(crate) struct Done {
 enum Req {
     Account(Address, Sender<Option<Account>>),
     Storage(Address, B256, Sender<U256>),
-    Code(B256, Sender<Option<Bytes>>),
-    HashOf(u64, Sender<Option<B256>>),
+    Code(B256, Sender<Result<Option<Bytes>, ReadError>>),
+    HashOf(u64, Sender<Result<Option<B256>, ReadError>>),
     Masternodes(u64, Sender<Option<Vec<Address>>>),
     Standby(u64, Sender<Option<Vec<Address>>>),
     Burn(u64, Sender<Option<U256>>),
@@ -148,6 +151,10 @@ struct Proxy {
     tx: Sender<Req>,
     wide: Vec<(Address, WideBalance)>,
     failed: Arc<AtomicBool>,
+}
+
+fn lost<T>() -> Result<Option<T>, ReadError> {
+    Err(ReadError("the parent's reader is gone".into()))
 }
 
 impl Proxy {
@@ -189,8 +196,8 @@ impl BlockReader for Proxy {
 }
 
 impl Env for Proxy {
-    fn hash_of(&self, number: u64) -> Option<B256> {
-        self.ask(|s| Req::HashOf(number, s)).and_then(|x| x)
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, ReadError> {
+        self.ask(|s| Req::HashOf(number, s)).unwrap_or_else(lost)
     }
     fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
         self.ask(|s| Req::Masternodes(checkpoint, s))
@@ -199,8 +206,8 @@ impl Env for Proxy {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         self.wide.clone()
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
-        self.ask(|s| Req::Code(hash, s)).and_then(|x| x)
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, ReadError> {
+        self.ask(|s| Req::Code(hash, s)).unwrap_or_else(lost)
     }
     fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
         self.ask(|s| Req::Standby(switch, s)).and_then(|x| x)
@@ -212,10 +219,10 @@ impl Env for Proxy {
 
 /// the parent state and environment, when both are `Sync`, read by the workers directly.
 #[derive(Clone, Copy)]
-struct Shared<'a> {
-    parent: &'a (dyn StateRead + Sync),
-    env: &'a (dyn Env + Sync),
-    wide: &'a [(Address, WideBalance)],
+pub(crate) struct Shared<'a> {
+    pub(crate) parent: &'a (dyn StateRead + Sync),
+    pub(crate) env: &'a (dyn Env + Sync),
+    pub(crate) wide: &'a [(Address, WideBalance)],
 }
 
 impl StateRead for Shared<'_> {
@@ -237,7 +244,7 @@ impl BlockReader for Shared<'_> {
 }
 
 impl Env for Shared<'_> {
-    fn hash_of(&self, number: u64) -> Option<B256> {
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, ReadError> {
         self.env.hash_of(number)
     }
     fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
@@ -246,7 +253,7 @@ impl Env for Shared<'_> {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         self.wide.to_vec()
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, ReadError> {
         self.env.code(hash)
     }
     fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
@@ -505,8 +512,10 @@ pub(crate) fn try_run<V: StateRead, E: Env>(
             // the re-speculation reads the parent's code store, which lacks the code an earlier
             // transaction of this block deployed or delegated to
             // ponytail: the whole block runs serial; resolve code through `codes` if this is hot
-            if codes.iter().flatten().any(|(h, _)| env.code(*h).is_none()) {
-                return Ok(None);
+            for (h, _) in codes.iter().flatten() {
+                if env.code(*h).map_err(OverlayError::from)?.is_none() {
+                    return Ok(None);
+                }
             }
             let wide_now = committed_wide(&wide, &diffs);
             let first = st.took;
@@ -744,7 +753,7 @@ fn recorded<V: StateRead, E: Env>(
     clippy::too_many_arguments,
     reason = "the chain spec, the parent view, the block and its execution context; a struct would be a redesign of block execution"
 )]
-fn speculate<V: StateRead, E: Env>(
+pub(crate) fn speculate<V: StateRead, E: Env>(
     spec: &ChainSpec,
     parent_view: &V,
     env: &E,
@@ -758,6 +767,10 @@ fn speculate<V: StateRead, E: Env>(
 ) -> Result<SpecTx, ExecError> {
     let clock = std::time::Instant::now();
     let mut overlay = Overlay::new(parent_view, env);
+    // as the serial loop sets it
+    overlay.pre_prague = !r
+        .spec_id
+        .is_enabled_in(xone_evm::backend::primitives::hardfork::SpecId::PRAGUE);
     overlay.record();
     let mut wide_set: BTreeSet<Address> = wide
         .iter()
@@ -779,7 +792,7 @@ fn speculate<V: StateRead, E: Env>(
         let (reads, diff, codes) = recorded(&mut overlay);
         return Ok(SpecTx {
             reads_accounts: reads.accounts,
-            reads_slots: reads.slots.keys().copied().collect(),
+            reads_slots: reads.slots,
             writes_accounts: diff.accounts.keys().copied().collect(),
             writes_slots: diff.storage.keys().copied().collect(),
             wiped: diff.wiped.clone(),
@@ -811,7 +824,7 @@ fn speculate<V: StateRead, E: Env>(
     let (reads, diff, codes) = recorded(evm.block_state());
     Ok(SpecTx {
         reads_accounts: reads.accounts,
-        reads_slots: reads.slots.keys().copied().collect(),
+        reads_slots: reads.slots,
         writes_accounts: diff.accounts.keys().copied().collect(),
         writes_slots: diff.storage.keys().copied().collect(),
         wiped: diff.wiped.clone(),
@@ -971,7 +984,7 @@ thread_local! {
 /// (`latest`) and the parent, as the serial handler's `incr_balance` would. `false` sends
 /// the block to the serial loop: a zero credit that would delete an empty account (EIP-161) or a
 /// balance above the bound.
-fn credit_fee<V: StateRead>(
+pub(crate) fn credit_fee<V: StateRead>(
     st: &mut SpecTx,
     latest: &BTreeMap<Address, Option<Account>>,
     parent: &V,
@@ -1110,7 +1123,7 @@ impl BlockReader for BalView<'_> {
 }
 
 impl Env for BalView<'_> {
-    fn hash_of(&self, number: u64) -> Option<B256> {
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, ReadError> {
         self.base.hash_of(number)
     }
     fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
@@ -1119,9 +1132,9 @@ impl Env for BalView<'_> {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         vec![]
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, ReadError> {
         match self.codes.get(&hash) {
-            Some(c) => Some(c.clone()),
+            Some(c) => Ok(Some(c.clone())),
             None => self.base.code(hash),
         }
     }
@@ -1419,13 +1432,13 @@ pub(crate) fn try_run_bal<V: StateRead, E: Env>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn blank_spec(reads: BTreeSet<Address>, writes: BTreeSet<Address>) -> SpecTx {
         SpecTx {
             reads_accounts: reads.into_iter().map(|a| (a, None)).collect(),
-            reads_slots: BTreeSet::new(),
+            reads_slots: BTreeMap::new(),
             writes_accounts: writes,
             writes_slots: BTreeSet::new(),
             wiped: BTreeSet::new(),
@@ -1466,15 +1479,15 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Mem {
-        accounts: BTreeMap<Address, Account>,
+    pub(crate) struct Mem {
+        pub(crate) accounts: BTreeMap<Address, Account>,
         /// Offer itself as a `Sync` view (the shared path); off, the workers use the proxy.
-        sync: bool,
+        pub(crate) sync: bool,
         /// The thread that runs the block; a read from any other thread is a worker's own read.
-        caller: Option<std::thread::ThreadId>,
-        codes: BTreeMap<B256, Bytes>,
-        slots: BTreeMap<(Address, B256), U256>,
-        wide: Vec<(Address, WideBalance)>,
+        pub(crate) caller: Option<std::thread::ThreadId>,
+        pub(crate) codes: BTreeMap<B256, Bytes>,
+        pub(crate) slots: BTreeMap<(Address, B256), U256>,
+        pub(crate) wide: Vec<(Address, WideBalance)>,
     }
 
     /// Parent-state reads made off the caller thread (set under `FLAG`).
@@ -1513,8 +1526,8 @@ mod tests {
         fn as_sync(&self) -> Option<&(dyn Env + Sync)> {
             self.sync.then_some(self)
         }
-        fn hash_of(&self, _: u64) -> Option<B256> {
-            None
+        fn hash_of(&self, _: u64) -> Result<Option<B256>, ReadError> {
+            Ok(None)
         }
         fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
             None
@@ -1522,8 +1535,8 @@ mod tests {
         fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
             self.wide.clone()
         }
-        fn code(&self, h: B256) -> Option<Bytes> {
-            self.codes.get(&h).cloned()
+        fn code(&self, h: B256) -> Result<Option<Bytes>, ReadError> {
+            Ok(self.codes.get(&h).cloned())
         }
         fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
             None
@@ -1659,6 +1672,7 @@ mod tests {
             transactions: raws,
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         set_enabled(parallel);
         let out = crate::execute_simulated(
@@ -1796,6 +1810,7 @@ mod tests {
             transactions: txs.iter().map(crate::tx::Tx::unsigned_raw).collect(),
             uncles: vec![],
             withdrawals: Some(vec![]),
+            epoch_proof: None,
         };
         let senders: Vec<Address> = txs.iter().map(|t| t.from).collect();
         set_enabled(parallel);
@@ -2246,6 +2261,7 @@ mod tests {
             transactions: txs.iter().map(crate::tx::Tx::unsigned_raw).collect(),
             uncles: vec![],
             withdrawals: Some(vec![]),
+            epoch_proof: None,
         };
         let senders = txs.iter().map(|t| t.from).collect();
         (spec, mem, header, parent, body, senders)

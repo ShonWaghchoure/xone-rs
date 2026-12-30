@@ -176,6 +176,8 @@ impl Case {
             pq_keys: PqKeys {
                 vote_keys: vote,
                 seal_keys: seal,
+                leansig_origin: None,
+                leansig_p2_origin: None,
             },
         }
     }

@@ -10,6 +10,13 @@
 use alloy_primitives::Bytes;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Transactions left out of a backup because it reached its byte cap
+/// (`xone_txpool_backup_dropped_txs_total`).
+pub static DROPPED_TXS: AtomicU64 = AtomicU64::new(0);
+/// Loads of a backup or journal that stopped at a torn tail (`xone_txpool_backup_truncated_loads_total`).
+pub static TRUNCATED_LOADS: AtomicU64 = AtomicU64::new(0);
 
 pub const FILE: &str = "txpool-backup.bin";
 const HEADER: usize = 12;
@@ -51,6 +58,16 @@ pub fn save(file: &Path, txs: &[(Bytes, u128)], cap: usize, now: u64) -> io::Res
         .map_err(io::IntoInnerError::into_error)?
         .sync_all()?;
     std::fs::rename(&tmp, file)?;
+    let dropped = txs.len() - n;
+    if dropped > 0 {
+        DROPPED_TXS.fetch_add(dropped as u64, Relaxed);
+        tracing::warn!(
+            dropped,
+            written = n,
+            cap,
+            "txpool backup reached its byte cap; the lowest-tip transactions were left out"
+        );
+    }
     Ok(n)
 }
 
@@ -128,6 +145,15 @@ pub fn load(file: &Path) -> io::Result<(u64, Vec<Bytes>)> {
         };
         out.push(Bytes::copy_from_slice(raw));
         rest = tail;
+    }
+    if !rest.is_empty() {
+        TRUNCATED_LOADS.fetch_add(1, Relaxed);
+        tracing::warn!(
+            file = %file.display(),
+            read = out.len(),
+            trailing_bytes = rest.len(),
+            "txpool backup or journal ends in a torn record; the records before it were kept"
+        );
     }
     Ok((saved, out))
 }
@@ -255,5 +281,30 @@ mod tests {
         assert!(pool.backup().is_none());
         assert!(pool.restore().is_none());
         assert!(!path(&core.dir).exists());
+    }
+
+    #[test]
+    fn a_cap_drop_and_a_torn_tail_are_counted() {
+        let d = dir("metrics");
+        let f = path(&d);
+        let before = DROPPED_TXS.load(Relaxed);
+        let txs = vec![(tx(1, 100), 5), (tx(2, 100), 1), (tx(3, 100), 9)];
+        // room for the header and one record only
+        let n = save(&f, &txs, HEADER + 104, 1).unwrap();
+        assert_eq!(n, 1);
+        assert!(DROPPED_TXS.load(Relaxed) >= before + 2, "counted");
+        let before = DROPPED_TXS.load(Relaxed);
+        assert_eq!(save(&f, &txs, MAX_BYTES, 1).unwrap(), 3);
+        assert!(DROPPED_TXS.load(Relaxed) >= before);
+
+        let before = TRUNCATED_LOADS.load(Relaxed);
+        assert_eq!(load(&f).unwrap().1.len(), 3);
+        assert!(TRUNCATED_LOADS.load(Relaxed) >= before);
+        let mut bytes = std::fs::read(&f).unwrap();
+        bytes.truncate(bytes.len() - 10);
+        std::fs::write(&f, &bytes).unwrap();
+        assert_eq!(load(&f).unwrap().1.len(), 2);
+        assert!(TRUNCATED_LOADS.load(Relaxed) > before);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

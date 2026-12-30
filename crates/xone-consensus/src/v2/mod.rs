@@ -26,6 +26,7 @@ pub mod liveness;
 pub mod masternodes;
 pub mod pool;
 pub mod pq_epoch_prover;
+pub mod pq_epoch_stark;
 #[cfg(feature = "pq-devnet")]
 pub mod pq_equivocation;
 pub mod pq_exit_path2;
@@ -33,6 +34,7 @@ pub mod pq_keys_root;
 #[cfg(any(feature = "pq-devnet", feature = "pq-profiles-lab"))]
 pub mod pq_metrics;
 pub mod pq_registry_a1;
+pub mod pq_rollout;
 #[cfg(feature = "pq-devnet")]
 pub mod pq_v05_wiring;
 #[cfg(feature = "pq-profiles-lab")]
@@ -105,4 +107,29 @@ pub enum Error {
     #[cfg(feature = "pq-profiles-lab")]
     #[error(transparent)]
     Profile(#[from] profile::ProfileError),
+}
+
+impl Error {
+    pub fn is_verdict(&self) -> bool {
+        #[cfg(feature = "pq-profiles-lab")]
+        if matches!(self, Self::Profile(_)) {
+            return true;
+        }
+        match self {
+            Self::Penalty(e) => e.is_verdict(),
+            _ => matches!(
+                self,
+                Self::SignatureUnrecoverable
+                    | Self::SignatureHighS
+                    | Self::SignerNotMasternode(_)
+                    | Self::BelowThreshold { .. }
+                    | Self::Rlp(_)
+                    | Self::BlockInfoMismatch
+                    | Self::GapMismatch { .. }
+                    | Self::TooManySignatures { .. }
+                    | Self::SignatureBytes { .. }
+                    | Self::PqSignature(_)
+            ),
+        }
+    }
 }

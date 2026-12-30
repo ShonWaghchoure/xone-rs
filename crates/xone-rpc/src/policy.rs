@@ -4,7 +4,7 @@
 //! the transport's [`crate::server::Rpc`]: a method outside it is `-32601` on that transport.
 
 use crate::server::Registry;
-use std::{cell::RefCell, collections::BTreeMap, net::IpAddr, path::Path};
+use std::{cell::RefCell, collections::BTreeMap, net::IpAddr, path::Path, sync::Arc};
 
 /// Why a request was refused before dispatch (HTTP 403 and a WebSocket handshake 403).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -24,6 +24,30 @@ pub enum Refusal {
 
 /// Namespaces this client served before and removed (geth-XDC never had them).
 pub const REMOVED_NAMESPACES: &[&str] = &["parity", "reth", "mev"];
+
+/// Every namespace [`registry`] accepts.
+pub const NAMESPACES: &[&str] = &[
+    "eth",
+    "engine",
+    "xdc",
+    "net",
+    "web3",
+    "txpool",
+    "admin",
+    "debug",
+    "xdpos",
+    "erigon",
+    "ots",
+    "overlay",
+    "trace",
+    "miner",
+    "health",
+    "proof",
+    "testing",
+    "flashbots",
+    "perm",
+    "personal",
+];
 
 /// The registry of one transport: only the handlers of `namespaces` (geth `--http.api`, `--ws.api`;
 /// `rpc/endpoints.go`, `node/rpcstack.go` `enableRPC`/`enableWS` with `rpc.Server.RegisterName`).
@@ -73,6 +97,7 @@ pub fn registry(namespaces: &[String]) -> Result<Registry, Refusal> {
             "ots" => crate::ots::register(&mut reg),
             // history re-run with replaced code, opt-in as in Erigon and Nethermind
             "overlay" => crate::overlay::register(&mut reg),
+            "logindex" => crate::logindex::register(&mut reg),
             "trace" => crate::trace::register(&mut reg),
             "miner" => crate::ops_compat::register_miner(&mut reg),
             "health" => crate::health::register(&mut reg),
@@ -104,10 +129,10 @@ pub fn register_modules(reg: &mut Registry, namespaces: &[String]) {
         .map(|n| n.to_ascii_lowercase())
         .chain(["rpc".to_owned()])
     {
-        let name = if ns == "xdpos" {
-            "XDPoS".to_owned()
-        } else {
-            ns
+        let name = match ns.as_str() {
+            "xdpos" => "XDPoS".to_owned(),
+            "logindex" => "logIndex".to_owned(),
+            _ => ns,
         };
         m.insert(name, serde_json::Value::String("1.0".into()));
     }
@@ -192,6 +217,9 @@ pub struct Policy {
     /// Empty: any authenticated principal may call every registered method, unless the token
     /// itself carries a `methods` claim.
     pub acl: BTreeMap<String, Vec<String>>,
+    /// `--rpc.method-filter`: checked for every caller, with or without a JWT, before the ACL.
+    /// `None` on IPC and on the Engine API listeners.
+    pub filter: Option<Arc<MethodFilter>>,
     /// The Engine API listener (authrpc): every refused request is counted in
     /// [`engine_auth_refused`], so the node can tell "no consensus client" from "a consensus
     /// client with the wrong JWT secret".
@@ -251,6 +279,121 @@ fn any_pattern(patterns: &[String], method: &str) -> bool {
     patterns.iter().any(|p| method_matches(p, method))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FilterRule {
+    line: usize,
+    deny: bool,
+    pattern: String,
+}
+
+/// `--rpc.method-filter`: one `allow <pattern>` or `deny <pattern>` per line, `#` comments. Deny wins;
+/// with any allow rule, a method no allow rule matches is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodFilter {
+    rules: Vec<FilterRule>,
+}
+
+/// Names a rule may use that no [`Registry`] holds: the GraphQL endpoint and the push methods of
+/// the WebSocket and IPC transports.
+const UNREGISTERED_METHODS: &[&str] = &[
+    "graphql",
+    "eth_subscribe",
+    "eth_unsubscribe",
+    "admin_peerEvents",
+    "admin_subscribe",
+    "admin_unsubscribe",
+    "debug_subscribe",
+    "debug_unsubscribe",
+];
+
+impl MethodFilter {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| Self::parse(&s))
+            .map_err(|e| format!("--rpc.method-filter {}: {e}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut rules = Vec::new();
+        for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+            let (line, rule) = (i + 1, raw.trim());
+            if rule.is_empty() || rule.starts_with('#') {
+                continue;
+            }
+            let mut words = rule.split_whitespace();
+            let (deny, pattern) = match (words.next(), words.next(), words.next()) {
+                (Some("allow"), Some(p), None) => (false, p),
+                (Some("deny"), Some(p), None) => (true, p),
+                _ => {
+                    return Err(format!(
+                        "line {line}: expected `allow <method>` or `deny <method>`, got `{rule}`"
+                    ))
+                }
+            };
+            let name = pattern.strip_suffix('*').unwrap_or(pattern);
+            if !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+            {
+                return Err(format!(
+                    "line {line}: `{pattern}` is not a method name or a prefix that ends in `*`"
+                ));
+            }
+            rules.push(FilterRule {
+                line,
+                deny,
+                pattern: pattern.to_owned(),
+            });
+        }
+        if rules.is_empty() {
+            return Err("the file has no allow or deny rule".into());
+        }
+        Ok(Self { rules })
+    }
+
+    pub fn allows(&self, method: &str) -> bool {
+        let hit = |deny: bool| {
+            self.rules
+                .iter()
+                .any(|r| r.deny == deny && method_matches(&r.pattern, method))
+        };
+        !hit(true) && (hit(false) || self.rules.iter().all(|r| r.deny))
+    }
+
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// One line for each rule that is probably a mistake: it matches none of `known` (every method
+    /// this build has, served or not), or it names the Engine API, which the filter never covers.
+    pub fn warnings(&self, known: &Registry) -> Vec<String> {
+        let names = known.names();
+        self.rules
+            .iter()
+            .filter_map(|r| {
+                let verb = if r.deny { "deny" } else { "allow" };
+                let why = if r.pattern.starts_with("engine_") {
+                    "the filter does not apply to the Engine API port or its IPC socket"
+                } else if names
+                    .iter()
+                    .chain(UNREGISTERED_METHODS)
+                    .any(|m| method_matches(&r.pattern, m))
+                {
+                    return None;
+                } else {
+                    "no method of this build matches; check the spelling"
+                };
+                Some(format!("line {}: `{verb} {}`: {why}", r.line, r.pattern))
+            })
+            .collect()
+    }
+}
+
 impl std::fmt::Debug for Policy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Policy")
@@ -260,6 +403,7 @@ impl std::fmt::Debug for Policy {
             .field("jwt", &self.jwt.map(|_| "<redacted>"))
             .field("prefix", &self.prefix)
             .field("acl", &self.acl)
+            .field("filter", &self.filter)
             .field("engine", &self.engine)
             .finish()
     }
@@ -274,6 +418,7 @@ impl Default for Policy {
             jwt: None,
             prefix: None,
             acl: BTreeMap::new(),
+            filter: None,
             engine: false,
         }
     }
@@ -459,6 +604,9 @@ impl Policy {
     /// Whether `who` may invoke `method`. Unknown principals are already refused at auth time
     /// when an ACL is configured. A `methods` claim, when present, is an additional restriction.
     pub fn allows(&self, method: &str, who: Option<&Principal>) -> bool {
+        if self.filter.as_ref().is_some_and(|f| !f.allows(method)) {
+            return false;
+        }
         let by_acl = match (self.acl.is_empty(), who.and_then(|w| w.sub.as_deref())) {
             (true, _) => true,
             (false, Some(sub)) => self.acl.get(sub).is_some_and(|p| any_pattern(p, method)),
@@ -594,6 +742,7 @@ mod tests {
             jwt: None,
             prefix: None,
             acl: Default::default(),
+            filter: None,
         };
         assert!(p.check_origin(Some("https://APP.example")).is_ok());
         assert!(p.check_origin(Some("http://app.example")).is_err());
@@ -710,6 +859,72 @@ mod tests {
         );
         assert!(!format!("{p:?}").contains('7'));
         assert!(Policy::default().check_auth(None).is_ok());
+    }
+
+    #[test]
+    fn method_filter_rules() {
+        let f = |s: &str| MethodFilter::parse(s).unwrap();
+        let deny = f("# heavy\n\n  deny eth_getLogs\ndeny debug_*\n");
+        assert!(!deny.allows("eth_getLogs"));
+        assert!(!deny.allows("debug_traceBlock"));
+        assert!(deny.allows("eth_getLogsX") && deny.allows("eth_call"));
+        let both = f("allow eth_*\ndeny eth_getLogs\nallow eth_getLogs\n");
+        assert!(both.allows("eth_call"));
+        assert!(!both.allows("eth_getLogs"), "deny wins");
+        assert!(!both.allows("net_version"), "not on the allow list");
+        assert!(!f("deny *").allows("eth_chainId"));
+        let windows = f("\u{feff}# x\r\ndeny eth_getLogs\r\nallow *\r\n");
+        assert!(!windows.allows("eth_getLogs") && windows.allows("eth_call"));
+        for (bad, why) in [
+            ("", "no allow or deny rule"),
+            ("# only a comment\n", "no allow or deny rule"),
+            ("deny eth_call\ndeny", "line 2"),
+            ("block eth_call", "line 1"),
+            ("Deny eth_call", "line 1"),
+            ("deny eth_call eth_getLogs", "line 1"),
+            ("deny eth_*Logs", "line 1"),
+            ("deny ^eth_.*$", "line 1"),
+            ("deny **", "line 1"),
+        ] {
+            let e = MethodFilter::parse(bad).unwrap_err();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
+        let e = MethodFilter::load(Path::new("/nonexistent/filter")).unwrap_err();
+        assert!(e.starts_with("--rpc.method-filter /nonexistent/filter: "));
+    }
+
+    #[test]
+    fn method_filter_and_acl_must_both_allow() {
+        let p = Policy {
+            jwt: Some([7u8; 32]),
+            acl: BTreeMap::from([("reader".into(), vec!["eth_*".into()])]),
+            filter: Some(Arc::new(
+                MethodFilter::parse("deny eth_getLogs\nallow *").unwrap(),
+            )),
+            ..Policy::default()
+        };
+        let reader = Principal {
+            sub: Some("reader".into()),
+            methods: None,
+        };
+        assert!(p.allows("eth_call", Some(&reader)));
+        assert!(!p.allows("eth_getLogs", Some(&reader)), "the filter");
+        assert!(!p.allows("net_version", Some(&reader)), "the ACL");
+    }
+
+    #[test]
+    fn method_filter_warns_about_rules_that_do_nothing() {
+        let all: Vec<String> = NAMESPACES.iter().map(|n| (*n).to_owned()).collect();
+        let known = registry(&all).unwrap();
+        let w = |s: &str| MethodFilter::parse(s).unwrap().warnings(&known);
+        assert_eq!(
+            w("deny debug_*\nallow graphql\ndeny eth_subscribe\nallow *\ndeny rpc_modules"),
+            Vec::<String>::new()
+        );
+        let bad = w("deny eth_call\ndeny eth_getLog\nallow engine_*");
+        assert_eq!(bad.len(), 2, "{bad:?}");
+        assert!(bad[0].starts_with("line 2: `deny eth_getLog`: no method"));
+        assert!(bad[1].starts_with("line 3: `allow engine_*`: the filter does not apply"));
     }
 
     #[test]

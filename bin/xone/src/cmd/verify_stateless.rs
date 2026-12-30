@@ -162,6 +162,14 @@ pub(super) fn first(
     Err(why)
 }
 
+/// The chain's WP v0.6 sidecar row block, `None` when it is never or unscheduled.
+fn pq_v06_from(spec: &ChainSpec) -> Option<u64> {
+    match spec.pq_v06_sidecar_block {
+        xone_chainspec::ForkBlock::At(n) => Some(n),
+        _ => None,
+    }
+}
+
 /// The header of block `n`: `debug_getRawHeader`, else the header of `debug_getRawBlock`.
 pub(super) fn fetch_header(spec: &ChainSpec, rpcs: &[Client], n: u64) -> Result<Header, String> {
     let tag = format!("0x{n:x}");
@@ -176,10 +184,16 @@ pub(super) fn fetch_header(spec: &ChainSpec, rpcs: &[Client], n: u64) -> Result<
     let bytes = alloy_primitives::hex::decode(raw.as_str().unwrap_or_default())
         .map_err(|e| format!("header {n}: hex: {e}"))?;
     let mut buf = bytes.as_slice();
-    let h = match Header::decode_spec(&mut buf, spec.xdpos.subnet) {
+    // WP v0.6 headers (Extra v3, slot 9) decode only under the chain's sidecar row.
+    let decoded = if spec.xdpos.subnet {
+        Header::decode_spec(&mut buf, true)
+    } else {
+        Header::decode_pq_v06(&mut buf, pq_v06_from(spec))
+    };
+    let h = match decoded {
         Ok(h) if buf.is_empty() => h,
         _ => {
-            xone_sync::import::decode_block_layout(&bytes, spec.xdpos.subnet)
+            xone_sync::import::decode_block_pq_v06(&bytes, spec.xdpos.subnet, pq_v06_from(spec))
                 .map_err(|e| format!("header {n}: rlp: {e}"))?
                 .0
         }
@@ -243,7 +257,9 @@ fn verify_inner(spec: &ChainSpec, rpcs: &[Client], wits: &[Client], n: u64, proo
         Ok(b) => b,
         Err(e) => return row(n, "exec_error", format!("block hex: {e}")),
     };
-    let (header, body) = match xone_sync::import::decode_block(&bytes) {
+    let decoded =
+        xone_sync::import::decode_block_pq_v06(&bytes, spec.xdpos.subnet, pq_v06_from(spec));
+    let (header, body) = match decoded {
         Ok(x) => x,
         Err(e) => return row(n, "exec_error", format!("block rlp: {e}")),
     };
@@ -286,7 +302,11 @@ fn verify_inner(spec: &ChainSpec, rpcs: &[Client], wits: &[Client], n: u64, proo
             )
         }
     };
-    let w = match xone_executor::stateless::ExtWitness::from_rpc(&wv, spec.ethereum_rules) {
+    let w = match xone_executor::stateless::ExtWitness::from_rpc(
+        &wv,
+        spec.ethereum_rules,
+        pq_v06_from(spec),
+    ) {
         Ok(w) => w,
         Err(e) => return done("missing_witness", e),
     };
@@ -770,6 +790,9 @@ fn run(s: &ArgMatches) -> Result<bool, String> {
                             Some(sc) => match r.header.as_ref() {
                                 Some(h) if !seal_dead && linked == Some(true) => {
                                     match sc.check(h) {
+                                        Ok(true) if sc.last_was_v3() => {
+                                            "ok_v3_unsigned".to_string()
+                                        }
                                         Ok(true) => "ok".to_string(),
                                         Ok(false) => {
                                             seal_dead = true;

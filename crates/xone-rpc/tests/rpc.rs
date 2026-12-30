@@ -26,8 +26,12 @@ const ACCT: Address = Address::repeat_byte(0x11);
 /// An account whose code hash has no row in the code store (a damaged or partly healed datadir).
 const NO_CODE_ROW: Address = Address::repeat_byte(0x7c);
 
+type LogHint = (Vec<u64>, (u64, u64));
+
 struct Chain {
     spec: ChainSpec,
+    beacon: Option<BeaconLightStatus>,
+    head_time: u64,
     /// Blocks below this number are out of retention.
     floor: AtomicU64,
     /// Times the store was asked for receipts.
@@ -46,8 +50,11 @@ struct Chain {
     tx_bodies: Mutex<BTreeMap<u64, Vec<Bytes>>>,
     /// Optional raw receipts for a block number.
     receipt_bodies: Mutex<BTreeMap<u64, Vec<Bytes>>>,
+    /// The log index answer: candidates and coverage.
+    log_index: Mutex<Option<LogHint>>,
     /// Optional header `gas_used` for a block number (the block keeps the hash of its plain header).
     header_gas: Mutex<BTreeMap<u64, u64>>,
+    epoch_proof_hashes: BTreeMap<u64, B256>,
     /// Durable checkpoint spacing.
     flush: AtomicU64,
     /// `finalized()`; `u64::MAX` is none.
@@ -63,6 +70,8 @@ struct Chain {
     engine_built: Mutex<Option<EngineBuilt>>,
     /// Times a block body was read.
     block_reads: AtomicU64,
+    /// Block numbers whose header is retained while the body is pruned/missing.
+    missing_bodies: Mutex<std::collections::BTreeSet<u64>>,
     /// Blocks per address, when the `--ots.index` stand-in is on.
     ots_idx: Mutex<Option<BTreeMap<Address, std::collections::BTreeSet<u64>>>>,
     /// `(address, block)` -> transaction positions, the `--ots.index.frames` stand-in.
@@ -82,9 +91,12 @@ impl Chain {
     fn new(spec: ChainSpec, floor: u64) -> Self {
         Self {
             spec,
+            beacon: None,
+            head_time: 0,
             floor: AtomicU64::new(floor),
             receipt_reads: AtomicU64::new(0),
             block_reads: AtomicU64::new(0),
+            missing_bodies: Mutex::new(std::collections::BTreeSet::new()),
             reorg: AtomicBool::new(false),
             reorg_on_index: AtomicBool::new(false),
             hide_head: AtomicBool::new(false),
@@ -94,7 +106,9 @@ impl Chain {
             bump_on_receipt: AtomicBool::new(false),
             tx_bodies: Mutex::new(BTreeMap::new()),
             receipt_bodies: Mutex::new(BTreeMap::new()),
+            log_index: Mutex::new(None),
             header_gas: Mutex::new(BTreeMap::new()),
+            epoch_proof_hashes: BTreeMap::new(),
             flush: AtomicU64::new(1000),
             stored: Mutex::new(None),
             fcu_known: Mutex::new(None),
@@ -110,10 +124,11 @@ impl Chain {
         }
     }
 
-    fn header_on(n: u64, salt: u64) -> Header {
+    fn header_on(&self, n: u64, salt: u64) -> Header {
         Header {
             number: n,
             gas_limit: salt,
+            epoch_proof_hash: self.epoch_proof_hashes.get(&n).copied(),
             ..Header::default()
         }
     }
@@ -185,6 +200,23 @@ fn inspect_accounts() -> Vec<DebugAccount> {
 }
 
 impl ChainApi for Chain {
+    fn log_index_hint(
+        &self,
+        _from: u64,
+        _to: u64,
+        _addrs: &[Address],
+        _topics: &[Vec<B256>],
+    ) -> Option<(Vec<u64>, (u64, u64))> {
+        self.log_index.lock().unwrap().clone()
+    }
+    fn log_index_status(&self) -> Option<xone_sync::store::LogIndexStatus> {
+        let coverage = self.log_index.lock().unwrap().as_ref().map(|h| h.1);
+        Some(xone_sync::store::LogIndexStatus {
+            version: 2,
+            coverage,
+            floor: 1,
+        })
+    }
     fn block_diff(&self, h: B256) -> Option<xone_state::StateDiff> {
         let mut d = xone_state::StateDiff::default();
         if h == header(10).hash() {
@@ -212,7 +244,10 @@ impl ChainApi for Chain {
         &self.spec
     }
     fn head(&self) -> (u64, B256) {
-        (100, header(100).hash())
+        (100, self.header_on(100, 0).hash())
+    }
+    fn beacon_light_status(&self) -> Option<BeaconLightStatus> {
+        self.beacon.clone()
     }
     fn chain_status(&self) -> ChainStatus {
         let (latest, _) = self.head();
@@ -240,20 +275,38 @@ impl ChainApi for Chain {
         } else {
             0
         };
-        Some(Chain::header_on(n, salt).hash())
+        Some(self.header_on(n, salt).hash())
+    }
+    fn has_body(&self, hash: B256) -> bool {
+        let Some(header) = self.header(hash) else {
+            return false;
+        };
+        !self
+            .missing_bodies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&header.number)
     }
     fn block(&self, hash: B256) -> Option<BlockView> {
         self.block_reads.fetch_add(1, Ordering::Relaxed);
         // Look up the header by hash on either the unsalted chain or a salted reorg branch.
         let find = |salt: u64| {
             (0..=100)
-                .map(|n| Chain::header_on(n, salt))
+                .map(|n| self.header_on(n, salt))
                 .find(|h| h.hash() == hash)
         };
         let mut header = find(0).or_else(|| {
             let s = self.salt.load(Ordering::Relaxed);
             (0..=s + 8).find_map(find)
         })?;
+        if self
+            .missing_bodies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&header.number)
+        {
+            return None;
+        }
         if let Some(g) = self
             .header_gas
             .lock()
@@ -261,6 +314,9 @@ impl ChainApi for Chain {
             .get(&header.number)
         {
             header.gas_used = *g;
+        }
+        if header.number == 100 {
+            header.timestamp = self.head_time;
         }
         if self.hide_head.load(Ordering::Relaxed) && header.number == 100 {
             return None;
@@ -289,7 +345,31 @@ impl ChainApi for Chain {
         Ok(Some(pending_view()))
     }
     fn header(&self, hash: B256) -> Option<Header> {
-        self.block(hash).map(|b| b.header)
+        let find = |salt: u64| {
+            (0..=100)
+                .map(|n| self.header_on(n, salt))
+                .find(|h| h.hash() == hash)
+        };
+        let mut header = find(0).or_else(|| {
+            let s = self.salt.load(Ordering::Relaxed);
+            (0..=s + 8).find_map(find)
+        })?;
+        if let Some(g) = self
+            .header_gas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&header.number)
+        {
+            header.gas_used = *g;
+        }
+        // as `block`: the head carries `head_time`, and `hide_head` hides it
+        if header.number == 100 {
+            header.timestamp = self.head_time;
+        }
+        if self.hide_head.load(Ordering::Relaxed) && header.number == 100 {
+            return None;
+        }
+        Some(header)
     }
     fn receipts(&self, hash: B256) -> Option<Vec<Bytes>> {
         self.receipt_reads.fetch_add(1, Ordering::Relaxed);
@@ -298,7 +378,7 @@ impl ChainApi for Chain {
         }
         let find = |salt: u64| {
             (0..=100)
-                .map(|n| Chain::header_on(n, salt))
+                .map(|n| self.header_on(n, salt))
                 .find(|h| h.hash() == hash)
         };
         let n = find(0)
@@ -326,7 +406,7 @@ impl ChainApi for Chain {
         // hash_by_number would flip on every call.
         let salt = self.salt.load(Ordering::Relaxed);
         let head_n = 100;
-        let head_h = Chain::header_on(head_n, salt).hash();
+        let head_h = self.header_on(head_n, salt).hash();
         let hashes = match range {
             Some((f, t)) => {
                 let t = t.min(head_n);
@@ -334,7 +414,7 @@ impl ChainApi for Chain {
                     Vec::new()
                 } else {
                     (f..=t)
-                        .map(|n| (n, Chain::header_on(n, salt).hash()))
+                        .map(|n| (n, self.header_on(n, salt).hash()))
                         .collect()
                 }
             }
@@ -355,7 +435,7 @@ impl ChainApi for Chain {
                 .position(|t| alloy_primitives::keccak256(t) == h)
                 .map(|i| (*n, i))
         })?;
-        Some((Chain::header_on(n, 0).hash(), u64::try_from(i).unwrap()))
+        Some((self.header_on(n, 0).hash(), u64::try_from(i).unwrap()))
     }
     fn ots_index_blocks(
         &self,
@@ -691,6 +771,8 @@ fn sample_trace(tracer: &Tracer) -> TraceOut {
             value: Some(U256::from(1)),
             gas: 21000,
             gas_used: 21000,
+            regular_gas_used: None,
+            state_gas_used: None,
             input: Bytes::new(),
             output: Some(Bytes::from_static(&[1])),
             error: None,
@@ -925,7 +1007,7 @@ impl StateApi for St {
         _: &AtomicBool,
     ) -> Result<Vec<TraceOut>, RpcError> {
         // block 7 has three transactions, each with its own output byte; runs are logged.
-        if hash == Chain::header_on(7, 0).hash() {
+        if hash == header(7).hash() {
             TRACE_RUNS.lock().unwrap().push(index);
             let one = |i: usize| match sample_trace(tracer) {
                 TraceOut::Call(mut f) => {
@@ -1030,6 +1112,22 @@ impl PoolApi for Pool {
 struct Net;
 static KEYS: Mutex<Vec<ValidatorKeyInfo>> = Mutex::new(Vec::new());
 impl NetApi for Net {
+    fn peer_scores(&self) -> Vec<xone_rpc::api::PeerScore> {
+        vec![
+            xone_rpc::api::PeerScore {
+                id: "aa".into(),
+                score: 4,
+                trusted: false,
+                ban_until: Some(1_700_000_000),
+            },
+            xone_rpc::api::PeerScore {
+                id: "bb".into(),
+                score: 0,
+                trusted: true,
+                ban_until: None,
+            },
+        ]
+    }
     fn client_version(&self) -> String {
         "xone/test".into()
     }
@@ -1417,8 +1515,12 @@ fn rpc_with(limits: Limits, floor: u64) -> Arc<Rpc> {
 }
 
 fn rpc_spec(spec: ChainSpec, limits: Limits, floor: u64) -> Arc<Rpc> {
+    rpc_with_chain(Chain::new(spec, floor), limits)
+}
+
+fn rpc_with_chain(chain: Chain, limits: Limits) -> Arc<Rpc> {
     let be = Backend {
-        chain: Arc::new(Chain::new(spec, floor)),
+        chain: Arc::new(chain),
         state: Arc::new(St),
         pool: Arc::new(Pool),
         net: Arc::new(Net),
@@ -1540,6 +1642,29 @@ fn eth_config_reports_the_next_and_last_scheduled_forks() {
         ask(&r, req(1, "eth_config", json!([])))["result"],
         json!({"current": null, "next": null, "last": null})
     );
+}
+
+#[test]
+fn eth_config_mainnet_amsterdam_keeps_the_bpo2_blob_schedule() {
+    let spec = xone_chainspec::EthereumNetwork::Mainnet.spec().unwrap();
+    let config = |head_time| {
+        let mut chain = Chain::new(spec.clone(), 0);
+        chain.head_time = head_time;
+        let r = rpc_with_chain(chain, Limits::default());
+        ask(&r, req(1, "eth_config", json!([])))["result"].clone()
+    };
+    let at = 1_800_974_423_u64;
+    let before = config(at - 1);
+    let active = config(at);
+    assert_eq!(before["current"]["forkId"], "0x07c9462e");
+    assert_eq!(before["next"]["activationTime"], at);
+    assert_eq!(before["next"]["forkId"], "0xb58019c7");
+    assert_eq!(before["next"], active["current"]);
+    assert_eq!(
+        active["current"]["blobSchedule"],
+        json!({"target": 14, "max": 21, "baseFeeUpdateFraction": 11684671})
+    );
+    assert!(active["next"].is_null());
 }
 
 /// `eth_config` reports the fork hash the node announces to peers
@@ -1830,6 +1955,9 @@ fn the_xdpos_method_set_is_exactly_the_issue_list() {
         "getEvidence",
         // the PQ rows of the chain config (`pq_json`), outside `xdpos::METHODS`
         "getPqSchedule",
+        // the WP v0.6 sidecar view (`pq_sidecar`), `pq-devnet` builds only
+        #[cfg(feature = "pq-devnet")]
+        "getPqSidecar",
     ];
     let mut want: Vec<String> = want.iter().map(|m| format!("XDPoS_{m}")).collect();
     want.sort();
@@ -2278,6 +2406,41 @@ fn out_of_retention_is_the_typed_unsupported_history_error() {
 }
 
 #[test]
+fn block_apis_distinguish_absent_zero_and_nonzero_epoch_proof_hashes() {
+    let mut chain = Chain::new(xone_chainspec::apothem(), 0);
+    chain.epoch_proof_hashes.insert(5, B256::ZERO);
+    chain.epoch_proof_hashes.insert(6, B256::repeat_byte(0xab));
+    let r = rpc_with_chain(chain, Limits::default());
+
+    for (n, expected) in [
+        (4, None),
+        (5, Some(json!(format!("0x{}", "00".repeat(32))))),
+        (6, Some(json!(format!("0x{}", "ab".repeat(32))))),
+    ] {
+        let number = format!("{n:#x}");
+        let by_number = ask(&r, req(1, "eth_getBlockByNumber", json!([number, false])));
+        let hash = &by_number["result"]["hash"];
+        let by_hash = ask(&r, req(2, "eth_getBlockByHash", json!([hash, true])));
+        for reply in [&by_number, &by_hash] {
+            let block = &reply["result"];
+            assert_eq!(block["number"], number, "{reply}");
+            assert_eq!(block.get("epochProofHash"), expected.as_ref(), "{reply}");
+        }
+        let query = format!("{{block(number: {n}) {{epochProofHash}}}}");
+        assert_eq!(
+            gql(&r, &query),
+            json!({"data": {"block": {"epochProofHash": expected}}})
+        );
+    }
+
+    let invalid = gql(&r, "{block {epochProofHash(unexpected: 1)}}");
+    assert_eq!(
+        invalid["errors"][0]["message"],
+        r#"Unknown argument "unexpected" on field "epochProofHash" of type "Block"."#
+    );
+}
+
+#[test]
 fn block_json_has_the_xdpos_fields() {
     let r = rpc();
     let b = ask(&r, req(1, "eth_getBlockByNumber", json!(["0x5", true])));
@@ -2620,6 +2783,40 @@ fn load_shedding_rejects_c2_and_c3_with_node_busy_and_keeps_c0_c1() {
     .is_some());
 }
 
+#[test]
+fn load_shedding_leaves_operator_methods_served() {
+    let mut r = rpc_api(&["eth", "admin", "engine"], Default::default());
+    Arc::get_mut(&mut r).expect("unshared").transport = "ipc";
+    let calls = [
+        req(1, "xone_clearSigner", json!([])),
+        req(2, "xone_setSigner", json!(["/tmp/ks", "/tmp/pw"])),
+        req(3, "admin_importValidatorKey", json!(["/tmp/ks", "/tmp/pw"])),
+        req(4, "admin_rotateValidatorKey", json!(["/tmp/ks", "/tmp/pw"])),
+        req(5, "admin_importChain", json!(["/tmp/none"])),
+        req(
+            6,
+            "engine_newPayloadV3",
+            json!([{}, [], B256::ZERO.to_string()]),
+        ),
+    ];
+    let before: Vec<Value> = calls.iter().map(|c| ask(&r, c.clone())).collect();
+    r.shed.store(true, Ordering::Relaxed);
+    for (call, before) in calls.iter().zip(before) {
+        let after = ask(&r, call.clone());
+        assert_ne!(after["error"]["data"], "node busy", "{after}");
+        assert_eq!(after, before);
+    }
+    let busy = ask(
+        &r,
+        req(
+            7,
+            "eth_getLogs",
+            json!([{"fromBlock": "0x1", "toBlock": "0x2"}]),
+        ),
+    );
+    assert_eq!(busy["error"]["data"], "node busy");
+}
+
 /// head-only methods are answered on the transport task and the rest on a worker; the
 /// bytes are the same as the direct dispatch either way.
 #[test]
@@ -2918,9 +3115,11 @@ async fn http_gzips_large_responses_for_clients_that_ask() {
 
 #[tokio::test]
 async fn http_serves_requests_and_429s_on_rejection() {
+    let body = req(1, "eth_chainId", json!([])).to_string();
     let l = Limits {
-        bucket_burst: 5,
-        bucket_per_sec: 1,
+        body_bytes: body.len(),
+        bucket_burst: 1,
+        bucket_per_sec: 0,
         ..Limits::default()
     };
     let r = rpc_with(l, 0);
@@ -2929,27 +3128,20 @@ async fn http_serves_requests_and_429s_on_rejection() {
         .expect("bind");
     let addr = ls.local_addr().expect("addr");
     let h = tokio::spawn(xone_rpc::transport::serve_http(r, ls));
-    let ok = raw_http(addr, &req(1, "eth_chainId", json!([])).to_string()).await;
+    // One trailing space keeps the JSON valid but puts it one byte over the limit.
+    let big = raw_http(addr, &format!("{body} ")).await;
+    assert!(big.starts_with("HTTP/1.1 413"), "{big}");
+
+    // The oversized request must leave the client's one token for the exact-limit call.
+    let ok = raw_http(addr, &body).await;
     assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
     assert!(ok.contains("\"result\":\"0x33\""));
-    // A fresh connection has its own bucket (burst 5), the transport bucket is shared: drain it.
-    let mut last = String::new();
-    for _ in 0..8 {
-        last = raw_http(
-            addr,
-            &req(1, "eth_getBalance", json!([format!("{ACCT:#x}")])).to_string(),
-        )
-        .await;
-    }
+
+    // A new connection from the same address shares the exhausted client bucket.
+    let last = raw_http(addr, &body).await;
     assert!(last.starts_with("HTTP/1.1 429"), "{last}");
     assert!(last.to_lowercase().contains("retry-after:"));
     assert!(last.contains("-32005"));
-    let big = raw_http(addr, &"x".repeat(6 << 20)).await;
-    assert!(
-        big.starts_with("HTTP/1.1 413") || big.is_empty() || big.contains("-32"),
-        "{}",
-        &big[..big.len().min(80)]
-    );
     h.abort();
 }
 
@@ -3206,20 +3398,28 @@ async fn ipc_serves_a_json_stream() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// when the response writer fails, the session ends and drops its subscriptions.
+/// A stalled IPC writer must release the subscription even while the client stays connected.
 #[tokio::test]
 async fn ipc_session_ends_when_its_writer_fails() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let r = rpc();
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::timeout;
+    let stall = Duration::from_millis(300);
+    let r = rpc_with(
+        Limits {
+            http_write_timeout: stall,
+            ..Limits::default()
+        },
+        0,
+    );
     let dir = std::env::temp_dir().join(format!("xone-rpc-ipcwr-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     let path = dir.join("w.ipc");
     let _ = std::fs::remove_file(&path);
     let l = xone_rpc::transport::bind_ipc(&path).expect("bind");
     let h = tokio::spawn(xone_rpc::transport::serve_ipc_on(r.clone(), l));
-    let s = std::os::unix::net::UnixStream::connect(&path).expect("connect");
-    s.set_nonblocking(true).expect("nonblocking");
-    let mut s = tokio::net::UnixStream::from_std(s).expect("tokio stream");
+    let mut s = tokio::net::UnixStream::connect(&path)
+        .await
+        .expect("connect");
     s.write_all(
         req(1, "eth_subscribe", json!(["newHeads"]))
             .to_string()
@@ -3227,27 +3427,41 @@ async fn ipc_session_ends_when_its_writer_fails() {
     )
     .await
     .expect("write");
-    let mut buf = vec![0u8; 512];
-    let n = s.read(&mut buf).await.expect("read");
-    assert!(n > 0);
-    assert_eq!(r.hub.len(), 1);
-    // the client stops reading: the server's next write fails with EPIPE, the client keeps the
-    // connection open for writing
-    let std = s.into_std().expect("std");
-    std.shutdown(std::net::Shutdown::Read).expect("shutdown");
-    let mut s = tokio::net::UnixStream::from_std(std).expect("tokio stream");
-    s.write_all(req(2, "net_version", json!([])).to_string().as_bytes())
+    let wait = Duration::from_secs(5);
+    let mut reader = BufReader::new(s);
+    let mut ack = String::new();
+    timeout(wait, reader.read_line(&mut ack))
         .await
-        .expect("write");
-    let mut gone = false;
-    for _ in 0..100 {
-        if r.hub.is_empty() {
-            gone = true;
-            break;
+        .expect("subscription timed out")
+        .expect("read");
+    assert!(serde_json::from_str::<Value>(&ack).unwrap()["result"].is_string());
+    assert_eq!(r.hub.len(), 1);
+
+    // One notification fits the outbox but fills the socket. Leave both halves open
+    // without reading until the write deadline ends the session.
+    let head = json!({"number": "0x1", "extraData": "ab".repeat(1 << 20)});
+    assert!(r.hub.publish_head(&head).is_empty(), "queue overflow");
+    assert_eq!(r.hub.len(), 1);
+    let start = tokio::time::Instant::now();
+    timeout(wait, async {
+        while !r.hub.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(gone, "the session must end and drop its subscription");
+    })
+    .await
+    .expect("the session must end and drop its subscription");
+    assert!(
+        start.elapsed() >= stall,
+        "session ended before the deadline"
+    );
+
+    // A partial line followed by EOF shows the writer started but could not finish.
+    let mut partial = Vec::new();
+    timeout(wait, reader.read_to_end(&mut partial))
+        .await
+        .expect("session stayed open")
+        .expect("read");
+    assert!(!partial.is_empty() && !partial.contains(&b'\n'));
     h.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3383,9 +3597,19 @@ fn parity_methods_answer_as_geth() {
     assert_eq!(w["error"]["code"], -32000, "{w}");
     assert_eq!(w["error"]["message"], "not supported");
     assert_eq!(a("personal_listAccounts")["result"], json!([]));
-    let m = a("debug_memStats")["result"].clone();
-    assert!(m["HeapAlloc"].is_u64() && m["Sys"].is_u64(), "{m}");
-    assert_eq!(m["NumGC"], 0);
+    let stats = a("debug_memStats");
+    if std::fs::read_to_string("/proc/self/status").is_ok() {
+        let m = &stats["result"];
+        assert!(m["HeapAlloc"].is_u64() && m["Sys"].is_u64(), "{stats}");
+        assert_eq!(m["NumGC"], 0);
+    } else {
+        assert_eq!(stats["error"]["code"], -32000, "{stats}");
+        assert!(stats["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("memory statistics: "));
+        assert!(stats.get("result").is_none(), "{stats}");
+    }
     assert_eq!(a("rpc_modules")["result"]["personal"], "1.0");
     // geth: no arguments
     let e = ask(&r, req(1, "eth_hashrate", json!([1])));
@@ -3441,6 +3665,7 @@ async fn websocket_refuses_methods_outside_its_list_and_a_wrong_origin() {
             jwt: None,
             prefix: None,
             acl: Default::default(),
+            filter: None,
         },
     );
     let ls = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -3751,6 +3976,168 @@ async fn websocket_subscriptions_follow_the_method_acl() {
     h.abort();
 }
 
+fn filtered(rules: &str) -> xone_rpc::policy::Policy {
+    xone_rpc::policy::Policy {
+        filter: Some(Arc::new(
+            xone_rpc::policy::MethodFilter::parse(rules).expect("rules"),
+        )),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_method_filter_refuses_one_call_of_a_batch_and_runs_the_others() {
+    let r = rpc_api(&["eth", "net"], filtered("deny eth_getLogs"));
+    let out = ask(
+        &r,
+        json!([
+            req(1, "eth_chainId", json!([])),
+            req(2, "eth_getLogs", json!([{}])),
+            req(3, "net_version", json!([])),
+        ]),
+    );
+    assert!(out[0]["result"].is_string(), "{out}");
+    assert_eq!(out[1]["error"]["code"], -32601, "{out}");
+    assert_eq!(out[1]["id"], 2, "{out}");
+    assert!(out[2]["result"].is_string(), "{out}");
+    let r = rpc_api(&["eth", "net"], filtered("allow eth_*"));
+    assert!(ask(&r, req(1, "eth_chainId", json!([])))["result"].is_string());
+    let v = ask(&r, req(1, "net_version", json!([])));
+    assert_eq!(v["error"]["code"], -32601, "{v}");
+}
+
+#[tokio::test]
+async fn a_method_filter_refuses_a_websocket_subscription_without_a_jwt() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let r = rpc_api(&["eth", "admin"], filtered("deny eth_subscribe"));
+    let ls = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = ls.local_addr().expect("addr");
+    let h = tokio::spawn(xone_rpc::transport::serve_ws(r.clone(), ls));
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+        .await
+        .expect("connect");
+    let batch = json!([
+        req(1, "eth_subscribe", json!(["newHeads"])),
+        req(2, "eth_chainId", json!([]))
+    ]);
+    for (msg, refused) in [
+        (req(1, "eth_subscribe", json!(["logs", {}])), true),
+        (batch, true),
+        (req(3, "admin_peerEvents", json!([])), false),
+    ] {
+        ws.send(Message::text(msg.to_string())).await.expect("send");
+        let m = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("answered")
+            .expect("msg")
+            .expect("ok");
+        let v: Value = serde_json::from_str(m.to_text().expect("text")).expect("json");
+        let first = if v.is_array() { &v[0] } else { &v };
+        assert_eq!(first["error"]["code"] == -32601, refused, "{v}");
+        if v.is_array() {
+            assert!(v[1]["result"].is_string(), "{v}");
+        }
+        assert_eq!(r.hub.len(), usize::from(!refused), "{msg}");
+    }
+    h.abort();
+}
+
+#[test]
+fn a_method_filter_covers_the_graphql_fields_of_a_denied_method() {
+    let data = r#"data: {to: "0x0000000000000000000000000000000000000001"}"#;
+    let by_number = r#"filter: {fromBlock: 0, toBlock: 0}"#;
+    let cases = [
+        ("eth_getLogs", format!("{{ logs({by_number}) {{ data }} }}")),
+        (
+            "eth_getLogs",
+            "{ chainID block { transactions { x: logs { data } } } }".to_owned(),
+        ),
+        (
+            "eth_getLogs",
+            "{ block { parent { logs(filter: {}) { data } } } }".to_owned(),
+        ),
+        (
+            "eth_call",
+            format!("{{ block {{ call({data}) {{ data }} }} }}"),
+        ),
+        (
+            "eth_call",
+            format!("{{ pending {{ call({data}) {{ data }} }} }}"),
+        ),
+        (
+            "eth_estimateGas",
+            format!("{{ pending {{ a: estimateGas({data}) }} }}"),
+        ),
+        (
+            "eth_getBalance",
+            "{ block { miner { balance } } }".to_owned(),
+        ),
+        (
+            "eth_getBlockByNumber",
+            "{ blocks(from: 0) { number } }".to_owned(),
+        ),
+        ("debug_getRawBlock", "{ block { raw } }".to_owned()),
+        (
+            "txpool_content",
+            "{ pending { transactions { hash } } }".to_owned(),
+        ),
+        (
+            "eth_getTransactionReceipt",
+            "{ block { transactions { status } } }".to_owned(),
+        ),
+        (
+            "eth_sendRawTransaction",
+            r#"mutation { sendRawTransaction(data: "0x00") }"#.to_owned(),
+        ),
+        ("eth_gasPrice", "query A { gasPrice }".to_owned()),
+    ];
+    for (method, query) in &cases {
+        let not_allowed = |r: &Arc<Rpc>| {
+            let v = gql(r, query);
+            let hit = v["errors"][0]["message"]
+                .as_str()
+                .is_some_and(|m| m.ends_with("not allowed"));
+            assert!(!hit || v.get("data").is_none(), "{query}: {v}");
+            hit
+        };
+        let r = |rules: &str| rpc_api(&["eth"], filtered(rules));
+        assert!(
+            !not_allowed(&rpc_api(&["eth"], Default::default())),
+            "{query}"
+        );
+        assert!(
+            not_allowed(&r(&format!("deny {method}"))),
+            "{method}: {query}"
+        );
+        assert!(!not_allowed(&r("deny eth_getProof")), "{query}");
+        assert!(not_allowed(&r("allow graphql")), "{query}");
+        assert!(not_allowed(&r("deny graphql")), "{query}");
+        assert!(!not_allowed(&r("allow graphql\nallow *")), "{query}");
+    }
+}
+
+#[test]
+fn a_method_filter_is_not_passed_by_a_graphql_fragment_or_directive() {
+    let r = rpc_api(&["eth"], filtered("deny eth_getLogs"));
+    let logs = "logs(filter: {}) { data }";
+    for query in [
+        format!("{{ block {{ ...F }} }} fragment F on Block {{ {logs} }}"),
+        format!("fragment F on Block {{ {logs} }} {{ block {{ ...F }} }}"),
+        format!("{{ block {{ ... on Block {{ {logs} }} }} }}"),
+        format!("{{ block {{ ... {{ {logs} }} }} }}"),
+        "{ block { logs(filter: {}) @skip(if: false) { data } } }".to_owned(),
+        "{ block { logs(filter: {}) @include(if: true) { data } } }".to_owned(),
+        format!("{{ block @include(if: true) {{ {logs} }} }}"),
+    ] {
+        let v = gql(&r, &query);
+        assert!(v["errors"][0]["message"].is_string(), "{query}: {v}");
+        assert!(v.get("data").is_none_or(Value::is_null), "{query}: {v}");
+    }
+}
+
 #[tokio::test]
 async fn websocket_with_a_jwt_secret_needs_the_token_on_the_upgrade() {
     use futures_util::{SinkExt, StreamExt};
@@ -4047,6 +4434,63 @@ fn erigon_namespace_shapes() {
     );
 }
 
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn debug_chain_config_reports_qnet_genesis_forks() {
+    let r = rpc_spec(xone_chainspec::Network::Qnet.spec(), Limits::default(), 0);
+    let reply = ask(&r, req(1, "debug_chainConfig", json!([])));
+    let forks = &reply["result"]["forks"];
+    let genesis: Value =
+        serde_json::from_str(xone_chainspec::Network::Qnet.genesis_json()).unwrap();
+    for key in [
+        "shanghaiBlock",
+        "bogotaTime",
+        "pqBlock",
+        "pqVerifyBlock",
+        "pqVerifyExtendedBlock",
+        "pqFixedVerifyBlock",
+        "pqConsensusBlock",
+        "pqMeasuredGasBlock",
+        "pqExtendedMeasuredGasBlock",
+        "pqRegistryUpgradeBlock",
+        "pqRegistryV2UpgradeBlock",
+        "restrictedEcrecoverBlock",
+        "pqV05Stage1Block",
+        "pqV05Stage2Block",
+        "pqV05Stage3Block",
+        "pqV05Stage4Block",
+        "pqEcdsaFreezeBlock",
+    ] {
+        let n = genesis["config"][key].as_u64().unwrap();
+        assert_eq!(forks[key], format!("0x{n:x}"), "{key}");
+    }
+    for key in [
+        "pqTxBlock",
+        "pqStrictBlock",
+        "pqBackupSwitchBlock",
+        "pqReadinessBlock",
+        "pqFrameEcdsaFreezeBlock",
+    ] {
+        assert_eq!(forks.get(key), Some(&Value::Null), "{key}");
+    }
+}
+
+#[test]
+fn debug_chain_config_distinguishes_timestamps_and_unscheduled_blocks() {
+    let mut spec =
+        ethereum_engine_spec(json!({"shanghaiTime": 0, "cancunTime": 42, "bogotaTime": 100}));
+    spec.hegota_devnet1_time = Some(123);
+    spec.pq_tx_block = xone_chainspec::ForkBlock::Unscheduled;
+    let r = rpc_spec(spec, Limits::default(), 0);
+    let reply = ask(&r, req(1, "debug_chainConfig", json!([])));
+    let forks = &reply["result"]["forks"];
+    assert_eq!(forks["shanghaiTime"], "0x0");
+    assert_eq!(forks["cancunTime"], "0x2a");
+    assert_eq!(forks["hegotaDevnet1Time"], "0x7b");
+    assert_eq!(forks["pqTxBlock"], "unscheduled");
+    assert_eq!(forks.get("pqBlock"), Some(&Value::Null));
+}
+
 #[test]
 fn debug_raw_receipts_and_transaction() {
     let r = rpc();
@@ -4245,8 +4689,7 @@ async fn ipc_bind_is_private_refuses_non_sockets_and_live_sockets() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A configured IPC path of up to 107 bytes binds, though the private bind
-/// directory makes the temporary path longer; 108 bytes is refused naming the configured path.
+/// The private bind directory must not shorten the configured path limit.
 #[tokio::test]
 async fn ipc_bind_takes_paths_up_to_the_sun_path_limit() {
     use std::os::unix::fs::PermissionsExt;
@@ -4257,7 +4700,8 @@ async fn ipc_bind_takes_paths_up_to_the_sun_path_limit() {
         "temp dir too long for this test: {}",
         base.display()
     );
-    for len in [100usize, 107] {
+    let limit = if cfg!(target_os = "macos") { 103 } else { 107 };
+    for len in [100usize, limit] {
         // base/<pad>/x.ipc, padded to exactly `len` bytes
         let dir = base.join("d".repeat(len - base_len - "/".len() - "/x.ipc".len()));
         std::fs::create_dir_all(&dir).expect("dir");
@@ -4270,14 +4714,31 @@ async fn ipc_bind_takes_paths_up_to_the_sun_path_limit() {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
         std::os::unix::net::UnixStream::connect(&path).expect("connect");
+        let live = xone_rpc::transport::bind_ipc(&path).expect_err("live socket");
+        assert_eq!(live.kind(), std::io::ErrorKind::AddrInUse);
         drop(l);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(xone_rpc::transport::bind_ipc(&path).expect("replace stale socket"));
+        std::fs::remove_file(&path).expect("remove socket");
+        std::fs::write(&path, b"keep").expect("regular file");
+        let file = xone_rpc::transport::bind_ipc(&path).expect_err("regular file");
+        assert_eq!(file.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).expect("preserved"), b"keep");
+        std::fs::remove_file(&path).expect("remove file");
+        std::fs::remove_dir(&dir).expect("no temporary entries");
     }
-    let dir = base.join("d".repeat(108 - base_len - "/".len() - "/x.ipc".len()));
-    std::fs::create_dir_all(&dir).expect("dir");
-    let path = dir.join("x.ipc");
-    let e = xone_rpc::transport::bind_ipc(&path).expect_err("108 bytes");
+    // A socket can occupy a longer path after a rename. A failed connect to
+    // that path cannot tell us whether the listener is stale.
+    let short = base.join("s");
+    let path = base.join("x".repeat(limit - base_len));
+    assert_eq!(path.as_os_str().len(), limit + 1);
+    let _listener = std::os::unix::net::UnixListener::bind(&short).expect("short bind");
+    std::fs::rename(&short, &path).expect("move live socket");
+    let e = xone_rpc::transport::bind_ipc(&path).expect_err("one byte over limit");
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
     assert!(e.to_string().contains(&*path.to_string_lossy()), "{e}");
+    assert!(e.to_string().contains(&format!("limit is {limit}")), "{e}");
+    std::fs::rename(&path, &short).expect("socket preserved");
+    std::os::unix::net::UnixStream::connect(&short).expect("still listening");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -8870,6 +9331,61 @@ fn admin_drop_and_accept_non_reserved_peers() {
     );
 }
 
+#[test]
+fn beacon_light_status_is_admin_only_and_takes_no_parameters() {
+    let method = "admin_beaconLightStatus";
+    let off = rpc_api(&["eth"], Default::default());
+    assert_eq!(
+        ask(&off, req(1, method, json!([])))["error"]["code"],
+        -32601
+    );
+    let admin = rpc_api(&["admin"], Default::default());
+    assert_eq!(
+        ask(&admin, req(2, method, json!([])))["result"],
+        json!({"enabled":false})
+    );
+    assert_eq!(
+        ask(&admin, req(3, method, json!([1])))["error"]["code"],
+        -32602
+    );
+
+    let mut chain = Chain::new(xone_chainspec::apothem(), 0);
+    chain.beacon = Some(BeaconLightStatus::default());
+    let call = |chain| {
+        ask(
+            &rpc_with_chain(chain, Limits::default()),
+            req(4, method, json!([])),
+        )["result"]
+            .clone()
+    };
+    let starting = call(chain);
+    assert_eq!(starting["enabled"], true);
+    assert_eq!(starting["finalizedSlot"], Value::Null);
+
+    let mut chain = Chain::new(xone_chainspec::apothem(), 0);
+    chain.beacon = Some(BeaconLightStatus {
+        checkpoint_root: Some(B256::repeat_byte(1)),
+        finalized_slot: Some(8192),
+        finalized_root: Some(B256::repeat_byte(2)),
+        finalized_execution_block: Some(7210),
+        optimistic_slot: Some(8256),
+        optimistic_root: Some(B256::repeat_byte(3)),
+        sync_committee_period: Some(1),
+        last_update_unix: Some(123),
+        last_error: Some("finality request failed".into()),
+    });
+    assert_eq!(
+        call(chain),
+        json!({
+            "enabled":true, "checkpointRoot":format!("0x{}", "01".repeat(32)),
+            "finalizedSlot":8192, "finalizedRoot":format!("0x{}", "02".repeat(32)),
+            "finalizedExecutionBlock":7210, "optimisticSlot":8256,
+            "optimisticRoot":format!("0x{}", "03".repeat(32)), "syncCommitteePeriod":1,
+            "lastUpdateUnix":123, "lastError":"finality request failed"
+        })
+    );
+}
+
 /// admin_chainStatus reports retained history, the head, and ancient gaps.
 #[test]
 fn admin_chain_status_reports_gaps_and_continuous_history() {
@@ -9752,10 +10268,10 @@ fn graphql_log_filter_rejects_malformed_addresses_and_topics() {
             assert!(v["errors"][0]["message"].is_string(), "{q}: {v}");
         }
     }
-    // an explicit null position is still a wildcard
+    // the wildcard position is an empty list; null is refused, as in geth
     let v = gql(
         &r,
-        "{logs(filter:{fromBlock:1,toBlock:1,topics:[null]}){index}}",
+        "{logs(filter:{fromBlock:1,toBlock:1,topics:[[]]}){index}}",
     );
     assert!(v.get("errors").is_none(), "{v}");
 }
@@ -9902,6 +10418,7 @@ fn graphql_logs_of_retained_addresses_below_the_floor_match_eth_get_logs() {
                 tx_index: 0,
                 tx_hash: keccak256(&raw),
                 log_offset: 2,
+                gas_before: None,
                 receipt: Bytes::from(receipt.encode_consensus()),
             }],
         );
@@ -10642,6 +11159,17 @@ fn execution_witness_has_the_geth_shape_on_ethereum_and_adds_xdpos_on_xdc() {
         // the geth shape is unchanged under Ethereum rules: four keys, no `xdpos`
         assert_eq!(w.as_object().map(|o| o.len()), Some(4), "{m}");
     }
+    // the range method answers the same witness per block, and refuses a bad or long range
+    let one = ask(&eth, req(5, "debug_executionWitness", json!(["0x3"])));
+    let many = ask(
+        &eth,
+        req(6, "debug_executionWitnesses", json!(["0x3", "0x3"])),
+    );
+    assert_eq!(many["result"], json!([one["result"].clone()]), "{many}");
+    for bad in [json!(["0x3", "0x2"]), json!(["0x1", "0x100"])] {
+        let e = ask(&eth, req(7, "debug_executionWitnesses", bad));
+        assert_eq!(e["error"]["code"], json!(-32602), "{e}");
+    }
     let g = ask(&eth, req(9, "debug_executionWitness", json!(["0x0"])));
     assert!(g.get("error").is_some(), "{g}");
     let xdc = rpc(xone_chainspec::apothem(), true);
@@ -10987,10 +11515,13 @@ fn debug_compat_methods_answer() {
         a("debug_seedHash", json!(["0x7530"]))["result"],
         "0x290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563"
     );
-    assert!(a("debug_stacks", json!([]))["result"]
-        .as_str()
-        .unwrap()
-        .contains("thread "));
+    let stacks = a("debug_stacks", json!([]));
+    let listing = stacks["result"].as_str().unwrap();
+    if std::fs::read_dir("/proc/self/task").is_ok() {
+        assert!(listing.starts_with("thread "), "{listing}");
+    } else {
+        assert_eq!(listing, "threads are not listed on this platform\n");
+    }
     let e = a(
         "debug_traceBlockFromFile",
         json!(["/nonexistent/block.rlp"]),
@@ -13376,7 +13907,7 @@ fn graphql_send_raw_transaction_applies_the_json_rpc_admission_checks() {
 
     // Variables resolve before admission.
     let body = serde_json::to_vec(&json!({
-        "query": "mutation($d: Bytes) { sendRawTransaction(data: $d) }",
+        "query": "mutation($d: Bytes!) { sendRawTransaction(data: $d) }",
         "variables": {"d": unprotected}
     }))
     .expect("body");
@@ -13398,13 +13929,16 @@ fn graphql_send_raw_transaction_applies_the_json_rpc_admission_checks() {
         "{g}"
     );
 
-    // A later unused mutation is not executed; a JSON array body is not a batch.
+    // A second anonymous operation refuses the document; a JSON array body is not a batch.
     let g = gql(
         &r,
         &format!("query {{ chainID }} mutation {{ sendRawTransaction(data: \"{unprotected}\") }}"),
     );
-    assert!(g.get("errors").is_none(), "{g}");
-    assert!(g.get("data").is_some(), "{g}");
+    assert_eq!(
+        g["errors"][0]["message"], "This anonymous operation must be the only defined operation.",
+        "{g}"
+    );
+    assert!(g.get("data").is_none(), "{g}");
     let body = serde_json::to_vec(&json!([{
         "query": format!("mutation {{ sendRawTransaction(data: \"{unprotected}\") }}")
     }]))
@@ -13966,6 +14500,62 @@ fn account_info_refuses_a_missing_code_row_like_get_code() {
     );
 }
 
+/// A failed Bytecodes read is a JSON-RPC -32000 naming the read fault, not "code not found".
+#[test]
+fn get_code_reports_a_failed_code_read_as_a_server_error() {
+    const C: Address = Address::repeat_byte(0xc7);
+    struct FailedRead;
+    impl StateApi for FailedRead {
+        fn state(&self, _: B256, f: &mut dyn FnMut(&dyn StateRead)) -> Result<(), Missing> {
+            f(&MemState::default().with_account(
+                C,
+                Account {
+                    code_hash: B256::repeat_byte(0xdd),
+                    ..Account::default()
+                },
+            ));
+            Ok(())
+        }
+        fn code(&self, _: B256) -> Option<Bytes> {
+            None
+        }
+        fn code_checked(&self, _: B256) -> Result<Option<Bytes>, String> {
+            Err("reading code from the store: MDBX_CORRUPTED".into())
+        }
+        fn call(&self, _: B256, _: &CallRequest, _: &AtomicBool) -> Result<CallOutput, RpcError> {
+            Err(RpcError::server("unused"))
+        }
+        fn estimate_gas(&self, _: B256, _: &CallRequest, _: &AtomicBool) -> Result<u64, RpcError> {
+            Ok(21000)
+        }
+        fn trace(
+            &self,
+            _: B256,
+            _: Option<usize>,
+            _: &Tracer,
+            _: &AtomicBool,
+        ) -> Result<Vec<TraceOut>, RpcError> {
+            Err(RpcError::server("unused"))
+        }
+    }
+    let be = Backend {
+        chain: Arc::new(Chain::new(xone_chainspec::apothem(), 0)),
+        state: Arc::new(FailedRead),
+        pool: Arc::new(Pool),
+        net: Arc::new(Net),
+        consensus: Arc::new(Cons),
+    };
+    let r = Rpc::new(be, Limits::default());
+    let a = format!("{C:#x}");
+    let code = ask(&r, req(1, "eth_getCode", json!([a, "latest"])));
+    assert_eq!(code["error"]["code"], -32000, "{code}");
+    assert_eq!(
+        code["error"]["message"], "reading code from the store: MDBX_CORRUPTED",
+        "{code}"
+    );
+    assert!(code.get("result").is_none(), "{code}");
+}
+
 /// debug inputs take one `0x` and hex digits only (hexutil).
 #[test]
 fn debug_hex_inputs_take_hex_digits_only() {
@@ -14150,7 +14740,7 @@ fn engine_skip_answers_in_the_engine_api_shape() {
 
 /// `xdc_pqPolicy` answers null on a chain without a row, and with one the row as the node checked it:
 /// every field of `PqPolicy::to_json`, `policyHash` equal to `PqPolicy::policy_hash` and `head` equal to
-/// the chain head.
+/// the chain head. The schedule comes from the chain spec, independently of policy activation.
 #[test]
 fn xdc_pq_policy_is_null_without_a_row_and_the_checked_row_with_its_hash_and_head() {
     // the `xdc` namespace serves the method
@@ -14181,12 +14771,19 @@ fn xdc_pq_policy_is_null_without_a_row_and_the_checked_row_with_its_hash_and_hea
     let p = xone_chainspec::PqPolicy::from_value(&row, ctx).unwrap();
     let mut spec = xone_chainspec::apothem();
     spec.pq_policy = Some(p.clone());
+    let schedule = xone_rpc::pq_json::pq_schedule_view(&spec);
     let r = with_xdc(spec);
     let got = ask(&r, req(2, "xdc_pqPolicy", json!([])));
     assert!(got["error"].is_null(), "{got}");
     let mut want = p.to_json();
     want["head"] = json!(100);
+    want["schedule"] = schedule;
     assert_eq!(got["result"], want);
+    assert_eq!(got["result"]["schedule"]["chainId"], "0x33");
+    assert_eq!(
+        got["result"]["schedule"]["pqTxBlock"],
+        json!({"status": "not scheduled"})
+    );
     assert_eq!(got["result"]["policyHash"], json!(p.policy_hash()));
     assert_eq!(got["result"]["head"], json!(100));
 }
@@ -14213,4 +14810,1486 @@ fn xor_hunt_storage_values_all_empty_lists_and_limit_code_follow_xdposchain() {
     );
     assert_eq!(big["error"]["code"], -38026, "got {big}");
     assert_eq!(big["error"]["message"], "too many slots (max 1024)");
+}
+
+fn gql_vars(r: &Arc<Rpc>, query: &str, vars: Value) -> Value {
+    let body = serde_json::to_vec(&json!({ "query": query, "variables": vars })).expect("body");
+    let reply = xone_rpc::graphql::serve(r, &r.new_conn(8), body);
+    serde_json::from_slice(reply.body.as_deref().unwrap_or(b"{}")).expect("json")
+}
+
+fn gql_error(v: &Value) -> &str {
+    v["errors"][0]["message"].as_str().unwrap_or("")
+}
+
+#[test]
+fn graphql_variables_inside_input_objects_are_substituted() {
+    let r = rpc_with(
+        Limits {
+            logs_blocks: 10,
+            ..Limits::default()
+        },
+        0,
+    );
+    let direct = gql_vars(
+        &r,
+        "query($a:Long){blocks(from:$a, to:9223372036854775807){number}}",
+        json!({ "a": 95 }),
+    );
+    assert_eq!(
+        direct["data"]["blocks"].as_array().map(Vec::len),
+        Some(6),
+        "{direct}"
+    );
+    let literal = gql(&r, "{logs(filter:{fromBlock:0, toBlock:100}){index}}");
+    assert!(
+        gql_error(&literal).contains("exceed maximum block range"),
+        "{literal}"
+    );
+    for (q, vars) in [
+        (
+            "query($f:Long,$t:Long){logs(filter:{fromBlock:$f, toBlock:$t}){index}}",
+            json!({ "f": 0, "t": 100 }),
+        ),
+        (
+            "query($f:Long=0 $t:Long=100){logs(filter:{fromBlock:$f, toBlock:$t}){index}}",
+            json!({}),
+        ),
+        (
+            "query($f:FilterCriteria!){logs(filter:$f){index}}",
+            json!({ "f": { "fromBlock": 0, "toBlock": 100 } }),
+        ),
+        (
+            "query($f:FilterCriteria={fromBlock:0,toBlock:100}){logs(filter:$f){index}}",
+            Value::Null,
+        ),
+    ] {
+        let v = gql_vars(&r, q, vars);
+        assert_eq!(gql_error(&v), gql_error(&literal), "{q}: {v}");
+    }
+}
+
+#[test]
+fn graphql_log_filter_variables_select_the_same_logs_as_literals() {
+    use alloy_primitives::{Log, LogData};
+    let kept = Address::repeat_byte(0xee);
+    let (t1, t2) = (B256::repeat_byte(0x11), B256::repeat_byte(0x22));
+    let raw = Bytes::from_static(&[0xc9, 1, 2]);
+    let log = |topics| Log {
+        address: kept,
+        data: LogData::new_unchecked(topics, Bytes::new()),
+    };
+    let receipt = xone_consensus::verify::Receipt {
+        tx_type: 0,
+        post_state_or_status: Bytes::from_static(&[1]),
+        cumulative_gas_used: 21_000,
+        logs: vec![log(vec![t1, t2]), log(vec![t2, t1]), log(vec![])],
+        frame: None,
+    };
+    let chain = Chain::new(xone_chainspec::apothem(), 10);
+    chain.tx_bodies.lock().unwrap().insert(5, vec![raw.clone()]);
+    {
+        let mut g = chain.retained.lock().unwrap();
+        g.0.push(kept);
+        g.1.insert(
+            header(5).hash(),
+            vec![xone_sync::store::SelectiveReceipt {
+                block: header(5).hash(),
+                tx_index: 0,
+                tx_hash: keccak256(&raw),
+                log_offset: 0,
+                gas_before: None,
+                receipt: Bytes::from(receipt.encode_consensus()),
+            }],
+        );
+    }
+    let r = rpc_with_chain(chain, Limits::default());
+    let ask_logs = |defs: &str, filter: &str, vars: &Value| {
+        [
+            (
+                format!(
+                    "query({defs}){{logs(filter:{{fromBlock:5,toBlock:5,{filter}}}){{topics}}}}"
+                ),
+                "/data/logs",
+            ),
+            (
+                format!("query({defs}){{block(number:5){{logs(filter:{{{filter}}}){{topics}}}}}}"),
+                "/data/block/logs",
+            ),
+        ]
+        .map(|(q, at)| {
+            let v = gql_vars(&r, &q, vars.clone());
+            v.pointer(at)
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .ok_or_else(|| gql_error(&v).to_owned())
+        })
+    };
+    let (a, t) = (format!("{kept:#x}"), format!("{t1:#x}"));
+    let vars = json!({
+        "a": a, "as": [a], "t": t, "ts": [t], "tt": [[t]], "any": [[], [t]], "u": format!("{t2:#x}"),
+    });
+    for (defs, filter, want) in [
+        ("", format!(r#"addresses:["{a}"],topics:[["{t}"]]"#), 1),
+        ("$a:Address!", "addresses:[$a]".into(), 3),
+        (
+            "$a:Address! $t:Bytes32!",
+            "addresses:[$a],topics:[[$t]]".into(),
+            1,
+        ),
+        (
+            "$a:Address!,$t:Bytes32!,$u:Bytes32!",
+            "addresses:[$a],topics:[[$t,$u]]".into(),
+            2,
+        ),
+        (
+            "$as:[Address!],$ts:[Bytes32!]!",
+            "addresses:$as,topics:[$ts]".into(),
+            1,
+        ),
+        (
+            "$as:[Address!]!,$tt:[[Bytes32!]!]",
+            "addresses:$as,topics:$tt".into(),
+            1,
+        ),
+        (
+            "$as:[Address!],$any:[[Bytes32!]!]",
+            "addresses:$as,topics:$any".into(),
+            1,
+        ),
+        (
+            "$a:[Address!],$t:[[Bytes32!]!]",
+            "addresses:$a,topics:$t".into(),
+            1,
+        ),
+        (
+            "$a:Address!,$ts:[[Bytes32!]!]",
+            "addresses:[$a],topics:$ts".into(),
+            1,
+        ),
+        (
+            "$a:Address!,$missing:[[Bytes32!]!]",
+            "addresses:[$a],topics:$missing".into(),
+            3,
+        ),
+    ] {
+        assert_eq!(
+            ask_logs(defs, &filter, &vars),
+            [Ok(want), Ok(want)],
+            "{defs} {filter}"
+        );
+    }
+}
+
+#[test]
+fn graphql_call_data_variables_reach_the_call() {
+    struct Echo(std::sync::Mutex<Vec<CallRequest>>);
+    impl StateApi for Echo {
+        fn state(&self, _: B256, f: &mut dyn FnMut(&dyn StateRead)) -> Result<(), Missing> {
+            f(&MemState::default());
+            Ok(())
+        }
+        fn code(&self, _: B256) -> Option<Bytes> {
+            None
+        }
+        fn call(&self, _: B256, q: &CallRequest, _: &AtomicBool) -> Result<CallOutput, RpcError> {
+            self.0.lock().unwrap().push(q.clone());
+            Err(RpcError::server("seen"))
+        }
+        fn estimate_gas(&self, _: B256, q: &CallRequest, _: &AtomicBool) -> Result<u64, RpcError> {
+            self.0.lock().unwrap().push(q.clone());
+            Ok(21000)
+        }
+        fn trace(
+            &self,
+            _: B256,
+            _: Option<usize>,
+            _: &Tracer,
+            _: &AtomicBool,
+        ) -> Result<Vec<TraceOut>, RpcError> {
+            Err(RpcError::server("unused"))
+        }
+    }
+    let state = Arc::new(Echo(Default::default()));
+    let r = Rpc::new(
+        Backend {
+            chain: Arc::new(Chain::new(xone_chainspec::apothem(), 0)),
+            state: state.clone(),
+            pool: Arc::new(Pool),
+            net: Arc::new(Net),
+            consensus: Arc::new(Cons),
+        },
+        Limits::default(),
+    );
+    let (from, to) = (Address::repeat_byte(1), Address::repeat_byte(2));
+    let vars = json!({
+        "from": format!("{from:#x}"), "to": format!("{to:#x}"), "gas": 50_000, "v": "0x7",
+        "d": "0x12a7b914",
+        "c": {
+            "from": format!("{from:#x}"), "to": format!("{to:#x}"), "gas": 50_000, "value": "0x7",
+            "data": "0x12a7b914",
+        },
+    });
+    let parts = "query($from:Address,$to:Address,$gas:Long,$v:BigInt,$d:Bytes)";
+    let object = "{from:$from,to:$to,gas:$gas,value:$v,data:$d}";
+    for (defs, data) in [(parts, object), ("query($c:CallData!)", "$c")] {
+        for (field, sel) in [("call", "{status}"), ("estimateGas", "")] {
+            let v = gql_vars(
+                &r,
+                &format!("{defs}{{block{{{field}(data:{data}){sel}}}}}"),
+                vars.clone(),
+            );
+            let seen = state.0.lock().unwrap().pop().unwrap_or_else(|| {
+                panic!("{field} {data} did not reach the state: {v}");
+            });
+            assert_eq!(
+                (seen.from, seen.to, seen.gas, seen.value),
+                (Some(from), Some(to), Some(50_000), Some(U256::from(7))),
+                "{field} {data}"
+            );
+            assert_eq!(&seen.data[..], &[0x12, 0xa7, 0xb9, 0x14], "{field} {data}");
+        }
+    }
+    for (q, why) in [
+        (
+            "{block{call(data:null){status}}}",
+            "Expected \"CallData!\", found null.",
+        ),
+        (
+            "{block{call(data:5){status}}}",
+            "Expected \"CallData\", found not an object.",
+        ),
+        (
+            "{block{estimateGas(data:[{}])}}",
+            "Expected \"CallData\", found not an object.",
+        ),
+    ] {
+        let v = gql(&r, q);
+        assert_eq!(
+            gql_error(&v),
+            format!("Argument \"data\" has an invalid value.\n{why}"),
+            "{q}: {v}"
+        );
+    }
+    assert!(state.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn graphql_variables_follow_geth_for_missing_null_default_and_wrong_types() {
+    let r = rpc();
+    let number = |q: &str, vars: Value| {
+        let v = gql_vars(&r, q, vars);
+        assert!(v.get("errors").is_none(), "{q}: {v}");
+        v["data"]["block"]["number"].clone()
+    };
+    let q = "query($n:Long){block(number:$n){number}}";
+    assert_eq!(number(q, json!({ "n": 3 })), "0x3");
+    assert_eq!(number(q, json!({ "n": "0x3" })), "0x3");
+    assert_eq!(number(q, json!({})), "0x64");
+    assert_eq!(number(q, Value::Null), "0x64");
+    assert_eq!(number(q, json!({ "n": null })), "0x64");
+    let q = "query Named($n: Long = 4, ) { block(number: $n) { number } }";
+    assert_eq!(number(q, json!({})), "0x4");
+    assert_eq!(number(q, json!({ "n": 2 })), "0x2");
+    assert_eq!(number(q, json!({ "n": null })), "0x64");
+
+    let t = format!("{:#x}", B256::repeat_byte(0x11));
+    let topic = |defs: &str, topics: &str| {
+        format!("query({defs}){{logs(filter:{{topics:{topics}}}){{index}}}}")
+    };
+    let index = |defs: &str| format!("query({defs}){{block{{transactionAt(index:$i){{hash}}}}}}");
+    let block = |defs: &str| format!("query({defs}){{block(number:$n){{number}}}}");
+    let filter = |defs: &str| format!("query({defs}){{logs(filter:$f){{index}}}}");
+    for (q, vars, want) in [
+        (
+            "{block(number:$n){number}}".to_owned(),
+            json!({ "n": 1 }),
+            "Variable \"$n\" is not defined.",
+        ),
+        (
+            "query Q{logs(filter:{fromBlock:$n}){index}}".into(),
+            json!({ "n": 1 }),
+            "Variable \"$n\" is not defined by operation \"Q\".",
+        ),
+        (
+            "query Q($n:Long){block(number:$n){logs(filter:{topics:[[$x]]}){index}}}".into(),
+            json!({ "n": 1 }),
+            "Variable \"$x\" is not defined by operation \"Q\".",
+        ),
+        (
+            "query($n:Long){blocks(from:$n){number}}".into(),
+            json!({}),
+            "from block number must be specified",
+        ),
+        (
+            block("$n:Long!"),
+            json!({}),
+            "Variable \"n\" has invalid value null.\nExpected type \"Long!\", found null.",
+        ),
+        (
+            block("$n:Long!"),
+            json!({ "n": null }),
+            "Variable \"n\" has invalid value null.\nExpected type \"Long!\", found null.",
+        ),
+        (
+            index("$i:Long"),
+            json!({ "i": 0 }),
+            "Variable \"$i\" of type \"Long\" used in position expecting type \"Long!\".",
+        ),
+        (
+            index("$i:Long=0"),
+            json!({ "i": null }),
+            "got null for non-null",
+        ),
+        (
+            topic(&format!("$t:Bytes32=\"{t}\""), "[[$t]]"),
+            json!({ "t": null }),
+            "got null for non-null",
+        ),
+        (
+            topic("$t:Bytes32", "[[$t]]"),
+            json!({ "t": t }),
+            "Variable \"$t\" of type \"Bytes32\" used in position expecting type \"Bytes32!\".",
+        ),
+        (
+            topic("$t:Bytes32!", "[[$t]]"),
+            json!({}),
+            "Variable \"t\" has invalid value null.\nExpected type \"Bytes32!\", found null.",
+        ),
+        (
+            topic("$t:[Bytes32!]", "[$t]"),
+            json!({ "t": [t] }),
+            "Variable \"$t\" of type \"[Bytes32!]\" used in position expecting type \"[Bytes32!]!\".",
+        ),
+        (
+            topic("$t:[[Bytes32!]!]", "$t"),
+            json!({ "t": [null] }),
+            "Variable \"t\" has invalid value null.\nExpected type \"[Bytes32!]!\", found null.",
+        ),
+        (
+            topic("$t:[[Bytes32!]!]", "$t"),
+            json!({ "t": [[t, null]] }),
+            "Variable \"t\" has invalid value null.\nExpected type \"Bytes32!\", found null.",
+        ),
+        (
+            topic("$t:[[Bytes32!]!]", "$t"),
+            json!({ "t": {} }),
+            "invalid topic(s)",
+        ),
+        (
+            topic("$t:[[Bytes32!]!]", "$t"),
+            json!({ "t": [{}] }),
+            "invalid topic(s)",
+        ),
+        (
+            topic("$t:Bytes32!", "[[[$t]]]"),
+            json!({ "t": t }),
+            "invalid topic(s)",
+        ),
+        (
+            filter("$f:FilterCriteria!"),
+            json!({ "f": { "addresses": [null] } }),
+            "Variable \"addresses\" has invalid value null.\nExpected type \"Address!\", found null.",
+        ),
+        (
+            filter("$f:FilterCriteria!"),
+            json!({ "f": { "addresses": {} } }),
+            "invalid addresses in query",
+        ),
+        (
+            filter("$f:FilterCriteria!"),
+            json!({ "f": 5 }),
+            "Expected type \"FilterCriteria\", found not an object.",
+        ),
+        (
+            filter("$f:FilterCriteria={bad:5}"),
+            json!({}),
+            "In field \"bad\": Unknown field.",
+        ),
+        (
+            filter("$f:FilterCriteria=5"),
+            json!({}),
+            "Expected type \"FilterCriteria\", found not an object.",
+        ),
+        (
+            filter("$f:FilterCriteria={topics:[null]}"),
+            json!({}),
+            "Expected type \"[Bytes32!]!\", found null.",
+        ),
+        (
+            "query($f:FilterCriteria!){block{logs(filter:$f){index}}}".into(),
+            json!({ "f": {} }),
+            "Variable \"$f\" of type \"FilterCriteria!\" used in position expecting type \"BlockFilterCriteria!\".",
+        ),
+        (
+            block("$n:String"),
+            json!({ "n": "1" }),
+            "Variable \"$n\" of type \"String\" used in position expecting type \"Long\".",
+        ),
+        (block("$n:Long"), json!({ "n": true }), "invalid Long"),
+        (block("$n:Long"), json!({ "n": [1] }), "invalid Long"),
+        (block("$n:Long"), json!({ "n": { "a": 1 } }), "invalid Long"),
+        (
+            block("$n:Long"),
+            json!({ "n": "abc" }),
+            "strconv.ParseInt: parsing \"abc\": invalid syntax",
+        ),
+        (
+            "query($n:Long){logs(filter:{fromBlock:$n}){index}}".into(),
+            json!({ "n": true }),
+            "invalid Long",
+        ),
+        (
+            "query($a:Address){block{call(data:{to:$a}){status}}}".into(),
+            json!({ "a": 5 }),
+            "expected an Address",
+        ),
+        (
+            block("$n:Long!=4"),
+            json!({ "n": 1 }),
+            "Variable \"$n\" of type \"Long!\" is required and will not use the default value. Perhaps you meant to use type \"Long\".",
+        ),
+        (
+            block("$a:Long,$n:Long=$a"),
+            json!({ "a": 1 }),
+            "variable not allowed",
+        ),
+        (
+            block("$n:Long,$n:Long"),
+            json!({ "n": 1 }),
+            "There can be only one variable named \"n\".",
+        ),
+        (block("$n:Nope"), json!({ "n": 1 }), "Unknown type \"Nope\"."),
+        (
+            block("$n:Block"),
+            json!({ "n": 1 }),
+            "Variable \"$n\" cannot be non-input type \"Block\".",
+        ),
+        (block("$n:"), json!({ "n": 1 }), "expected a name"),
+        (
+            block("$n:Long"),
+            json!("{\"n\":1}"),
+            "variables must be an object",
+        ),
+        (
+            "query($b:Boolean!){block{number @include(if:$b)}}".into(),
+            json!({ "b": false }),
+            "expected a name",
+        ),
+        (
+            "query($b:Boolean!){block{number @skip(if:$b)}}".into(),
+            json!({ "b": true }),
+            "expected a name",
+        ),
+        (
+            "query($n:Long){...F} fragment F on Query{block(number:$n){number}}".into(),
+            json!({ "n": 1 }),
+            "expected a name",
+        ),
+    ] {
+        let v = gql_vars(&r, &q, vars);
+        assert!(gql_error(&v).contains(want), "{q}\nwant {want}\ngot  {v}");
+        assert!(v["data"].is_null() || v["data"] == json!({}), "{q}: {v}");
+    }
+}
+
+#[test]
+fn graphql_variable_expansion_is_bounded_per_request() {
+    let r = rpc_with(
+        Limits {
+            body_bytes: 100_000,
+            ..Limits::default()
+        },
+        0,
+    );
+    let big = json!({ "a": "x".repeat(10_000) });
+    let refs = |n: usize| vec!["$a"; n].join(",");
+    let over = "variables expand to more than the request limit of 100000 bytes";
+    for q in [
+        format!("query($a:Long){{block(number:[{}]){{number}}}}", refs(2000)),
+        format!(
+            "query($a:Bytes32!){{logs(filter:{{topics:[[{}]]}}){{index}}}}",
+            refs(10)
+        ),
+        format!(
+            "query($a:Address!){{logs(filter:{{addresses:[{}]}}){{index}}}}",
+            refs(10)
+        ),
+        format!(
+            "query($a:Bytes){{block{{{}}}}}",
+            (0..10)
+                .map(|i| format!("c{i}:call(data:{{data:$a}}){{status}} "))
+                .collect::<String>()
+        ),
+        format!(
+            "query($a:Bytes32!){{{}}}",
+            (0..10)
+                .map(|i| format!("c{i}:transaction(hash:$a){{hash}} "))
+                .collect::<String>()
+        ),
+    ] {
+        let v = gql_vars(&r, &q, big.clone());
+        assert_eq!(gql_error(&v), over, "{} bytes: {v}", q.len());
+        assert!(v.get("data").is_none(), "{v}");
+    }
+    let v = gql_vars(
+        &r,
+        &format!("query($a:Long){{block(number:[{}]){{number}}}}", refs(9)),
+        big,
+    );
+    assert_eq!(gql_error(&v), "invalid Long", "{v}");
+}
+
+#[test]
+fn graphql_list_elements_are_capped() {
+    let r = rpc();
+    let v = gql(
+        &r,
+        &format!("{{block(number:[{}]){{number}}}}", "1,".repeat(100_001)),
+    );
+    assert_eq!(
+        gql_error(&v),
+        "document has more than 100000 argument values and list elements"
+    );
+    let a = format!("{:#x}", Address::repeat_byte(1));
+    let t = format!("{:#x}", B256::repeat_byte(1));
+    let ask = |addresses: usize, topics: usize, positions: usize| {
+        let vars = json!({
+            "a": a, "as": vec![&a; addresses], "t": t, "tt": vec![vec![&t; topics]; positions],
+        });
+        let inline = format!(
+            "query($a:Address!,$t:Bytes32!){{logs(filter:{{addresses:[{}],topics:[{}]}}){{index}}}}",
+            vec!["$a"; addresses].join(","),
+            vec![format!("[{}]", vec!["$t"; topics].join(",")); positions].join(","),
+        );
+        let whole = "query($as:[Address!],$tt:[[Bytes32!]!]){logs(filter:{addresses:$as,topics:$tt}){index}}";
+        [inline.as_str(), whole].map(|q| {
+            let v = gql_vars(&r, q, vars.clone());
+            gql_error(&v).to_owned()
+        })
+    };
+    assert_eq!(ask(1000, 1000, 4), ["", ""]);
+    assert_eq!(
+        ask(1001, 1, 1),
+        ["exceed max addresses or topics per search position"; 2]
+    );
+    assert_eq!(ask(1, 1001, 1), ["exceed max topics"; 2]);
+    assert_eq!(ask(1, 1, 5), ["exceed max topics"; 2]);
+}
+
+#[test]
+fn graphql_large_legal_variables_still_run() {
+    let r = rpc();
+    let data = format!("0x{}", "ab".repeat(1_000_000));
+    let calls: String = (0..2)
+        .map(|i| format!("c{i}:call(data:{{to:$to,data:$d}}){{status}} "))
+        .collect();
+    let v = gql_vars(
+        &r,
+        &format!("query($to:Address,$d:Bytes){{block{{{calls}}}}}"),
+        json!({ "to": format!("{:#x}", Address::repeat_byte(2)), "d": data }),
+    );
+    assert!(v.get("errors").is_none(), "{}", gql_error(&v));
+    assert_eq!(v["data"]["block"]["c1"]["status"], "0x1", "{v}");
+    let v = gql_vars(
+        &r,
+        "query($f:Long,$t:Long,$d:Bytes){blocks(from:$f,to:$t){number call(data:{data:$d}){status}}}",
+        json!({ "f": 90, "t": 99, "d": format!("0x{}", "ab".repeat(500_000)) }),
+    );
+    assert_eq!(
+        v["data"]["blocks"].as_array().map(Vec::len),
+        Some(10),
+        "{}",
+        gql_error(&v)
+    );
+}
+
+fn gql_named(r: &Arc<Rpc>, query: &str, operation: Value) -> Value {
+    let body = json!({ "query": query, "operationName": operation }).to_string();
+    let reply = xone_rpc::graphql::serve(r, &r.new_conn(8), body.into_bytes());
+    serde_json::from_slice(reply.body.as_deref().unwrap_or(b"{}")).expect("json")
+}
+
+#[test]
+fn graphql_literal_arguments_are_checked_as_in_geth() {
+    let r = rpc();
+    for (q, want) in [
+        (
+            "{logs(filter:{fromBlok:1}){index}}",
+            "Argument \"filter\" has an invalid value.\nIn field \"fromBlok\": Unknown field.",
+        ),
+        (
+            "query($f:Long){logs(filter:{fromBlok:$f}){index}}",
+            "Argument \"filter\" has an invalid value.\nIn field \"fromBlok\": Unknown field.",
+        ),
+        (
+            "{block{logs(filter:{fromBlock:1}){index}}}",
+            "Argument \"filter\" has an invalid value.\nIn field \"fromBlock\": Unknown field.",
+        ),
+        (
+            "{block{estimateGas(data:{nonce:1})}}",
+            "Argument \"data\" has an invalid value.\nIn field \"nonce\": Unknown field.",
+        ),
+        (
+            "{pending{call(data:{tO:\"0x0000000000000000000000000000000000000001\"}){status}}}",
+            "Argument \"data\" has an invalid value.\nIn field \"tO\": Unknown field.",
+        ),
+        (
+            "{logs(filter:{fromBlock:1,fromBlock:2}){index}}",
+            "There can be only one input field named \"fromBlock\".",
+        ),
+        (
+            "query($f:FilterCriteria={fromBlock:1,fromBlock:2}){logs(filter:$f){index}}",
+            "There can be only one input field named \"fromBlock\".",
+        ),
+        (
+            "{block{call(data:{gas:1,gas:2}){status}}}",
+            "There can be only one input field named \"gas\".",
+        ),
+        (
+            "{block(number:1,number:2){number}}",
+            "There can be only one argument named \"number\".",
+        ),
+        (
+            "{logs(filter:{topics:[null]}){index}}",
+            "Argument \"filter\" has an invalid value.\nIn field \"topics\": In element \u{23}0: Expected \"[Bytes32!]!\", found null.",
+        ),
+        (
+            "{logs(filter:{topics:[[],[null]]}){index}}",
+            "Argument \"filter\" has an invalid value.\nIn field \"topics\": In element \u{23}1: In element \u{23}0: Expected \"Bytes32!\", found null.",
+        ),
+        (
+            "{logs(filter:{addresses:[null]}){index}}",
+            "Argument \"filter\" has an invalid value.\nIn field \"addresses\": In element \u{23}0: Expected \"Address!\", found null.",
+        ),
+        (
+            "{logs(filter:null){index}}",
+            "Argument \"filter\" has an invalid value.\nExpected \"FilterCriteria!\", found null.",
+        ),
+        (
+            "{logs(filter:[{}]){index}}",
+            "Argument \"filter\" has an invalid value.\nExpected \"FilterCriteria\", found not an object.",
+        ),
+        (
+            "{block{logs{index}}}",
+            "Field \"logs\" argument \"filter\" of type \"BlockFilterCriteria!\" is required but not provided.",
+        ),
+        (
+            "{block{call{status}}}",
+            "Field \"call\" argument \"data\" of type \"CallData!\" is required but not provided.",
+        ),
+        (
+            "{block{transactionAt(index:null){hash}}}",
+            "Argument \"index\" has an invalid value.\nExpected \"Long!\", found null.",
+        ),
+        (
+            "{block{transactionAt{hash}}}",
+            "Field \"transactionAt\" argument \"index\" of type \"Long!\" is required but not provided.",
+        ),
+        (
+            "{block{ommerAt(index:null){hash}}}",
+            "Argument \"index\" has an invalid value.\nExpected \"Long!\", found null.",
+        ),
+        (
+            "{block{ommerAt{hash}}}",
+            "Field \"ommerAt\" argument \"index\" of type \"Long!\" is required but not provided.",
+        ),
+    ] {
+        let v = gql(&r, q);
+        assert_eq!(gql_error(&v), want, "{q}: {v}");
+        assert!(v.get("data").is_none(), "{q}: {v}");
+    }
+    let t = format!("{:#x}", B256::repeat_byte(0x11));
+    for q in [
+        "{logs(filter:{topics:null,addresses:null,fromBlock:null}){index}}".to_owned(),
+        "{logs(filter:{topics:[[],[]]}){index}}".to_owned(),
+        format!("{{logs(filter:{{topics:\"{t}\"}}){{index}}}}"),
+        format!("{{logs(filter:{{topics:[\"{t}\"]}}){{index}}}}"),
+        "{logs(filter:{addresses:\"0x0000000000000000000000000000000000000001\"}){index}}"
+            .to_owned(),
+        "{block{call(data:{to:null}){status}}}".to_owned(),
+        "{block(number:null){number}}".to_owned(),
+        "{block{transactionAt(index:0){hash}}}".to_owned(),
+        "{block{transactionAt(index:-1){hash}}}".to_owned(),
+    ] {
+        let v = gql(&r, &q);
+        assert!(v.get("errors").is_none(), "{q}: {v}");
+    }
+    let v = gql_vars(
+        &r,
+        "query($f:FilterCriteria!){logs(filter:$f){index}}",
+        json!({ "f": { "fromBlok": 1 } }),
+    );
+    assert_eq!(v, json!({ "data": { "logs": [] } }));
+}
+
+#[test]
+fn graphql_runs_the_named_operation_as_geth() {
+    let r = rpc();
+    let two = "query A{block(number:1){number}} query B{block(number:2){number}}";
+    let number = |q: &str, name: Value| {
+        let v = gql_named(&r, q, name);
+        assert!(v.get("errors").is_none(), "{q}: {v}");
+        v["data"]["block"]["number"].clone()
+    };
+    assert_eq!(number(two, json!("A")), "0x1");
+    assert_eq!(number(two, json!("B")), "0x2");
+    let one = "query A{block(number:1){number}},,, # end";
+    assert_eq!(number(one, json!("A")), "0x1");
+    assert_eq!(number(one, json!("")), "0x1");
+    assert_eq!(number(one, Value::Null), "0x1");
+    let mixed = "mutation A{sendRawTransaction(data:\"0x12\")} query B{block(number:2){number}}";
+    assert_eq!(number(mixed, json!("B")), "0x2");
+    let v = gql_named(
+        &r,
+        "query A($n:Long!){block(number:$n){number}} query B{block(number:2){number}}",
+        json!("B"),
+    );
+    assert_eq!(v["data"]["block"]["number"], "0x2", "{v}");
+
+    let several = "more than one operation in query document and no operation name given";
+    let lone = "This anonymous operation must be the only defined operation.";
+    let b = "query B{block(number:2){number}}";
+    for (q, name, want) in [
+        (two.to_owned(), Value::Null, several),
+        (two.to_owned(), json!(""), several),
+        (two.to_owned(), json!("C"), "no operation with name \"C\""),
+        (one.to_owned(), json!("B"), "no operation with name \"B\""),
+        ("{chainID}".to_owned(), json!("B"), "no operation with name \"B\""),
+        (one.to_owned(), json!(5), "operationName must be a string"),
+        (String::new(), Value::Null, "no operations in query document"),
+        (format!("{{chainID}} {b}"), json!("B"), lone),
+        ("{chainID} {gasPrice}".to_owned(), Value::Null, lone),
+        (format!("{b} {b}"), json!("B"), "There can be only one operation named \"B\"."),
+        (
+            format!("query A{{block(number:$n){{number}}}} {b}"),
+            json!("B"),
+            "Variable \"$n\" is not defined by operation \"A\".",
+        ),
+        (
+            format!("query A($n:Nope){{block(number:$n){{number}}}} {b}"),
+            json!("B"),
+            "Unknown type \"Nope\".",
+        ),
+        (
+            format!("{b} query A{{logs(filter:{{x:1}}){{index}}}}"),
+            json!("B"),
+            "Argument \"filter\" has an invalid value.\nIn field \"x\": Unknown field.",
+        ),
+        (
+            format!("{b} query A{{x:gasPrice x:chainID}}"),
+            json!("B"),
+            "Fields \"x\" conflict because gasPrice and chainID are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+        ),
+        (
+            "{chainID} junk".to_owned(),
+            Value::Null,
+            "unexpected \"junk\", expecting a query or a mutation",
+        ),
+        (
+            "{chainID} fragment F on Block{number}".to_owned(),
+            Value::Null,
+            "unexpected \"fragment\", expecting a query or a mutation",
+        ),
+        ("{chainID} }".to_owned(), Value::Null, "expected a name"),
+        (
+            "queryA{chainID}".to_owned(),
+            Value::Null,
+            "unexpected \"queryA\", expecting a query or a mutation",
+        ),
+    ] {
+        let v = gql_named(&r, &q, name);
+        assert_eq!(gql_error(&v), want, "{q}: {v}");
+        assert!(v.get("data").is_none(), "{q}: {v}");
+    }
+}
+
+#[test]
+fn graphql_admission_follows_the_named_operation() {
+    use xone_rpc::server::Cost;
+    let r = rpc();
+    let conn = r.new_conn(8);
+    *conn.principal.lock().unwrap() = Some(xone_rpc::policy::Principal {
+        sub: Some("alice".into()),
+        methods: Some(vec!["graphql".into()]),
+    });
+    let q = "query A{chainID} mutation B{sendRawTransaction(data:\"0x12\")}";
+    let send = |name: &str| {
+        let body = json!({ "query": q, "operationName": name }).to_string();
+        let reply = xone_rpc::graphql::serve(&r, &conn, body.into_bytes());
+        serde_json::from_slice::<Value>(reply.body.as_deref().unwrap_or(b"{}")).expect("json")
+    };
+    assert_eq!(send("A"), json!({ "data": { "chainID": "0x33" } }));
+    assert_eq!(gql_error(&send("B")), "method not allowed");
+    let v = gql_named(&r, q, json!("B"));
+    let direct = gql(&r, "mutation{sendRawTransaction(data:\"0x12\")}");
+    assert_eq!(gql_error(&v), gql_error(&direct));
+    assert!(!gql_error(&v).is_empty(), "{v}");
+
+    let mut class = None;
+    for (name, want) in [("L", Cost::C2), ("A", Cost::C1)] {
+        let body = json!({
+            "query": "query L{logs(filter:{}){index}} query A{chainID}", "operationName": name,
+        });
+        xone_rpc::graphql::serve_classed(
+            &r,
+            &r.new_conn(8),
+            body.to_string().into_bytes(),
+            &AtomicBool::new(false),
+            |c| class = Some(c),
+        );
+        assert_eq!(class, Some(want), "{name}");
+    }
+}
+
+#[test]
+fn graphql_fields_under_one_alias_merge_or_conflict_as_in_geth() {
+    let r = rpc();
+    for (q, want) in [
+        (
+            "{block(number:1){number} block(number:1){gasUsed}}",
+            json!({ "block": { "number": "0x1", "gasUsed": "0x0" } }),
+        ),
+        (
+            "{block{pick:account(address:\"0x0000000000000000000000000000000000000001\"){address}} \
+             block{pick:account(address:\"0x0000000000000000000000000000000000000001\"){transactionCount} number}}",
+            json!({ "block": {
+                "pick": { "address": "0x0000000000000000000000000000000000000001", "transactionCount": "0x0" },
+                "number": "0x64",
+            } }),
+        ),
+        (
+            "{logs(filter:{fromBlock:1,toBlock:2}){index} logs(filter:{toBlock:2,fromBlock:1}){data}}",
+            json!({ "logs": [] }),
+        ),
+        (
+            "query($x:Long=3){a:block(number:$x){number} a:block(number:$x){gasUsed}}",
+            json!({ "a": { "number": "0x3", "gasUsed": "0x0" } }),
+        ),
+        (
+            "{a:block(number:1){number} b:block(number:2){number}}",
+            json!({ "a": { "number": "0x1" }, "b": { "number": "0x2" } }),
+        ),
+    ] {
+        assert_eq!(gql(&r, q), json!({ "data": want }), "{q}");
+    }
+    let args = "they have differing arguments";
+    for (q, alias, why) in [
+        (
+            "{a:block(number:1){number} a:block(number:2){number}}",
+            "a",
+            args,
+        ),
+        ("{block{number} block(number:1){number}}", "block", args),
+        (
+            "{block(number:1){number} block(number:1,hash:null){number}}",
+            "block",
+            args,
+        ),
+        (
+            "{block(number:1){number} block(number:\"1\"){number}}",
+            "block",
+            args,
+        ),
+        (
+            "{block(number:1){number} block(number:1.0){number}}",
+            "block",
+            args,
+        ),
+        (
+            "query($x:Long,$y:Long){a:block(number:$x){number} a:block(number:$y){number}}",
+            "a",
+            args,
+        ),
+        (
+            "query($x:Long){a:block(number:$x){number} a:block(number:null){number}}",
+            "a",
+            args,
+        ),
+        (
+            "mutation{sendRawTransaction(data:\"0x12\") sendRawTransaction(data:\"0x13\")}",
+            "sendRawTransaction",
+            args,
+        ),
+        (
+            "{a:gasPrice a:chainID}",
+            "a",
+            "gasPrice and chainID are different fields",
+        ),
+        (
+            "{block{x:number x:hash}}",
+            "x",
+            "number and hash are different fields",
+        ),
+        (
+            "{block(number:1){parent{x:number}} block(number:1){parent{x:gasLimit}}}",
+            "x",
+            "number and gasLimit are different fields",
+        ),
+    ] {
+        let v = gql(&r, q);
+        assert_eq!(
+            gql_error(&v),
+            format!("Fields \"{alias}\" conflict because {why}. Use different aliases on the fields to fetch both if this was intentional."),
+            "{q}: {v}"
+        );
+        assert!(v.get("data").is_none(), "{q}: {v}");
+    }
+}
+
+#[test]
+fn graphql_logs_refuse_a_range_that_ends_before_it_starts_as_geth() {
+    let r = rpc();
+    for (filter, alias) in [
+        ("{fromBlock:5,toBlock:3}", "logs"),
+        ("{fromBlock:5,toBlock:3}", "x"),
+        ("{fromBlock:500,toBlock:300}", "logs"),
+        ("{fromBlock:500}", "logs"),
+        ("{toBlock:5}", "logs"),
+    ] {
+        let v = gql(&r, &format!("{{{alias}:logs(filter:{filter}){{index}}}}"));
+        assert_eq!(
+            gql_error(&v),
+            "invalid from and to block combination: from > to",
+            "{filter}: {v}"
+        );
+        assert_eq!(v["errors"][0]["path"], json!([alias]), "{filter}: {v}");
+        assert_eq!(v.get("data"), Some(&Value::Null), "{filter}: {v}");
+    }
+    let v = gql_vars(
+        &r,
+        "query($f:FilterCriteria!){logs(filter:$f){index}}",
+        json!({ "f": { "fromBlock": 5, "toBlock": 3 } }),
+    );
+    assert_eq!(
+        gql_error(&v),
+        "invalid from and to block combination: from > to"
+    );
+    for filter in ["{fromBlock:5,toBlock:5}", "{fromBlock:95}", "{}"] {
+        let v = gql(&r, &format!("{{logs(filter:{filter}){{index}}}}"));
+        assert_eq!(v, json!({ "data": { "logs": [] } }), "{filter}");
+    }
+}
+
+#[test]
+fn log_index_methods_report_coverage_and_candidates() {
+    let chain = Arc::new(Chain::new(xone_chainspec::apothem(), 0));
+    let be = Backend {
+        chain: chain.clone(),
+        state: Arc::new(St),
+        pool: Arc::new(Pool),
+        net: Arc::new(Net),
+        consensus: Arc::new(Cons),
+    };
+    let mut r = Rpc::new(be, Limits::default());
+    Arc::get_mut(&mut r).expect("unshared").reg =
+        xone_rpc::policy::registry(&["logIndex".to_owned()]).expect("known namespace");
+    let filter = json!([{"fromBlock": "0x1", "toBlock": "0x9", "address": format!("{ACCT:#x}")}]);
+    let blocks = |r: &Rpc| ask(r, req(1, "logIndex_blockNumbers", filter.clone()));
+    assert_eq!(blocks(&r)["result"], Value::Null);
+    *chain.log_index.lock().unwrap() = Some((vec![3, 5], (2, 7)));
+    assert_eq!(
+        blocks(&r)["result"],
+        json!({"blocks": ["0x3", "0x5"], "coveredFrom": "0x2", "coveredTo": "0x7"})
+    );
+    let s = ask(&r, req(1, "logIndex_status", json!([])))["result"].clone();
+    assert_eq!(
+        (&s["version"], &s["coveredFrom"], &s["coveredTo"]),
+        (&json!("0x2"), &json!("0x2"), &json!("0x7")),
+        "{s}"
+    );
+    assert_eq!(
+        (&s["pendingBlocks"], &s["chunkSize"]),
+        (&json!("0x1"), &json!("0x10000"))
+    );
+    let m = ask(&r, req(1, "rpc_modules", json!([])));
+    assert_eq!(m["result"]["logIndex"], json!("1.0"), "{m}");
+}
+
+fn rpc_with_namespaces(ns: &[&str]) -> Arc<Rpc> {
+    let chain = Chain::new(xone_chainspec::apothem(), 0);
+    let be = Backend {
+        chain: Arc::new(chain),
+        state: Arc::new(St),
+        pool: Arc::new(Pool),
+        net: Arc::new(Net),
+        consensus: Arc::new(Cons),
+    };
+    let mut r = Rpc::new(be, Limits::default());
+    let rm = Arc::get_mut(&mut r).expect("unshared");
+    rm.reg = xone_rpc::policy::registry(&ns.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>())
+        .expect("known namespaces");
+    r
+}
+
+/// `admin_peerScores` is in the admin namespace only: with admin served it lists the peers
+/// the backend gives, worst score first as the backend orders them, and with admin off it is
+/// method-not-found.
+#[test]
+fn admin_peer_scores_is_admin_only_and_lists_each_peer() {
+    let r = rpc_with_namespaces(&["admin"]);
+    let v = ask(&r, req(1, "admin_peerScores", json!([])));
+    let rows = v["result"].as_array().expect("an array");
+    assert_eq!(rows.len(), 2, "{v}");
+    assert_eq!(rows[0]["id"], "aa");
+    assert_eq!(rows[0]["score"], 4);
+    assert_eq!(rows[0]["trusted"], false);
+    assert_eq!(rows[0]["banUntil"], 1_700_000_000u64);
+    assert_eq!(rows[1]["trusted"], true);
+    assert!(rows[1]["banUntil"].is_null(), "{v}");
+
+    let off = rpc_with_namespaces(&["trace"]);
+    let e = ask(&off, req(2, "admin_peerScores", json!([])));
+    assert_eq!(e["error"]["code"], -32601, "{e}");
+}
+
+/// Lane of each request class, seen through the production dispatch (serve): the thread that ran
+/// the handler names its lane.
+#[test]
+fn scans_and_archive_reads_run_on_their_own_lanes() {
+    let mut r = rpc_with(
+        Limits {
+            bucket_burst: 1 << 30,
+            bucket_per_sec: 1 << 30,
+            global_bucket_burst: 1 << 30,
+            global_bucket_per_sec: 1 << 30,
+            ..Limits::default()
+        },
+        0,
+    );
+    {
+        let rpc = Arc::get_mut(&mut r).expect("unshared");
+        for m in [
+            "eth_getLogs",
+            "debug_traceTransaction",
+            "eth_getBalance",
+            "engine_testLaneV1",
+        ] {
+            rpc.reg.add(m, xone_rpc::server::Cost::C0, |_, _| {
+                Ok(json!(std::thread::current()
+                    .name()
+                    .unwrap_or("")
+                    .to_string()))
+            });
+        }
+    }
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let lane = |m: &str| -> String {
+        let body = serde_json::to_vec(&req(1, m, json!([{}]))).expect("json");
+        let v: Value = rt.block_on(async {
+            let conn = r.new_conn(8);
+            let rep = r.serve(&conn, body).await;
+            serde_json::from_slice(&rep.body.expect("body")).expect("json")
+        });
+        v["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{m}: {v}"))
+            .to_string()
+    };
+    assert!(
+        lane("engine_testLaneV1").starts_with("xone-engine-rpc"),
+        "{}",
+        lane("engine_testLaneV1")
+    );
+    assert!(
+        lane("eth_getLogs").starts_with("xone-scan-rpc"),
+        "{}",
+        lane("eth_getLogs")
+    );
+    assert!(
+        lane("debug_traceTransaction").starts_with("xone-archive-rpc"),
+        "{}",
+        lane("debug_traceTransaction")
+    );
+    let public = lane("eth_getBalance");
+    assert!(
+        !public.starts_with("xone-scan-rpc") && !public.starts_with("xone-archive-rpc"),
+        "{public}"
+    );
+}
+
+/// `ots_traceTransaction` is a trace read: it runs on the archive lane. A batch runs on the scan
+/// or archive lane only when every member is of that class; a mixed batch stays on the default
+/// lane, so a public read batched with a scan is not queued behind scans. `batch_parallel` is 1
+/// so every member runs on the lane thread itself (parallel members run on unnamed scoped threads).
+#[test]
+fn ots_trace_uses_the_archive_lane_and_mixed_batches_stay_on_the_default_lane() {
+    let mut r = rpc_with(
+        Limits {
+            bucket_burst: 1 << 30,
+            bucket_per_sec: 1 << 30,
+            global_bucket_burst: 1 << 30,
+            global_bucket_per_sec: 1 << 30,
+            batch_parallel: 1,
+            ..Limits::default()
+        },
+        0,
+    );
+    {
+        let rpc = Arc::get_mut(&mut r).expect("unshared");
+        for m in [
+            "ots_traceTransaction",
+            "eth_getLogs",
+            "eth_feeHistory",
+            "debug_traceTransaction",
+            "eth_getBalance",
+        ] {
+            rpc.reg.add(m, xone_rpc::server::Cost::C0, |_, _| {
+                Ok(json!(std::thread::current()
+                    .name()
+                    .unwrap_or("")
+                    .to_string()))
+            });
+        }
+    }
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let send = |body: Value| -> Vec<String> {
+        let bytes = serde_json::to_vec(&body).expect("json");
+        let v: Value = rt.block_on(async {
+            let conn = r.new_conn(8);
+            let rep = r.serve(&conn, bytes).await;
+            serde_json::from_slice(&rep.body.expect("body")).expect("json")
+        });
+        match v {
+            Value::Array(items) => items
+                .iter()
+                .map(|i| {
+                    i["result"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{i}"))
+                        .to_string()
+                })
+                .collect(),
+            one => vec![one["result"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{one}"))
+                .to_string()],
+        }
+    };
+    let ots = send(req(1, "ots_traceTransaction", json!([{}])));
+    assert!(ots[0].starts_with("xone-archive-rpc"), "{ots:?}");
+
+    let scans = send(json!([
+        req(2, "eth_getLogs", json!([{}])),
+        req(3, "eth_feeHistory", json!([1, "latest", []])),
+    ]));
+    assert!(
+        scans.iter().all(|t| t.starts_with("xone-scan-rpc")),
+        "{scans:?}"
+    );
+    let traces = send(json!([
+        req(4, "debug_traceTransaction", json!([{}])),
+        req(5, "ots_traceTransaction", json!([{}])),
+    ]));
+    assert!(
+        traces.iter().all(|t| t.starts_with("xone-archive-rpc")),
+        "{traces:?}"
+    );
+
+    for mixed in [
+        json!([
+            req(6, "eth_getLogs", json!([{}])),
+            req(7, "eth_getBalance", json!([format!("{ACCT:?}"), "latest"])),
+        ]),
+        json!([
+            req(8, "ots_traceTransaction", json!([{}])),
+            req(9, "eth_getBalance", json!([format!("{ACCT:?}"), "latest"])),
+        ]),
+        json!([
+            req(10, "eth_getLogs", json!([{}])),
+            req(11, "debug_traceTransaction", json!([{}])),
+        ]),
+    ] {
+        let lanes = send(mixed.clone());
+        assert_eq!(lanes.len(), 2, "{mixed}: {lanes:?}");
+        assert!(
+            lanes
+                .iter()
+                .all(|t| !t.starts_with("xone-scan-rpc") && !t.starts_with("xone-archive-rpc")),
+            "mixed batch {mixed} ran on {lanes:?}"
+        );
+    }
+}
+
+/// A saturated scan lane (both workers held, its queue full) refuses only scans; Engine API
+/// calls and hot public state reads are still answered.
+#[test]
+fn a_saturated_scan_lane_does_not_block_engine_or_state_reads() {
+    let mut r = rpc_with(
+        Limits {
+            bucket_burst: 1 << 30,
+            bucket_per_sec: 1 << 30,
+            global_bucket_burst: 1 << 30,
+            global_bucket_per_sec: 1 << 30,
+            class_concurrency: [usize::MAX >> 4, 256, 256, 256],
+            ..Limits::default()
+        },
+        0,
+    );
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let started = Arc::new(AtomicU64::new(0));
+    {
+        let rpc = Arc::get_mut(&mut r).expect("unshared");
+        let (release, started) = (release.clone(), started.clone());
+        rpc.reg
+            .add("eth_getLogs", xone_rpc::server::Cost::C2, move |_, _| {
+                started.fetch_add(1, Ordering::SeqCst);
+                let (m, cv) = &*release;
+                let mut done = m.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+                Ok(json!([]))
+            });
+        rpc.reg
+            .add("engine_testLaneV1", xone_rpc::server::Cost::C0, |_, _| {
+                Ok(json!("engine"))
+            });
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let conn = Arc::new(r.new_conn(256));
+        // 2 workers + 64 queued fill the lane; send more so it is certainly full
+        let mut held = Vec::new();
+        for i in 0..70 {
+            let (r, conn) = (r.clone(), conn.clone());
+            held.push(tokio::spawn(async move {
+                let body = serde_json::to_vec(&req(i, "eth_getLogs", json!([{}]))).unwrap();
+                r.serve(&conn, body).await
+            }));
+        }
+        let t0 = std::time::Instant::now();
+        while started.load(Ordering::SeqCst) < 2 && t0.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 2, "scan workers running");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for (m, p) in [
+            ("engine_testLaneV1", json!([])),
+            ("eth_getBalance", json!([format!("{ACCT:?}"), "latest"])),
+            ("eth_blockNumber", json!([])),
+        ] {
+            let body = serde_json::to_vec(&req(100, m, p)).unwrap();
+            let rep = tokio::time::timeout(Duration::from_secs(3), r.serve(&conn, body))
+                .await
+                .unwrap_or_else(|_| panic!("{m} waited behind saturated scans"));
+            let v: Value = serde_json::from_slice(&rep.body.expect("body")).unwrap();
+            assert!(v.get("error").is_none(), "{m}: {v}");
+        }
+        // the scan lane itself refuses once full
+        // deadlines may drop queued scans from the count, so keep offering scans until the lane refuses one
+        let t1 = std::time::Instant::now();
+        let mut refused = None;
+        let mut id = 200;
+        while t1.elapsed() < Duration::from_secs(3) {
+            let (r2, conn2) = (r.clone(), conn.clone());
+            let body = serde_json::to_vec(&req(id, "eth_getLogs", json!([{}]))).unwrap();
+            id += 1;
+            if let Ok(rep) =
+                tokio::time::timeout(Duration::from_millis(200), r2.serve(&conn2, body)).await
+            {
+                let v: Value = serde_json::from_slice(&rep.body.expect("body")).unwrap();
+                if v["error"]["code"] == -32005 {
+                    refused = Some(v);
+                    break;
+                }
+            }
+        }
+        assert!(refused.is_some(), "a full scan lane refuses further scans");
+        let (m, cv) = &*release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+        for h in held {
+            let _ = h.await;
+        }
+    });
+}
+
+#[test]
+fn fee_history_reads_headers_only_without_reward_percentiles() {
+    let mut spec = xone_chainspec::apothem();
+    spec.london = xone_chainspec::ForkBlock::At(0);
+    spec.eip1559 = xone_chainspec::ForkBlock::At(0);
+    spec.gas2500x = xone_chainspec::ForkBlock::At(51);
+
+    let chain = Arc::new(Chain::new(spec.clone(), 0));
+    let r = Rpc::new(
+        Backend {
+            chain: chain.clone(),
+            state: Arc::new(St),
+            pool: Arc::new(Pool),
+            net: Arc::new(Net),
+            consensus: Arc::new(Cons),
+        },
+        Limits::default(),
+    );
+    let fh = |params: Value| ask(&r, req(1, "eth_feeHistory", params));
+
+    chain.block_reads.store(0, Ordering::Relaxed);
+    let no_pct = fh(json!(["0x5", "0x32", null]));
+    assert_eq!(
+        chain.block_reads.load(Ordering::Relaxed),
+        0,
+        "omitted rewardPercentiles must not read full blocks"
+    );
+
+    chain.block_reads.store(0, Ordering::Relaxed);
+    let empty_pct = fh(json!(["0x5", "0x32", []]));
+    assert_eq!(
+        chain.block_reads.load(Ordering::Relaxed),
+        0,
+        "empty rewardPercentiles must not read full blocks"
+    );
+    assert_eq!(no_pct["result"], empty_pct["result"]);
+
+    chain.block_reads.store(0, Ordering::Relaxed);
+    let with_pct = fh(json!(["0x5", "0x32", [50.0]]));
+    assert_eq!(
+        chain.block_reads.load(Ordering::Relaxed),
+        5,
+        "non-empty rewardPercentiles must read full blocks"
+    );
+    for field in [
+        "oldestBlock",
+        "baseFeePerGas",
+        "gasUsedRatio",
+        "baseFeePerBlobGas",
+        "blobGasUsedRatio",
+    ] {
+        assert_eq!(
+            empty_pct["result"][field], with_pct["result"][field],
+            "header-only field {field} must match full-block response"
+        );
+    }
+
+    // Ethereum rules parity
+    let eth_chain = Arc::new(Chain::new(spec.with_ethereum_rules(), 0));
+    let eth_r = Rpc::new(
+        Backend {
+            chain: eth_chain.clone(),
+            state: Arc::new(St),
+            pool: Arc::new(Pool),
+            net: Arc::new(Net),
+            consensus: Arc::new(Cons),
+        },
+        Limits::default(),
+    );
+    eth_chain.block_reads.store(0, Ordering::Relaxed);
+    let eth_empty = ask(&eth_r, req(1, "eth_feeHistory", json!(["0x4", "0x32", []])));
+    assert_eq!(eth_chain.block_reads.load(Ordering::Relaxed), 0);
+    let eth_pct = ask(
+        &eth_r,
+        req(1, "eth_feeHistory", json!(["0x4", "0x32", [25.0]])),
+    );
+    for field in [
+        "oldestBlock",
+        "baseFeePerGas",
+        "gasUsedRatio",
+        "baseFeePerBlobGas",
+        "blobGasUsedRatio",
+    ] {
+        assert_eq!(eth_empty["result"][field], eth_pct["result"][field]);
+    }
+}
+
+#[test]
+fn fee_history_missing_body_returns_header_not_found_parity() {
+    let mut spec = xone_chainspec::apothem();
+    spec.london = xone_chainspec::ForkBlock::At(0);
+    spec.eip1559 = xone_chainspec::ForkBlock::At(0);
+
+    let chain = Arc::new(Chain::new(spec, 0));
+    // Block 0x30 (48) has a retained header, but its body is pruned / not yet downloaded.
+    chain
+        .missing_bodies
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(0x30);
+
+    let r = Rpc::new(
+        Backend {
+            chain: chain.clone(),
+            state: Arc::new(St),
+            pool: Arc::new(Pool),
+            net: Arc::new(Net),
+            consensus: Arc::new(Cons),
+        },
+        Limits::default(),
+    );
+    let fh = |params: Value| ask(&r, req(1, "eth_feeHistory", params));
+
+    let err_with_pct = fh(json!(["0x5", "0x32", [50.0]]));
+    assert!(
+        err_with_pct.get("error").is_some(),
+        "missing body with rewardPercentiles must return an error: {err_with_pct}"
+    );
+
+    chain.block_reads.store(0, Ordering::Relaxed);
+    let err_null = fh(json!(["0x5", "0x32", null]));
+    assert_eq!(
+        chain.block_reads.load(Ordering::Relaxed),
+        0,
+        "missing-body check with null rewardPercentiles must not read full blocks"
+    );
+
+    chain.block_reads.store(0, Ordering::Relaxed);
+    let err_empty = fh(json!(["0x5", "0x32", []]));
+    assert_eq!(
+        chain.block_reads.load(Ordering::Relaxed),
+        0,
+        "missing-body check with [] rewardPercentiles must not read full blocks"
+    );
+
+    assert_eq!(
+        err_null, err_with_pct,
+        "null rewardPercentiles must match missing-body error"
+    );
+    assert_eq!(
+        err_empty, err_with_pct,
+        "[] rewardPercentiles must match missing-body error"
+    );
+}
+
+#[test]
+fn fee_history_warm_cache_reads_headers_only_with_reward_percentiles() {
+    let mut spec = xone_chainspec::apothem();
+    spec.london = xone_chainspec::ForkBlock::At(0);
+    spec.eip1559 = xone_chainspec::ForkBlock::At(0);
+    spec.gas2500x = xone_chainspec::ForkBlock::At(51);
+
+    let chain = Arc::new(Chain::new(spec, 0));
+    let r = Rpc::new(
+        Backend {
+            chain: chain.clone(),
+            state: Arc::new(St),
+            pool: Arc::new(Pool),
+            net: Arc::new(Net),
+            consensus: Arc::new(Cons),
+        },
+        Limits::default(),
+    );
+    let fh = |params: Value| ask(&r, req(1, "eth_feeHistory", params));
+
+    // Cold call populates the fee cache across all 5 blocks.
+    chain.block_reads.store(0, Ordering::Relaxed);
+    let cold = fh(json!(["0x5", "0x32", [25.0, 50.0, 75.0]]));
+    assert_eq!(chain.block_reads.load(Ordering::Relaxed), 5);
+
+    // Warm call with reward percentiles must read headers only (0 full block reads)
+    // and return byte-identical JSON.
+    chain.block_reads.store(0, Ordering::Relaxed);
+    let warm = fh(json!(["0x5", "0x32", [25.0, 50.0, 75.0]]));
+    assert_eq!(
+        chain.block_reads.load(Ordering::Relaxed),
+        0,
+        "warm fee_cache hit with rewardPercentiles must not read full blocks"
+    );
+    assert_eq!(cold["result"], warm["result"]);
+    let (hits, misses) = r.fee_cache.lock().unwrap().stats();
+    assert_eq!(hits, 5);
+    assert_eq!(misses, 5);
 }

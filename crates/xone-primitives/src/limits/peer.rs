@@ -84,6 +84,11 @@ impl PeerBudget {
             .saturating_sub(dt.saturating_mul(u64::from(self.limits.decay_per_min)))
     }
 
+    /// Whole penalty points at `now_ms` after decay, rounded down; read-only like `decayed_score`.
+    pub fn decayed_points(&self, now_ms: u64) -> u64 {
+        self.decayed_score(now_ms) / SCALE
+    }
+
     /// Records one offence. `Some` means: disconnect now and ban.
     pub fn record(&mut self, now_ms: u64, offence: Offence) -> Option<Disconnect> {
         let dt = now_ms.saturating_sub(self.last_ms);

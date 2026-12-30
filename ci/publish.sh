@@ -6,8 +6,8 @@
 #
 # Publishes dist/ exactly as ci/release.sh wrote and signed it; nothing in dist/ is written or
 # changed. First it checks `sha256sum -c SHA256SUMS` and `minisign -V` of SHA256SUMS.minisig with
-# the one pinned release key with the id XONE_PUBLISH_KEY_ID (default 0284F88EE0FDBA19, the key file is found
-# under keys/ by its own id; never the backup key, and no second signature) and stops if either fails, or if
+# one of the two pinned release keys 0284F88EE0FDBA19 and E5AFAF5A3CE3E869 (the key file is found
+# under keys/ by its own id; XONE_PUBLISH_KEY_ID narrows the check to one id; never the backup key, and no second signature) and stops if either fails, or if
 # the signed trusted comment and the provenance name different commits, or if the provenance commit is not on the
 # public repository (a read-only git ls-remote; not made in a --dry-run), or if dist/ is a ci/release.sh dry run
 # (DRY-RUN-NOT-FOR-RELEASE), or if SHA256SUMS does not list the CBOM xone-<ver>.cbom.json. Then it
@@ -114,34 +114,70 @@ printf '%s\n' "${sum_files[@]}" | grep -qxF "xone-$VERSION.cbom.json" \
   || die "SHA256SUMS does not list xone-$VERSION.cbom.json (the release CBOM from ci/release.sh)"
 (cd "$DIST" && sha256sum --strict --quiet -c SHA256SUMS >/dev/null 2>&1) \
   || die "SHA256SUMS does not verify against the files in $DIST"
-# One explicit signer per release, pinned by key id. XONE_PUBLISH_KEY_ID names the minisign key id that
-# SHA256SUMS.minisig must verify against; the default is 0284F88EE0FDBA19, the key that signs v0.2.20. The key
-# is read from the pinned release public keys under keys/ (xone-release-2026-v1.minisign.pub and
-# xone-release.minisign.pub): the one file whose own key id equals XONE_PUBLISH_KEY_ID. The backup key
-# (FBDFDB52E30E8421) is never accepted, exactly one key is checked, and a later release changes the id on
-# purpose.
-KEY_ID="${XONE_PUBLISH_KEY_ID:-0284F88EE0FDBA19}"
-[[ "$KEY_ID" =~ ^[0-9A-F]{16}$ ]] || die "XONE_PUBLISH_KEY_ID must be 16 upper-case hex digits"
-[ "$KEY_ID" != FBDFDB52E30E8421 ] || die "XONE_PUBLISH_KEY_ID is the backup key: the backup key never signs a release"
-KEY_FILE=""
-for cand in keys/xone-release-2026-v1.minisign.pub keys/xone-release.minisign.pub; do
-  [ -f "$cand" ] || continue
-  cid=$(python3 -I ci/key-id.py pub "$cand") || die "SHA256SUMS.minisig does not verify: $cand is not a minisign public key"
-  [ "$cid" = FBDFDB52E30E8421 ] && continue
-  if [ "$cid" = "$KEY_ID" ]; then KEY_FILE=$cand; break; fi
-done
+# One signer per release, pinned by key id. By default SHA256SUMS.minisig must verify against one of
+# two pinned release keys: 0284F88EE0FDBA19 (the key that signs v0.2.20) or E5AFAF5A3CE3E869 (the key that
+# signs v0.2.22-2). The key is read from the pinned release public keys under keys/ (xone-release-2026-v1.minisign.pub,
+# xone-release.minisign.pub, xone-release-2026-v2.minisign.pub and xone-release-2026-v3.minisign.pub): the one file
+# whose own key id equals the key id of the signature. XONE_PUBLISH_KEY_ID, when set, narrows the check to that one
+# key id. The backup key (FBDFDB52E30E8421) is never accepted, and a release is signed by one pinned key only.
+ACCEPTED_IDS="0284F88EE0FDBA19 E5AFAF5A3CE3E869"
+KEY_CANDIDATES="keys/xone-release-2026-v1.minisign.pub keys/xone-release.minisign.pub keys/xone-release-2026-v2.minisign.pub keys/xone-release-2026-v3.minisign.pub"
+EXPLICIT=0
+if [ -n "${XONE_PUBLISH_KEY_ID:-}" ]; then
+  EXPLICIT=1
+  KEY_ID=$XONE_PUBLISH_KEY_ID
+  [[ "$KEY_ID" =~ ^[0-9A-F]{16}$ ]] || die "XONE_PUBLISH_KEY_ID must be 16 upper-case hex digits"
+  [ "$KEY_ID" != FBDFDB52E30E8421 ] || die "XONE_PUBLISH_KEY_ID is the backup key: the backup key never signs a release"
+  ACCEPTED_IDS=$KEY_ID
+fi
+find_key() {  # sets KEY_FILE to the pinned release key file whose own id is $1, or leaves it empty
+  KEY_FILE=""
+  local cand cid
+  for cand in $KEY_CANDIDATES; do
+    [ -f "$cand" ] || continue
+    cid=$(python3 -I ci/key-id.py pub "$cand") || die "SHA256SUMS.minisig does not verify: $cand is not a minisign public key"
+    [ "$cid" = FBDFDB52E30E8421 ] && continue
+    if [ "$cid" = "$1" ]; then KEY_FILE=$cand; break; fi
+  done
+}
+if [ "$EXPLICIT" = 1 ]; then
+  find_key "$KEY_ID"
+  [ -n "$KEY_FILE" ] || die "SHA256SUMS.minisig does not verify: no pinned release key under keys/ has the key id $KEY_ID"
+else
+  # every default key must be pinned, so a missing key file is a refusal and not a silent narrowing
+  for id in $ACCEPTED_IDS; do
+    find_key "$id"
+    [ -n "$KEY_FILE" ] || die "SHA256SUMS.minisig does not verify: no pinned release key under keys/ has the key id $id"
+  done
+fi
+# XONE_MINISIGN_PUBKEY, when set, may only repeat a key that this run accepts.
+if [ -n "${XONE_MINISIGN_PUBKEY:-}" ]; then
+  env_ok=0
+  for id in $ACCEPTED_IDS; do
+    find_key "$id"
+    [ -n "$KEY_FILE" ] || continue
+    [ "$XONE_MINISIGN_PUBKEY" = "$(grep -v '^untrusted comment:' "$KEY_FILE" | head -n1 | tr -d '[:space:]')" ] && env_ok=1
+  done
+  [ "$env_ok" = 1 ] || die "SHA256SUMS.minisig does not verify: XONE_MINISIGN_PUBKEY differs from the pinned key ${ACCEPTED_IDS// / or }"
+fi
+[ -f "$DIST/SHA256SUMS.minisig" ] || die "SHA256SUMS.minisig does not verify: it is missing (an unsigned dist/ is not published)"
+[ ! -e "$DIST/SHA256SUMS.v2.minisig" ] || die "$DIST has SHA256SUMS.v2.minisig: a release is signed by one pinned key only"
+sig_id=$(python3 -I ci/key-id.py sig "$DIST/SHA256SUMS.minisig") || die "SHA256SUMS.minisig does not verify: it is not a minisign signature"
+KEY_ID=""
+for id in $ACCEPTED_IDS; do [ "$sig_id" = "$id" ] && KEY_ID=$id; done
+if [ -z "$KEY_ID" ]; then
+  if [ "$EXPLICIT" = 1 ]; then
+    die "SHA256SUMS.minisig does not verify with the pinned release key: it is by key $sig_id, not $ACCEPTED_IDS"
+  fi
+  die "SHA256SUMS.minisig does not verify with a pinned release key: it is by key $sig_id, not ${ACCEPTED_IDS// / or }"
+fi
+find_key "$KEY_ID"
 [ -n "$KEY_FILE" ] || die "SHA256SUMS.minisig does not verify: no pinned release key under keys/ has the key id $KEY_ID"
 PUB=$(grep -v '^untrusted comment:' "$KEY_FILE" | head -n1 | tr -d '[:space:]')
 if [ -f keys/xone-release.minisign.backup.pub ]; then
   backup=$(grep -v '^untrusted comment:' keys/xone-release.minisign.backup.pub | head -n1 | tr -d '[:space:]')
   [ "$PUB" != "$backup" ] || die "the pinned release key $KEY_FILE equals the backup key: the backup key never signs a release"
 fi
-[ -z "${XONE_MINISIGN_PUBKEY:-}" ] || [ "$XONE_MINISIGN_PUBKEY" = "$PUB" ] \
-  || die "SHA256SUMS.minisig does not verify: XONE_MINISIGN_PUBKEY differs from the pinned key $KEY_ID"
-[ -f "$DIST/SHA256SUMS.minisig" ] || die "SHA256SUMS.minisig does not verify: it is missing (an unsigned dist/ is not published)"
-[ ! -e "$DIST/SHA256SUMS.v2.minisig" ] || die "$DIST has SHA256SUMS.v2.minisig: a release is signed by one pinned key only"
-sig_id=$(python3 -I ci/key-id.py sig "$DIST/SHA256SUMS.minisig") || die "SHA256SUMS.minisig does not verify: it is not a minisign signature"
-[ "$sig_id" = "$KEY_ID" ] || die "SHA256SUMS.minisig does not verify with the pinned release key: it is by key $sig_id, not $KEY_ID"
 need_cmd minisign
 minisign -V -q -p "$KEY_FILE" -m "$DIST/SHA256SUMS" -x "$DIST/SHA256SUMS.minisig" >/dev/null 2>&1 \
   || die "SHA256SUMS.minisig does not verify with the pinned release key ($KEY_ID)"

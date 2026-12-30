@@ -1,9 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! EIP-8483 devnet-1 (sys-asm#62 `bc5fa024`, EIPs#12927 `93d91e25`) through the executor.
-//! The registration contracts and the leanXMSS verifier are installed only in this lab state.
-//! Their addresses are not constants of the node: the verifier address is the placeholder baked
-//! into the contract bytecode, and the registration code sits at the provisional predeploys the
-//! Bogota system calls already use. Chain 84831. Not chain 50, 51 or 5051.
+//! EIP-8483 devnet-1 (sys-asm `38c6ece0`, EIP-8483 `113fd339`) through the executor, with the
+//! contracts at their release addresses. The node calls the registration addresses from
+//! `hegotaDevnet1Time`. The verifier address is only in the contract bytecode. Chain 84831. Not chain 50, 51 or 5051.
 
 use alloy_primitives::{hex, keccak256, Address, Bytes, B256, U256};
 use k256::ecdsa::SigningKey;
@@ -15,10 +13,9 @@ use xone_state::Account;
 mod support;
 use support::World;
 
-const VALIDATOR: &str = "0x0000A087E18201ADFAB5F03B33CB571F7E158344";
-const BUILDER: &str = "0x00001D225E8C1148B8F9C412A514727F9808EE20";
-/// Placeholder CREATE2 address inside the pinned runtime (salt 42). Lab only.
-const VERIFIER: &str = "0x55A0529f56631235589839885Be55f8a40f704f8";
+const VALIDATOR: &str = "0x8874C93c00294137fc7f76089058d1cdf40A8483";
+const BUILDER: &str = "0xB02e5E352e1aBbD14eBB6968110CAc90270b8483";
+const VERIFIER: &str = "0x0435CdB9d078c10dD7bf49838f916C1A260c8483";
 const FEE: u128 = 500_000_000_000_000;
 const CHAIN: u64 = 84_831;
 
@@ -179,15 +176,13 @@ fn run(w: &World, txs: Vec<Bytes>, gas_limit: u64) -> Result<BlockOutcome, ExecE
         transactions: txs,
         uncles: vec![],
         withdrawals: Some(vec![]),
+        epoch_proof: None,
     };
     execute_unsealed(&spec(), w, &header, header.coinbase, &body, &parent, w)
 }
 
 fn registration() -> Vec<u8> {
-    hex::decode(
-        include_str!("../../../labs/pq/eip8483-reg/tests/fixtures/devnet1_validator.hex").trim(),
-    )
-    .unwrap()
+    hex::decode(include_str!("data/eip8483/devnet1_validator-registration.hex").trim()).unwrap()
 }
 
 fn request(out: &BlockOutcome, ty: u8) -> Vec<u8> {
@@ -206,17 +201,18 @@ fn lab_genesis_is_ethereum_rules_and_has_no_reward_gap() {
     assert!(spec.chain_id != 50 && spec.chain_id != 51 && spec.chain_id != 5051);
     assert!(spec.ethereum_rules);
     assert!(spec.is_bogota_at(1, 12));
+    assert_eq!(spec.hegota_devnet1_time, Some(0));
     assert!(xone_chainspec::reward_schedule_gaps(&spec).is_empty());
     let runtime = code("validator");
     assert!(
         runtime
             .windows(20)
             .any(|w| w == hex::decode(&VERIFIER[2..]).unwrap()),
-        "the runtime carries the lab verifier address"
+        "the runtime carries the verifier address"
     );
-    assert_eq!(runtime.len(), 562);
-    assert_eq!(code("builder").len(), 496);
-    assert_eq!(code("verifier").len(), 781);
+    assert_eq!(runtime.len(), 570);
+    assert_eq!(code("builder").len(), 504);
+    assert_eq!(code("verifier").len(), 908);
 }
 
 #[test]
@@ -238,8 +234,8 @@ fn a_valid_proof_registers_and_a_changed_byte_or_a_missing_verifier_reverts() {
         "registration logs {lens:?} gas {}",
         receipt.gas_used
     );
-    // Measured 16 Dec 2026 by this test (debug executor, not a release binary).
-    assert_eq!(receipt.gas_used, 638_354);
+    // Measured 22 Dec 2026 by this test (debug executor, not a release binary).
+    assert_eq!(receipt.gas_used, 638_336);
     eprintln!("DEVNET1_REG_GAS {}", receipt.gas_used);
 
     let mut flipped = data.clone();
@@ -264,10 +260,8 @@ fn a_valid_proof_registers_and_a_changed_byte_or_a_missing_verifier_reverts() {
 
 #[test]
 fn a_builder_proof_registers_and_a_changed_byte_or_a_missing_verifier_reverts() {
-    let data = hex::decode(
-        include_str!("../../../labs/pq/eip8483-reg/tests/fixtures/devnet1_builder.hex").trim(),
-    )
-    .unwrap();
+    let data =
+        hex::decode(include_str!("data/eip8483/devnet1_builder-registration.hex").trim()).unwrap();
     assert_eq!(data.len(), 2_352);
 
     let mut changed = data.clone();
@@ -311,7 +305,7 @@ fn a_consolidation_passes_with_no_verifier() {
         "consolidation logs {lens:?} gas {}",
         receipt.gas_used
     );
-    // Measured 16 Dec 2026 by this test. No verifier is installed.
+    // Measured 22 Dec 2026 by this test. No verifier is installed.
     assert_eq!(receipt.gas_used, 686_848);
     eprintln!("DEVNET1_CONSOLIDATION_GAS {}", receipt.gas_used);
 }

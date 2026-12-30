@@ -887,6 +887,7 @@ fn decode_block(
         transactions: txs.clone(),
         uncles,
         withdrawals,
+        epoch_proof: None,
     };
     Ok((header, txs, body))
 }
@@ -985,6 +986,7 @@ fn header_from_json(v: &Value, ethereum_layout: bool) -> Result<Header, Fail> {
         slot_number: v.get("slotNumber").and_then(num),
         layout: layout_of(ethereum_layout),
         next_validators: Bytes::new(),
+        epoch_proof_hash: None,
     })
 }
 

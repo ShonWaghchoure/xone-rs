@@ -183,6 +183,7 @@ fn run(number: u64, held: Owner) -> BlockOutcome {
         transactions: vec![call(&sender, spec.chain_id, PERMIT, permit_input(&owner)).into()],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     execute_unsealed(&spec, &w, &header, Address::ZERO, &body, &parent, &w).unwrap()
 }

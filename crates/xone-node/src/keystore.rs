@@ -256,6 +256,102 @@ pub fn local_signer(
     Ok((signer.address(), signer))
 }
 
+/// `xone pq register-candidate`: the candidate's keystore account as a signer. Unlike [`local_signer`],
+/// a password file that cannot be read is reported as `--password`.
+pub fn candidate_signer(
+    keystore: &Path,
+    password_file: &Path,
+) -> Result<(Address, impl xone_primitives::Signer), String> {
+    let pw = read_password_file(password_file).map_err(|e| format!("--password: {e}"))?;
+    let named = |e: String| format!("--keystore {}: {e}", keystore.display());
+    let json =
+        xone_signer::read_secret_file(keystore, MAX_KEY_FILE).map_err(|e| named(e.to_string()))?;
+    let signer =
+        xone_signer::local_keystore::decrypt(&json, &pw).map_err(|e| named(e.to_string()))?;
+    Ok((signer.address(), signer))
+}
+
+/// The most bytes read from a key file.
+const MAX_KEY_FILE: u64 = 64 * 1024;
+
+/// The algorithm id a PQ key file states. Nothing is decrypted.
+pub fn pq_key_algorithm(path: &Path) -> Result<u16, String> {
+    let raw = xone_signer::read_secret_file(path, MAX_KEY_FILE)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let v: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|e| format!("{}: invalid JSON: {e}", path.display()))?;
+    let alg = v
+        .get("algorithm")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| format!("{}: missing numeric 'algorithm' field", path.display()))?;
+    u16::try_from(alg).map_err(|_| format!("{}: algorithm id out of u16 range", path.display()))
+}
+
+/// The public key a PQ key file states (`--pq-key`). Nothing is decrypted.
+pub fn pq_key_public_key(path: &Path) -> Result<Vec<u8>, String> {
+    let raw = xone_signer::read_secret_file(path, MAX_KEY_FILE)
+        .map_err(|e| format!("--pq-key {}: {e}", path.display()))?;
+    xone_signer::pq_keystore::stored_public_key(&raw)
+        .map_err(|e| format!("--pq-key {}: {e}", path.display()))
+}
+
+/// The consensus PQ key of `path`, opened with the password of `password_file`.
+#[cfg(feature = "pq-devnet")]
+pub fn pq_open_key(
+    path: &Path,
+    password_file: &Path,
+) -> Result<xone_consensus::v2::hybrid::PqKey, String> {
+    let pw = read_password_file(password_file).map_err(|e| format!("--password: {e}"))?;
+    xone_consensus::v2::hybrid::PqKey::open(path, &pw)
+}
+
+/// What `xone pq derive-seed` may show of a derived seed: everything but the seed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqSeedReport {
+    pub scheme: &'static str,
+    pub algorithm_id: u16,
+    pub path: String,
+    pub fingerprint: [u8; 8],
+    pub seed_bytes: usize,
+    pub stateful: bool,
+}
+
+/// `xone pq derive-seed`: derives the ERC-8499 seed of `scheme` and `index` from the master seed in
+/// `seed_file` (raw bytes, or hex with `0x`) and reports its public data. The derived seed is wiped
+/// here. A stateful scheme needs the EIP-8559 `interchange` file.
+pub fn pq_seed_report(
+    seed_file: &str,
+    scheme: &str,
+    index: &str,
+    interchange: Option<&str>,
+) -> Result<PqSeedReport, String> {
+    use xone_signer::pq_hkdf::{derive_for_restore, PqScheme};
+    let raw = std::fs::read(seed_file).map_err(|e| format!("{seed_file}: {e}"))?;
+    let trimmed = std::str::from_utf8(&raw).ok().map(str::trim);
+    let seed: Vec<u8> = if let Some(s) = trimmed.and_then(|t| t.strip_prefix("0x")) {
+        alloy_primitives::hex::decode(s).map_err(|e| format!("{seed_file}: invalid hex: {e}"))?
+    } else {
+        raw
+    };
+    let scheme = PqScheme::parse(scheme).map_err(|e| e.to_string())?;
+    let index: u32 = index
+        .parse()
+        .map_err(|_| "--index must be a u32".to_string())?;
+    let interchange = interchange
+        .map(|p| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}")))
+        .transpose()?;
+    let d = derive_for_restore(&seed, scheme, index, interchange.as_deref())
+        .map_err(|e| e.to_string())?;
+    Ok(PqSeedReport {
+        scheme: d.scheme.name(),
+        algorithm_id: d.scheme.algorithm_id(),
+        path: d.path,
+        fingerprint: d.fingerprint,
+        seed_bytes: d.seed.len(),
+        stateful: d.scheme.is_stateful(),
+    })
+}
+
 /// `xone pq convert`: the `xone-pq-1` key file `in_path` rewritten as `xone-pq-2` under the same
 /// password (light or standard scrypt), after the MAC and the ML-DSA-65 pair check. The password
 /// file is read first; an error names the flag it belongs to (`--password` or `--in`).
@@ -299,6 +395,24 @@ pub fn pq_open_role_keys(
         Ok((role, xone_consensus::v2::hybrid::PqKey::open(&path, &pw)?))
     })
     .collect()
+}
+
+/// [`pq_open_role_keys`] of the `<prefix>-seal.json` file that `--pq.keyfile` names.
+#[cfg(feature = "pq-devnet")]
+pub fn pq_open_role_keys_of(
+    password_file: &Path,
+    seal_key_file: &str,
+) -> Result<
+    Vec<(
+        xone_primitives::pq_registry::Role,
+        xone_consensus::v2::hybrid::PqKey,
+    )>,
+    String,
+> {
+    let prefix = seal_key_file
+        .strip_suffix("-seal.json")
+        .ok_or_else(|| format!("--pq.keyfile {seal_key_file}: not a <prefix>-seal.json file"))?;
+    pq_open_role_keys(password_file, prefix)
 }
 
 /// The role file names of `xone pq keygen` and `xone pq register`, in registry role order.
@@ -370,8 +484,18 @@ pub fn pq_keygen_role_files_for(
 /// already there (a symlink included) is an error, never replaced. When any step fails, the files
 /// this call made are removed again, so a failed run leaves nothing that blocks the next one and
 /// no key whose hash was never shown.
-#[cfg(feature = "pq-devnet")]
 pub fn write_new_files(files: &[(PathBuf, String)]) -> Result<(), String> {
+    let raw: Vec<(PathBuf, Vec<u8>)> = files
+        .iter()
+        .map(|(p, s)| (p.clone(), s.as_bytes().to_vec()))
+        .collect();
+    write_new_bytes(&raw)
+}
+
+/// Writes each byte buffer as a new file at mode 0600, in order, then syncs the directory. A file
+/// that is already there (a symlink included) is an error, never replaced. When any step fails,
+/// the files this call made are removed again so a failed run leaves nothing behind.
+pub fn write_new_bytes(files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut made: Vec<&Path> = Vec::with_capacity(files.len());
@@ -385,7 +509,7 @@ pub fn write_new_files(files: &[(PathBuf, String)]) -> Result<(), String> {
                 .open(path)
                 .map_err(|e| format!("--out {shown}: {e}"))?;
             made.push(path);
-            f.write_all(body.as_bytes())
+            f.write_all(body)
                 .and_then(|()| f.sync_all())
                 .map_err(|e| format!("--out {shown}: {e}"))?;
         }
@@ -701,3 +825,169 @@ pub fn ledger_sign(path: &str, json: &str) -> Result<(Vec<u8>, alloy_primitives:
 
 #[cfg(all(test, feature = "ledger"))]
 mod ledger_sign_tests;
+
+/// `xone pq leansig-rotate`: the validator's current ML-DSA candidate key `<prefix>-seal.json` and a
+/// leanSig `0x0017` key `<prefix>-leansig.json` over leaves `first..=last` (the node loads that file
+/// beside the role keys). An existing leanSig file is opened, never overwritten; a new one is made
+/// from the operating-system random source, mode 0600, read back with its key pair check.
+#[cfg(feature = "pq-devnet")]
+pub fn leansig_rotation_keys(
+    prefix: &str,
+    password_file: &Path,
+    (first, last): (u32, u32),
+    light: bool,
+) -> Result<
+    (
+        PathBuf,
+        xone_consensus::v2::hybrid::PqKey,
+        xone_consensus::v2::hybrid::LeanSigKey,
+    ),
+    String,
+> {
+    use xone_consensus::v2::hybrid::{LeanSigKey, PqKey};
+    let pw = read_password_file(password_file).map_err(|e| format!("--password: {e}"))?;
+    let owner = PqKey::open(Path::new(&format!("{prefix}-seal.json")), &pw)?;
+    let out = PathBuf::from(format!("{prefix}-leansig.json"));
+    if !out.is_file() {
+        new_leansig_key_file(&out, &pw, (first, last), light)?;
+    }
+    let key = LeanSigKey::open(&out, &pw)?;
+    Ok((out, owner, key))
+}
+
+/// `xone pq leansig-rotate --auth leansig`: the current leanSig key `<prefix>-leansig.json` on a
+/// scratch copy of its cache (the running node's cache stays where it is; the copy goes when the
+/// guard drops) and the next key `out` (default `<prefix>-leansig-next.json`). An existing next
+/// key is opened, never overwritten; a new one is made from the operating-system random source,
+/// mode 0600, with its cache. The next key must be another file than the current one.
+#[cfg(feature = "pq-devnet")]
+pub fn leansig_self_rotation_keys(
+    prefix: &str,
+    out: &Path,
+    password_file: &Path,
+    (first, last): (u32, u32),
+    light: bool,
+) -> Result<
+    (
+        xone_consensus::v2::hybrid::ScratchLeanSigKey,
+        xone_consensus::v2::hybrid::LeanSigKey,
+    ),
+    String,
+> {
+    use xone_consensus::v2::hybrid::LeanSigKey;
+    let current = PathBuf::from(format!("{prefix}-leansig.json"));
+    if out == current {
+        return Err(
+            "--out is the current leanSig key file: the next key needs its own file".into(),
+        );
+    }
+    let pw = read_password_file(password_file).map_err(|e| format!("--password: {e}"))?;
+    let old = LeanSigKey::open_scratch(&current, &pw)?;
+    let new = match out.is_file() {
+        true => LeanSigKey::open(out, &pw)?,
+        false => new_leansig_key_file(out, &pw, (first, last), light)?,
+    };
+    Ok((old, new))
+}
+
+/// A new leanSig `0x0017` key over leaves `first..=last` from the operating-system random source,
+/// written to `out` as an `xone-pq-2` keystore under `pw` (mode 0600, never over an existing file).
+/// Returns the key it built, so the caller does not hash every leaf a second time.
+#[cfg(feature = "pq-devnet")]
+pub fn new_leansig_key_file(
+    out: &Path,
+    pw: &xone_signer::Password,
+    range: (u32, u32),
+    light: bool,
+) -> Result<xone_consensus::v2::hybrid::LeanSigKey, String> {
+    new_lean_key_file(xone_consensus::v2::hybrid::Lean::V06, out, pw, range, light)
+}
+
+/// [`new_leansig_key_file`] for the leanSig scheme `lane` (`0x0017` or `0x0018`).
+#[cfg(feature = "pq-devnet")]
+pub fn new_lean_key_file(
+    lane: xone_consensus::v2::hybrid::Lean,
+    out: &Path,
+    pw: &xone_signer::Password,
+    (first, last): (u32, u32),
+    light: bool,
+) -> Result<xone_consensus::v2::hybrid::LeanSigKey, String> {
+    use std::io::{Read as _, Write as _};
+    use xone_consensus::v2::hybrid::LeanSigKey;
+    let mut secret = zeroize::Zeroizing::new([0u8; 40]);
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut secret[..32]))
+        .map_err(|e| format!("random: {e}"))?;
+    secret[32..36].copy_from_slice(&first.to_be_bytes());
+    secret[36..40].copy_from_slice(&last.to_be_bytes());
+    // through the key cache beside the file: the first start of a node loads it, it does not hash
+    // every leaf again (minutes for 2^20 leaves and more)
+    let key = LeanSigKey::from_secret_cached_of(lane, &secret[..], &LeanSigKey::cache_path(out))
+        .ok_or("leanSig key build failed")?;
+    let kdf = match light {
+        true => xone_signer::keystore_dir::Kdf::Light,
+        false => xone_signer::keystore_dir::Kdf::Standard,
+    };
+    let json = xone_signer::pq_keystore::encrypt(lane.id(), &secret[..], key.public_key(), pw, kdf)
+        .map_err(|e| e.to_string())?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    f.write_all(json.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(key)
+}
+
+/// `xone pq mldsa-rotate`: the validator's current ML-DSA candidate key `<dir>/<name>-seal.json`
+/// and a fresh ML-DSA-65 candidate key of the same file name in `out_dir`, beside copies of the
+/// current `-vote.json` and `-timeout.json` siblings, so a node pointed at the new seal file finds
+/// its role keys. An existing new key is opened, never overwritten; a new one is made from the
+/// operating-system random source, mode 0600. The new key must differ from the current one.
+#[cfg(feature = "pq-devnet")]
+pub fn mldsa_rotation_keys(
+    seal: &Path,
+    out_dir: &Path,
+    password_file: &Path,
+    light: bool,
+) -> Result<
+    (
+        PathBuf,
+        xone_consensus::v2::hybrid::PqKey,
+        xone_consensus::v2::hybrid::PqKey,
+    ),
+    String,
+> {
+    use xone_consensus::v2::hybrid::{new_key_file_for, PqKey, ML_DSA_65};
+    let name = seal
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| n.ends_with("-seal.json"))
+        .ok_or("--pq.keyfile must be the <prefix>-seal.json key")?;
+    let pw = read_password_file(password_file).map_err(|e| format!("--password: {e}"))?;
+    let owner = PqKey::open(seal, &pw)?;
+    let out = out_dir.join(name);
+    if out.symlink_metadata().is_err() {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut_slice()).map_err(|e| format!("no system randomness: {e}"))?;
+        let (json, _) = new_key_file_for(ML_DSA_65, &seed, &pw, kdf(light))?;
+        let mut files = vec![(out.clone(), json)];
+        for role in ["vote", "timeout"] {
+            let from = seal.with_file_name(name.replace("-seal.json", &format!("-{role}.json")));
+            let to = out_dir.join(from.file_name().unwrap_or_default());
+            if from.is_file() && to.symlink_metadata().is_err() {
+                let body = std::fs::read_to_string(&from)
+                    .map_err(|e| format!("{}: {e}", from.display()))?;
+                files.push((to, body));
+            }
+        }
+        write_new_files(&files)?;
+    }
+    let new = PqKey::open(&out, &pw)?;
+    if new.public_key() == owner.public_key() {
+        return Err(format!("{}: the same key as --pq.keyfile", out.display()));
+    }
+    Ok((out, owner, new))
+}

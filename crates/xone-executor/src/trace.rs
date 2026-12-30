@@ -1184,6 +1184,8 @@ pub struct Frame {
     pub value: Option<U256>,
     pub gas: u64,
     pub gas_used: u64,
+    pub regular_gas_used: Option<u64>,
+    pub state_gas_used: Option<i64>,
     pub input: Bytes,
     pub output: Option<Bytes>,
     pub error: Option<String>,
@@ -1205,7 +1207,7 @@ pub struct FrameLog {
 }
 
 /// geth `prestateTracerConfig`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct PrestateConfig {
     pub diff_mode: bool,
     pub disable_code: bool,
@@ -1256,6 +1258,8 @@ pub struct CallTracer {
     last_step: Option<crate::call::HaltStep>,
     /// Bytes of the frames, inputs, outputs and logs kept so far (see [`MAX_TRACE_BYTES`]).
     bytes: usize,
+    /// A lower byte limit than [`MAX_TRACE_BYTES`], when the caller sets one.
+    max_bytes: Option<usize>,
     /// The byte limit was reached: a frame with the error `trace limit` marks where, and no later
     /// frame, log or self-destruct is kept.
     pub(crate) cut: bool,
@@ -1267,6 +1271,8 @@ pub struct CallTracer {
     log_marks: Vec<u64>,
     /// The SELFDESTRUCT a revm step is about to run (see [`HookState`]).
     selfdestructs: HookState,
+    /// Monad: a failed frame keeps its logs, and they keep their place in the log index.
+    keep_failed_logs: bool,
 }
 
 impl CallTracer {
@@ -1285,9 +1291,28 @@ impl CallTracer {
         }
     }
 
+    /// Cut the trace (`trace limit` frame) once about `n` bytes are kept, if below [`MAX_TRACE_BYTES`].
+    #[must_use]
+    pub fn with_max_bytes(mut self, n: usize) -> Self {
+        self.max_bytes = Some(n.min(MAX_TRACE_BYTES));
+        self
+    }
+
+    /// Logs of failed frames stay in the trace and in the log count (the Monad node's tracer).
+    #[must_use]
+    pub fn with_failed_logs(mut self) -> Self {
+        self.keep_failed_logs = true;
+        self
+    }
+
     /// The tree of the transaction just run; the top frame carries the transaction's gas limit and
     /// the gas it used after refunds, as geth's `OnTxEnd` sets them. Resets the tracer.
-    pub fn finish(&mut self, gas_limit: u64, gas_used: u64) -> Option<Frame> {
+    pub fn finish(
+        &mut self,
+        gas_limit: u64,
+        gas_used: u64,
+        gas_dims: Option<(u64, u64)>,
+    ) -> Option<Frame> {
         self.stack.clear();
         self.skipped = 0;
         self.bytes = 0;
@@ -1297,12 +1322,19 @@ impl CallTracer {
         let mut f = self.done.take()?;
         f.gas = gas_limit;
         f.gas_used = gas_used;
+        match gas_dims {
+            Some((regular, state)) => {
+                f.regular_gas_used = Some(regular);
+                f.state_gas_used = Some(i64::try_from(state).unwrap_or(i64::MAX));
+            }
+            None => clear_gas_dims(&mut f),
+        }
         Some(f)
     }
 
     /// Whether the next frame's input is still kept.
     fn keeps(&self) -> bool {
-        !self.cut && self.bytes <= MAX_TRACE_BYTES
+        !self.cut && self.bytes <= self.max_bytes.unwrap_or(MAX_TRACE_BYTES)
     }
 
     fn open(&mut self, mut f: Frame) {
@@ -1324,7 +1356,8 @@ impl CallTracer {
     }
 
     /// geth `callFrame.processOutput` and `OnExit`.
-    fn close(&mut self, r: InstructionResult, output: &Bytes, gas_left: u64, created: bool) {
+    fn close(&mut self, x: &Exit<'_>, created: bool) {
+        let (r, output, gas_left) = (x.result, x.output, x.gas_left);
         if self.skipped > 0 {
             self.skipped -= 1;
             return;
@@ -1372,7 +1405,9 @@ impl CallTracer {
                 f.error = Some(format!("{r:?}"));
             }
         }
-        if f.error.is_some() && self.with_log {
+        f.regular_gas_used = Some(f.gas_used.saturating_sub(x.state_spilled));
+        f.state_gas_used = Some(x.state_gas);
+        if f.error.is_some() && self.with_log && !self.keep_failed_logs {
             clear_logs(&mut f);
         }
         match self.stack.last_mut() {
@@ -1380,6 +1415,12 @@ impl CallTracer {
             None => self.done = Some(f),
         }
     }
+}
+
+fn clear_gas_dims(f: &mut Frame) {
+    f.regular_gas_used = None;
+    f.state_gas_used = None;
+    f.calls.iter_mut().for_each(clear_gas_dims);
 }
 
 /// geth `clearFailedLogs`: a failed frame and all its descendants keep no logs.
@@ -1423,7 +1464,7 @@ impl Tracer for CallTracer {
     fn exit(&mut self, x: &Exit<'_>) {
         // the journal drops the logs of a frame that fails, as geth's `logSize` does
         if let Some(mark) = self.log_marks.pop() {
-            if !x.result.is_ok() {
+            if !x.result.is_ok() && !self.keep_failed_logs {
                 self.tx_logs = mark;
             }
         }
@@ -1433,7 +1474,7 @@ impl Tracer for CallTracer {
                 f.to = x.created;
             }
         }
-        self.close(x.result, x.output, x.gas_left, create);
+        self.close(x, create);
     }
 
     fn log(&mut self, log: &Log) {
@@ -1468,6 +1509,8 @@ impl Tracer for CallTracer {
                 from: contract,
                 to: Some(target),
                 value: Some(value),
+                regular_gas_used: Some(0),
+                state_gas_used: Some(0),
                 ..Frame::default()
             });
         }
@@ -1523,7 +1566,7 @@ impl<CTX: ReadState> Inspector<CTX, EthInterpreter> for CallTracer {
 }
 
 /// The values of an account in the state under the transaction (`db`, before the commit).
-fn before<DB: Database>(db: &mut DB, a: Address) -> Result<PreAccount, DB::Error> {
+pub(crate) fn before<DB: Database>(db: &mut DB, a: Address) -> Result<PreAccount, DB::Error> {
     let Some(info) = db.basic(a)? else {
         return Ok(PreAccount {
             balance: Some(U256::ZERO),
@@ -1779,12 +1822,16 @@ impl TxTracer {
         &mut self,
         gas_limit: u64,
         gas_used: u64,
+        gas_dims: Option<(u64, u64)>,
         failed: bool,
         output: Bytes,
     ) -> Option<TxTrace> {
         self.entered = false;
         match self.kind? {
-            TraceKind::Call { .. } => self.call.finish(gas_limit, gas_used).map(TxTrace::Call),
+            TraceKind::Call { .. } => self
+                .call
+                .finish(gas_limit, gas_used, gas_dims)
+                .map(TxTrace::Call),
             TraceKind::Struct(_) => Some(TxTrace::Struct(StructResult {
                 gas: gas_used,
                 failed,
@@ -2292,7 +2339,7 @@ mod log_index {
         })
         .unwrap();
         drop(evm);
-        let Some(TxTrace::Erc7562(f)) = t.finish(1_000_000, 0, false, Bytes::new()) else {
+        let Some(TxTrace::Erc7562(f)) = t.finish(1_000_000, 0, None, false, Bytes::new()) else {
             panic!("no erc7562 frame")
         };
         let idx: Vec<_> = f.call.logs.iter().map(|l| l.index).collect();
@@ -2342,7 +2389,7 @@ mod log_index {
         })
         .unwrap();
         drop(evm);
-        let f = t.finish(0, 0).unwrap();
+        let f = t.finish(0, 0, None).unwrap();
         // the child's log is left out of the trace but still counts: 3 + 2
         assert_eq!(f.logs.iter().map(|l| l.index).collect::<Vec<_>>(), [3, 5]);
     }
@@ -2398,7 +2445,7 @@ mod log_index {
         })
         .unwrap();
         drop(evm);
-        let f = t.finish(0, 0).unwrap();
+        let f = t.finish(0, 0, None).unwrap();
         assert!(f.logs.is_empty(), "parent does not log");
         assert_eq!(f.calls.len(), 2);
         assert_eq!(f.calls[0].error.as_deref(), Some("execution reverted"));

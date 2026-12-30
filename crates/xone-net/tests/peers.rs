@@ -147,7 +147,7 @@ async fn next_msg(rx: &mut Receiver<Event>) -> (PeerId, Message) {
 
 async fn expect_disconnected(rx: &mut Receiver<Event>, who: PeerId) {
     loop {
-        if matches!(next_event(rx).await, Event::Disconnected { peer } if peer == who) {
+        if matches!(next_event(rx).await, Event::Disconnected { peer, .. } if peer == who) {
             return;
         }
     }
@@ -1940,4 +1940,30 @@ async fn a_vote_in_a_six_node_mesh_is_sent_at_most_twice_per_link_and_handled_on
     }
     let n = sends.load(Ordering::SeqCst);
     assert!(n <= 2 * LINKS.len(), "{n} sends for one vote");
+}
+
+/// A snap sync records why a peer left; the event must carry the remote `TooManyPeers` reason.
+#[tokio::test]
+async fn a_remote_too_many_peers_disconnect_is_reported_on_the_event() {
+    let (node, mut rx) = Peers::new(cfg(), key(1));
+    let mut fake = join(&node, key(2)).await;
+    let who = peer_id(&key(2));
+    loop {
+        if matches!(next_event(&mut rx).await, Event::Connected { peer, .. } if peer == who) {
+            break;
+        }
+    }
+    fake.conn
+        .disconnect(DisconnectReason::TooManyPeers)
+        .await
+        .unwrap();
+    loop {
+        match next_event(&mut rx).await {
+            Event::Disconnected { peer, reason } if peer == who => {
+                assert_eq!(reason, DisconnectReason::TooManyPeers);
+                break;
+            }
+            _ => {}
+        }
+    }
 }

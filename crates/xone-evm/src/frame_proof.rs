@@ -13,7 +13,9 @@
 //! transaction invalid; the caller turns `false` into that error.
 
 use crate::frame::{Mode, Profile, FRAME_ENTRY_POINT};
-use crate::frame_claim::{protocol_gas_on, protocol_verify_on, resolve_claim};
+use crate::frame_claim::{
+    protocol_gas_on, protocol_verify_on, resolve_claim, resolve_encoded_claim,
+};
 use crate::frame_exec::{ExecLoop, COLD_ACCOUNT_ACCESS, WARM_ACCESS};
 use crate::handler::{XdcCtx, XdcError, XdcEvm, XdcHandler};
 use crate::journal::StorageProbe;
@@ -196,6 +198,16 @@ pub mod counters {
 
     /// The fixed `key || msg || proof` length of a verifier under `profile`.
     pub(crate) fn input_len(profile: crate::frame::Profile, verifier: Address) -> Option<usize> {
+        if profile.length_prefixed_claims() {
+            let p = profile.lean_sphincs();
+            return match verifier {
+                SECP256K1_VERIFIER => Some(131),
+                LEANSPHINCS_VERIFIER => {
+                    Some(2 + p.public_key_len + p.message_len + p.signature_len)
+                }
+                _ => None,
+            };
+        }
         match verifier {
             SECP256K1_VERIFIER => Some(129),
             LEANSPHINCS_VERIFIER => Some(crate::frame_claim::leansphincs_input_len(profile)),
@@ -237,15 +249,33 @@ pub fn protocol_proof_holds(
     sig_hash_40: [u8; 40],
 ) -> Option<bool> {
     protocol_gas_on(profile, target)?;
-    let Some((key, msg, proof)) = resolve_claim(data, sig_hash) else {
+    let Some(input) = verifier_input(profile, target, data, sig_hash, sig_hash_40) else {
         return Some(false);
     };
-    protocol_proof(
+    protocol_proof(profile, target, &input, budget)
+}
+
+fn verifier_input(
+    profile: Profile,
+    target: Address,
+    data: &[u8],
+    sig_hash: B256,
+    sig_hash_40: [u8; 40],
+) -> Option<Vec<u8>> {
+    if profile.length_prefixed_claims() {
+        let mut input = resolve_encoded_claim(data, &sig_hash_40)?;
+        input.extend_from_slice(&data[input.len()..]);
+        return Some(input);
+    }
+    let (key, msg, proof) = resolve_claim(data, sig_hash)?;
+    Some(claim_input_on(
         profile,
         target,
-        &claim_input_on(profile, target, key, msg, proof, sig_hash_40),
-        budget,
-    )
+        key,
+        msg,
+        proof,
+        sig_hash_40,
+    ))
 }
 
 /// The protocol verifier input `key || msg || proof`. On the 160-bit leanSPHINCS profile a claim
@@ -259,7 +289,7 @@ fn claim_input_on(
     proof: &[u8],
     sig_hash_40: [u8; 40],
 ) -> Vec<u8> {
-    if profile == crate::frame::Profile::Hegota0Lean160
+    if profile.uses_shake256_40()
         && target == crate::frame_claim::LEANSPHINCS_VERIFIER
         && msg.as_slice() == &sig_hash_40[..32]
     {
@@ -283,10 +313,15 @@ fn run_proof<DB: Database + StorageProbe, I>(
     let profile = f.tx.profile;
     debug_assert_eq!(frame.mode, Mode::Proof);
     let target = f.tx.target(&frame);
-    let Some((key, msg, proof)) = resolve_claim(&frame.data, f.signature_hash) else {
+    let Some(input) = verifier_input(
+        profile,
+        target,
+        &frame.data,
+        f.signature_hash,
+        f.signature_hash_40,
+    ) else {
         return Ok(Some(false));
     };
-    let input = claim_input_on(profile, target, key, msg, proof, f.signature_hash_40);
     let budget = frame.execution_gas;
 
     if let Some(holds) = protocol_proof(profile, target, &input, budget) {

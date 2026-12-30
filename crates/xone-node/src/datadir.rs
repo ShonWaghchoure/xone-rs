@@ -49,7 +49,53 @@ pub const MARKER: &str = "xone-chain.json";
 /// and the five time rows `xone.eip8131_time`, `xone.eip3298_time`, `xone.eip7709_time`,
 /// `xone.eip8116_time`, `xone.eip8151_base_2800_time`) are recorded; an older marker takes the
 /// build's values.
-pub const SCHEDULE_VERSION: u32 = 17;
+/// 19: `xone.hegota_devnet1_time` is recorded for the hegota-devnet-1 frame profile row.
+/// 20: the extended measured-gas row (`xone.pq_extended_measured_gas_block`) is recorded; an older
+/// marker takes the build's value, refused when that block is at or below the head
+/// ([`refuse_pq_tx_backfill`]).
+/// 21: the WP v0.6 sidecar row (`xone.pq_v06_sidecar_block`) is recorded; an older marker takes the
+/// build's value, refused when that block is at or below the head ([`refuse_pq_tx_backfill`]).
+/// 22: the block ECDSA freeze row (`xone.pq_ecdsa_freeze_block`) is recorded; an older marker takes
+/// the build's value, refused when that block is at or below the head ([`refuse_pq_tx_backfill`]).
+/// 23: the frame ECDSA freeze row (`xone.pq_frame_ecdsa_freeze_block`) is recorded; an older marker
+/// takes the build's value, refused when that block is at or below the head
+/// ([`refuse_pq_tx_backfill`]).
+/// 24: record the v0.5 equivocation policy and the configured TRC21 issuer.
+/// 25: the `gap_commit` chain-spec epoch fallback row (`xone.pq_gap_commit_spec_epoch_block`) is
+/// recorded; an older marker takes the build's value, refused when that block is at or below the
+/// head ([`refuse_pq_tx_backfill`]).
+/// 26: the post-freeze PQ onboarding row (`xone.pq_post_freeze_onboarding_block`) is recorded;
+/// an older marker takes the build's value, refused when that block is at or below the head
+/// ([`refuse_pq_tx_backfill`]).
+/// 27: the devnet treasury funding rows (`xone.pq_devnet_treasury_fund_block` and
+/// `xone.pq_devnet_treasury_fund`) are recorded; an older marker takes the build's value, refused
+/// when that block is at or below the head ([`refuse_pq_tx_backfill`]).
+/// 28: the v0.6 seal proof row (`xone.pq_v06_seal_proof_block`) is recorded; an older marker
+/// takes the build's value, refused when that block is at or below the head
+/// ([`refuse_pq_tx_backfill`]).
+/// 29: the leanSig `0x0017` row (`xone.pq_leansig_v06_block`) is recorded; an older marker takes
+/// the build's value, refused when that block is at or below the head ([`refuse_pq_tx_backfill`]).
+/// 30: the devnet treasury funding list rows (`xone.pq_devnet_treasury_funds.<block>`) are
+/// recorded; an older marker takes the build's value, refused when an entry's block is at or
+/// below the head ([`refuse_pq_tx_backfill`]). A later entry added ahead of the head is a schedule
+/// change (`--chainspec.update`); one at or below it is refused.
+/// 31: Apothem records `fork.tip_base_fee_burn` (block 87,065,000). An older Apothem marker has no
+/// such row, because the burn was never scheduled; it takes the build's value, refused when that
+/// block is at or below the head ([`refuse_pq_tx_backfill`]).
+/// 32: the leanSig consensus row (`xone.pq_leansig_consensus_block`) is recorded; an older marker
+/// takes the build's value, refused when that block is at or below the head
+/// ([`refuse_pq_tx_backfill`]).
+/// 33: the leanSig consensus leaf rule (`xone.pq_leansig_leaf_rule`: the leaf stride and where the
+/// activation and r0 come from) is recorded, from the block of the consensus row. An older marker
+/// was written under the withdrawn rule (seals by block number, r0 the round of the row block); it
+/// takes the build's value, refused when the row is at or below the head
+/// ([`refuse_pq_tx_backfill`]). A build with another rule sees a schedule change.
+/// 34: the leanSig `0x0018` row (`xone.pq_leansig_p2_block`) is recorded; an older marker takes
+/// the build's value, refused when that block is at or below the head ([`refuse_pq_tx_backfill`]).
+/// 35: the leanSig `0x0018` consensus row (`xone.pq_leansig_p2_consensus_block`) is recorded; an
+/// older marker takes the build's value, refused when that block is at or below the head
+/// ([`refuse_pq_tx_backfill`]).
+pub const SCHEDULE_VERSION: u32 = 35;
 
 /// The [`Schedule`] row of [`ChainSpec::pq_tx_block`].
 const PQ_TX_ROW: &str = "xone.pq_tx_block";
@@ -61,15 +107,57 @@ const PQ_READINESS_ROW: &str = "xone.pq_readiness";
 const PQ_BACKUP_ROW: &str = "xone.pq_backup_switch_block";
 /// The [`Schedule`] row of [`ChainSpec::pq_fixed_verify_block`].
 const PQ_FIXED_VERIFY_ROW: &str = "xone.pq_fixed_verify_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_measured_gas_block`].
+const PQ_MEASURED_GAS_ROW: &str = "xone.pq_measured_gas_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_extended_measured_gas_block`].
+const PQ_EXTENDED_MEASURED_GAS_ROW: &str = "xone.pq_extended_measured_gas_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_v06_sidecar_block`].
+const PQ_V06_SIDECAR_ROW: &str = "xone.pq_v06_sidecar_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_v06_seal_proof_block`].
+const PQ_V06_SEAL_PROOF_ROW: &str = "xone.pq_v06_seal_proof_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_ecdsa_freeze_block`].
+const PQ_ECDSA_FREEZE_ROW: &str = "xone.pq_ecdsa_freeze_block";
+const PQ_FRAME_ECDSA_FREEZE_ROW: &str = "xone.pq_frame_ecdsa_freeze_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_gap_commit_spec_epoch_block`].
+const PQ_GAP_COMMIT_SPEC_EPOCH_ROW: &str = "xone.pq_gap_commit_spec_epoch_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_post_freeze_onboarding_block`].
+const PQ_POST_FREEZE_ONBOARDING_ROW: &str = "xone.pq_post_freeze_onboarding_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_devnet_treasury_fund_block`].
+const PQ_DEVNET_TREASURY_FUND_ROW: &str = "xone.pq_devnet_treasury_fund_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_devnet_treasury_fund`] (`from,to,amount`), recorded
+/// only when the block row is scheduled.
+const PQ_DEVNET_TREASURY_FUND_PARAMS_ROW: &str = "xone.pq_devnet_treasury_fund";
+/// The [`Schedule`] row prefix of [`ChainSpec::pq_devnet_treasury_funds`]: one row
+/// `xone.pq_devnet_treasury_funds.<block>` (`from,to,amount`, from `block`) per entry.
+const PQ_DEVNET_TREASURY_FUNDS_PREFIX: &str = "xone.pq_devnet_treasury_funds.";
+/// The first [`SCHEDULE_VERSION`] that records [`PQ_DEVNET_TREASURY_FUNDS_PREFIX`] rows.
+const PQ_DEVNET_TREASURY_FUNDS_SINCE: u32 = 30;
+const PQ_EQUIVOCATION_ROW: &str = "xone.pq_v05_equivocation_policy";
+const TRC21_ISSUER_ROW: &str = "xone.trc21_issuer";
 /// The [`Schedule`] row of [`ChainSpec::pq_registry_upgrade_block`].
 const PQ_REGISTRY_UPGRADE_ROW: &str = "xone.pq_registry_upgrade_block";
 /// The [`Schedule`] row of [`ChainSpec::pq_registry_v2_upgrade_block`].
 const PQ_REGISTRY_V2_UPGRADE_ROW: &str = "xone.pq_registry_v2_upgrade_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_leansig_v06_block`].
+const PQ_LEANSIG_V06_ROW: &str = "xone.pq_leansig_v06_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_leansig_p2_block`].
+const PQ_LEANSIG_P2_ROW: &str = "xone.pq_leansig_p2_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_leansig_p2_consensus_block`].
+const PQ_LEANSIG_P2_CONSENSUS_ROW: &str = "xone.pq_leansig_p2_consensus_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_leansig_consensus_block`].
+const PQ_LEANSIG_CONSENSUS_ROW: &str = "xone.pq_leansig_consensus_block";
+/// The [`Schedule`] row of the leanSig consensus leaf rule, from the block of
+/// [`PQ_LEANSIG_CONSENSUS_ROW`]. Change [`PQ_LEANSIG_LEAF_RULE`] (and the version) whenever the
+/// stride, the activation or the origin of the leaves changes.
+const PQ_LEANSIG_LEAF_RULE_ROW: &str = "xone.pq_leansig_leaf_rule";
+/// Stride 4; leanSig from the first epoch-switch block at or above the row; r0 the round of that
+/// block's quorum certificate plus one (`spec/consensus/pq-v06-params.md`, section 6, rule 2).
+const PQ_LEANSIG_LEAF_RULE: &str = "4/epoch-switch/qc-round+1";
 /// The [`Schedule`] row of [`ChainSpec::pq_verify_extended_block`].
 const PQ_VERIFY_EXTENDED_ROW: &str = "xone.pq_verify_extended_block";
 /// The schedule rows of the frame fee rule and the leanSPHINCS set.
 /// Their `from` is a unix time (the Bogota time), so they are checked like `time.*` rows.
-const FRAME_ROWS: [&str; 7] = [
+const FRAME_ROWS: [&str; 8] = [
     "xone.frame_fee_rule",
     "xone.lean_sphincs_set",
     "xone.eip8131_time",
@@ -77,10 +165,11 @@ const FRAME_ROWS: [&str; 7] = [
     "xone.eip7709_time",
     "xone.eip8116_time",
     "xone.eip8151_base_2800_time",
+    "xone.hegota_devnet1_time",
 ];
 /// Rows a marker records from a version on, whose backfill into an older marker is refused at or
 /// below the head ([`refuse_pq_tx_backfill`]): `(row, first version that records it)`.
-const BACKFILL_CHECKED_ROWS: [(&str, u32); 8] = [
+const BACKFILL_CHECKED_ROWS: [(&str, u32); 25] = [
     (PQ_TX_ROW, 7),
     (PQ_POLICY_ROW, 8),
     (PQ_READINESS_ROW, 10),
@@ -89,7 +178,27 @@ const BACKFILL_CHECKED_ROWS: [(&str, u32); 8] = [
     (PQ_REGISTRY_UPGRADE_ROW, 15),
     (PQ_VERIFY_EXTENDED_ROW, 16),
     (PQ_REGISTRY_V2_UPGRADE_ROW, 17),
+    (PQ_MEASURED_GAS_ROW, 18),
+    (PQ_V06_SIDECAR_ROW, 21),
+    (PQ_V06_SEAL_PROOF_ROW, 28),
+    (PQ_EXTENDED_MEASURED_GAS_ROW, 20),
+    (PQ_ECDSA_FREEZE_ROW, 22),
+    (PQ_FRAME_ECDSA_FREEZE_ROW, 23),
+    (PQ_GAP_COMMIT_SPEC_EPOCH_ROW, 25),
+    (PQ_POST_FREEZE_ONBOARDING_ROW, 26),
+    (PQ_DEVNET_TREASURY_FUND_ROW, 27),
+    (PQ_DEVNET_TREASURY_FUND_PARAMS_ROW, 27),
+    (PQ_LEANSIG_V06_ROW, 29),
+    (PQ_LEANSIG_CONSENSUS_ROW, 32),
+    (PQ_LEANSIG_LEAF_RULE_ROW, 33),
+    (PQ_LEANSIG_P2_ROW, 34),
+    (PQ_LEANSIG_P2_CONSENSUS_ROW, 35),
+    (FOUNDATION_WALLET_ROW, SCHEDULE_VERSION),
+    (BASE_FEE_BURN_ROW, SCHEDULE_VERSION),
 ];
+
+const FOUNDATION_WALLET_ROW: &str = "fork.tip_foundation_wallet";
+const BASE_FEE_BURN_ROW: &str = "fork.tip_base_fee_burn";
 
 /// Rows an older build recorded as unset placeholders before the network constants were applied
 /// (mainnet and Apothem, and custom chains): `(name, placeholder)`.
@@ -146,6 +255,23 @@ pub fn schedule_of(spec: &ChainSpec) -> Schedule {
     }
     for (k, f) in spec.effective.rows() {
         s.insert(format!("effective.{k}"), fork(f));
+    }
+    for (row, f) in [
+        (FOUNDATION_WALLET_ROW, spec.tip_foundation_wallet),
+        (BASE_FEE_BURN_ROW, spec.tip_base_fee_burn),
+    ] {
+        if f != ForkBlock::Never {
+            s.insert(row.into(), fork(f));
+        }
+    }
+    if let Some(a) = spec.new_foundation_wallet {
+        s.insert(
+            "xdpos.newFoundationWallet".into(),
+            Rule {
+                value: a.to_string(),
+                from: fork(spec.tip_foundation_wallet).from,
+            },
+        );
     }
     // time forks (Ethereum rules): `from` is a unix time, not a block; see `time_changes`
     for (t, name) in spec.eip7910.iter().flat_map(|e| &e.time_forks) {
@@ -210,6 +336,31 @@ pub fn schedule_of(spec: &ChainSpec) -> Schedule {
         "xone.pq_v05_stage4_block".into(),
         fork(spec.pq_v05_stage4_block),
     );
+    let equivocation = spec.pq_v05_equivocation_policy;
+    let penalty = match equivocation.penalty {
+        xone_chainspec::PqEquivocationPenalty::None => "none",
+        xone_chainspec::PqEquivocationPenalty::Exclude => "exclude",
+    };
+    let activation = equivocation
+        .activation_block
+        .map_or_else(|| "never".into(), |n| n.to_string());
+    s.insert(
+        PQ_EQUIVOCATION_ROW.into(),
+        Rule {
+            value: format!("{activation},{penalty},{}", equivocation.retire_key),
+            from: equivocation.activation_block,
+        },
+    );
+    // only when configured: a build without this row refuses a datadir that holds an active one
+    if let Some(issuer) = spec.trc21_issuer {
+        s.insert(
+            TRC21_ISSUER_ROW.into(),
+            Rule {
+                value: format!("{issuer:#x}"),
+                from: Some(0),
+            },
+        );
+    }
     let opt_time = |t: Option<u64>| match t {
         Some(ts) => Rule {
             value: ts.to_string(),
@@ -225,6 +376,7 @@ pub fn schedule_of(spec: &ChainSpec) -> Schedule {
     s.insert(FRAME_ROWS[4].into(), opt_time(spec.eip7709_time));
     s.insert(FRAME_ROWS[5].into(), opt_time(spec.eip8116_time));
     s.insert(FRAME_ROWS[6].into(), opt_time(spec.eip8151_base_2800_time));
+    s.insert(FRAME_ROWS[7].into(), opt_time(spec.hegota_devnet1_time));
     s.insert("xone.pq_block".into(), fork(spec.pq_block));
     s.insert(
         "xone.pq_consensus_block".into(),
@@ -232,6 +384,51 @@ pub fn schedule_of(spec: &ChainSpec) -> Schedule {
     );
     s.insert(PQ_TX_ROW.into(), fork(spec.pq_tx_block));
     s.insert(PQ_FIXED_VERIFY_ROW.into(), fork(spec.pq_fixed_verify_block));
+    s.insert(PQ_MEASURED_GAS_ROW.into(), fork(spec.pq_measured_gas_block));
+    s.insert(PQ_V06_SIDECAR_ROW.into(), fork(spec.pq_v06_sidecar_block));
+    s.insert(
+        PQ_V06_SEAL_PROOF_ROW.into(),
+        fork(spec.pq_v06_seal_proof_block),
+    );
+    s.insert(PQ_ECDSA_FREEZE_ROW.into(), fork(spec.pq_ecdsa_freeze_block));
+    s.insert(
+        PQ_FRAME_ECDSA_FREEZE_ROW.into(),
+        fork(spec.pq_frame_ecdsa_freeze_block),
+    );
+    s.insert(
+        PQ_GAP_COMMIT_SPEC_EPOCH_ROW.into(),
+        fork(spec.pq_gap_commit_spec_epoch_block),
+    );
+    s.insert(
+        PQ_POST_FREEZE_ONBOARDING_ROW.into(),
+        fork(spec.pq_post_freeze_onboarding_block),
+    );
+    s.insert(
+        PQ_DEVNET_TREASURY_FUND_ROW.into(),
+        fork(spec.pq_devnet_treasury_fund_block),
+    );
+    if let Some(fund) = spec.pq_devnet_treasury_fund {
+        s.insert(
+            PQ_DEVNET_TREASURY_FUND_PARAMS_ROW.into(),
+            Rule {
+                value: format!("{:#x},{:#x},{}", fund.from, fund.to, fund.amount),
+                from: fork(spec.pq_devnet_treasury_fund_block).from,
+            },
+        );
+    }
+    for (block, fund) in &spec.pq_devnet_treasury_funds {
+        s.insert(
+            format!("{PQ_DEVNET_TREASURY_FUNDS_PREFIX}{block}"),
+            Rule {
+                value: format!("{:#x},{:#x},{}", fund.from, fund.to, fund.amount),
+                from: Some(*block),
+            },
+        );
+    }
+    s.insert(
+        PQ_EXTENDED_MEASURED_GAS_ROW.into(),
+        fork(spec.pq_extended_measured_gas_block),
+    );
     s.insert(
         PQ_REGISTRY_UPGRADE_ROW.into(),
         fork(spec.pq_registry_upgrade_block),
@@ -243,6 +440,23 @@ pub fn schedule_of(spec: &ChainSpec) -> Schedule {
     s.insert(
         PQ_VERIFY_EXTENDED_ROW.into(),
         fork(spec.pq_verify_extended_block),
+    );
+    s.insert(PQ_LEANSIG_V06_ROW.into(), fork(spec.pq_leansig_v06_block));
+    s.insert(PQ_LEANSIG_P2_ROW.into(), fork(spec.pq_leansig_p2_block));
+    s.insert(
+        PQ_LEANSIG_P2_CONSENSUS_ROW.into(),
+        fork(spec.pq_leansig_p2_consensus_block),
+    );
+    s.insert(
+        PQ_LEANSIG_CONSENSUS_ROW.into(),
+        fork(spec.pq_leansig_consensus_block),
+    );
+    s.insert(
+        PQ_LEANSIG_LEAF_RULE_ROW.into(),
+        Rule {
+            value: PQ_LEANSIG_LEAF_RULE.into(),
+            from: fork(spec.pq_leansig_consensus_block).from,
+        },
     );
     s.insert("xone.pq_strict_block".into(), fork(spec.pq_strict_block));
     // the readiness gate decides which masternodes a switch header lists, from its block on
@@ -488,10 +702,16 @@ fn refuse_pq_tx_backfill(
     want: &Schedule,
     head: impl FnOnce() -> Result<Option<u64>, DatadirError>,
 ) -> Result<(), DatadirError> {
+    let funds = want
+        .keys()
+        .filter(|k| k.starts_with(PQ_DEVNET_TREASURY_FUNDS_PREFIX))
+        .map(|k| (k.as_str(), PQ_DEVNET_TREASURY_FUNDS_SINCE));
     let backfilled: Vec<(&str, u64)> = BACKFILL_CHECKED_ROWS
         .iter()
+        .copied()
+        .chain(funds)
         .filter(|(row, since)| version < *since && !have.contains_key(*row))
-        .filter_map(|(row, _)| want.get(*row).and_then(|r| r.from).map(|t| (*row, t)))
+        .filter_map(|(row, _)| want.get(row).and_then(|r| r.from).map(|t| (row, t)))
         .collect();
     let Some(first) = backfilled.iter().map(|(_, t)| *t).min() else {
         return Ok(());
@@ -788,10 +1008,7 @@ fn stored_head(datadir: &Path) -> Result<Option<u64>, DatadirError> {
 /// read (no block, a V1 head, the store in use by a running node, or a read error): the caller then
 /// keeps the conservative rule.
 fn stored_head_round(datadir: &Path) -> Option<u64> {
-    stored_head_block(datadir)?
-        .extra_fields_v2()
-        .ok()
-        .map(|x| x.round)
+    stored_head_block(datadir)?.v2_or_v3_round().ok()
 }
 
 /// The committed head header, read-only; `None` when it cannot be read.
@@ -939,7 +1156,9 @@ pub fn resolve(cfg: &Config) -> Result<(Marker, ChainSpec, Genesis), DatadirErro
 /// `--networkid` are resolved, and an existing marker must match. Nothing is created or written;
 /// `Ok(false)` means the datadir has no marker yet (a first start would write it).
 pub fn check_chain(cfg: &Config) -> Result<(Marker, bool), DatadirError> {
-    let (want, _, _) = resolve_chain(cfg)?;
+    let (want, spec, _) = resolve_chain(cfg)?;
+    // the reward schedule check a start runs, so "config ok" means a start gets past it
+    check_reward_schedule(&spec, cfg.chainspec_strict)?;
     let existing = cfg.datadir.join(MARKER).exists();
     settle(&cfg.datadir, &want, may_update(cfg, want.chain_id))?;
     Ok((want, existing))
@@ -1603,6 +1822,7 @@ mod tests {
             ("eth", "eip7709Time", vec![]),
             ("eth", "eip8116Time", vec![]),
             ("eth", "eip8151Base2800Time", vec![]),
+            ("eth", "hegotaDevnet1Time", vec![]),
         ];
         if cfg!(feature = "pq-devnet") {
             let pq: Vec<(&str, Value)> = vec![("pqDevnet", json!(true))];
@@ -1645,23 +1865,100 @@ mod tests {
                 v["config"][key] = json!(val);
                 v.to_string()
             };
-            let (_, _, ma) = identify(&make(5)).unwrap();
-            let (_, _, mb) = identify(&make(9)).unwrap();
-            assert_eq!(ma.genesis_hash, mb.genesis_hash, "{key}");
-            assert_ne!(
-                ma.schedule, mb.schedule,
-                "{key} 5 -> 9 is not recorded in the schedule marker"
-            );
-            let d = dir(&format!("hunt-h71-{key}"));
-            init_marker(&d, ma, false).unwrap_or_else(|e| panic!("{key}: {e}"));
-            let r = init_marker(&d, mb, false);
-            std::fs::remove_dir_all(&d).ok();
-            assert!(
-                matches!(r, Err(DatadirError::ScheduleChange { .. })),
-                "{key}: restart with edited genesis was accepted: {r:?}"
-            );
+            assert_genesis_change_recorded(key, &make(5), &make(9));
         }
     }
+
+    fn assert_genesis_change_recorded(key: &str, a: &str, b: &str) {
+        let (_, _, ma) = identify(a).unwrap();
+        let (_, _, mb) = identify(b).unwrap();
+        assert_eq!(ma.genesis_hash, mb.genesis_hash, "{key}");
+        assert_ne!(
+            ma.schedule, mb.schedule,
+            "{key} is missing from the schedule marker"
+        );
+        let d = tempfile::tempdir().unwrap();
+        init_marker(d.path(), ma, false).unwrap_or_else(|e| panic!("{key}: {e}"));
+        let r = init_marker(d.path(), mb, false);
+        assert!(
+            matches!(r, Err(DatadirError::ScheduleChange { .. })),
+            "{key}: restart with edited genesis was accepted: {r:?}"
+        );
+    }
+
+    fn schedule_genesis_with(key: &str, value: serde_json::Value, pq: bool) -> String {
+        use serde_json::{json, Value};
+        let base = Network::Net2040
+            .genesis_json()
+            .replace("\"chainId\": 2040", "\"chainId\": 777");
+        let mut genesis: Value = serde_json::from_str(&base).unwrap();
+        genesis["config"][key] = value;
+        if pq {
+            genesis["config"]["pqDevnet"] = json!(true);
+        }
+        genesis.to_string()
+    }
+
+    #[test]
+    fn hunt_h87_trc21_issuer_is_in_the_schedule_marker() {
+        use serde_json::json;
+        let key = "trc21IssuerSMC";
+        let make =
+            |byte: &str| schedule_genesis_with(key, json!(format!("0x{}", byte.repeat(20))), false);
+        assert_genesis_change_recorded(key, &make("11"), &make("22"));
+        let unset = schedule_genesis_with(key, serde_json::Value::Null, false);
+        assert_genesis_change_recorded(key, &unset, &make("11"));
+        assert_genesis_change_recorded(key, &make("11"), &unset);
+        let (_, _, marker) = identify(&unset).unwrap();
+        assert!(!marker.schedule.unwrap().contains_key(TRC21_ISSUER_ROW));
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn hunt_h87_equivocation_policy_is_in_the_schedule_marker() {
+        use serde_json::json;
+        let key = "pqV05EquivocationPolicy";
+        let make = |activation, penalty, retire| {
+            schedule_genesis_with(
+                key,
+                json!({"activationBlock": activation, "penalty": penalty, "retireKey": retire}),
+                true,
+            )
+        };
+        let original = make(5, "none", true);
+        for changed in [
+            make(5, "exclude", true),
+            make(9, "none", true),
+            make(5, "none", false),
+        ] {
+            assert_genesis_change_recorded(key, &original, &changed);
+        }
+    }
+
+    #[test]
+    fn a_version_23_marker_pins_the_missing_genesis_rows_on_upgrade() {
+        let mut spec = Network::Net2040.spec();
+        spec.trc21_issuer = Some(alloy_primitives::Address::repeat_byte(0x11));
+        spec.pq_v05_equivocation_policy = xone_chainspec::PqEquivocationPolicy {
+            activation_block: Some(5),
+            penalty: xone_chainspec::PqEquivocationPenalty::Exclude,
+            retire_key: true,
+        };
+        let want = schedule_of(&spec);
+        let mut old = want.clone();
+        assert!(old.remove(TRC21_ISSUER_ROW).is_some());
+        assert!(old.remove(PQ_EQUIVOCATION_ROW).is_some());
+        let upgraded = upgrade_schedule(&old, 23, &want);
+        assert_eq!(upgraded, want);
+        spec.trc21_issuer = Some(alloy_primitives::Address::repeat_byte(0x22));
+        assert!(schedule_changes(&upgraded, &schedule_of(&spec), Some(0), None).1);
+        spec.trc21_issuer = Some(alloy_primitives::Address::repeat_byte(0x11));
+        spec.pq_v05_equivocation_policy.retire_key = false;
+        let changed = schedule_of(&spec);
+        assert!(!schedule_changes(&upgraded, &changed, Some(4), None).1);
+        assert!(schedule_changes(&upgraded, &changed, Some(5), None).1);
+    }
+
     /// A frame row change after bogotaTime has passed is refused: the comparison uses the head
     /// timestamp, not the block number.
     #[test]
@@ -1999,6 +2296,592 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
     }
 
+    /// A version-19 or version-20 marker (written before the WP v0.6 sidecar row was recorded)
+    /// has no `xone.pq_v06_sidecar_block` row: it takes the build's value and reopens without
+    /// `--chainspec.update`, rewritten as version 21 with the row recorded.
+    #[test]
+    fn a_version_19_or_20_marker_takes_the_pq_v06_sidecar_row_of_the_build() {
+        for version in [19, 20] {
+            let mut nets = vec![("mainnet", Network::Mainnet), ("net2040", Network::Net2040)];
+            if crate::config::QNET_BUILD {
+                nets.push(("qnet", Network::Qnet));
+            }
+            for (name, net) in nets {
+                let d = dir(&format!("schedule-v{version}-v06-{name}"));
+                let (_, _, want) = identify(net.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+                let rows = want.schedule.clone().unwrap_or_default();
+                assert!(rows.contains_key(PQ_V06_SIDECAR_ROW), "{name}");
+                let mut old_rows = rows.clone();
+                assert!(old_rows.remove(PQ_V06_SIDECAR_ROW).is_some());
+                if version < 20 {
+                    old_rows.remove(PQ_EXTENDED_MEASURED_GAS_ROW);
+                }
+                std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+                let old = Marker {
+                    schedule: Some(old_rows),
+                    schedule_version: version,
+                    ..want.clone()
+                };
+                std::fs::write(
+                    d.join(MARKER),
+                    serde_json::to_string(&old).unwrap_or_default(),
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(
+                    settle(&d, &want, false).unwrap_or_else(|e| panic!("{name}: {e}")),
+                    Some(want.clone()),
+                    "{name}"
+                );
+                init_marker(&d, want.clone(), false).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let now = marker(&d).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(
+                    (now.schedule_version, &now),
+                    (SCHEDULE_VERSION, &want),
+                    "{name}"
+                );
+                std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            }
+        }
+    }
+
+    /// Backfilling `xone.pq_v06_sidecar_block` into a version-20 marker is refused when the custom
+    /// chainspec schedules `pq_v06_sidecar_block` at or below the stored head (exercising
+    /// `(PQ_V06_SIDECAR_ROW, 21)` in `BACKFILL_CHECKED_ROWS`), and accepted above the head.
+    #[test]
+    fn a_backfilled_pq_v06_sidecar_row_at_or_below_the_head_is_refused() {
+        let mut spec = Network::Net2040.spec();
+        spec.pq_v06_sidecar_block = ForkBlock::At(900);
+        let want = schedule_of(&spec);
+        assert_eq!(want.get(PQ_V06_SIDECAR_ROW).and_then(|r| r.from), Some(900));
+        let mut v20 = want.clone();
+        assert!(v20.remove(PQ_V06_SIDECAR_ROW).is_some());
+        let head = |n: Option<u64>| move || Ok(n);
+
+        // At or past the scheduled fork block: refused for version 20 (missing the row).
+        for h in [900, 901, 5_000] {
+            let e = refuse_pq_tx_backfill(&v20, 20, &want, head(Some(h)));
+            assert!(
+                matches!(&e, Err(DatadirError::ScheduleActive { head: got, .. }) if *got == h),
+                "head {h}: {e:?}"
+            );
+        }
+        // Strictly below the scheduled fork block (or empty datadir): accepted.
+        for h in [None, Some(0), Some(899)] {
+            assert!(
+                refuse_pq_tx_backfill(&v20, 20, &want, head(h)).is_ok(),
+                "head {h:?}"
+            );
+        }
+        // Already version 21, already carrying the row, or Never: accepted at any head.
+        assert!(refuse_pq_tx_backfill(&v20, 21, &want, head(Some(5_000))).is_ok());
+        assert!(refuse_pq_tx_backfill(&want, 20, &want, head(Some(5_000))).is_ok());
+        spec.pq_v06_sidecar_block = ForkBlock::Never;
+        let never = schedule_of(&spec);
+        assert!(refuse_pq_tx_backfill(&v20, 20, &never, head(Some(5_000))).is_ok());
+    }
+
+    /// A version-21 marker (written before the block ECDSA freeze row was recorded) has no
+    /// `xone.pq_ecdsa_freeze_block` row: it takes the build's value (5051: block 278,100, above
+    /// the live head) and reopens without `--chainspec.update`, rewritten as version 22. A head at
+    /// or past the row refuses it.
+    #[test]
+    fn a_version_21_marker_takes_the_pq_ecdsa_freeze_row_of_the_build() {
+        let mut nets = vec![("mainnet", Network::Mainnet)];
+        if crate::config::QNET_BUILD {
+            nets.push(("qnet", Network::Qnet));
+        }
+        for (name, net) in nets {
+            let d = dir(&format!("schedule-v21-ecdsa-freeze-{name}"));
+            let (_, _, want) = identify(net.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+            let mut old_rows = want.schedule.clone().unwrap_or_default();
+            assert!(old_rows.remove(PQ_ECDSA_FREEZE_ROW).is_some(), "{name}");
+            std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let old = Marker {
+                schedule: Some(old_rows.clone()),
+                schedule_version: 21,
+                ..want.clone()
+            };
+            std::fs::write(
+                d.join(MARKER),
+                serde_json::to_string(&old).unwrap_or_default(),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                settle(&d, &want, false).unwrap_or_else(|e| panic!("{name}: {e}")),
+                Some(want.clone()),
+                "{name}"
+            );
+            std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let rows = want.schedule.clone().unwrap_or_default();
+            let at = rows[PQ_ECDSA_FREEZE_ROW].from;
+            for head in [35_000, 278_100] {
+                let r = refuse_pq_tx_backfill(&old_rows, 21, &rows, || Ok(Some(head)));
+                assert_eq!(
+                    r.is_err(),
+                    at.is_some_and(|t| t <= head),
+                    "{name} {head}: {r:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_22_marker_takes_the_pq_frame_ecdsa_freeze_row_of_the_build() {
+        let mut nets = vec![("mainnet", Network::Mainnet)];
+        if crate::config::QNET_BUILD {
+            nets.push(("qnet", Network::Qnet));
+        }
+        for (name, net) in nets {
+            let d = dir(&format!("schedule-v22-frame-ecdsa-freeze-{name}"));
+            let (_, _, want) = identify(net.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+            let mut old_rows = want.schedule.clone().unwrap_or_default();
+            let row = old_rows.remove(PQ_FRAME_ECDSA_FREEZE_ROW);
+            assert!(row.is_some_and(|r| r.from.is_none()), "{name}");
+            std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let old = Marker {
+                schedule: Some(old_rows.clone()),
+                schedule_version: 22,
+                ..want.clone()
+            };
+            std::fs::write(
+                d.join(MARKER),
+                serde_json::to_string(&old).unwrap_or_default(),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                settle(&d, &want, false).unwrap_or_else(|e| panic!("{name}: {e}")),
+                Some(want.clone()),
+                "{name}"
+            );
+            std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let mut spec = net.spec();
+            spec.pq_frame_ecdsa_freeze_block = ForkBlock::At(400_000);
+            let rows = schedule_of(&spec);
+            for (head, refused) in [(399_999, false), (400_000, true)] {
+                let r = refuse_pq_tx_backfill(&old_rows, 22, &rows, || Ok(Some(head)));
+                assert_eq!(r.is_err(), refused, "{name} {head}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_24_marker_takes_the_pq_gap_commit_spec_epoch_row_of_the_build() {
+        let mut nets = vec![("mainnet", Network::Mainnet)];
+        if crate::config::QNET_BUILD {
+            nets.push(("qnet", Network::Qnet));
+        }
+        for (name, net) in nets {
+            let d = dir(&format!("schedule-v24-gap-commit-spec-epoch-{name}"));
+            let (_, _, want) = identify(net.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+            let mut old_rows = want.schedule.clone().unwrap_or_default();
+            let row = old_rows.remove(PQ_GAP_COMMIT_SPEC_EPOCH_ROW);
+            assert!(row.is_some_and(|r| r.from.is_none()), "{name}");
+            std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let old = Marker {
+                schedule: Some(old_rows.clone()),
+                schedule_version: 24,
+                ..want.clone()
+            };
+            std::fs::write(
+                d.join(MARKER),
+                serde_json::to_string(&old).unwrap_or_default(),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                settle(&d, &want, false).unwrap_or_else(|e| panic!("{name}: {e}")),
+                Some(want.clone()),
+                "{name}"
+            );
+            std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let mut spec = net.spec();
+            spec.pq_gap_commit_spec_epoch_block = ForkBlock::At(400_000);
+            let rows = schedule_of(&spec);
+            for (head, refused) in [(399_999, false), (400_000, true)] {
+                let r = refuse_pq_tx_backfill(&old_rows, 24, &rows, || Ok(Some(head)));
+                assert_eq!(r.is_err(), refused, "{name} {head}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_25_marker_takes_the_pq_post_freeze_onboarding_row_of_the_build() {
+        let mut nets = vec![("mainnet", Network::Mainnet)];
+        if crate::config::QNET_BUILD {
+            nets.push(("qnet", Network::Qnet));
+        }
+        for (name, net) in nets {
+            let d = dir(&format!("schedule-v25-post-freeze-onboarding-{name}"));
+            let (_, _, want) = identify(net.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+            let mut old_rows = want.schedule.clone().unwrap_or_default();
+            let row = old_rows.remove(PQ_POST_FREEZE_ONBOARDING_ROW);
+            assert!(row.is_some_and(|r| r.from.is_none()), "{name}");
+            std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let old = Marker {
+                schedule: Some(old_rows.clone()),
+                schedule_version: 25,
+                ..want.clone()
+            };
+            std::fs::write(
+                d.join(MARKER),
+                serde_json::to_string(&old).unwrap_or_default(),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                settle(&d, &want, false).unwrap_or_else(|e| panic!("{name}: {e}")),
+                Some(want.clone()),
+                "{name}"
+            );
+            std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let mut spec = net.spec();
+            spec.pq_post_freeze_onboarding_block = ForkBlock::At(400_000);
+            let rows = schedule_of(&spec);
+            for (head, refused) in [(399_999, false), (400_000, true)] {
+                let r = refuse_pq_tx_backfill(&old_rows, 25, &rows, || Ok(Some(head)));
+                assert_eq!(r.is_err(), refused, "{name} {head}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_26_marker_takes_the_pq_devnet_treasury_fund_row_of_the_build() {
+        let mut nets = vec![("mainnet", Network::Mainnet)];
+        if crate::config::QNET_BUILD {
+            nets.push(("qnet", Network::Qnet));
+        }
+        for (name, net) in nets {
+            let d = dir(&format!("schedule-v26-devnet-treasury-fund-{name}"));
+            let (_, _, want) = identify(net.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+            let mut old_rows = want.schedule.clone().unwrap_or_default();
+            let row = old_rows.remove(PQ_DEVNET_TREASURY_FUND_ROW);
+            assert!(row.is_some_and(|r| r.from.is_none()), "{name}");
+            assert!(!old_rows.contains_key(PQ_DEVNET_TREASURY_FUND_PARAMS_ROW));
+            std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let old = Marker {
+                schedule: Some(old_rows.clone()),
+                schedule_version: 26,
+                ..want.clone()
+            };
+            std::fs::write(
+                d.join(MARKER),
+                serde_json::to_string(&old).unwrap_or_default(),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                settle(&d, &want, false).unwrap_or_else(|e| panic!("{name}: {e}")),
+                Some(want.clone()),
+                "{name}"
+            );
+            std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let mut spec = net.spec();
+            spec.pq_devnet_treasury_fund_block = ForkBlock::At(400_000);
+            spec.pq_devnet_treasury_fund = Some(xone_chainspec::PqDevnetTreasuryFund {
+                from: alloy_primitives::Address::repeat_byte(0x11),
+                to: alloy_primitives::Address::repeat_byte(0x22),
+                amount: alloy_primitives::U256::from(5u64),
+            });
+            let rows = schedule_of(&spec);
+            assert!(rows.contains_key(PQ_DEVNET_TREASURY_FUND_PARAMS_ROW));
+            for (head, refused) in [(399_999, false), (400_000, true)] {
+                let r = refuse_pq_tx_backfill(&old_rows, 26, &rows, || Ok(Some(head)));
+                assert_eq!(r.is_err(), refused, "{name} {head}: {r:?}");
+            }
+        }
+    }
+
+    /// A version 28 marker (a running 5051 or 5150 node) opens: it takes the build's leanSig
+    /// row, which is never on those chains; a scheduled row at or below the head is refused.
+    #[test]
+    fn a_version_28_marker_takes_the_pq_leansig_v06_row_of_the_build() {
+        let mut nets = vec![("mainnet", Network::Mainnet)];
+        if crate::config::QNET_BUILD {
+            nets.push(("qnet", Network::Qnet));
+        }
+        for (name, net) in nets {
+            let d = dir(&format!("schedule-v28-leansig-{name}"));
+            let (_, _, want) = identify(net.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+            let mut old_rows = want.schedule.clone().unwrap_or_default();
+            let row = old_rows.remove(PQ_LEANSIG_V06_ROW);
+            assert!(row.is_some_and(|r| r.from.is_none()), "{name}");
+            std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let old = Marker {
+                schedule: Some(old_rows.clone()),
+                schedule_version: 28,
+                ..want.clone()
+            };
+            std::fs::write(
+                d.join(MARKER),
+                serde_json::to_string(&old).unwrap_or_default(),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                settle(&d, &want, false).unwrap_or_else(|e| panic!("{name}: {e}")),
+                Some(want.clone()),
+                "{name}"
+            );
+            std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let mut spec = net.spec();
+            spec.pq_leansig_v06_block = ForkBlock::At(400_000);
+            let rows = schedule_of(&spec);
+            for (head, refused) in [(399_999, false), (400_000, true)] {
+                let r = refuse_pq_tx_backfill(&old_rows, 28, &rows, || Ok(Some(head)));
+                assert_eq!(r.is_err(), refused, "{name} {head}: {r:?}");
+            }
+        }
+    }
+
+    /// A version 32 marker was written under the withdrawn leanSig activation rule. It opens while
+    /// the consensus row is above the head and is refused once the chain crossed the row under that
+    /// rule; a marker that recorded another leaf rule is a schedule change.
+    #[test]
+    fn a_version_32_marker_is_refused_once_it_crossed_the_leansig_row() {
+        let mut spec = Network::Mainnet.spec();
+        spec.pq_leansig_consensus_block = ForkBlock::At(400_500);
+        let rows = schedule_of(&spec);
+        assert_eq!(
+            rows.get(PQ_LEANSIG_LEAF_RULE_ROW),
+            Some(&Rule {
+                value: PQ_LEANSIG_LEAF_RULE.into(),
+                from: Some(400_500)
+            })
+        );
+        let mut old_rows = rows.clone();
+        old_rows.remove(PQ_LEANSIG_LEAF_RULE_ROW);
+        for (head, refused) in [(400_499, false), (400_500, true)] {
+            let r = refuse_pq_tx_backfill(&old_rows, 32, &rows, || Ok(Some(head)));
+            assert_eq!(r.is_err(), refused, "{head}: {r:?}");
+        }
+        let mut other = rows.clone();
+        if let Some(r) = other.get_mut(PQ_LEANSIG_LEAF_RULE_ROW) {
+            r.value = "4/row-block/round".into();
+        }
+        let (changes, active) = schedule_changes(&other, &rows, Some(400_500), None);
+        assert!(active && changes.len() == 1, "{changes:?}");
+        assert!(!schedule_changes(&other, &rows, Some(400_499), None).1);
+    }
+
+    /// A version 31 marker (a running 5150 node) opens: it takes the build's leanSig consensus
+    /// row, which is never on a live chain; a scheduled row at or below the head is refused.
+    #[test]
+    fn a_version_31_marker_takes_the_pq_leansig_consensus_row_of_the_build() {
+        let d = dir("schedule-v31-leansig-consensus");
+        let (_, _, want) =
+            identify(Network::Mainnet.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+        let mut old_rows = want.schedule.clone().unwrap_or_default();
+        let row = old_rows.remove(PQ_LEANSIG_CONSENSUS_ROW);
+        assert!(row.is_some_and(|r| r.from.is_none()));
+        std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        let old = Marker {
+            schedule: Some(old_rows.clone()),
+            schedule_version: 31,
+            ..want.clone()
+        };
+        std::fs::write(
+            d.join(MARKER),
+            serde_json::to_string(&old).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            settle(&d, &want, false).unwrap_or_else(|e| panic!("{e}")),
+            Some(want.clone())
+        );
+        std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        let mut spec = Network::Mainnet.spec();
+        spec.pq_leansig_consensus_block = ForkBlock::At(400_500);
+        let rows = schedule_of(&spec);
+        for (head, refused) in [(400_499, false), (400_500, true)] {
+            let r = refuse_pq_tx_backfill(&old_rows, 31, &rows, || Ok(Some(head)));
+            assert_eq!(r.is_err(), refused, "{head}: {r:?}");
+        }
+    }
+
+    /// A version 33 marker (a running 5150 or 5151 node) opens: it takes the build's leanSig
+    /// `0x0018` row, which is never on a live chain; a scheduled row at or below the head is refused.
+    #[test]
+    fn a_version_33_marker_takes_the_pq_leansig_p2_row_of_the_build() {
+        let d = dir("schedule-v33-leansig-p2");
+        let (_, _, want) =
+            identify(Network::Mainnet.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+        let mut old_rows = want.schedule.clone().unwrap_or_default();
+        let row = old_rows.remove(PQ_LEANSIG_P2_ROW);
+        assert!(row.is_some_and(|r| r.from.is_none()));
+        std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        let old = Marker {
+            schedule: Some(old_rows.clone()),
+            schedule_version: 33,
+            ..want.clone()
+        };
+        std::fs::write(
+            d.join(MARKER),
+            serde_json::to_string(&old).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            settle(&d, &want, false).unwrap_or_else(|e| panic!("{e}")),
+            Some(want.clone())
+        );
+        std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        let mut spec = Network::Mainnet.spec();
+        spec.pq_leansig_p2_block = ForkBlock::At(400_500);
+        let rows = schedule_of(&spec);
+        for (head, refused) in [(400_499, false), (400_500, true)] {
+            let r = refuse_pq_tx_backfill(&old_rows, 33, &rows, || Ok(Some(head)));
+            assert_eq!(r.is_err(), refused, "{head}: {r:?}");
+        }
+    }
+
+    /// A version 34 marker opens: it takes the build's leanSig `0x0018`
+    /// consensus row, which is never on a live chain; a scheduled row at or below the head is refused.
+    #[test]
+    fn a_version_34_marker_takes_the_pq_leansig_p2_consensus_row_of_the_build() {
+        let d = dir("schedule-v34-leansig-p2-consensus");
+        let (_, _, want) =
+            identify(Network::Mainnet.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+        let mut old_rows = want.schedule.clone().unwrap_or_default();
+        let row = old_rows.remove(PQ_LEANSIG_P2_CONSENSUS_ROW);
+        assert!(row.is_some_and(|r| r.from.is_none()));
+        std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        let old = Marker {
+            schedule: Some(old_rows.clone()),
+            schedule_version: 34,
+            ..want.clone()
+        };
+        std::fs::write(
+            d.join(MARKER),
+            serde_json::to_string(&old).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            settle(&d, &want, false).unwrap_or_else(|e| panic!("{e}")),
+            Some(want.clone())
+        );
+        std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        let mut spec = Network::Mainnet.spec();
+        spec.pq_leansig_p2_consensus_block = ForkBlock::At(400_500);
+        let rows = schedule_of(&spec);
+        for (head, refused) in [(400_499, false), (400_500, true)] {
+            let r = refuse_pq_tx_backfill(&old_rows, 34, &rows, || Ok(Some(head)));
+            assert_eq!(r.is_err(), refused, "{head}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn the_foundation_wallet_and_burn_rows_move_only_before_they_apply() {
+        use alloy_primitives::Address;
+        let plain = Network::Net2040.spec();
+        let (old, new) = (Address::repeat_byte(0x22), Address::repeat_byte(0x33));
+        let with = |at: u64, wallet: Address| {
+            let mut s = plain.clone();
+            s.tip_foundation_wallet = ForkBlock::At(at);
+            s.new_foundation_wallet = Some(wallet);
+            schedule_of(&s)
+        };
+        let none = schedule_of(&plain);
+        assert!(!none.contains_key(FOUNDATION_WALLET_ROW) && !none.contains_key(BASE_FEE_BURN_ROW));
+        let active = |a: &Schedule, b: &Schedule, head: u64| {
+            let (changes, active) = schedule_changes(a, b, Some(head), None);
+            assert!(!changes.is_empty());
+            active
+        };
+        let set = with(2_000, old);
+        for to in [none.clone(), with(2_000, new), with(2_900, old)] {
+            assert!(!active(&set, &to, 1_999));
+            assert!(active(&set, &to, 2_000));
+        }
+        assert!(!active(&none, &set, 1_999));
+        assert!(active(&none, &set, 2_000));
+        let mut s = plain.clone();
+        s.tip_base_fee_burn = ForkBlock::At(2_000);
+        let burn = schedule_of(&s);
+        assert!(!active(&none, &burn, 1_999));
+        assert!(active(&none, &burn, 2_000));
+        for want in [&set, &burn] {
+            let check = |head| refuse_pq_tx_backfill(&none, 21, want, || Ok(Some(head)));
+            assert!(check(1_999).is_ok());
+            assert!(check(2_000).is_err());
+        }
+    }
+
+    /// An Apothem marker older than version 31 has no burn row. It takes the build's 87,065,000
+    /// row when that block is still ahead of the head, and is refused once the head has reached it.
+    #[test]
+    fn an_older_apothem_marker_takes_the_base_fee_burn_row() {
+        let (_, _, want) =
+            identify(Network::Apothem.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+        let rows = want.schedule.clone().unwrap_or_default();
+        assert_eq!(
+            rows.get(BASE_FEE_BURN_ROW).and_then(|r| r.from),
+            Some(87_065_000)
+        );
+        let mut old_rows = rows.clone();
+        assert!(old_rows.remove(BASE_FEE_BURN_ROW).is_some());
+        for version in [27, 28, 29, 30] {
+            let d = dir(&format!("schedule-v{version}-apothem-burn"));
+            std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            let old = Marker {
+                schedule: Some(old_rows.clone()),
+                schedule_version: version,
+                ..want.clone()
+            };
+            std::fs::write(
+                d.join(MARKER),
+                serde_json::to_string(&old).unwrap_or_default(),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                settle(&d, &want, false).unwrap_or_else(|e| panic!("{e}")),
+                Some(want.clone())
+            );
+            init_marker(&d, want.clone(), false).unwrap_or_else(|e| panic!("{e}"));
+            let now = marker(&d).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!((now.schedule_version, &now), (SCHEDULE_VERSION, &want));
+            std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+            for (head, refused) in [(87_064_999, false), (87_065_000, true)] {
+                let r = refuse_pq_tx_backfill(&old_rows, version, &rows, || Ok(Some(head)));
+                assert_eq!(r.is_err(), refused, "v{version} {head}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_public_datadir_without_the_new_foundation_wallet_records_it_and_starts() {
+        const ROW: &str = "xdpos.newFoundationWallet";
+        for net in [Network::Mainnet, Network::Apothem] {
+            let d = dir(&format!("schedule-wallet-{}", net.name()));
+            let cfg = Config {
+                datadir: d.clone(),
+                override_genesis: None,
+                ..Config::default()
+            };
+            let (_, _, want) = identify(net.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+            assert!(may_update(&cfg, want.chain_id));
+            let mut rows = want.schedule.clone().unwrap_or_default();
+            assert_eq!(rows.remove(ROW).map(|r| r.from), Some(None));
+            for version in [30, SCHEDULE_VERSION] {
+                let old = Marker {
+                    schedule: Some(rows.clone()),
+                    schedule_version: version,
+                    ..want.clone()
+                };
+                std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+                std::fs::write(
+                    d.join(MARKER),
+                    serde_json::to_string(&old).unwrap_or_default(),
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
+                init_marker(&d, want.clone(), true).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(marker(&d).unwrap_or_else(|e| panic!("{e}")), want);
+            }
+            let (_, active) = schedule_changes(
+                &rows,
+                &want.schedule.clone().unwrap_or_default(),
+                Some(u64::MAX),
+                None,
+            );
+            assert!(!active);
+            std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+
     /// A version-6 marker has no `xone.pq_tx_block` row: it takes the build's value, opens
     /// unchanged and is rewritten as version 7 with the row recorded.
     #[test]
@@ -2152,6 +3035,73 @@ mod tests {
             init_marker(&d, plain, false),
             Err(DatadirError::ScheduleChange { .. })
         ));
+        std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// `pqDevnetTreasuryFunds`: one row per entry; a spec without the list records no new row; a
+    /// later entry ahead of the head is a change taken with `--chainspec.update`, one at or below
+    /// the head is refused; a version-29 marker takes the build's entries only while the head is
+    /// below them.
+    #[test]
+    fn pq_devnet_treasury_funds_entries_are_scheduled_ahead_of_the_head_only() {
+        let base = Network::Devnet.spec();
+        let fund = xone_chainspec::PqDevnetTreasuryFund {
+            from: alloy_primitives::Address::repeat_byte(0x11),
+            to: alloy_primitives::Address::repeat_byte(0x22),
+            amount: alloy_primitives::U256::from(5u64),
+        };
+        let plain = schedule_of(&base);
+        assert!(!plain
+            .keys()
+            .any(|k| k.starts_with(PQ_DEVNET_TREASURY_FUNDS_PREFIX)));
+        let mut one = base.clone();
+        one.pq_devnet_treasury_funds = vec![(40_000, fund)];
+        let one = schedule_of(&one);
+        let mut two = base.clone();
+        two.pq_devnet_treasury_funds = vec![(40_000, fund), (50_000, fund)];
+        let two = schedule_of(&two);
+        let row = format!("{PQ_DEVNET_TREASURY_FUNDS_PREFIX}50000");
+        assert_eq!(
+            two.get(&row),
+            Some(&Rule {
+                value: format!("{:#x},{:#x},5", fund.from, fund.to),
+                from: Some(50_000),
+            })
+        );
+        // adding the second entry
+        for (head, active) in [(49_999, false), (50_000, true), (60_000, true)] {
+            let (changes, live) = schedule_changes(&one, &two, Some(head), None);
+            assert_eq!((changes.len(), live), (1, active), "{head}: {changes:?}");
+        }
+        // a version-29 marker
+        let head = |h: u64| move || Ok(Some(h));
+        assert!(refuse_pq_tx_backfill(&plain, 29, &two, head(39_999)).is_ok());
+        for h in [40_000, 49_999, 50_000] {
+            let e = refuse_pq_tx_backfill(&plain, 29, &two, head(h));
+            assert!(
+                matches!(&e, Err(DatadirError::ScheduleActive { changes, .. }) if changes.contains(PQ_DEVNET_TREASURY_FUNDS_PREFIX)),
+                "{h}: {e:?}"
+            );
+        }
+        assert!(refuse_pq_tx_backfill(&plain, 30, &two, head(99_999)).is_ok());
+        assert_eq!(upgrade_schedule(&plain, 29, &two), two);
+        // a datadir takes a new entry ahead of the head only with an update
+        let d = dir("schedule-pq-treasury-funds");
+        let json = Network::Net2040
+            .genesis_json()
+            .replace("\"chainId\": 2040", "\"chainId\": 777");
+        let first = identity(&json).unwrap_or_else(|e| panic!("{e}"));
+        let mut second = first.clone();
+        if let Some(s) = second.schedule.as_mut() {
+            s.insert(row.clone(), two[&row].clone());
+        }
+        init_marker(&d, first.clone(), false).unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(
+            init_marker(&d, second.clone(), false),
+            Err(DatadirError::ScheduleChange { .. })
+        ));
+        init_marker(&d, second.clone(), true).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(marker(&d).unwrap_or_else(|e| panic!("{e}")), second);
         std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
     }
 

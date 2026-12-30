@@ -19,6 +19,8 @@ use std::{
 use alloy_primitives::{keccak256, Address, Bytes, Keccak256, B256, U256};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 
+use xone_state::FlatRead;
+
 use super::store::Ckpt;
 
 const MAGIC: [u8; 3] = *b"XCK";
@@ -101,7 +103,32 @@ impl<'a> R<'a> {
     }
 }
 
-fn write_body<W: Write>(w: &mut StreamW<W>, c: &Ckpt) -> std::io::Result<()> {
+fn account_row<W: Write>(
+    w: &mut StreamW<W>,
+    h: &B256,
+    nonce: u64,
+    bal: &[u8],
+    code: &B256,
+) -> std::io::Result<()> {
+    w.raw(h.as_slice())?;
+    w.u64(nonce)?;
+    w.bytes(bal)?;
+    w.raw(code.as_slice())
+}
+
+fn slot_row<W: Write>(w: &mut StreamW<W>, h: &B256, k: &B256, v: &U256) -> std::io::Result<()> {
+    w.raw(h.as_slice())?;
+    w.raw(k.as_slice())?;
+    w.raw(&v.to_be_bytes::<32>())
+}
+
+/// `rows`, when given, is written as the hashed lists in place of those of `c`: straight from the
+/// flat tables, with no list of them in memory. The count before each list takes a pass of its own.
+fn write_body<W: Write>(
+    w: &mut StreamW<W>,
+    c: &Ckpt,
+    rows: Option<&dyn FlatRead>,
+) -> std::io::Result<()> {
     w.raw(&MAGIC)?;
     w.raw(&[VERSION])?;
     w.u64(c.number)?;
@@ -121,18 +148,31 @@ fn write_body<W: Write>(w: &mut StreamW<W>, c: &Ckpt) -> std::io::Result<()> {
         w.raw(k.as_slice())?;
         w.raw(&v.to_be_bytes::<32>())?;
     }
-    w.u32(c.haccounts.len())?;
-    for (h, nonce, bal, code) in &c.haccounts {
-        w.raw(h.as_slice())?;
-        w.u64(*nonce)?;
-        w.bytes(bal)?;
-        w.raw(code.as_slice())?;
-    }
-    w.u32(c.hstorage.len())?;
-    for (h, k, v) in &c.hstorage {
-        w.raw(h.as_slice())?;
-        w.raw(k.as_slice())?;
-        w.raw(&v.to_be_bytes::<32>())?;
+    match rows {
+        Some(flat) => {
+            w.u32(flat.hashed_accounts().count())?;
+            for (h, x) in flat.hashed_accounts() {
+                account_row(w, &h, x.nonce, &x.balance.to_be_bytes(), &x.code_hash)?;
+            }
+            let slots = || {
+                flat.hashed_accounts()
+                    .flat_map(|(h, _)| flat.hashed_slots(h).map(move |(k, v)| (h, k, v)))
+            };
+            w.u32(slots().count())?;
+            for (h, k, v) in slots() {
+                slot_row(w, &h, &k, &v)?;
+            }
+        }
+        None => {
+            w.u32(c.haccounts.len())?;
+            for (h, nonce, bal, code) in &c.haccounts {
+                account_row(w, h, *nonce, bal, code)?;
+            }
+            w.u32(c.hstorage.len())?;
+            for (h, k, v) in &c.hstorage {
+                slot_row(w, h, k, v)?;
+            }
+        }
     }
     w.u32(c.codes.len())?;
     for (h, code) in &c.codes {
@@ -171,7 +211,7 @@ fn write_body<W: Write>(w: &mut StreamW<W>, c: &Ckpt) -> std::io::Result<()> {
 
 pub fn encode(c: &Ckpt) -> Vec<u8> {
     let mut sw = StreamW::new(Vec::new());
-    let _ = write_body(&mut sw, c);
+    let _ = write_body(&mut sw, c, None);
     let digest = sw.hasher.finalize();
     let mut out = sw.out;
     out.extend_from_slice(digest.as_slice());
@@ -179,11 +219,21 @@ pub fn encode(c: &Ckpt) -> Vec<u8> {
 }
 
 /// Streams the file form (`XCZ`, version 1, then gzip of the `XCK` stream) into `out`.
-pub fn write_file(c: &Ckpt, mut out: impl Write) -> std::io::Result<()> {
+pub fn write_file(c: &Ckpt, out: impl Write) -> std::io::Result<()> {
+    write_file_of(c, None, out)
+}
+
+/// [`write_file`] with the hashed rows read from `rows` as they are written. The bytes are those
+/// of a `c` that holds [`Ckpt::of_flat`]'s rows.
+pub fn write_file_of(
+    c: &Ckpt,
+    rows: Option<&dyn FlatRead>,
+    mut out: impl Write,
+) -> std::io::Result<()> {
     out.write_all(&[ZMAGIC[0], ZMAGIC[1], ZMAGIC[2], 1])?;
     let mut z = GzEncoder::new(out, Compression::fast());
     let mut sw = StreamW::new(&mut z);
-    write_body(&mut sw, c)?;
+    write_body(&mut sw, c, rows)?;
     let digest = sw.hasher.finalize();
     z.write_all(digest.as_slice())?;
     let mut out = z.finish()?;
@@ -223,6 +273,45 @@ pub fn read_file(mut r: impl Read) -> Res<Ckpt> {
         return decode(&inner);
     }
     Err("not a checkpoint")
+}
+
+/// Whether `r` is a whole checkpoint file (magic, version, gzip CRC, digest) of block `number`
+/// with `hash`, read in chunks: what [`read_file`] checks, without holding the rows.
+pub fn verify_file(mut r: impl Read, number: u64, hash: B256) -> bool {
+    let mut head = [0u8; 4];
+    if r.read_exact(&mut head).is_err() || head != [ZMAGIC[0], ZMAGIC[1], ZMAGIC[2], 1] {
+        return false;
+    }
+    let mut z = GzDecoder::new(r).take(MAX_INFLATED);
+    // magic, version, number, hash
+    let mut fixed = [0u8; 4 + 8 + 32];
+    if z.read_exact(&mut fixed).is_err()
+        || fixed[..3] != MAGIC
+        || fixed[3] != VERSION
+        || fixed[4..12] != number.to_le_bytes()
+        || fixed[12..] != hash.0
+    {
+        return false;
+    }
+    let mut hasher = Keccak256::new();
+    hasher.update(fixed);
+    // the last 32 bytes read are held back: at the end they are the digest
+    let mut buf = vec![0u8; 1 << 16];
+    let mut held = 0;
+    loop {
+        match z.read(&mut buf[held..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                let have = held + n;
+                held = have.min(32);
+                hasher.update(&buf[..have - held]);
+                buf.copy_within(have - held..have, 0);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    held == 32 && hasher.finalize()[..] == buf[..32]
 }
 
 pub fn decode(b: &[u8]) -> Res<Ckpt> {

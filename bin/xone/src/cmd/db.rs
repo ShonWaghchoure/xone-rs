@@ -14,7 +14,12 @@ use std::{
 
 use alloy_rlp::Decodable;
 use clap::ArgMatches;
-use xone_db::mdbx::{self, Env, TableStat, T};
+use xone_consensus::v2::{commit::Link, safety::SafetyRecord};
+use xone_db::{
+    mdbx::{self, Env, TableStat, T},
+    migrations::{self, SchemaVersion},
+};
+use xone_node::services::{core::Rewound, safety_file};
 
 use super::fail;
 
@@ -72,7 +77,7 @@ pub fn stats_report(store: &Path) -> Result<String, String> {
         let s = match rd.stat_in(t.name()) {
             Ok(s) => s,
             // a table a later build added: a datadir no build has opened since has none yet
-            Err(_) if t == T::BlockAccessLists || t == T::Witnesses => continue,
+            Err(_) if matches!(t, T::BlockAccessLists | T::Witnesses | T::ArchiveTrie) => continue,
             Err(e) => return Err(format!("{}: {e}", t.name())),
         };
         let _ = writeln!(
@@ -103,6 +108,18 @@ pub fn stats_report(store: &Path) -> Result<String, String> {
         total.overflow_pages,
         human(total.bytes())
     );
+    if let Some(r) = xone_sync::mdbx::archive_trie::range(&rd).map_err(|e| e.to_string())? {
+        let s = xone_sync::mdbx::archive_trie::stats(&rd).map_err(|e| e.to_string())?;
+        let _ = writeln!(
+            o,
+            "archive proofs: blocks {}..={}, {} checkpoints, {} diffs, {} bytes per block",
+            r.start,
+            r.tip,
+            s.checkpoints,
+            s.diffs,
+            s.bytes / (r.tip - r.start).max(1)
+        );
+    }
     drop(rd);
     let (map, used) = env.size().map_err(|e| e.to_string())?;
     let _ = writeln!(
@@ -122,6 +139,7 @@ pub fn stats_report(store: &Path) -> Result<String, String> {
         "static/headers",
         "static/bodies",
         "static/receipts",
+        "static/history",
         "journal",
         "state",
     ] {
@@ -390,7 +408,14 @@ pub mod diff {
                     (None, None) => break,
                     (Some((k, v)), Some((k2, v2))) if k == k2 => {
                         s.compared += 1;
-                        let d = (v != v2).then(|| {
+                        // a slot value is the same with and without its leading zeros
+                        let digits = |v: &[u8]| v.iter().position(|b| *b != 0).unwrap_or(v.len());
+                        let same = if t == T::HashedStorages {
+                            v[digits(v)..] == v2[digits(v2)..]
+                        } else {
+                            v == v2
+                        };
+                        let d = (!same).then(|| {
                             s.changed += 1;
                             json!({"kind": "changed", "table": t.name(), "key": hex(k),
                                    "left": shown(v), "left_len": v.len(), "right": shown(v2), "right_len": v2.len()})
@@ -621,7 +646,7 @@ pub struct NodeKinds {
 }
 
 /// The kind of a node RLP and, for a branch, its children `(hash, inline, empty)`.
-fn node_kind(v: &[u8]) -> Option<(u8, [u64; 3])> {
+pub(super) fn node_kind(v: &[u8]) -> Option<(u8, [u64; 3])> {
     let mut b = v;
     let h = alloy_rlp::Header::decode(&mut b).ok()?;
     if !h.list {
@@ -992,7 +1017,7 @@ fn store_path(s: &ArgMatches) -> PathBuf {
         .join("xone")
 }
 
-fn open_ro(store: &Path) -> Result<Env, String> {
+pub(super) fn open_ro(store: &Path) -> Result<Env, String> {
     let path = store.join("chain.mdbx");
     if !path.exists() {
         return Err(format!("{}: no chain database", path.display()));
@@ -1002,7 +1027,7 @@ fn open_ro(store: &Path) -> Result<Env, String> {
 
 /// Read-only open of `chain.mdbx` after refusing a schema this build does not read. A marker
 /// that is malformed is not refused here, so `db get Meta schema` can still show it.
-fn open_chain_ro(path: &Path) -> Result<Env, String> {
+pub(super) fn open_chain_ro(path: &Path) -> Result<Env, String> {
     mdbx::refuse_newer_schema_read_only(path)?;
     Env::open_read_only(path).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -1214,6 +1239,57 @@ fn compact_history_run(s: &ArgMatches) -> Result<String, String> {
     Ok(format!("froze {n} closed segment chunk(s)"))
 }
 
+/// `xone db retire-history --datadir <dir>`: finalized archive history into `static/history/`.
+fn retire_history_run(s: &ArgMatches) -> Result<String, String> {
+    use xone_db::segments::{history::Retired, OsDir, BLOCKS_PER_FILE};
+    use xone_sync::mdbx::retire;
+    let store = store_path(s);
+    let path = store.join("chain.mdbx");
+    if !path.exists() {
+        return Err(format!("{}: no chain database", path.display()));
+    }
+    // exclusive: a running node holds this lock
+    let dir = OsDir::open(&store)
+        .map_err(|e| format!("{}: {e} (is the node running?)", store.display()))?;
+    let names: Vec<&str> = T::ALL.iter().map(|t| t.name()).collect();
+    let env = Env::open(&path, &names).map_err(|e| e.to_string())?;
+    let margin = s.get_one::<u64>("margin").copied().unwrap_or(90_000);
+    let (limit, width) = {
+        let rd = env.read().map_err(|e| e.to_string())?;
+        let width = rd
+            .get(T::Meta, b"hist_retired")
+            .map_err(|e| e.to_string())?
+            .and_then(|b| Retired::decode(&b))
+            .map_or(BLOCKS_PER_FILE, |r| r.width);
+        let limit = retire::retire_limit(&rd, margin).map_err(|e| e.to_string())?;
+        (limit, width)
+    };
+    let width = s.get_one::<u64>("epoch").copied().unwrap_or(width);
+    if s.get_flag("status") {
+        let rd_env = &env;
+        let st = retire::status(rd_env, width).map_err(|e| e.to_string())?;
+        return Ok(format!(
+            "{}: {} epoch file(s), {} of files; blocks below {} are in static/history; {} changeset row(s) below it still in chain.mdbx; epoch width {}",
+            if st.archive { "archive datadir" } else { "not an archive datadir" },
+            st.files,
+            human(st.bytes),
+            st.end,
+            st.rows_left,
+            st.width
+        ));
+    }
+    // with nothing final enough, a run still finishes the pruning a stopped one left
+    let r = retire::retire(&env, &dir, width, limit.unwrap_or(0)).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "retired {} epoch(s): {} record(s), {} of files, {} row(s) pruned; blocks below {} are in static/history",
+        r.epochs,
+        r.records,
+        human(r.bytes),
+        r.pruned,
+        r.end
+    ))
+}
+
 /// `xone db compact-code --datadir <dir>`: compress large Bytecodes rows.
 fn compact_code_cmd(s: &ArgMatches) -> ExitCode {
     match compact_code_run(s) {
@@ -1387,15 +1463,128 @@ fn compact_run(s: &ArgMatches) -> Result<String, String> {
     xone_node::autocompact::run(&store, s.get_flag("keep-old"))
 }
 
+/// `xone db schema-version --datadir <dir>`: the `schema_version` rows and this build's range.
+/// Read-only, and open to any version, so a newer datadir can still be asked.
+fn schema_version_cmd(s: &ArgMatches) -> ExitCode {
+    match schema_version_run(&store_path(s)) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(format!("db schema-version: {e}")),
+    }
+}
+
+fn schema_version_run(store: &Path) -> Result<String, String> {
+    let path = store.join("chain.mdbx");
+    if !path.exists() {
+        return Err(format!("{}: no chain database", path.display()));
+    }
+    let env = Env::open_read_only(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let rd = env.read().map_err(|e| e.to_string())?;
+    let st = migrations::status(&rd).map_err(|e| e.to_string())?;
+    let mut o = format!(
+        "on disk: {}\nsupported: {} to {}\n",
+        st.version,
+        migrations::MIN_SUPPORTED,
+        migrations::CURRENT
+    );
+    if let Some((from, to)) = st.in_progress {
+        let _ = writeln!(o, "interrupted: {from} -> {to}");
+    }
+    if migrations::REGISTRY.is_empty() {
+        o.push_str("steps: none\n");
+    }
+    for m in migrations::REGISTRY {
+        let back = if m.reversible() {
+            "reversible"
+        } else {
+            "irreversible"
+        };
+        let _ = writeln!(o, "step: {} -> {} ({back})", m.from(), m.to());
+    }
+    Ok(o)
+}
+
+/// `xone db migrate --target <v> --datadir <dir>`: run the registered steps. Takes the datadir lock.
+fn migrate_cmd(s: &ArgMatches) -> ExitCode {
+    let target = SchemaVersion(s.get_one::<u32>("target").copied().unwrap_or_default());
+    match migrate_run(&store_path(s), target) {
+        Ok(msg) => {
+            println!("{msg}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(format!("db migrate: {e}")),
+    }
+}
+
+fn migrate_run(store: &Path, target: SchemaVersion) -> Result<String, String> {
+    let src = store.join("chain.mdbx");
+    if !src.exists() {
+        return Err(format!("{}: no chain database", src.display()));
+    }
+    // exclusive: a running node holds this lock
+    let _lock = xone_db::segments::OsDir::open(store).map_err(|e| {
+        format!(
+            "{}: {e} (is the node running? migrate needs the node stopped)",
+            store.display()
+        )
+    })?;
+    let from = migrations::migrate(&src, migrations::REGISTRY, target)
+        .map_err(|e| format!("{}: {e}", src.display()))?;
+    Ok(if from == target {
+        format!("{}: at schema version {target}", src.display())
+    } else {
+        format!(
+            "{}: migrated from schema version {from} to {target}",
+            src.display()
+        )
+    })
+}
+
 /// Tables the node refills or does not need: `db clear` accepts only these.
-const CLEARABLE: [T; 6] = [
+const CLEARABLE: [T; 7] = [
     T::CodeAnalysis,
     T::LogIndex,
     T::SelectiveReceipts,
     T::TxStateHist,
     T::Witnesses,
     T::Rewards,
+    T::ArchiveTrie,
 ];
+
+/// The `chain.mdbx` of a stopped node, held exclusively.
+fn open_stopped(store: &Path, what: &str) -> Result<Stopped, String> {
+    let src = store.join("chain.mdbx");
+    if !src.exists() {
+        return Err(format!("{}: no chain database", src.display()));
+    }
+    // exclusive: a running node holds this lock
+    let lock = xone_db::segments::OsDir::open(store).map_err(|e| {
+        format!(
+            "{}: {e} (is the node running? {what} needs the node stopped)",
+            store.display()
+        )
+    })?;
+    mdbx::refuse_newer_schema(&src)?;
+    let names: Vec<&str> = T::ALL.iter().map(|t| t.name()).collect();
+    let env = Env::open(&src, &names).map_err(|e| format!("{}: {e}", src.display()))?;
+    Ok(Stopped { env, _lock: lock })
+}
+
+struct Stopped {
+    env: Env,
+    _lock: xone_db::segments::OsDir,
+}
+
+/// `xone db migrate-log-index`.
+fn migrate_log_index_run(store: &Path) -> Result<String, String> {
+    let db = open_stopped(store, "migrate-log-index")?;
+    let batches = xone_sync::mdbx::migrate_log_index(&db.env).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "log index is in bitmap shards ({batches} batch(es))"
+    ))
+}
 
 /// `xone db clear <table> --yes --datadir <dir>`: empty one optional table.
 fn clear_cmd(s: &ArgMatches) -> ExitCode {
@@ -1416,23 +1605,17 @@ fn clear_run(store: &Path, table: &str, yes: bool) -> Result<String, String> {
             let ok: Vec<&str> = CLEARABLE.iter().map(|t| t.name()).collect();
             format!("{table:?} cannot be cleared; allowed: {}", ok.join(", "))
         })?;
-    let src = store.join("chain.mdbx");
-    if !src.exists() {
-        return Err(format!("{}: no chain database", src.display()));
-    }
-    // exclusive: a running node holds this lock
-    let _lock = xone_db::segments::OsDir::open(store).map_err(|e| {
-        format!(
-            "{}: {e} (is the node running? clear needs the node stopped)",
-            store.display()
-        )
-    })?;
-    mdbx::refuse_newer_schema(&src)?;
-    let names: Vec<&str> = T::ALL.iter().map(|t| t.name()).collect();
-    let env = Env::open(&src, &names).map_err(|e| format!("{}: {e}", src.display()))?;
+    let db = open_stopped(store, "clear")?;
+    let env = &db.env;
     let rows = env
         .read()
-        .and_then(|r| r.entries(t))
+        .and_then(|r| {
+            // the log index is in one of two tables (one row of the second is its marker)
+            Ok(match t {
+                T::LogIndex => r.entries(t)? + r.entries(T::LogBitmaps)?.saturating_sub(1),
+                _ => r.entries(t)?,
+            })
+        })
         .map_err(|e| e.to_string())?;
     if !yes {
         return Err(format!(
@@ -1444,6 +1627,9 @@ fn clear_run(store: &Path, table: &str, yes: bool) -> Result<String, String> {
     if t == T::LogIndex {
         // with its coverage row, and a rebuild on the next start
         xone_sync::mdbx::clear_log_index(&w)
+    } else if t == T::ArchiveTrie {
+        // with the row that says which blocks it holds
+        xone_sync::mdbx::archive_trie::clear(&w)
     } else {
         w.clear(t)
     }
@@ -1671,7 +1857,12 @@ fn copy_run(s: &ArgMatches) -> Result<String, String> {
 /// its manifest bounds the segment files, so only closed files and the active file cut to the
 /// manifest length are copied; files the node starts after that point and the commit journal are
 /// left out. The copy opens at the manifest's head.
-fn copy_online(src: &Path, dest: &Path, dest_root: &Path, chain_id: u64) -> Result<String, String> {
+pub(super) fn copy_online(
+    src: &Path,
+    dest: &Path,
+    dest_root: &Path,
+    chain_id: u64,
+) -> Result<String, String> {
     use xone_db::{copymanifest, segments as sg};
     let env = open_ro(src)?;
     let rd = env.read().map_err(|e| e.to_string())?;
@@ -2062,9 +2253,12 @@ pub fn segments(datadir: &Path, verify: bool) -> Result<(serde_json::Value, bool
 
 fn segments_cmd(s: &ArgMatches) -> ExitCode {
     let Some((op, a)) = s.subcommand() else {
-        eprintln!("xone db segments: ls or verify");
+        eprintln!("xone db segments: ls, verify or index");
         return ExitCode::from(2);
     };
+    if op == "index" {
+        return super::db_inspect::segments_index_cmd(a);
+    }
     let datadir = a
         .get_one::<String>("datadir")
         .map_or_else(|| xone_node::Config::default().datadir, PathBuf::from);
@@ -2254,7 +2448,10 @@ pub fn dump(
                         missing = Some(format!("slot {} of account {}", hex(slot), hex(k)));
                     }
                     let key = found.map_or_else(|| hex(slot), |p| hex(&p));
-                    st.insert(key, json!(hex(sv)));
+                    // a stored value may have its leading zeros stripped; the dump always has 32 bytes
+                    let mut word = vec![0; 32usize.saturating_sub(sv.len())];
+                    word.extend_from_slice(sv);
+                    st.insert(key, json!(hex(&word)));
                     Ok(())
                 })
                 .map_err(db)?;
@@ -2466,6 +2663,15 @@ pub fn db(m: &ArgMatches) -> ExitCode {
     if let Some(("compact-history", s)) = m.subcommand() {
         return compact_history_cmd(s);
     }
+    if let Some(("retire-history", s)) = m.subcommand() {
+        return match retire_history_run(s) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(format!("db retire-history: {e}")),
+        };
+    }
     if let Some(("compact", s)) = m.subcommand() {
         return compact_cmd(s);
     }
@@ -2478,8 +2684,23 @@ pub fn db(m: &ArgMatches) -> ExitCode {
     if let Some(("recover", s)) = m.subcommand() {
         return recover_cmd(s);
     }
+    if let Some(("schema-version", s)) = m.subcommand() {
+        return schema_version_cmd(s);
+    }
+    if let Some(("migrate", s)) = m.subcommand() {
+        return migrate_cmd(s);
+    }
     if let Some(("clear", s)) = m.subcommand() {
         return clear_cmd(s);
+    }
+    if let Some(("migrate-log-index", s)) = m.subcommand() {
+        return match migrate_log_index_run(&store_path(s)) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(format!("db migrate-log-index: {e}")),
+        };
     }
     if let Some(("drop", s)) = m.subcommand() {
         return drop_cmd(s);
@@ -2492,6 +2713,15 @@ pub fn db(m: &ArgMatches) -> ExitCode {
     }
     if let Some(("prune", s)) = m.subcommand() {
         return prune_cmd(s);
+    }
+    if let Some(("prune-checkpoints", s)) = m.subcommand() {
+        return match prune_checkpoints(&store_path(s), s.get_flag("json")) {
+            Ok(r) => {
+                print!("{r}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        };
     }
     if let Some(("preimages", s)) = m.subcommand() {
         return preimages_cmd(s);
@@ -2525,14 +2755,32 @@ pub fn db(m: &ArgMatches) -> ExitCode {
         print!("{}", usage_report(&paths));
         return ExitCode::SUCCESS;
     }
+    if let Some(("build-slot-filter", s)) = m.subcommand() {
+        return build_slot_filter_cmd(s);
+    }
     if let Some(("orphans", s)) = m.subcommand() {
         return super::orphans::run(s);
+    }
+    if let Some(("inspect-account", s)) = m.subcommand() {
+        return super::db_inspect::inspect_account_cmd(s);
+    }
+    if let Some(("dumptrie", s)) = m.subcommand() {
+        return super::db_inspect::dumptrie_cmd(s);
     }
     if let Some(("unwind", s)) = m.subcommand() {
         return unwind_cmd(s);
     }
     if let Some(("reconstruct", s)) = m.subcommand() {
         return reconstruct_cmd(s);
+    }
+    if let Some(("integrity", s)) = m.subcommand() {
+        return super::db_check::integrity_cmd(s);
+    }
+    if let Some(("replay-profile", s)) = m.subcommand() {
+        return super::db_check::replay_profile_cmd(s);
+    }
+    if let Some(("tui", s)) = m.subcommand() {
+        return super::db_tui::run(s);
     }
     if let Some(("stage-run", s)) = m.subcommand() {
         return stage_run_cmd(s);
@@ -2576,6 +2824,49 @@ pub fn db(m: &ArgMatches) -> ExitCode {
     }
 }
 
+/// `db build-slot-filter`: the filter of a stopped datadir.
+fn build_slot_filter_cmd(s: &ArgMatches) -> ExitCode {
+    let r = (|| -> Result<String, String> {
+        let mb: u32 = s
+            .get_one::<String>("state.slot-filter-mb")
+            .and_then(|v| v.parse().ok())
+            .filter(|v| *v > 0)
+            .ok_or("--state.slot-filter-mb: a number of megabytes above 0")?;
+        let datadir = s
+            .get_one::<String>("datadir")
+            .map_or_else(|| xone_node::Config::default().datadir, PathBuf::from);
+        let store = datadir.join("xone");
+        let path = store.join("chain.mdbx");
+        if !path.exists() {
+            return Err(format!("{}: no store", path.display()));
+        }
+        // exclusive: a running node holds this lock
+        let _lock = xone_db::segments::OsDir::open(&store)
+            .map_err(|e| format!("{}: {e} (the node must be stopped)", store.display()))?;
+        mdbx::refuse_newer_schema(&path)?;
+        let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+        let env = Env::open(&path, &names).map_err(|e| format!("{}: {e}", path.display()))?;
+        let head = xone_sync::mdbx::slot_filter_head(&env)?;
+        let file = store.join(xone_db::slotfilter::FILE_NAME);
+        let t = std::time::Instant::now();
+        let rows = env.build_slot_filter(&file, u64::from(mb) << 20, head)?;
+        // bits per row below about 8 give false positives above a few percent
+        let bits = (u64::from(mb) << 23).checked_div(rows).unwrap_or(u64::MAX);
+        Ok(format!(
+            "{}: {rows} storage rows, {bits} bits per row, built in {} ms",
+            file.display(),
+            t.elapsed().as_millis()
+        ))
+    })();
+    match r {
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
 /// Deprecated: the node never writes stage checkpoints (it imports through
 /// `Core::import_run`), so every stage was refused or ran zero steps, after copying the whole
 /// datadir. The command now stops before it reads or copies anything.
@@ -2583,7 +2874,7 @@ fn stage_run_cmd(_: &ArgMatches) -> ExitCode {
     fail(STAGE_RUN_DEPRECATED.to_owned())
 }
 
-const STAGE_RUN_DEPRECATED: &str = "xone db stage-run is deprecated and has no effect: the node never writes stage checkpoints, so no stage can run on a copy; nothing was copied";
+const STAGE_RUN_DEPRECATED: &str = "xone db stage-run is deprecated and has no effect: the node never writes stage checkpoints, so no stage can run on a copy; nothing was copied; to measure a block range use xone db replay-profile";
 
 /// stored blocks under a candidate spec; findings as JSON lines, then a summary.
 fn shadow_replay_cmd(s: &ArgMatches) -> ExitCode {
@@ -2732,13 +3023,10 @@ fn re_execute(s: &ArgMatches) -> Result<Vec<xone_node::re_execute::Bad>, String>
         .map_or_else(|| xone_node::Config::default().datadir, PathBuf::from);
     let mut cfg = xone_node::Config {
         datadir,
-        override_genesis: s.get_one::<String>("genesis").map(PathBuf::from),
-        chainspec: s.get_one::<String>("chainspec").map(PathBuf::from),
         ..xone_node::Config::default()
     };
-    if cfg.override_genesis.is_none() {
-        datadir_chain(s, &mut cfg)?;
-    }
+    datadir_chain(s, &mut cfg)?;
+    super::stage::recorded_gcmode(&cfg.datadir.join("xone"), &mut cfg)?;
     let core = super::datadir(&cfg)?;
     let (head, _) = core.head();
     if to > head {
@@ -2798,13 +3086,9 @@ fn verify_history(s: &ArgMatches) -> Result<xone_node::verify_history::Report, S
         .map_or_else(|| xone_node::Config::default().datadir, PathBuf::from);
     let mut cfg = xone_node::Config {
         datadir,
-        override_genesis: s.get_one::<String>("genesis").map(PathBuf::from),
-        chainspec: s.get_one::<String>("chainspec").map(PathBuf::from),
         ..xone_node::Config::default()
     };
-    if cfg.override_genesis.is_none() {
-        datadir_chain(s, &mut cfg)?;
-    }
+    datadir_chain(s, &mut cfg)?;
     let core = super::datadir(&cfg)?;
     let (head, _) = core.head();
     let to = num("to", Some(head))?.unwrap_or(head);
@@ -2867,7 +3151,7 @@ fn verify_state_cmd(s: &ArgMatches) -> ExitCode {
     let datadir = s
         .get_one::<String>("datadir")
         .map_or_else(|| xone_node::Config::default().datadir, PathBuf::from);
-    match verify_state(&datadir.join("xone")) {
+    match verify_state(&datadir.join("xone"), false) {
         Ok((msg, ok)) => {
             println!("{msg}");
             if ok {
@@ -2882,17 +3166,24 @@ fn verify_state_cmd(s: &ArgMatches) -> ExitCode {
 
 /// The head state root recomputed from the flat state tables (the routine snap sync checks its
 /// pivot with) against the head header's; `true` when they match.
-fn verify_state(dir: &Path) -> Result<(String, bool), String> {
+pub(super) fn verify_state(dir: &Path, read_only: bool) -> Result<(String, bool), String> {
     let path = dir.join("chain.mdbx");
+    // read-only: no lock taken and no LOCK file or directory created
+    let osdir = if read_only {
+        xone_db::segments::OsDir::open_read_only(dir)
+    } else {
+        xone_db::segments::OsDir::open(dir)
+    };
     let segs = xone_db::segments::Segs::new(
-        xone_db::segments::OsDir::open(dir).map_err(|e| e.to_string())?,
+        osdir.map_err(|e| e.to_string())?,
         xone_db::segments::BLOCKS_PER_FILE,
     );
-    let head = xone_sync::mdbx::stored_head_header(&path, &segs)
+    let env = open_ro(dir)?;
+    let rd = env.read().map_err(|e| format!("{}: {e}", path.display()))?;
+    let head = xone_sync::mdbx::stored_head_header_in(&rd, &segs)
         .map_err(|e| format!("{}: {e:?}", path.display()))?
         .ok_or("no committed block in the store")?;
-    let env = open_ro(dir)?;
-    let got = xone_sync::mdbx::snapstate::SnapState::state_root_of(&env).map_err(|e| e.0)?;
+    let got = xone_sync::mdbx::snapstate::SnapState::state_root_of_rd(&rd).map_err(|e| e.0)?;
     let ok = got == head.state_root;
     let word = if ok { "matches" } else { "MISMATCH" };
     Ok((
@@ -3139,14 +3430,14 @@ fn repair_trie(
             ..TrieRepair::default()
         });
     }
-    // the node reads TrieNodes rows only of schema 5 or 6 with packed path keys
+    // the node reads TrieNodes rows only of schema 5 to 8 with packed path keys
     // (`OpenError::TrieLayout`, `migrate_packed_paths`); rows of another layout are not
     // compared or rewritten here
     let v = schema
         .as_deref()
         .and_then(|b| <[u8; 8]>::try_from(b).ok())
         .map(u64::from_le_bytes);
-    if !empty && (!matches!(v, Some(5 | 6)) || paths.as_deref() != Some(&[2])) {
+    if !empty && (!matches!(v, Some(5..=8)) || paths.as_deref() != Some(&[2])) {
         return Err(format!(
             "TrieNodes rows of schema {} {} path keys: not the layout this build compares; \
              start the node of this build once (it migrates or refuses them); nothing written",
@@ -3204,6 +3495,12 @@ fn repair_trie_in(
                 w = tmp.write().map_err(e)?;
             }
         }
+        w.commit().map_err(e)?;
+    }
+    // the scratch rows are of the datadir's layout (leafless or not)
+    if let Some(v) = env.read().map_err(e)?.get(T::Meta, b"schema").map_err(e)? {
+        let w = tmp.write().map_err(e)?;
+        w.put(T::Meta, b"schema", &v).map_err(e)?;
         w.commit().map_err(e)?;
     }
     let root = rebuild_parallel(&tmp, workers).map_err(e)?;
@@ -3314,8 +3611,21 @@ mod tests {
         w.put(T::Bytecodes, b"k", b"v").unwrap();
         w.put(T::Meta, b"logindex", b"m").unwrap();
         w.put(T::LogIndex, b"k", b"v").unwrap();
+        // one checkpoint row and the recorded range 0..=2
+        w.put(T::ArchiveTrie, &[1], &[0, 0]).unwrap();
+        let range = [0u64.to_be_bytes(), 2u64.to_be_bytes()].concat();
+        let range = [&range[..], &[7; 32]].concat();
+        w.put(T::Meta, b"archiveproofs", &range).unwrap();
         w.commit().unwrap();
         drop(env);
+        assert!(stats_report(&store)
+            .unwrap()
+            .contains("archive proofs: blocks 0..=2, 1 checkpoints, 0 diffs, 1 bytes per block"));
+        assert_eq!(
+            clear_run(&store, "ArchiveTrie", true).unwrap(),
+            "cleared 1 row(s) of ArchiveTrie"
+        );
+        assert!(!stats_report(&store).unwrap().contains("archive proofs"));
         let n = |t| {
             let env = Env::open(&store.join("chain.mdbx"), &names).unwrap();
             let r = env.read().unwrap();
@@ -3336,7 +3646,8 @@ mod tests {
         assert_eq!((n(T::Witnesses), n(T::Bytecodes)), (0, 1));
         // the log index takes its coverage row with it
         clear_run(&store, "LogIndex", true).unwrap();
-        assert_eq!((n(T::LogIndex), n(T::Meta)), (0, 0));
+        // what is left is the empty bitmap layout: its `Meta` row
+        assert_eq!((n(T::LogIndex), n(T::Meta)), (0, 1));
         // a held datadir lock (a running node): refused
         let _lock = xone_db::segments::OsDir::open(&store).unwrap();
         assert!(clear_run(&store, "Rewards", true)
@@ -4099,6 +4410,57 @@ mod diff_tests {
     }
 }
 
+/// `xone db prune-checkpoints`: one line, or one JSON object, per prune segment.
+fn prune_checkpoints(store: &Path, json: bool) -> Result<String, String> {
+    use xone_sync::mdbx::prune::{self, PruneSegment};
+    let env = open_ro(store)?;
+    let rd = env.read().map_err(|e| e.to_string())?;
+    let kept = xone_sync::mdbx::receipt_keep_of(&rd);
+    let mut o = String::new();
+    let mut rows = Vec::new();
+    for s in PruneSegment::ALL {
+        let row = prune::read(&rd, s).map_err(|e| {
+            format!("PruneCheckpoints: {e} (a datadir this build has not opened yet has no table)")
+        })?;
+        let filter = s == PruneSegment::ReceiptsLogFilter;
+        let mode = match row {
+            _ if s == PruneSegment::SenderRecovery => "not stored".to_owned(),
+            _ if filter && kept.addresses.is_empty() => "off".to_owned(),
+            _ if filter => kept
+                .addresses
+                .iter()
+                .map(|a| {
+                    use xone_sync::bootstrap::retention::Window;
+                    let w = match kept.windows.get(a).map(|w| w.window) {
+                        None | Some(Window::Full) => "full".to_owned(),
+                        Some(Window::Distance(n)) => format!("distance:{n}"),
+                        Some(Window::Before(n)) => format!("before:{n}"),
+                    };
+                    format!("{a}:{w}")
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            Some(c) => c.mode.to_string(),
+            None => "-".to_owned(),
+        };
+        // the last deleted block; none while the segment holds everything
+        let pruned = row.and_then(|c| c.pruned_below.checked_sub(1));
+        let last = pruned.map_or_else(|| "-".to_owned(), |n| n.to_string());
+        let _ = writeln!(o, "{:<18} last_pruned={last:<10} mode={mode}", s.name());
+        rows.push(serde_json::json!({
+            "segment": s.name(),
+            "mode": mode,
+            "lastPrunedBlock": pruned,
+        }));
+    }
+    if json {
+        return serde_json::to_string_pretty(&rows)
+            .map(|j| j + "\n")
+            .map_err(|e| e.to_string());
+    }
+    Ok(o)
+}
+
 /// `xone db prune --datadir <dir> [--network name | --chain name] [--history.bodies n]
 /// [--history.receipts n]`.
 fn prune_cmd(s: &ArgMatches) -> ExitCode {
@@ -4115,11 +4477,18 @@ fn prune_cmd(s: &ArgMatches) -> ExitCode {
 /// `--network` (a built-in XDC network), else the network the datadir's chain marker records.
 /// A datadir with no marker needs one of the flags. The marker check at open still refuses a
 /// datadir of another chain.
-fn datadir_chain(s: &ArgMatches, cfg: &mut xone_node::Config) -> Result<(), String> {
+pub(super) fn datadir_chain(s: &ArgMatches, cfg: &mut xone_node::Config) -> Result<(), String> {
     let xdc = |n: xone_chainspec::Network| {
         xone_node::Profile::of(n).ok_or_else(|| format!("{}: no built-in profile", n.name()))
     };
-    if let Some(c) = s.get_one::<String>("chain") {
+    // the flags a node of a private chain starts with; the marker's genesis hash and schedule
+    // are then checked against them as at a node start
+    let arg = |k: &str| s.try_get_one::<String>(k).ok().flatten().map(PathBuf::from);
+    if let Some(g) = arg("genesis") {
+        cfg.override_genesis = Some(g);
+        cfg.chainspec = arg("chainspec");
+        cfg.chainspec_update = matches!(s.try_get_one::<bool>("chainspec.update"), Ok(Some(true)));
+    } else if let Some(c) = s.get_one::<String>("chain") {
         cfg.ethereum_chain = Some(
             c.parse::<xone_chainspec::EthereumNetwork>()
                 .map_err(|e| e.to_string())?,
@@ -4131,7 +4500,10 @@ fn datadir_chain(s: &ArgMatches, cfg: &mut xone_node::Config) -> Result<(), Stri
     } else if let Some(eth) = ethereum_network_of(&cfg.datadir) {
         cfg.ethereum_chain = Some(eth);
     } else {
-        cfg.profile = Some(xdc(xone_node::snapshot::network_of(&cfg.datadir)?)?);
+        let n = xone_node::snapshot::network_of(&cfg.datadir).map_err(|e| {
+            format!("{e}; give --genesis <file> (and --chainspec <file>) the node runs with")
+        })?;
+        cfg.profile = Some(xdc(n)?);
     }
     Ok(())
 }
@@ -4150,8 +4522,12 @@ fn prune_datadir(s: &ArgMatches) -> Result<String, String> {
     let receipts = parse("history.receipts")?;
     let logs = parse("history.logs")?;
     let headers_below = parse("test.headers-below")?;
-    if bodies == 0 && receipts == 0 && headers_below == 0 {
-        return Err("set --history.bodies and/or --history.receipts (0 keeps that class)".into());
+    use xone_sync::mdbx::prune::PruneSegment;
+    let modes = ["prune.bodies", "prune.receipts", "prune.transaction-lookup"]
+        .map(|k| (k, s.get_one::<String>(k)));
+    let by_mode = modes.iter().any(|(_, v)| v.is_some());
+    if bodies == 0 && receipts == 0 && headers_below == 0 && !by_mode {
+        return Err("set --history.bodies, --history.receipts or a --prune.* mode".into());
     }
     let mut cfg = xone_node::Config {
         datadir,
@@ -4161,9 +4537,31 @@ fn prune_datadir(s: &ArgMatches) -> Result<String, String> {
     cfg.sync.body_history = bodies;
     cfg.sync.receipt_history = receipts;
     cfg.sync.log_history = logs;
+    for (key, value) in modes {
+        if let Some(v) = value {
+            cfg.set(key, v).map_err(|e| e.to_string())?;
+        }
+    }
+    // before the datadir is opened: a refused value deletes nothing
+    cfg.check_prune().map_err(|e| e.to_string())?;
     let core = super::datadir_opts(&cfg)?;
+    // only the segments named here: the rest keep the mode the node recorded
+    let m = cfg.segment_modes();
+    let given: Vec<_> = [
+        (PruneSegment::Bodies, m.bodies),
+        (PruneSegment::Receipts, m.receipts),
+        (PruneSegment::TransactionLookup, m.transactions),
+    ]
+    .into_iter()
+    .filter_map(|(s, m)| Some((s, m?)))
+    .collect();
+    if !given.is_empty() {
+        core.chain
+            .with_store_mut(|s| s.set_prune_modes(&given))
+            .map_err(|e| e.to_string())?;
+    }
     let before = core.held().map(|h| (h.bodies_from, h.receipts_from));
-    if bodies != 0 || receipts != 0 {
+    if bodies != 0 || receipts != 0 || by_mode {
         core.prune_history(0).map_err(|e| e.to_string())?;
     }
     if headers_below != 0 {
@@ -4216,7 +4614,7 @@ fn prune_headers_below(core: &xone_node::services::core::Core, n: u64) -> Result
 
 // `xone db unwind --datadir <dir> --to <n>`: roll the stopped node's head back
 // to block `n` using [`xone_node::services::core::Core::unwind_to`]. Refuses to go below
-// the committed block; requires the datadir lock (the node must be stopped).
+// the committed block without `--below-committed`; requires the datadir lock (the node must be stopped).
 
 fn reconstruct_cmd(s: &ArgMatches) -> ExitCode {
     match reconstruct_datadir(s) {
@@ -4270,12 +4668,19 @@ fn reconstruct_datadir(s: &ArgMatches) -> Result<String, String> {
     let mut hist = xone_node::reconstruct::Scan::from_core(&core, to)?;
     let f = xone_node::reconstruct::run(&mut hist, &store, from, to, batch)
         .map_err(|e| e.to_string())?;
-    Ok(format!(
-        "reconstructed historical state through block {} (root {}); frontier at {}",
+    Ok(reconstruct_message(
+        &f,
+        &xone_node::reconstruct::Frontier::path(&store),
+    ))
+}
+
+fn reconstruct_message(f: &xone_node::reconstruct::Frontier, path: &Path) -> String {
+    format!(
+        "checked block history and recorded header state roots through block {} (root {}); no block was executed; frontier at {}",
         f.at,
         f.root,
-        xone_node::reconstruct::Frontier::path(&store).display()
-    ))
+        path.display()
+    )
 }
 
 fn unwind_cmd(s: &ArgMatches) -> ExitCode {
@@ -4311,7 +4716,13 @@ fn unwind_datadir(s: &ArgMatches) -> Result<String, String> {
         ..xone_node::Config::default()
     };
     datadir_chain(s, &mut cfg)?;
-    let core = super::datadir(&cfg)?;
+    let core = super::datadir(&cfg).map_err(|e| {
+        if cfg.override_genesis.is_some() {
+            e
+        } else {
+            format!("{e}; a node started with --override.genesis/--chainspec needs the same files here (--genesis, --chainspec)")
+        }
+    })?;
     let (head, hash) = core.head();
     if to > head {
         return Err(format!(
@@ -4321,12 +4732,51 @@ fn unwind_datadir(s: &ArgMatches) -> Result<String, String> {
     if to == head {
         return Ok(format!("head is already {head} {hash}; nothing unwound"));
     }
+    let committed = core.chain.committed();
+    if s.get_flag("below-committed") && committed.is_some_and(|c| to < c.number) {
+        let r = core.rewind_below_committed(to).map_err(|e| e.to_string())?;
+        return Ok(rewind_summary(&r, &safety_file::held_records(&cfg.datadir)));
+    }
     let dropped = core.unwind_to(to).map_err(|e| e.to_string())?;
     let (now, now_hash) = core.head();
     Ok(format!(
         "unwound head {head} {hash} -> {now} {now_hash}; {} block(s) removed",
         dropped.len()
     ))
+}
+
+fn rewind_summary(r: &Rewound, records: &[SafetyRecord]) -> String {
+    let link = |l: Option<Link>| l.map_or("none".into(), |l| format!("{} {}", l.number, l.hash));
+    let ((old, old_hash), (new, new_hash)) = (r.old_head, r.head);
+    let mut out = format!(
+        "unwound head {old} {old_hash} -> {new} {new_hash}; {} block(s) removed\n\
+         committed block {} -> {}\n\
+         finalized block {}\n\
+         WARNING: blocks the network may have committed were undone in this datadir\n\
+         NOTE: this recovers one node, which then follows a network that still has the removed \
+         blocks. A halted network goes on from block {new} only if a quorum of the committee of the \
+         next block has signed nothing past the round of block {new}, and it then replaces blocks \
+         that were committed; otherwise it stays halted until the removed blocks return",
+        old - new,
+        link(r.old_committed),
+        link(r.committed),
+        link(r.committed),
+    );
+    for s in records {
+        let [vote, timeout, propose, _] = s.signed.map(|x| x.round);
+        let _ = write!(
+            out,
+            "\nsigning safety record of {} kept: voted round {}, timeout round {timeout}, \
+             proposed round {propose}, lock round {}. Until the chain passes these rounds the \
+             validator refuses to vote, time out or propose, and it votes only for a block whose \
+             QC is above the lock round or that extends the locked block. Do not delete the \
+             record: the validator could sign twice",
+            s.identity,
+            s.highest_voted_round.max(vote),
+            s.lock_qc.map_or(0, |l| l.round),
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -4373,5 +4823,30 @@ mod checksum_tests {
         assert!(one.truncated);
         assert_ne!(one.keccak256, c.keccak256);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod reconstruct_message_tests {
+    use super::reconstruct_message;
+    use std::path::Path;
+
+    #[test]
+    fn message_does_not_claim_a_rebuild_when_no_block_ran() {
+        let f = xone_node::reconstruct::Frontier {
+            version: xone_node::reconstruct::VERSION,
+            from: 0,
+            to: 7,
+            at: 7,
+            root: Default::default(),
+        };
+        let msg = reconstruct_message(&f, Path::new("/tmp/datadir/xone/reconstruct.v1.json"));
+        assert!(!msg.contains("reconstructed"), "{msg}");
+        assert!(msg.contains("no block was executed"), "{msg}");
+        assert!(msg.contains("header state roots through block 7"), "{msg}");
+        assert!(
+            msg.contains("/tmp/datadir/xone/reconstruct.v1.json"),
+            "{msg}"
+        );
     }
 }

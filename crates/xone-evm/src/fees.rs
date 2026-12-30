@@ -11,7 +11,11 @@
 //!   `xone_state::system_contracts::validator_0x88::candidate_owner`, a crate this one does not
 //!   depend on), receives the full
 //!   `gasUsed * gasPrice`. With no registered owner nothing is credited: the fee does not fall back
-//!   to the author (`:900-912`). The base fee is not subtracted, so none of the fee is burned.
+//!   to the author (`:900-912`). The base fee is not subtracted, so none of the fee is burned;
+//! * from the first owner block at or after `tipBaseFeeBurnBlock` (XDPoSChain `a9105b5eaf`,
+//!   `core/state_transition.go:657-692`) the owner receives `gasUsed * max(gasPrice - baseFee, 0)`
+//!   when the header has a base fee, and a zero tip credits nothing, so an empty owner stays
+//!   untouched.
 //!
 //! The author is the recovered signer of the seal for V1 (the header's coinbase is zero) and for V2
 //! (geth `engine.Author`, used for `Context.Coinbase` in `core/evm.go`): [`block_author`].
@@ -30,6 +34,15 @@ pub fn block_author(spec: &ChainSpec, h: &Header) -> Result<Address, SealError> 
     }
     let switch = spec.xdpos.v2.as_ref().map_or(u64::MAX, |v| v.switch_block);
     if h.number > switch {
+        // WP v0.6: `validator` is `keccak256(seal_sig)` (32 bytes), not a signature. The seal is
+        // verified from the 0xe5 sidecar at import, and header verification refuses a header whose
+        // coinbase is not the proposer, so the coinbase is the author.
+        if spec.pq_v06_sidecar_block.is_active(h.number)
+            && h.validator.len() == 32
+            && h.extra_fields_v3().is_ok()
+        {
+            return Ok(h.coinbase);
+        }
         // Stage 4: a proposer seal is the canonical hybrid encoding whose ECDSA half recovers to
         // the registered PQ signer, and header verification refuses a header whose coinbase is not
         // that signer. The author is the coinbase, so a half that does not recover is not an
@@ -175,11 +188,20 @@ pub fn credit(
     base_fee: u128,
     gas_used: u64,
 ) -> Option<(Address, U256)> {
-    if is_special_tx(to) {
+    if !rules.ethereum_rules && is_special_tx(to) {
         return None;
     }
     let (who, per_gas) = if rules.fee_to_owner {
-        (owner?, price)
+        let who = owner?;
+        if rules.owner_tip_only {
+            let tip = price.saturating_sub(base_fee);
+            if tip == 0 {
+                return None;
+            }
+            (who, tip)
+        } else {
+            (who, price)
+        }
     } else {
         let header_base_fee = if rules.header_has_basefee {
             base_fee

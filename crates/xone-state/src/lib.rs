@@ -11,10 +11,11 @@ pub mod account;
 pub mod bintrie;
 pub mod changeset;
 pub mod flat;
+#[cfg(feature = "monad")]
+pub mod monad_pages;
 pub mod mpt;
 pub mod pathpack;
 pub mod provider;
-pub mod root_task;
 pub mod rowbuild;
 pub mod rowproof;
 pub mod system_contracts;
@@ -26,9 +27,13 @@ pub mod trie;
 pub use account::{Account, SlimError};
 pub use changeset::{ChangeSet, HashedDiff, KeyHashes, StateDiff};
 pub use flat::{CowFlat, FlatRead, FlatWrite, MemFlat};
-pub use mpt::{set_multilane_keccak, Flush, NodeRows, StateTrie, Trie, TrieCacheStats};
+pub use mpt::{
+    hash_proof_nodes, set_multilane_keccak, sorted_batch, Flush, NodeRows, RowReadFailed,
+    StateTrie, Trie, TrieCacheStats, TrieFault, UpperCacheStats, UpperTrieCache,
+};
+mod simarena;
 pub use provider::{
     ChangeSetSource, CommitError, Missing, OverlayRead, OwnedView, SideRoots, StateProvider,
     StateRead, StateRow, StateView, HOT_BLOCKS,
 };
-pub use root_task::RootTask;
+pub use simarena::{SimulationArena, TrieArena, SIMULATION_ARENA_BYTES};

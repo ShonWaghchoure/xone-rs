@@ -1333,6 +1333,45 @@ fn checkconfig_refuses_values_a_start_refuses() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
+#[test]
+fn checkconfig_refuses_a_bad_method_filter_and_warns_about_a_typo() {
+    let dd = scratch("checkconfig-filter");
+    let file = dd.with_extension("filter");
+    let check = |rules: Option<&str>| {
+        let _ = std::fs::remove_file(&file);
+        if let Some(r) = rules {
+            std::fs::write(&file, r).expect("filter file");
+        }
+        let o = xone(&[
+            "--apothem",
+            "--datadir",
+            dd.to_str().unwrap_or_default(),
+            "--rpc.method-filter",
+            file.to_str().unwrap_or_default(),
+            "checkconfig",
+        ]);
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    for (rules, why) in [
+        (None, "--rpc.method-filter"),
+        (Some(""), "no allow or deny rule"),
+        (Some("deny eth_call\nblock eth_getLogs\n"), "line 2"),
+    ] {
+        let (ok, err) = check(rules);
+        assert!(!ok && err.contains(why), "{rules:?}: {err}");
+    }
+    let (ok, err) = check(Some("deny eth_getLog\ndeny debug_*\ndeny evm_mine\n"));
+    assert!(ok, "{err}");
+    assert!(err.contains("line 1: `deny eth_getLog`"), "{err}");
+    assert!(!err.contains("line 2") && !err.contains("line 3"), "{err}");
+    let (ok, err) = check(Some("deny eth_getLogs\r\nallow *\r\n"));
+    assert!(ok && !err.contains("rpc.method-filter"), "{err}");
+    let _ = std::fs::remove_file(&file);
+}
+
 /// `checkconfig` shows each `--override.<fork>` time with the bundled one, and no fork line
 /// without an override.
 #[test]
@@ -2129,7 +2168,7 @@ fn era1_import_verifies_and_export_writes_the_same_file() {
 }
 
 /// EraE export/import round-trip on the same mainnet 0..=19 fixture, plus a bad checksum
-/// refusal and the Ethereum-only guard.
+/// refusal and an XDC datadir's refusal of the Ethereum files.
 #[test]
 fn erae_export_round_trips_and_a_bad_checksum_is_refused() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2173,7 +2212,9 @@ fn erae_export_round_trips_and_a_bad_checksum_is_refused() {
         .filter_map(|e| e.file_name().to_str().map(str::to_string))
         .collect();
     assert!(
-        names.iter().any(|n| n.ends_with("-noproofs.ere")),
+        names
+            .iter()
+            .any(|n| n == "mainnet-00000-ec888de9-noproofs.ere"),
         "{names:?}"
     );
     assert!(
@@ -2209,6 +2250,7 @@ fn erae_export_round_trips_and_a_bad_checksum_is_refused() {
         String::from_utf8_lossy(&o.stderr)
     );
 
+    std::fs::write(&sums, &text).unwrap_or_else(|e| panic!("{e}"));
     let o = xone(&[
         "--apothem",
         "--datadir",
@@ -2218,10 +2260,78 @@ fn erae_export_round_trips_and_a_bad_checksum_is_refused() {
     ]);
     assert!(!o.status.success());
     assert!(
-        String::from_utf8_lossy(&o.stderr).contains("Ethereum networks only"),
+        String::from_utf8_lossy(&o.stderr).contains("the file is of another network"),
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+}
+
+#[test]
+fn erae_round_trips_on_apothem_and_another_network_is_refused() {
+    let dir = scratch("erae-xdc");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    let blocks = vector_blocks(1800).concat();
+    let at = |n: &str| dir.join(n).to_str().unwrap_or_default().to_owned();
+    std::fs::write(at("in.rlp"), &blocks).unwrap_or_else(|e| panic!("{e}"));
+    let run = |net: &str, data: &str, args: &[&str]| {
+        let data = at(data);
+        let mut a = vec![net, "--datadir", &data];
+        a.extend_from_slice(args);
+        let o = xone(&a);
+        (
+            o.status.success(),
+            out(&o),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let (ere, back) = (at("ere"), at("back.rlp"));
+    let (ok, _, err) = run("--apothem", "a", &["import", &at("in.rlp")]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = run("--apothem", "a", &["export-erae", &ere]);
+    assert!(ok, "{err}");
+    let mut names: Vec<_> = std::fs::read_dir(&ere)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names[0].starts_with("apothem-00000-"), "{names:?}");
+    assert_eq!(names[0].split('-').count(), 4, "{names:?}");
+
+    let (ok, text, err) = run("--apothem", "b", &["import-erae", &ere]);
+    assert!(ok, "{err}");
+    assert!(text.contains("imported 1800 blocks"), "{text}");
+    let (ok, _, err) = run("--apothem", "b", &["export", &back]);
+    assert!(ok, "{err}");
+    assert!(std::fs::read(&back).unwrap_or_else(|e| panic!("{e}")) == blocks);
+
+    let (ok, _, err) = run("--xdcmainnet", "m", &["import-erae", &ere]);
+    assert!(!ok);
+    assert!(err.contains("the file is of another network"), "{err}");
+    let (ok, _, err) = run("--xdcmainnet", "m", &["export", &at("m.rlp"), "0", "1"]);
+    assert!(!ok, "block 1 was written");
+    assert!(err.contains("larger than head block 0"), "{err}");
+
+    let bad = format!("30=0x{}", "07".repeat(32));
+    let (ok, _, err) = run(
+        "--apothem",
+        "r",
+        &["--eth.requiredblocks", &bad, "import-erae", &ere],
+    );
+    assert!(!ok);
+    assert!(err.contains("required block 30"), "{err}");
+
+    for args in [
+        ["export-era", ere.as_str()],
+        ["import-era", ere.as_str()],
+        ["import-era-cl", ere.as_str()],
+    ] {
+        let (ok, _, err) = run("--apothem", "a", &args);
+        assert!(!ok, "{args:?}");
+        assert!(err.contains("Ethereum networks only"), "{args:?}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Without the `ledger` feature, `account ledger-address` is hidden from `account --help` and
@@ -2833,4 +2943,356 @@ fn account_sign_and_verify_message() {
         "{}",
         out(&o)
     );
+}
+
+#[test]
+fn db_unwind_goes_below_the_committed_block_only_with_the_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (genesis, blocks) = sibling_chain(tmp.path());
+    let file = tmp.path().join("chain.rlp");
+    std::fs::write(&file, blocks.concat()).unwrap();
+    let dd = tmp.path().join("node");
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_xone"))
+            .args(args)
+            .arg("--datadir")
+            .arg(&dd)
+            .output()
+            .unwrap();
+        (
+            o.status.code(),
+            out(&o),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let genesis = genesis.to_str().unwrap();
+    let import = || {
+        let o = Command::new(env!("CARGO_BIN_EXE_xone"))
+            .args(["--override.genesis", genesis, "--datadir"])
+            .arg(&dd)
+            .arg("import")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    let unwind = |to: &str, extra: &[&str]| {
+        run(&[&["db", "unwind", "--genesis", genesis, "--to", to], extra].concat())
+    };
+    let pointers = || {
+        let (code, o, e) = run(&["db", "metadata", "--json"]);
+        assert_eq!(code, Some(0), "{o}{e}");
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        (
+            v["head"]["number"].as_u64(),
+            v["committed"]["number"].as_u64(),
+        )
+    };
+    let flag = &["--below-committed"][..];
+    import();
+    assert_eq!(pointers(), (Some(64), Some(61)));
+
+    let (code, o, e) = unwind("45", &[]);
+    assert_eq!(code, Some(1), "{o}{e}");
+    assert!(
+        e.contains("block 45 is below the committed block 61"),
+        "{e}"
+    );
+    for (to, why) in [
+        ("65", "above the current head 64"),
+        (
+            "12",
+            "the lowest block this datadir can be rewound to is 30",
+        ),
+    ] {
+        let (code, o, e) = unwind(to, flag);
+        assert_eq!(code, Some(1), "{o}{e}");
+        assert!(e.contains(why), "{e}");
+    }
+    assert_eq!(pointers(), (Some(64), Some(61)));
+
+    let cfg = xone_node::Config {
+        override_genesis: Some(genesis.into()),
+        datadir: dd.clone(),
+        ..xone_node::Config::default()
+    };
+    let (_, spec, g) = xone_node::datadir::prepare_chain(&cfg).unwrap();
+    let held = xone_node::services::core::Core::open(spec, &g, &dd.join("xone"), 0).unwrap();
+    let (code, o, e) = unwind("45", flag);
+    assert_eq!(code, Some(1), "{o}{e}");
+    assert!(e.contains("in use by another process"), "{e}");
+    drop(held);
+    assert_eq!(pointers(), (Some(64), Some(61)));
+
+    let (code, o, e) = unwind("45", flag);
+    assert_eq!(code, Some(0), "{o}{e}");
+    for part in [
+        "unwound head 64 0x",
+        "-> 45 0x",
+        "19 block(s) removed",
+        "committed block 61 0x",
+        "-> 42 0x",
+        "finalized block 42 0x",
+        "WARNING",
+        "stays halted until the removed blocks return",
+    ] {
+        assert!(o.contains(part), "{part}: {o}");
+    }
+    assert_eq!(pointers(), (Some(45), Some(42)));
+    import();
+    assert_eq!(pointers(), (Some(64), Some(61)));
+
+    let (code, o, e) = unwind("62", flag);
+    assert_eq!(code, Some(0), "{o}{e}");
+    assert_eq!(pointers(), (Some(62), Some(61)));
+}
+
+#[test]
+fn db_migrate_reports_the_version_and_refuses_a_locked_or_newer_datadir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dd = tmp.path().to_str().unwrap();
+    let store = tmp.path().join("xone");
+    let db = store.join("chain.mdbx");
+    let names: Vec<&str> = xone_db::mdbx::T::ALL.iter().map(|t| t.name()).collect();
+    drop(xone_db::mdbx::Env::open(&db, &names).unwrap());
+    let run = |args: &[&str]| {
+        let mut all = vec!["db"];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["--datadir", dd]);
+        let o = xone(&all);
+        (
+            o.status.code(),
+            out(&o) + &String::from_utf8_lossy(&o.stderr),
+        )
+    };
+
+    let (code, text) = run(&["schema-version"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("on disk: 1\nsupported: 1 to 1\n"), "{text}");
+    let (code, text) = run(&["migrate", "--target", "1"]);
+    assert_eq!(code, Some(0), "{text}");
+    let (code, text) = run(&["migrate", "--target", "2"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("no migration path"), "{text}");
+
+    let lock = xone_db::segments::OsDir::open(&store).unwrap();
+    let (code, text) = run(&["migrate", "--target", "1"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("is the node running"), "{text}");
+    drop(lock);
+
+    let env = xone_db::mdbx::Env::open(&db, &names).unwrap();
+    let tx = env.write().unwrap();
+    xone_db::migrations::set_version(&tx, xone_db::migrations::SchemaVersion(2)).unwrap();
+    tx.commit().unwrap();
+    drop(env);
+    let (code, text) = run(&["stats"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("xone db migrate --target 1"), "{text}");
+    let (code, text) = run(&["schema-version"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("on disk: 2\n"), "{text}");
+}
+
+/// `db prune --prune.*` on the 1800-block Apothem fixture, and what `db prune-checkpoints` prints
+/// after it. A conflicting spelling is refused before anything is deleted.
+#[test]
+fn db_prune_modes_are_recorded_in_the_checkpoints() {
+    let dir = scratch("db-prune-modes");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    let input = dir.join("in.rlp");
+    std::fs::write(&input, vector_blocks(1800).concat()).unwrap_or_else(|e| panic!("{e}"));
+    let input = input.to_str().unwrap_or_default();
+    let data = dir.join("data");
+    let data = data.to_str().unwrap_or_default();
+    let err = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    let o = xone(&["--apothem", "--datadir", data, "import", input]);
+    assert!(o.status.success(), "{}", err(&o));
+    let o = xone(&[
+        "db",
+        "prune",
+        "--datadir",
+        data,
+        "--prune.transaction-lookup",
+        "before:1000",
+        "--history.transactions",
+        "1",
+    ]);
+    assert!(
+        !o.status.success(),
+        "db prune has no --history.transactions"
+    );
+    let o = xone(&[
+        "db",
+        "prune",
+        "--datadir",
+        data,
+        "--prune.bodies",
+        "full",
+        "--history.bodies",
+        "100",
+    ]);
+    assert!(
+        err(&o).contains("conflicts with --history.bodies"),
+        "{}",
+        err(&o)
+    );
+    let o = xone(&[
+        "db",
+        "prune",
+        "--datadir",
+        data,
+        "--prune.transaction-lookup",
+        "before:1000",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    let o = xone(&["db", "prune-checkpoints", "--datadir", data, "--json"]);
+    assert!(o.status.success(), "{}", err(&o));
+    println!("{}", out(&o));
+    let rows: serde_json::Value =
+        serde_json::from_str(&out(&o)).unwrap_or_else(|e| panic!("{e}: {}", out(&o)));
+    let row = |name: &str| {
+        rows.as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["segment"] == name)
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(rows.as_array().map(Vec::len), Some(7), "{rows}");
+    assert_eq!(row("TransactionLookup")["mode"], "before:1000", "{rows}");
+    assert_eq!(row("TransactionLookup")["lastPrunedBlock"], 999, "{rows}");
+    assert_eq!(row("SenderRecovery")["mode"], "not stored", "{rows}");
+    assert_eq!(row("ReceiptsLogFilter")["mode"], "off", "{rows}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every file under `dir` with the SHA-256 of its bytes.
+fn digests(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    use sha2::Digest;
+    let mut out = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(digests(&p));
+        } else {
+            let sum = sha2::Sha256::digest(std::fs::read(&p).unwrap()).to_vec();
+            out.insert(p, sum);
+        }
+    }
+    out
+}
+
+#[test]
+fn dry_run_upgrade_writes_nothing_and_names_the_failing_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("in.rlp");
+    std::fs::write(&input, vector_blocks(200).concat()).unwrap();
+    let data = tmp.path().join("data");
+    let dd = data.to_str().unwrap();
+    let o = xone(&[
+        "--apothem",
+        "--datadir",
+        dd,
+        "import",
+        input.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let run = |more: &[&str]| {
+        let mut a = vec!["dry-run", "upgrade", "--datadir", dd, "--json"];
+        a.extend_from_slice(more);
+        let o = xone(&a);
+        let report: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
+        (
+            o.status.code(),
+            report,
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let all = ["--check-migrations", "--check-invariants"];
+
+    let before = digests(&data);
+    let (code, r, err) = run(&all);
+    assert_eq!(code, Some(0), "{r} {err}");
+    assert_eq!(
+        (
+            r["pass"].as_bool(),
+            r["head"].as_u64(),
+            r["replayed"].as_u64()
+        ),
+        (Some(true), Some(200), Some(16)),
+        "{r}"
+    );
+    assert_eq!(r["blocks"][0]["number"], 185);
+    for id in ["migrations", "replay", "state-root", "XDC-SYS-CODE-88"] {
+        assert!(
+            r["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == id && c["pass"] == true),
+            "{id}: {r}"
+        );
+    }
+    // an injected fork rule that changes block 190: named, exit 1
+    let (code, r, err) = run(&["--override-fork", "pragueBlock=190"]);
+    assert_eq!(code, Some(1), "{r} {err}");
+    let failed = &r["checks"][0];
+    assert_eq!(failed["id"], "replay-candidate", "{r}");
+    assert!(
+        failed["detail"].as_str().unwrap().starts_with("block 190:"),
+        "{r}"
+    );
+    // a fork above the head rehearses nothing and must not pass
+    let (code, r, err) = run(&["--override-fork", "pragueBlock=1000000"]);
+    assert_eq!(code, Some(1), "{r} {err}");
+    assert!(
+        r["checks"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("do not rehearse it"),
+        "{r}"
+    );
+    let (code, _, err) = run(&["--override-fork", "tipSigningBlock=1"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("--chainspec"), "{err}");
+    let (code, _, err) = run(&["--replay-blocks", "200", "--max-overlay-mb", "0"]);
+    assert!(code == Some(0) || err.contains("--max-overlay-mb"), "{err}");
+    assert_eq!(digests(&data), before, "the dry run changed the datadir");
+
+    // an injected broken invariant: the randomize contract's row is gone
+    let db = data.join("xone").join("chain.mdbx");
+    let names: Vec<&str> = xone_db::mdbx::T::ALL.iter().map(|t| t.name()).collect();
+    let env = xone_db::mdbx::Env::open(&db, &names).unwrap();
+    let tx = env.write().unwrap();
+    let mut randomize = [0u8; 20];
+    randomize[19] = 0x90;
+    let key = alloy_primitives::keccak256(randomize);
+    tx.del(xone_db::mdbx::T::HashedAccounts, key.as_slice())
+        .unwrap();
+    tx.commit().unwrap();
+    drop(env);
+    let (code, r, err) = run(&all);
+    assert_eq!(code, Some(1), "{r} {err}");
+    for id in ["state-root", "XDC-SYS-CODE-90"] {
+        assert!(
+            r["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == id && c["pass"] == false),
+            "{id}: {r}"
+        );
+    }
+}
+
+#[test]
+fn rlp_round_trip_and_bad_hex() {
+    let e = xone(&["rlp", "encode", r#"["0x01",["0xdeadbeef"]]"#]);
+    assert!(e.status.success());
+    let hex = out(&e).trim().to_string();
+    let d = xone(&["rlp", "decode", &hex]);
+    assert_eq!(out(&d).trim(), r#"["0x01",["0xdeadbeef"]]"#);
+    assert!(!xone(&["rlp", "decode", "0xzz"]).status.success());
+    assert!(!xone(&["rlp", "decode", "0xc5"]).status.success());
 }

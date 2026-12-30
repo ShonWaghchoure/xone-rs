@@ -188,7 +188,13 @@ fn peek(interp: &mut Interpreter<'_, '_, XdcTypes>) -> Peeked {
 }
 
 /// A [`Tracer`] as an evm2 inspector.
-struct Hooks<'t, T>(&'t mut T);
+struct Hooks<T, const STEPS: bool>(T);
+
+struct VouchOnly;
+
+impl Tracer for VouchOnly {
+    const FRAMES: bool = false;
+}
 
 impl Evm2View for Interpreter<'_, '_, XdcTypes> {
     #[inline]
@@ -306,7 +312,7 @@ fn frame_kind(interp: &Interpreter<'_, '_, XdcTypes>, m: &Message<XdcTypes>) -> 
     }
 }
 
-impl<T: Tracer> Hooks<'_, T> {
+impl<T: Tracer, const STEPS: bool> Hooks<T, STEPS> {
     fn enter(&mut self, interp: &Interpreter<'_, '_, XdcTypes>, m: &Message<XdcTypes>) {
         if T::FRAMES {
             let kind = frame_kind(interp, m);
@@ -366,12 +372,22 @@ impl<T: Tracer> Hooks<'_, T> {
                 created: r
                     .created_address
                     .filter(|_| kind.is_create() && r.stop.is_success()),
+                state_gas: r.gas.state_gas_spent(),
+                state_spilled: r.gas.state_gas_spilled(),
             });
         }
     }
 }
 
-impl<T: Tracer> Inspector<XdcTypes> for Hooks<'_, T> {
+impl<T: Tracer, const STEPS: bool> Inspector<XdcTypes> for Hooks<T, STEPS> {
+    fn inspector_config(&self) -> ::evm2::InspectorConfig {
+        if STEPS {
+            ::evm2::InspectorConfig::new()
+        } else {
+            ::evm2::InspectorConfig::without_steps()
+        }
+    }
+
     fn step(&mut self, interp: &mut Interpreter<'_, '_, XdcTypes>) {
         if self.0.stops() {
             // the op then fails its gas check (a zero-cost op still runs; the next one fails)
@@ -399,6 +415,9 @@ impl<T: Tracer> Inspector<XdcTypes> for Hooks<'_, T> {
         interp: &mut Interpreter<'_, '_, XdcTypes>,
         m: &mut Message<XdcTypes>,
     ) -> Option<MessageResult<XdcTypes>> {
+        if let Some(vouches) = interp.host().ext_mut().vouches.as_mut() {
+            vouches.checkpoint();
+        }
         self.enter(interp, m);
         self.lend_db(interp);
         None
@@ -410,6 +429,9 @@ impl<T: Tracer> Inspector<XdcTypes> for Hooks<'_, T> {
         m: &Message<XdcTypes>,
         r: &mut MessageResult<XdcTypes>,
     ) {
+        if let Some(vouches) = interp.host().ext_mut().vouches.as_mut() {
+            vouches.finish(r.stop.is_success());
+        }
         self.exit(interp, m, r);
         self.lend_db(interp);
     }
@@ -419,6 +441,9 @@ impl<T: Tracer> Inspector<XdcTypes> for Hooks<'_, T> {
         interp: &mut Interpreter<'_, '_, XdcTypes>,
         m: &mut Message<XdcTypes>,
     ) -> Option<MessageResult<XdcTypes>> {
+        if let Some(vouches) = interp.host().ext_mut().vouches.as_mut() {
+            vouches.checkpoint();
+        }
         self.enter(interp, m);
         self.lend_db(interp);
         None
@@ -430,6 +455,9 @@ impl<T: Tracer> Inspector<XdcTypes> for Hooks<'_, T> {
         m: &Message<XdcTypes>,
         r: &mut MessageResult<XdcTypes>,
     ) {
+        if let Some(vouches) = interp.host().ext_mut().vouches.as_mut() {
+            vouches.finish(r.stop.is_success());
+        }
         self.exit(interp, m, r);
         self.lend_db(interp);
     }
@@ -685,7 +713,49 @@ fn verifier_recipient<S: State>(
         .is_some_and(|d| crate::frame_claim::is_protocol_verifier_on(profile, d)))
 }
 
-const VERIFIER_CALL: &str = "evm2: a call to an EIP-8141 claim-only protocol verifier";
+pub(crate) const SYSTEM_DELEGATION: &str =
+    "evm2: a devnet-1 delegation to a precompile or protocol verifier";
+
+/// hegota-devnet-1: whether the recipient of `tx` delegates, by its code or by an authorization
+/// of `tx`, to one of `system` that holds code. evm2 builds the first message with no hook to
+/// empty its code, so such a transaction runs on revm.
+fn system_delegated_recipient<S: State>(
+    state: &mut S,
+    system: &[Address],
+    tx: &TxInput,
+) -> Result<bool, ExecError<S::Error>> {
+    let (false, Some(to)) = (system.is_empty(), tx.to) else {
+        return Ok(false);
+    };
+    let mut delegates: Vec<Address> = tx
+        .authorizations
+        .iter()
+        .filter(|a| a.authority == Some(to))
+        .map(|a| a.address)
+        .collect();
+    if let Some(a) = state.account(to).map_err(ExecError::Database)? {
+        let code = match a.code {
+            Some(c) => c,
+            None => state.code(a.code_hash).map_err(ExecError::Database)?,
+        };
+        delegates.extend(crate::self_delegate::delegate_of(&code));
+    }
+    for d in delegates.into_iter().filter(|d| system.contains(d)) {
+        let holds_code = state
+            .account(d)
+            .map_err(ExecError::Database)?
+            .is_some_and(|a| a.code_hash != alloy_primitives::KECCAK256_EMPTY);
+        if holds_code {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+const SENDALL: &str = "evm2: an EIP-4758 SENDALL by a contract the transaction created";
+
+pub(crate) const VERIFIER_CALL: &str =
+    "evm2: an EIP-8141 claim-only verifier call, or a devnet-1 delegation recorded in initcode";
 
 /// The XDC fee rules of `tx` for the hooks of [`crate::evm2_xdc_tx`], `None` under Ethereum
 /// rules, and the version features that go with them: no base-fee check for a special
@@ -989,7 +1059,8 @@ fn execution_config<E>(
     version: Version,
 ) -> Result<ExecutionConfig<XdcTypes>, ExecError<E>> {
     let config = if rules.bogota {
-        crate::evm2_bogota::execution_config(rules.eip7709).with_version(version)
+        crate::evm2_bogota::execution_config(rules.eip7709, rules.hegota_devnet1)
+            .with_version(version)
     } else {
         match crate::evm2_xdc_ops::execution_config(spec, opcode_rows(rules))
             .map_err(|m| ExecError::Unsupported(format!("evm2: {m}")))?
@@ -1055,10 +1126,16 @@ pub(crate) fn run_system_call<S: State>(
             ledger: FeeLedger::default(),
             defer_fee: false,
             claim_only: None,
-            verifier_call: Default::default(),
+            handover: Default::default(),
+            devnet1_system: Vec::new(),
             floor_extra: 0,
+            vouches: rules.hegota_devnet1.then(Default::default),
         },
     );
+    if rules.hegota_devnet1 {
+        evm.set_inspector(Hooks::<_, false>(VouchOnly));
+        evm.set_inspect_system_calls(true);
+    }
     let done = match evm.system_call(::evm2::evm::SystemTx::new(to, data)) {
         Ok(done) => done,
         Err(e) => {
@@ -1402,15 +1479,29 @@ fn attempt<S: State, T: Tracer, R>(
     finish: &impl Fn(&Done<'_, '_>) -> R,
 ) -> Result<(Result<R, WideTrigger>, bool), ExecError<S::Error>> {
     let envelope = envelope(tx).map_err(ExecError::Rejected)?;
-    if verifier_recipient(state, rules, tx)? {
-        return Err(ExecError::Unsupported(VERIFIER_CALL.into()));
-    }
     let precompiles = crate::evm2_precompiles::XdcEvm2Precompiles::new(&crate::precompiles::row(
         chain,
         rules,
         block.number,
     ))
     .map_err(|why| ExecError::Unsupported(format!("evm2: {why}")))?;
+    let devnet1_system = if rules.hegota_devnet1 {
+        let mut system =
+            ::evm2::evm::precompile::PrecompileProvider::<XdcTypes>::addresses(&precompiles);
+        system.extend([
+            crate::frame_claim::SECP256K1_VERIFIER,
+            crate::frame_claim::LEANSPHINCS_VERIFIER,
+        ]);
+        system
+    } else {
+        Vec::new()
+    };
+    if system_delegated_recipient(state, &devnet1_system, tx)? {
+        return Err(ExecError::Unsupported(SYSTEM_DELEGATION.into()));
+    }
+    if verifier_recipient(state, rules, tx)? {
+        return Err(ExecError::Unsupported(VERIFIER_CALL.into()));
+    }
     let spec = spec_id(rules.spec_id);
     let mut version = version(rules).map_err(|m| ExecError::Unsupported(format!("evm2: {m}")))?;
     if mode == Mode::Message {
@@ -1431,7 +1522,7 @@ fn attempt<S: State, T: Tracer, R>(
     };
     let config = execution_config(rules, spec, version)?;
     let fault = RefCell::new(None);
-    let verifier_call = std::rc::Rc::new(std::cell::Cell::new(false));
+    let handover = std::rc::Rc::new(std::cell::Cell::new(None));
     let mut evm = Evm::<XdcTypes>::new_with_execution_config_and_ext(
         config,
         spec,
@@ -1447,7 +1538,9 @@ fn attempt<S: State, T: Tracer, R>(
             ledger: FeeLedger::default(),
             defer_fee: mode == Mode::DeferFee,
             claim_only: rules.proof_frames.then(|| rules.frame_profile()),
-            verifier_call: verifier_call.clone(),
+            handover: handover.clone(),
+            devnet1_system,
+            vouches: rules.hegota_devnet1.then(Default::default),
             floor_extra: crate::gas::eip8131_floor_extra(
                 rules,
                 u64::try_from(tx.authorizations.len()).unwrap_or(u64::MAX),
@@ -1460,12 +1553,15 @@ fn attempt<S: State, T: Tracer, R>(
     let ran = match tracer {
         Some(tracer) => evm.transact_with_inspector(
             &tx,
-            &mut Hooks(&mut WithBurns {
+            &mut Hooks::<_, true>(&mut WithBurns {
                 tracer,
                 burns: &mut burns,
             }),
         ),
-        None if count_burns => evm.transact_with_inspector(&tx, &mut Hooks(&mut burns)),
+        None if count_burns => evm.transact_with_inspector(&tx, &mut Hooks::<_, true>(&mut burns)),
+        None if rules.hegota_devnet1 => {
+            evm.transact_with_inspector(&tx, &mut Hooks::<_, false>(VouchOnly))
+        }
         None => evm.transact(&tx),
     };
     let done = match ran {
@@ -1486,6 +1582,7 @@ fn attempt<S: State, T: Tracer, R>(
     let flag = guard(done.account_changes(), r.ext, self_burned, |a| {
         wide.contains(a)
     });
+    let any_destroyed = done.account_changes().any(|c| c.selfdestructed);
     let destroyed =
         flag == Err(WideTrigger::Conservation) && done.account_changes().any(|c| c.selfdestructed);
     let out = finish(&done);
@@ -1493,8 +1590,13 @@ fn attempt<S: State, T: Tracer, R>(
     if let Some(f) = fault.borrow_mut().take() {
         return Err(ExecError::Database(f));
     }
-    if verifier_call.get() {
-        return Err(ExecError::Unsupported(VERIFIER_CALL.into()));
+    // evm2 runs Amsterdam's SELFDESTRUCT, which differs from hegota-devnet-1's SENDALL only in
+    // what it deletes, and it deletes only an account the transaction created
+    if rules.hegota_devnet1 && any_destroyed {
+        return Err(ExecError::Unsupported(SENDALL.into()));
+    }
+    if let Some(why) = handover.get() {
+        return Err(ExecError::Unsupported(why.into()));
     }
     Ok((flag.map(|()| out), destroyed))
 }

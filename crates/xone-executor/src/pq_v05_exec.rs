@@ -19,7 +19,9 @@
 use alloy_primitives::{keccak256, Address, Log, B256, U256};
 use xone_chainspec::{ChainSpec, PqMigrationStage};
 use xone_consensus::v2::pq_keys_root::ActiveKeyLeaf;
-use xone_consensus::v2::pq_registry_a1::{read_candidate_record, PQ_REGISTRY_A1_ADDRESS};
+use xone_consensus::v2::pq_registry_a1::{
+    candidate_resign_clear_writes, read_candidate_record, PQ_REGISTRY_A1_ADDRESS,
+};
 use xone_consensus::v2::pq_v05_wiring::{gap_block_commit, post_tx_exit_dispatch};
 use xone_evm::engine::{system_call_with_caller, BlockEvm, SystemCallError};
 use xone_evm::handler::XdcEvm;
@@ -44,21 +46,91 @@ fn registry_slot<V: StateRead, E: Env>(db: &Overlay<'_, V, E>, slot: B256) -> U2
     db.slot(PQ_REGISTRY_A1_ADDRESS, slot)
 }
 
-/// Active candidate PQ keys at `epoch`, read from the `0x88` candidate list and slot 3 of
-/// `0x…009b`. Retired candidates and candidates without an effective key are left out.
+/// Active candidate PQ keys at `epoch`, read from the `0x88` candidate list and slots 3, 14, 15
+/// of `0x…009b`. Enforces the `0x88` consensus owner check (WP v0.6 section 7.5) and includes up
+/// to two simultaneously active keys per candidate (primary + backup, WP v0.6 section 6.1).
 fn active_entries<V: StateRead, E: Env>(db: &Overlay<'_, V, E>, epoch: u64) -> Vec<ActiveKeyLeaf> {
     let mut out = Vec::new();
     for candidate in validator_0x88::candidates(db) {
+        let current_owner = validator_0x88::candidate_owner(db, candidate);
         let record = read_candidate_record(candidate, |s| registry_slot(db, s));
-        if let Some(k) = record.effective_at(epoch) {
-            out.push(ActiveKeyLeaf {
-                candidate,
-                scheme_id: k.scheme_id,
-                active_pk: k.public_key.to_vec(),
-            });
+        let keys = record.effective_keys_for_owner(epoch, current_owner);
+        if let Some(leaf) = ActiveKeyLeaf::from_effective_keys(candidate, &keys) {
+            out.push(leaf);
         }
     }
     out
+}
+
+/// Topic 0 of `0x88` `Resign(address _owner, address _candidate)`.
+fn resign_event_topic() -> B256 {
+    keccak256("Resign(address,address)")
+}
+
+/// Selector of `0x88` `resign(address)`.
+fn resign_selector() -> [u8; 4] {
+    let h = keccak256("resign(address)");
+    let mut out = [0u8; 4];
+    if let Some(src) = h.0.get(..4) {
+        out.copy_from_slice(src);
+    }
+    out
+}
+
+/// Extract the resigned candidate address from a `0x88` `Resign(address,address)` log.
+fn decode_resign_candidate(log: &Log) -> Option<Address> {
+    if log.address != validator_0x88::ADDRESS {
+        return None;
+    }
+    let topics = log.data.topics();
+    if topics.first().copied() != Some(resign_event_topic()) {
+        return None;
+    }
+    // Standard 0x88 XDCValidator emits non-indexed Resign(address _owner, address _candidate).
+    let cand = if topics.len() == 1 && log.data.data.len() >= 64 {
+        Address::from_slice(log.data.data.get(44..64)?)
+    } else if topics.len() >= 3 {
+        Address::from_word(topics[2])
+    } else {
+        return None;
+    };
+    (!cand.is_zero()).then_some(cand)
+}
+
+/// Clear and retire a resigned candidate's `PQRegistry` keys in `db`. Returns writes applied.
+fn clear_resigned_candidate<V: StateRead, E: Env>(
+    db: &mut Overlay<'_, V, E>,
+    candidate: Address,
+) -> usize {
+    let writes = candidate_resign_clear_writes(candidate, |s| registry_slot(db, s));
+    let n = writes.len();
+    for (slot, val) in writes {
+        db.set_slot(PQ_REGISTRY_A1_ADDRESS, slot, val);
+    }
+    n
+}
+
+/// Post-transaction `0x88.resign` execution hook (WP v0.6 section 7.5). Inspects successful
+/// transactions from Stage 1 / `PQRegistry` deployment onward for `0x88` `Resign` events and
+/// deterministically clears the candidate's active, pending, backup, and registered-owner slots
+/// in `PQRegistry` while retiring their key hashes in slot 6, without touching `0x88`.
+pub(crate) fn resign_hook<V: StateRead, E: Env>(
+    db: &mut Overlay<'_, V, E>,
+    spec: &ChainSpec,
+    number: u64,
+    tx_success: bool,
+    logs: &[Log],
+) -> usize {
+    if !stage_active(spec, number) || !tx_success {
+        return 0;
+    }
+    let mut writes = 0usize;
+    for log in logs {
+        if let Some(candidate) = decode_resign_candidate(log) {
+            writes += clear_resigned_candidate(db, candidate);
+        }
+    }
+    writes
 }
 
 /// Commit the next epoch's `PQKeysRoot` at the end of a gap block. Returns the number of
@@ -75,7 +147,25 @@ pub(crate) fn gap_commit<V: StateRead, E: Env>(
     if stage < PqMigrationStage::Stage1Registration {
         return 0;
     }
-    let cfg = xone_consensus::v2::pq_registry_a1::read_config(|s| registry_slot(db, s));
+    let mut cfg = xone_consensus::v2::pq_registry_a1::read_config(|s| registry_slot(db, s));
+    // Slot 0 unset: the registry default is epoch 900, gap 450. Before
+    // `pq_gap_commit_spec_epoch_block`, keep that legacy fallback so historical blocks on chains
+    // launched with slot 0 unset (such as chain 5150) re-execute with identical state roots.
+    // From the activation block on, an unset slot-0 field follows the chain spec's XDPoS epoch/gap
+    // so `pqKeysRoot[epoch]` is indexed by consensus epochs; an explicit non-zero slot-0 field
+    // always takes precedence at every block.
+    if spec.pq_gap_commit_spec_epoch_block.is_active(number) {
+        let raw = registry_slot(
+            db,
+            B256::from(U256::from(xone_consensus::v2::pq_registry_a1::SLOT_CONFIG)),
+        );
+        if raw & U256::from(u64::MAX) == U256::ZERO && spec.xdpos.epoch != 0 {
+            cfg.epoch_len = spec.xdpos.epoch;
+        }
+        if (raw >> 64) & U256::from(u64::MAX) == U256::ZERO && spec.xdpos.gap != 0 {
+            cfg.gap_len = spec.xdpos.gap;
+        }
+    }
     if !xone_consensus::v2::pq_v05_wiring::is_gap_block(number, cfg.epoch_len, cfg.gap_len) {
         return 0;
     }
@@ -214,8 +304,12 @@ pub(crate) fn exit_dispatch<V: StateRead, E: Env, I>(
         })?;
     let n = calls.len();
     let withdraw = withdraw_selector();
+    let resign = resign_selector();
     for c in calls {
         let is_withdraw = c.data.get(..4) == Some(withdraw.as_slice());
+        let is_resign = c.to == validator_0x88::ADDRESS
+            && c.data.get(..4) == Some(resign.as_slice())
+            && c.data.len() >= 36;
         let before = balance_of(evm.block_state(), c.caller);
         let outcome =
             system_call_with_caller(evm, c.caller, c.to, c.data.clone()).map_err(|e| match e {
@@ -226,9 +320,16 @@ pub(crate) fn exit_dispatch<V: StateRead, E: Env, I>(
                 },
             })?;
         evm.commit_tx(eip158).map_err(ExecError::State)?;
+        let ok = matches!(outcome, xone_evm::engine::SystemOutcome::Success(_));
         if is_withdraw {
-            let ok = matches!(outcome, xone_evm::engine::SystemOutcome::Success(_));
             sweep_withdrawn(evm, c.caller, c.sweep_to, &before, ok, eip158)?;
+        } else if is_resign && ok {
+            if let Some(bytes) = c.data.get(16..36) {
+                let candidate = Address::from_slice(bytes);
+                if !candidate.is_zero() {
+                    clear_resigned_candidate(evm.block_state(), candidate);
+                }
+            }
         }
     }
     Ok(n)

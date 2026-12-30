@@ -279,8 +279,8 @@ pub const REQUEST_TYPES: [&str; 2] = ["0x05", "0x06"];
 /// [`ImportTallies::requests`] uses these. Import of a block whose registration runtime names a
 /// width uses that width instead ([`select_request_record_bytes`]).
 pub const REQUEST_RECORD_BYTES: [u64; 2] = [140, 104];
-/// Dequeued-record widths of the devnet-1 contracts (sys-asm#62 `bc5fa024`, EIPs#12927
-/// `93d91e25`): 150 validator bytes and 108 builder bytes.
+/// Dequeued-record widths of the devnet-1 contracts (sys-asm `38c6ece0`, EIP-8483
+/// `113fd339`): 150 validator bytes and 108 builder bytes.
 pub const REQUEST_RECORD_BYTES_DEVNET1: [u64; 2] = [150, 108];
 
 /// Record widths for one imported block. `found` is what each registration runtime names
@@ -840,10 +840,15 @@ pub struct Snapshot {
     pub p2p: xone_net::peers::meter::MeterSnapshot,
     /// Discovery packets by type and table-operation latency.
     pub disc: xone_net::disc_meter::DiscSnapshot,
+    /// Outbound dial attempts, outcomes by reason, skipped candidates, table size.
+    pub dial: xone_net::dial_meter::DialSnapshot,
     pub txpool_pending: u64,
     pub txpool_queued: u64,
     /// pool drops per [`TXPOOL_DROP_REASONS`].
     pub txpool_dropped: [u64; 4],
+    /// `xone_txpool_deferred_frames_dropped_total`: gossiped frame transactions dropped because
+    /// the deferred queue was full during block imports.
+    pub txpool_deferred_frames_dropped: u64,
     pub blocks_imported_total: u64,
     /// (class "c1".."c3" per ADR-007 section 4, running requests).
     pub rpc_in_flight: Vec<(&'static str, u64)>,
@@ -852,7 +857,7 @@ pub struct Snapshot {
     /// Calls of methods this node does not serve.
     pub rpc_unknown_total: u64,
     pub queues: Vec<QueueStat>,
-    /// How late the watchdog tick ran, milliseconds.
+    /// How late the block producer is, milliseconds.
     pub watchdog_lag_ms: u64,
     pub consensus_round: u64,
     pub highest_qc_round: u64,
@@ -864,6 +869,10 @@ pub struct Snapshot {
     pub storage_bytes: u64,
     /// MDBX read transactions held, the slot bound and the oldest one's age.
     pub db_readers: Option<xone_db::mdbx::ReaderStats>,
+    /// the persistence buffer of `--engine.persistence-threshold`.
+    pub buffer: Option<xone_sync::mdbx::BufferStats>,
+    /// Non-canonical blocks held, in the store or only in memory.
+    pub side_blocks: u64,
     /// per-table `(name, entries, bytes)` of chain.mdbx, from the B-tree headers.
     pub db_tables: Vec<(&'static str, u64, u64)>,
     /// `(commits, total ns, slowest ns)` of MDBX write transactions.
@@ -1314,6 +1323,72 @@ pub fn written_stages(g: Vec<(&'static str, u64, u64)>) -> Vec<(&'static str, u6
     g.into_iter().filter(|(_, c, _)| *c > 0).collect()
 }
 
+/// Signals of flows that used to fail silently: the age of the last sync progress (initial sync
+/// included), the ethstats link, and the state prune and peers file errors.
+fn silent_failure_series(o: &mut String) {
+    let at = SYNC_PROGRESS_AT.load(Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    family(
+        o,
+        "xone_sync_progress_age_seconds",
+        "gauge",
+        "Seconds since the head, the snap accounts, storage, codes or heal nodes last advanced, during the initial sync too; 0 before the stall watch starts.",
+    );
+    let _ = writeln!(
+        o,
+        "xone_sync_progress_age_seconds {}",
+        if at == 0 { 0 } else { now.saturating_sub(at) }
+    );
+    family(
+        o,
+        "xone_ethstats_connected",
+        "gauge",
+        "1 while the ethstats session is logged in to the board, 0 otherwise.",
+    );
+    let _ = writeln!(
+        o,
+        "xone_ethstats_connected {}",
+        ETHSTATS_CONNECTED.load(Relaxed)
+    );
+    family(
+        o,
+        "xone_ethstats_errors_total",
+        "counter",
+        "Ended ethstats sessions by reason: config (a bad --ethstats value: telemetry stays off), connect, handshake, unauthorized, no_ready, idle (no traffic), closed (the server closed it), io (a read or write failed).",
+    );
+    for (r, c) in ETHSTATS_ERROR_REASONS.iter().zip(&ETHSTATS_ERRORS) {
+        let _ = writeln!(
+            o,
+            "xone_ethstats_errors_total{{reason=\"{r}\"}} {}",
+            c.load(Relaxed)
+        );
+    }
+    family(
+        o,
+        "xone_state_prune_errors_total",
+        "counter",
+        "Online prunes of the state trie rows that aborted on a store error, panicked, or did not start.",
+    );
+    let _ = writeln!(
+        o,
+        "xone_state_prune_errors_total {}",
+        STATE_PRUNE_ERRORS.load(Relaxed)
+    );
+    family(
+        o,
+        "xone_p2p_peerfile_errors_total",
+        "counter",
+        "Starts that found a peers file but could not read it (not a missing file) and began with an empty table.",
+    );
+    let _ = writeln!(
+        o,
+        "xone_p2p_peerfile_errors_total {}",
+        P2P_PEERFILE_ERRORS.load(Relaxed)
+    );
+}
+
 /// Snap-sync progress: the phase (0 idle, 1 accounts .. 7 verify, 8 access lists), rows stored, the pivot
 /// and when the last batch was stored, so an alert can tell a stall from slow progress.
 fn snap_series(o: &mut String) {
@@ -1332,10 +1407,122 @@ fn snap_series(o: &mut String) {
         family(o, name, kind, help);
         let _ = writeln!(o, "{name} {v}");
     }
+    let serve = &xone_snap::server::SERVE;
+    for (name, help, v) in [
+        (
+            "xone_snap_refused_rate_total",
+            "snap/1 requests refused because the rate bucket was empty.",
+            serve.snap_refused_rate.load(Relaxed),
+        ),
+        (
+            "xone_snap_refused_sessions_total",
+            "snap/1 requests refused because the session bound was hit.",
+            serve.snap_refused_sessions.load(Relaxed),
+        ),
+        (
+            "xone_snap_refused_per_peer_total",
+            "snap/1 requests refused because the per-peer session bound was hit.",
+            serve.snap_refused_per_peer.load(Relaxed),
+        ),
+        (
+            "xone_snap_refused_budget_total",
+            "snap/1 requests refused because the upload budget was spent.",
+            serve.snap_refused_budget.load(Relaxed),
+        ),
+        (
+            "xone_snap_disconnects_total",
+            "snap/1 peers disconnected after consecutive refusals.",
+            serve.snap_disconnects.load(Relaxed),
+        ),
+        (
+            "xone_snap_slow_answers_total",
+            "snap/1 answers that took at least the client request timeout.",
+            serve.snap_slow.load(Relaxed),
+        ),
+        (
+            "xone_xpre_chunk_refused_rate_total",
+            "xpre/3 chunk requests refused because the chunk rate bucket was empty.",
+            serve.chunk_refused_rate.load(Relaxed),
+        ),
+        (
+            "xone_xpre_chunk_refused_sessions_total",
+            "xpre/3 chunk requests refused because the chunk session bound was hit.",
+            serve.chunk_refused_sessions.load(Relaxed),
+        ),
+        (
+            "xone_xpre_chunk_refused_per_peer_total",
+            "xpre/3 chunk requests refused because the per-peer chunk session bound was hit.",
+            serve.chunk_refused_per_peer.load(Relaxed),
+        ),
+        (
+            "xone_xpre_chunk_refused_budget_total",
+            "xpre/3 chunk requests refused because the upload budget was spent.",
+            serve.chunk_refused_budget.load(Relaxed),
+        ),
+        (
+            "xone_xpre_chunk_slow_answers_total",
+            "xpre/3 chunk answers that took at least the client chunk timeout.",
+            serve.chunk_slow.load(Relaxed),
+        ),
+    ] {
+        family(o, name, "counter", help);
+        let _ = writeln!(o, "{name} {v}");
+    }
 }
+
+/// 1 when `--state.slot-filter-mb` is set (`xone_slot_filter_configured`). With
+/// `xone_state_slot_filter_enabled` at 0 this means the filter was asked for and stayed off.
+/// Alert: `xone_slot_filter_configured == 1 and xone_state_slot_filter_enabled == 0`.
+pub static SLOT_FILTER_CONFIGURED: AtomicU64 = AtomicU64::new(0);
+
+/// Snap installs whose BAL catch-up stopped with an error (`xone_snap_bal_catchup_failures_total`).
+/// Alert: `xone_snap_bal_catchup_failures_total > 0`.
+pub static SNAP_BAL_CATCHUP_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Starts where automatic compaction was skipped with an error (`xone_autocompact_skips_total`).
+pub static AUTOCOMPACT_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// Prunes started by `--prune.trigger.free-space` (`xone_prune_triggered_total`).
 pub static PRUNE_TRIGGERED: AtomicU64 = AtomicU64::new(0);
+
+/// The online prune of the trie rows (`admin_prune`): 1 while it runs, then the time and the
+/// freed row bytes of the last one.
+pub static PRUNING_RUNNING: AtomicU64 = AtomicU64::new(0);
+pub static PRUNING_LAST_MS: AtomicU64 = AtomicU64::new(0);
+pub static PRUNING_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Online prunes of the trie rows that aborted on a store error, panicked, or did not start
+/// (`xone_state_prune_errors_total`).
+pub static STATE_PRUNE_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// Peers files that exist but could not be read, other than a missing file
+/// (`xone_p2p_peerfile_errors_total`).
+pub static P2P_PEERFILE_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// Unix seconds of the last account, storage, code, heal-node or head advance the stall watch
+/// saw, initial sync included; 0 before the watch starts.
+pub static SYNC_PROGRESS_AT: AtomicU64 = AtomicU64::new(0);
+/// 1 while the ethstats session is logged in to the board.
+pub static ETHSTATS_CONNECTED: AtomicU64 = AtomicU64::new(0);
+/// The fixed `reason` labels of `xone_ethstats_errors_total`.
+pub const ETHSTATS_ERROR_REASONS: [&str; 8] = [
+    "config",
+    "connect",
+    "handshake",
+    "unauthorized",
+    "no_ready",
+    "idle",
+    "closed",
+    "io",
+];
+/// Ended ethstats sessions per reason, in the order of `ETHSTATS_ERROR_REASONS`.
+pub static ETHSTATS_ERRORS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Counts an ended ethstats session under `reason`; an unknown reason counts as `io`.
+pub fn ethstats_error(reason: &str) {
+    let i = ETHSTATS_ERROR_REASONS
+        .iter()
+        .position(|r| *r == reason)
+        .unwrap_or(ETHSTATS_ERROR_REASONS.len() - 1);
+    ETHSTATS_ERRORS[i].fetch_add(1, Relaxed);
+}
 
 /// `--state.warm-start` at this start. `xone_warm_start_keys` is the hashed account and slot
 /// keys read into the disk-state caches (its meaning before code and trie lists were added).
@@ -1347,6 +1534,11 @@ pub static WARM_START_CODES: AtomicU64 = AtomicU64::new(0);
 pub static WARM_START_TRIES: AtomicU64 = AtomicU64::new(0);
 pub static WARM_START_MS: AtomicU64 = AtomicU64::new(0);
 pub static WARM_START_IGNORED: AtomicU64 = AtomicU64::new(0);
+/// `--state.warm-start` while the node runs: periodic checkpoints of the hot keys written
+/// (`xone_warm_start_checkpoints_total`) and the milliseconds the last one took
+/// (`xone_warm_start_checkpoint_ms`).
+pub static WARM_START_CHECKPOINTS: AtomicU64 = AtomicU64::new(0);
+pub static WARM_START_CHECKPOINT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// The kept-trie cache (`--state.trie-cache`), set from the periodic stats sample from
 /// `xone_state::TrieCacheStats`: bytes held, tries kept, hits and evictions (the last two count
@@ -1483,6 +1675,8 @@ impl Default for ReorgTallies {
 }
 
 pub static REORGS: ReorgTallies = ReorgTallies::new();
+/// Forkchoice rewinds refused by `--engine.maxreorgdepth`.
+pub static REORGS_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `(inbound, outbound)` of connected peers from their direction flags.
 pub fn peer_directions(inbound: impl IntoIterator<Item = bool>) -> (u64, u64) {
@@ -1812,6 +2006,68 @@ fn pq_consensus_series(o: &mut String) {
     }
     family(
         o,
+        "xone_pq_remaining_leaves",
+        "gauge",
+        "Remaining unused leaves for each loaded stateful post-quantum key set.",
+    );
+    for r in &s.keysets {
+        let _ = writeln!(
+            o,
+            "xone_pq_remaining_leaves{{keyset_version=\"{}\"}} {}",
+            r.keyset_version, r.leaves_unused
+        );
+    }
+    family(
+        o,
+        "xone_pq_signer_leaves_alert_level",
+        "gauge",
+        "Proactive leaf-exhaustion alert level for the active stateful signer key (0=ok, 1=warning, 2=critical, 3=exhausted).",
+    );
+    let _ = writeln!(
+        o,
+        "xone_pq_signer_leaves_alert_level {}",
+        s.leaf_alert_level
+    );
+    family(
+        o,
+        "xone_pq_signer_estimated_remaining_seconds",
+        "gauge",
+        "Estimated remaining lifetime in seconds for the active stateful signer key at 3 leaves/round.",
+    );
+    if let Some(secs) = s.estimated_remaining_seconds {
+        let _ = writeln!(o, "xone_pq_signer_estimated_remaining_seconds {secs}");
+    }
+    family(
+        o,
+        "xone_pq_self_verify_failures_total",
+        "counter",
+        "Freshly produced post-quantum signatures rejected by post-sign self-verification before broadcast.",
+    );
+    let _ = writeln!(
+        o,
+        "xone_pq_self_verify_failures_total {}",
+        s.self_verify_failures
+    );
+    family(
+        o,
+        "xone_pq_double_sign_alarms_total",
+        "counter",
+        "Live inbound double-sign (equivocation) alarms detected by the monitor, split by scope (self vs peer).",
+    );
+    let peer_alarms = s
+        .double_sign_alarms
+        .saturating_sub(s.self_double_sign_alarms);
+    let _ = writeln!(
+        o,
+        "xone_pq_double_sign_alarms_total{{scope=\"self\"}} {}",
+        s.self_double_sign_alarms
+    );
+    let _ = writeln!(
+        o,
+        "xone_pq_double_sign_alarms_total{{scope=\"peer\"}} {peer_alarms}"
+    );
+    family(
+        o,
         "xone_pq_signer_last_round",
         "gauge",
         "The last round the key set's leaf range can sign. Absent for a key set whose pair has no such limit.",
@@ -1917,6 +2173,38 @@ xone_pq_time_to_qc_seconds_count {}",
         );
         family(
             o,
+            "xone_pq_epoch_prover_batches_total",
+            "counter",
+            "Streaming in-epoch leaf-batch proving jobs processed by the epoch prover daemon.",
+        );
+        let _ = writeln!(
+            o,
+            "xone_pq_epoch_prover_batches_total{{result=\"queued\"}} {}",
+            ep.batches_queued
+        );
+        let _ = writeln!(
+            o,
+            "xone_pq_epoch_prover_batches_total{{result=\"completed\"}} {}",
+            ep.batches_completed
+        );
+        let _ = writeln!(
+            o,
+            "xone_pq_epoch_prover_batches_total{{result=\"failed\"}} {}",
+            ep.batches_failed
+        );
+        family(
+            o,
+            "xone_pq_epoch_prover_merges_completed_total",
+            "counter",
+            "Commit-time streaming batch merges completed by the epoch prover daemon.",
+        );
+        let _ = writeln!(
+            o,
+            "xone_pq_epoch_prover_merges_completed_total {}",
+            ep.merges_completed
+        );
+        family(
+            o,
             "xone_pq_epoch_prover_circuit_open",
             "gauge",
             "1 when the Option B epoch prover circuit breaker is open after repeated backend failures, 0 otherwise.",
@@ -1960,6 +2248,175 @@ xone_pq_time_to_qc_seconds_count {}",
             "Inbound 0xe8 epoch proofs rejected by cryptographic verification.",
         );
         let _ = writeln!(o, "xone_pq_epoch_proofs_rejected_total {rejected}");
+        let (sent, dropped) = crate::services::pq_gossip::epoch_proof_message_counts();
+        family(
+            o,
+            "xone_pq_epoch_proof_messages_sent_total",
+            "counter",
+            "Epoch proof messages queued to a peer, by kind: announcement (0xe6), request (0xe7), answer (0xe8).",
+        );
+        for (k, n) in crate::services::pq_gossip::EPOCH_PROOF_SENT_KINDS
+            .iter()
+            .zip(sent)
+        {
+            let _ = writeln!(
+                o,
+                "xone_pq_epoch_proof_messages_sent_total{{kind=\"{k}\"}} {n}"
+            );
+        }
+        family(
+            o,
+            "xone_pq_epoch_proof_messages_dropped_total",
+            "counter",
+            "Epoch proof messages dropped before cryptographic verification, by reason: queue (outbound, the peer's queue is full or it left), then inbound: syncing, session (not a PQ session or fork inactive), malformed, size_or_version, unrecorded_epoch (this node has no roots of the epoch), not_needed (pooled or committed already), roots, unusable_answer (empty, late or not asked for).",
+        );
+        for (r, n) in crate::services::pq_gossip::EPOCH_PROOF_DROP_REASONS
+            .iter()
+            .zip(dropped)
+        {
+            let _ = writeln!(
+                o,
+                "xone_pq_epoch_proof_messages_dropped_total{{reason=\"{r}\"}} {n}"
+            );
+        }
+
+        // Sidecar store and P0 registration gauges appear once the PQ gossip follower sampled them.
+        if let Some((entries, bytes, unproven)) = crate::services::pq_gossip::sidecar_store_gauges()
+        {
+            for (name, help, v) in [
+                (
+                    "xone_pq_sidecar_entries",
+                    "Sidecar entries (epoch, block) held in the in-memory PQ sidecar store.",
+                    entries,
+                ),
+                (
+                    "xone_pq_sidecar_bytes",
+                    "Payload bytes held in the in-memory PQ sidecar store.",
+                    bytes,
+                ),
+                (
+                    "xone_pq_sidecar_unproven_epochs",
+                    "Distinct stored sidecar epochs whose epoch proof is neither pooled locally nor committed on chain (the unproven backlog).",
+                    unproven,
+                ),
+            ] {
+                family(o, name, "gauge", help);
+                let _ = writeln!(o, "{name} {v}");
+            }
+        }
+        if let Some((entries, bytes)) = crate::services::pq_gossip::sidecar_disk_gauges() {
+            for (name, help, v) in [
+                (
+                    "xone_pq_sidecar_disk_entries",
+                    "Sidecar files a non-archive node holds on disk.",
+                    entries,
+                ),
+                (
+                    "xone_pq_sidecar_disk_bytes",
+                    "Bytes of the sidecar files a non-archive node holds on disk.",
+                    bytes,
+                ),
+            ] {
+                family(o, name, "gauge", help);
+                let _ = writeln!(o, "{name} {v}");
+            }
+        }
+        if let Some((peer_bytes, evictions)) = crate::services::pq_gossip::sidecar_budget_gauges() {
+            family(
+                o,
+                "xone_pq_sidecar_peer_bytes",
+                "gauge",
+                "Sidecar store bytes charged to peers: chunks of sidecars not settled against their header yet.",
+            );
+            let _ = writeln!(o, "xone_pq_sidecar_peer_bytes {peer_bytes}");
+            family(
+                o,
+                "xone_pq_sidecar_evictions_total",
+                "counter",
+                "Sidecars dropped, by reason: cap (memory or disk budget full before retention ended), retention (window passed), proved (epoch proof committed).",
+            );
+            for (r, n) in xone_net::pq_sidecar::SIDECAR_EVICTION_REASONS
+                .iter()
+                .zip(evictions)
+            {
+                let _ = writeln!(o, "xone_pq_sidecar_evictions_total{{reason=\"{r}\"}} {n}");
+            }
+        }
+        if let Some(a) = crate::services::pq_gossip::sidecar_availability_gauges() {
+            for ((name, kind, help), v) in [
+                (
+                    "xone_pq_sidecar_fetch_timeouts_total",
+                    "counter",
+                    "0xec sidecar requests that timed out (late or withheld answer).",
+                ),
+                (
+                    "xone_pq_sidecar_fetch_retries_total",
+                    "counter",
+                    "0xec sidecar requests sent to another peer after the first one for a block.",
+                ),
+                (
+                    "xone_pq_sidecar_withheld_total",
+                    "counter",
+                    "Blocks whose sidecar was still missing at the availability timeout.",
+                ),
+                (
+                    "xone_pq_sidecar_withhold_penalties_total",
+                    "counter",
+                    "Withholding points given to peers that sent a block and let the request for its sidecar time out.",
+                ),
+                (
+                    "xone_pq_sidecar_parked_blocks",
+                    "gauge",
+                    "Blocks kept, not imported, while they wait for their sidecar.",
+                ),
+            ]
+            .into_iter()
+            .zip(a)
+            {
+                family(o, name, kind, help);
+                let _ = writeln!(o, "{name} {v}");
+            }
+        }
+        if let Some((registered, total, bps)) = crate::services::pq_gossip::p0_registration_gauges()
+        {
+            for (name, help, v) in [
+                (
+                    "xone_pq_p0_registered_candidates",
+                    "0x88 candidates with an effective post-quantum candidate key in PQRegistry at the head.",
+                    registered,
+                ),
+                (
+                    "xone_pq_p0_total_candidates",
+                    "0x88 candidates at the head.",
+                    total,
+                ),
+                (
+                    "xone_pq_p0_registered_stake_bps",
+                    "Share of 0x88 candidate stake whose candidate holds an effective post-quantum key, in basis points.",
+                    bps,
+                ),
+                (
+                    "xone_pq_p0_meets_90pct",
+                    "1 when the registered candidate stake is at least 90 percent (9000 bps), 0 otherwise.",
+                    u64::from(bps >= 9_000),
+                ),
+            ] {
+                family(o, name, "gauge", help);
+                let _ = writeln!(o, "{name} {v}");
+            }
+            for name in [
+                "xone_pq_registered_stake_ratio",
+                "xone_pq_p0_registered_stake_ratio",
+            ] {
+                family(
+                    o,
+                    name,
+                    "gauge",
+                    "Share of 0x88 candidate stake whose candidate holds an effective post-quantum key, from 0 to 1.",
+                );
+                let _ = writeln!(o, "{name} {}.{:04}", bps / 10_000, bps % 10_000);
+            }
+        }
     }
 }
 
@@ -1987,8 +2444,10 @@ fn category(name: &str) -> Option<usize> {
             "xone_invalid_block",
             "xone_shadow_",
             "xone_mine_",
+            "xone_producer_",
             "xone_witness_",
             "xone_bal_",
+            "xone_prewarm_",
             "xone_supply_",
             "xone_reorg",
             "xone_requests_",
@@ -2003,6 +2462,7 @@ fn category(name: &str) -> Option<usize> {
             "xone_peers",
             "xone_peer_subnets",
             "xone_discv",
+            "xone_dial",
             "xone_enr_",
             "ethereum_peer_count",
             "p2p_",
@@ -2014,8 +2474,16 @@ fn category(name: &str) -> Option<usize> {
             "xone_storage_",
             "xone_cache_",
             "xone_prune_",
+            "xone_cold_",
+            "xone_pruning_",
             "xone_trie_cache_",
+            "xone_state_",
             "xone_warm_start_",
+            "xone_persistence_",
+            "xone_persist_buffer_",
+            "xone_chain_side_blocks",
+            "xone_slot_filter_",
+            "xone_autocompact_",
         ],
         &[
             "process_",
@@ -2027,6 +2495,7 @@ fn category(name: &str) -> Option<usize> {
             "xone_queue_",
             "xone_watchdog_",
             "xone_unclean_",
+            "xone_ethstats_",
             "xone_build_info",
             "xone_config_info",
             "xone_crypto_surfaces",
@@ -2050,6 +2519,111 @@ fn select(text: &str, bits: u8) -> String {
         }
     }
     o
+}
+
+/// Counters and gauges of operator flows that used to fail with only a log line or nothing:
+/// the slot filter, snap BAL catch-up, the persistence buffer, the txpool backup, automatic
+/// compaction and the OTLP export. Each HELP line names the alert expression to use.
+fn silent_failures(o: &mut String, s: &Snapshot) {
+    for (name, kind, help, v) in [
+        (
+            "xone_slot_filter_configured",
+            "gauge",
+            "1 when --state.slot-filter-mb is set. Alert: xone_slot_filter_configured == 1 and xone_state_slot_filter_enabled == 0.",
+            SLOT_FILTER_CONFIGURED.load(Relaxed),
+        ),
+        (
+            "xone_slot_filter_enabled",
+            "gauge",
+            "1 while the absent-slot filter is in use (same value as xone_state_slot_filter_enabled).",
+            xone_db::slotfilter::ENABLED.load(Relaxed),
+        ),
+        (
+            "xone_snap_bal_catchup_failures_total",
+            "counter",
+            "Snap installs whose BAL catch-up stopped with an error; execution continued from the head. Alert: xone_snap_bal_catchup_failures_total > 0.",
+            SNAP_BAL_CATCHUP_FAILURES.load(Relaxed),
+        ),
+        (
+            "xone_txpool_backup_dropped_txs_total",
+            "counter",
+            "Transactions left out of a txpool backup or local journal rewrite at its byte cap. Alert: increase(xone_txpool_backup_dropped_txs_total[1h]) > 0.",
+            crate::services::pool_backup::DROPPED_TXS.load(Relaxed),
+        ),
+        (
+            "xone_txpool_backup_truncated_loads_total",
+            "counter",
+            "Loads of a txpool backup or local journal that stopped at a torn tail.",
+            crate::services::pool_backup::TRUNCATED_LOADS.load(Relaxed),
+        ),
+        (
+            "xone_producer_tx_select_timeout_total",
+            "counter",
+            "Blocks whose custom transaction selector ran out of its --producer.tx-select-max-ms budget; the default fee order filled the rest.",
+            crate::txselect::timeouts(),
+        ),
+        (
+            "xone_autocompact_skips_total",
+            "counter",
+            "Starts where automatic compaction was skipped with an error.",
+            AUTOCOMPACT_SKIPS.load(Relaxed),
+        ),
+        (
+            "xone_db_orphaned_old",
+            "gauge",
+            "1 while chain.mdbx.old sits beside chain.mdbx after the start repair.",
+            crate::autocompact::ORPHANED_OLD.load(Relaxed),
+        ),
+        (
+            "xone_otlp_export_errors_total",
+            "counter",
+            "OTLP export batches whose HTTP POST to the collector failed. Alert: increase(xone_otlp_export_errors_total[10m]) > 0 or increase(xone_otlp_spans_dropped_total[10m]) > 0.",
+            super::otlp::export_errors(),
+        ),
+        (
+            "xone_persist_buffer_stall_microseconds_total",
+            "counter",
+            "Microseconds imports waited for the persistence thread at the buffer bound.",
+            xone_sync::mdbx::BUFFER_STALL_MICROS.load(Relaxed),
+        ),
+    ] {
+        family(o, name, kind, help);
+        let _ = writeln!(o, "{name} {v}");
+    }
+    if let Some(b) = &s.buffer {
+        family(
+            o,
+            "xone_persist_buffer_depth",
+            "gauge",
+            "Canonical blocks above the last one written to MDBX (same value as xone_persistence_memory_depth). Alert: xone_persist_buffer_depth >= 0.8 * xone_persist_buffer_max_blocks for 2m.",
+        );
+        let _ = writeln!(o, "xone_persist_buffer_depth {}", b.depth);
+        family(
+            o,
+            "xone_persist_buffer_max_blocks",
+            "gauge",
+            "Blocks the persistence buffer may hold before an import waits; 0 while the buffer is off.",
+        );
+        let _ = writeln!(
+            o,
+            "xone_persist_buffer_max_blocks {}",
+            xone_sync::mdbx::BUFFER_MAX_BLOCKS.load(Relaxed)
+        );
+    }
+    if let Some(r) = &s.db_readers {
+        family(
+            o,
+            "xone_db_freelist_ratio",
+            "gauge",
+            "Share of the bytes up to the last used MDBX page that are free pages, from 0 to 1. Alert: xone_db_freelist_ratio > 0.35 for 24h.",
+        );
+        let ratio = if r.used_bytes == 0 {
+            0.0
+        } else {
+            r.freelist_bytes as f64 / r.used_bytes as f64
+        };
+        let _ = writeln!(o, "xone_db_freelist_ratio {ratio:.4}");
+    }
 }
 
 pub fn encode(s: &Snapshot) -> String {
@@ -2230,6 +2804,17 @@ fn encode_all(s: &Snapshot) -> String {
     let _ = writeln!(o, "xone_reorgs_total {}", s.reorgs.total);
     family(
         &mut o,
+        "xone_engine_reorg_refused_total",
+        "counter",
+        "Forkchoice rewinds refused because they were deeper than --engine.maxreorgdepth.",
+    );
+    let _ = writeln!(
+        o,
+        "xone_engine_reorg_refused_total {}",
+        REORGS_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    family(
+        &mut o,
         "xone_reorg_depth",
         "histogram",
         "Canonical blocks each reorg took off the head.",
@@ -2362,6 +2947,7 @@ fn encode_all(s: &Snapshot) -> String {
     }
     p2p(&mut o, &s.p2p);
     disc(&mut o, &s.disc);
+    dial(&mut o, &s.dial);
     g(
         &mut o,
         "xone_txpool_pending",
@@ -2385,6 +2971,13 @@ fn encode_all(s: &Snapshot) -> String {
     for (r, n) in TXPOOL_DROP_REASONS.iter().zip(s.txpool_dropped) {
         let _ = writeln!(o, "xone_txpool_dropped_total{{reason=\"{r}\"}} {n}");
     }
+    g(
+        &mut o,
+        "xone_txpool_deferred_frames_dropped_total",
+        "counter",
+        "Gossiped EIP-8141 frame transactions dropped because the queue holding them during block imports was full.",
+        s.txpool_deferred_frames_dropped,
+    );
     g(
         &mut o,
         "xone_blocks_imported_total",
@@ -2575,7 +3168,7 @@ fn encode_all(s: &Snapshot) -> String {
         &mut o,
         "xone_watchdog_lag_seconds",
         "gauge",
-        "Lateness of the watchdog tick.",
+        "How late the block producer is.",
     );
     let _ = writeln!(
         o,
@@ -2646,6 +3239,31 @@ fn encode_all(s: &Snapshot) -> String {
         "Prunes started by --prune.trigger.free-space.",
         PRUNE_TRIGGERED.load(Relaxed),
     );
+    g(
+        &mut o,
+        "xone_pruning_running",
+        "gauge",
+        "1 while the online prune of the state trie rows runs (admin_prune).",
+        PRUNING_RUNNING.load(Relaxed),
+    );
+    family(
+        &mut o,
+        "xone_pruning_last_duration_seconds",
+        "gauge",
+        "Duration of the last online prune of the state trie rows.",
+    );
+    let _ = writeln!(
+        o,
+        "xone_pruning_last_duration_seconds {}",
+        PRUNING_LAST_MS.load(Relaxed) as f64 / 1000.0
+    );
+    g(
+        &mut o,
+        "xone_pruning_reclaimed_bytes",
+        "gauge",
+        "Trie row bytes the last online prune deleted; their pages are reused, the file does not shrink.",
+        PRUNING_RECLAIMED_BYTES.load(Relaxed),
+    );
     for (name, kind, help, v) in [
         (
             "xone_warm_start_keys",
@@ -2677,6 +3295,18 @@ fn encode_all(s: &Snapshot) -> String {
             "Hot keys files ignored at start: taken at another head, damaged or unreadable.",
             &WARM_START_IGNORED,
         ),
+        (
+            "xone_warm_start_checkpoints_total",
+            "counter",
+            "Periodic checkpoints of the hot keys written while the node ran (--state.warm-start).",
+            &WARM_START_CHECKPOINTS,
+        ),
+        (
+            "xone_warm_start_checkpoint_ms",
+            "gauge",
+            "Milliseconds the last periodic checkpoint of the hot keys took (--state.warm-start).",
+            &WARM_START_CHECKPOINT_MS,
+        ),
     ] {
         g(&mut o, name, kind, help, v.load(Relaxed));
     }
@@ -2707,6 +3337,28 @@ fn encode_all(s: &Snapshot) -> String {
     {
         g(&mut o, name, kind, help, TRIE_CACHE[i].load(Relaxed));
     }
+    for (name, kind, help, v) in [
+        (
+            "xone_state_slot_filter_enabled",
+            "gauge",
+            "1 while the absent-slot filter is in use (--state.slot-filter-mb).",
+            &xone_db::slotfilter::ENABLED,
+        ),
+        (
+            "xone_state_slot_filter_hits_total",
+            "counter",
+            "Storage reads the filter answered zero without a table search.",
+            &xone_db::slotfilter::HITS,
+        ),
+        (
+            "xone_state_slot_filter_false_positives_total",
+            "counter",
+            "Storage reads the filter passed on that found no row.",
+            &xone_db::slotfilter::FALSE_POSITIVES,
+        ),
+    ] {
+        g(&mut o, name, kind, help, v.load(Relaxed));
+    }
     g(
         &mut o,
         "xone_txpool_censorship_suspected_total",
@@ -2714,6 +3366,40 @@ fn encode_all(s: &Snapshot) -> String {
         "Watched pool transactions left out of blocks that had room for them (--txpool.censor.detect).",
         CENSORSHIP_SUSPECTED.load(Relaxed),
     );
+    for (name, kind, help, v) in [
+        (
+            "xone_cold_head",
+            "gauge",
+            "Highest block verified on the --cold.datadir volume.",
+            &xone_db::cold::COLD_HEAD,
+        ),
+        (
+            "xone_cold_lag_blocks",
+            "gauge",
+            "Finalized blocks above xone_cold_head.",
+            &xone_db::cold::COLD_LAG,
+        ),
+        (
+            "xone_cold_copy_errors_total",
+            "counter",
+            "Failed cold-tier passes (volume absent or full, read-back or digest mismatch).",
+            &xone_db::cold::COLD_COPY_ERRORS,
+        ),
+        (
+            "xone_cold_fallback_reads_total",
+            "counter",
+            "Opens of an evicted chunk served by the cold volume.",
+            &xone_db::cold::COLD_FALLBACK_READS,
+        ),
+        (
+            "xone_cold_offline_headers_total",
+            "counter",
+            "Canonical headers resume skipped because their cold volume was detached.",
+            &xone_db::cold::COLD_OFFLINE_HEADERS,
+        ),
+    ] {
+        g(&mut o, name, kind, help, v.load(Relaxed));
+    }
     g(
         &mut o,
         "xone_forensics_proofs_total",
@@ -2750,6 +3436,43 @@ fn encode_all(s: &Snapshot) -> String {
         "Bytes used by the datadir.",
         s.storage_bytes,
     );
+    g(
+        &mut o,
+        "xone_chain_side_blocks",
+        "gauge",
+        "Non-canonical blocks held, in the store or only in memory.",
+        s.side_blocks,
+    );
+    if let Some(b) = &s.buffer {
+        g(
+            &mut o,
+            "xone_persistence_memory_depth",
+            "gauge",
+            "Canonical blocks above the last one written to MDBX (--engine.persistence-threshold).",
+            b.depth,
+        );
+        g(
+            &mut o,
+            "xone_persistence_queue_depth",
+            "gauge",
+            "Persists of buffered blocks in flight (0 or 1).",
+            b.queued,
+        );
+        g(
+            &mut o,
+            "xone_persistence_batches_total",
+            "counter",
+            "Persists of buffered blocks completed.",
+            b.persisted,
+        );
+        g(
+            &mut o,
+            "xone_persistence_batch_microseconds",
+            "gauge",
+            "Time the last completed persist took on the persistence thread.",
+            u64::try_from(b.last_persist.as_micros()).unwrap_or(u64::MAX),
+        );
+    }
     if let Some(r) = &s.db_readers {
         g(
             &mut o,
@@ -2874,6 +3597,7 @@ fn encode_all(s: &Snapshot) -> String {
         xone_sync::mdbx::unwind_check::normalised(),
     );
     snap_series(&mut o);
+    silent_failure_series(&mut o);
     if !s.caches.is_empty() {
         let _ = writeln!(
             o,
@@ -2912,6 +3636,28 @@ fn encode_all(s: &Snapshot) -> String {
         "counter",
         "Imported blocks at or above the --debug.logslowblock threshold.",
         s.slow_blocks_total,
+    );
+    let prewarm = xone_executor::prewarm_stats();
+    g(
+        &mut o,
+        "xone_prewarm_speculated_txs_total",
+        "counter",
+        "Transactions a --engine.prewarm-workers thread ran ahead of the serial loop.",
+        prewarm.speculated,
+    );
+    g(
+        &mut o,
+        "xone_prewarm_reused_txs_total",
+        "counter",
+        "Worker results committed without running the transaction again (--engine.prewarm-reuse).",
+        prewarm.reused,
+    );
+    g(
+        &mut o,
+        "xone_prewarm_conflicts_total",
+        "counter",
+        "Worker results that were ready but not usable: a value read had changed, or a case reuse refuses.",
+        prewarm.conflicts,
     );
     engine(&mut o, s);
     g(
@@ -2992,6 +3738,7 @@ fn encode_all(s: &Snapshot) -> String {
             left,
         );
     }
+    silent_failures(&mut o, s);
     process(&mut o, &s.process);
     // crashes, OOM kills and kill -9 found in the datadir record at this start
     family(
@@ -3337,6 +4084,43 @@ fn disc(o: &mut String, d: &xone_net::disc_meter::DiscSnapshot) {
             sum_us / 1_000_000,
             sum_us % 1_000_000
         );
+    }
+}
+
+/// Outbound dial series: every label value comes from a fixed set in `xone_net::dial_meter`.
+fn dial(o: &mut String, d: &xone_net::dial_meter::DialSnapshot) {
+    use xone_net::dial_meter::{OUTCOMES, SKIPS};
+    family(
+        o,
+        "xone_discv4_table_nodes",
+        "gauge",
+        "Nodes in the discv4 routing table at the last discovery tick.",
+    );
+    let _ = writeln!(o, "xone_discv4_table_nodes {}", d.table);
+    family(
+        o,
+        "xone_dial_attempts_total",
+        "counter",
+        "Outbound peer dials started.",
+    );
+    let _ = writeln!(o, "xone_dial_attempts_total {}", d.attempts);
+    family(
+        o,
+        "xone_dial_outcomes_total",
+        "counter",
+        "Outbound dial results by reason.",
+    );
+    for (reason, n) in OUTCOMES.iter().zip(d.outcomes) {
+        let _ = writeln!(o, "xone_dial_outcomes_total{{reason=\"{reason}\"}} {n}");
+    }
+    family(
+        o,
+        "xone_dial_skipped_total",
+        "counter",
+        "Discovery candidates not dialled, by reason.",
+    );
+    for (reason, n) in SKIPS.iter().zip(d.skips) {
+        let _ = writeln!(o, "xone_dial_skipped_total{{reason=\"{reason}\"}} {n}");
     }
 }
 
@@ -3797,6 +4581,10 @@ mod tests {
             "# TYPE xone_snap_pivot_moves_total counter",
             "# TYPE xone_snap_peers gauge",
             "# TYPE xone_snap_progress_timestamp_seconds gauge",
+            "# TYPE xone_snap_refused_rate_total counter",
+            "# TYPE xone_snap_disconnects_total counter",
+            "# TYPE xone_xpre_chunk_refused_rate_total counter",
+            "# TYPE xone_snap_slow_answers_total counter",
         ] {
             assert!(o.contains(want), "{want} in\n{o}");
         }
@@ -4022,6 +4810,29 @@ mod tests {
             "xone_discv4_table_op_seconds_bucket{op=\"insert\",le=\"+Inf\"} 3",
             "xone_discv4_table_op_seconds_sum{op=\"insert\"} 1.000740",
             "xone_discv4_table_op_seconds_count{op=\"lookup\"} 0",
+        ] {
+            assert!(text.contains(want), "missing {want}");
+        }
+    }
+
+    #[test]
+    fn dial_series_render_with_fixed_labels() {
+        let mut s = snap();
+        s.dial.table = 17;
+        s.dial.attempts = 9;
+        s.dial.outcomes[xone_net::dial_meter::TOO_MANY_PEERS] = 4;
+        s.dial.outcomes[xone_net::dial_meter::TIMEOUT] = 3;
+        s.dial.skips[xone_net::dial_meter::SKIP_GROUP_FULL] = 2;
+        let text = encode(&s);
+        check(&text).unwrap();
+        for want in [
+            "xone_discv4_table_nodes 17",
+            "xone_dial_attempts_total 9",
+            "xone_dial_outcomes_total{reason=\"too_many_peers\"} 4",
+            "xone_dial_outcomes_total{reason=\"timeout\"} 3",
+            "xone_dial_outcomes_total{reason=\"ok\"} 0",
+            "xone_dial_skipped_total{reason=\"group_full\"} 2",
+            "xone_dial_skipped_total{reason=\"backoff\"} 0",
         ] {
             assert!(text.contains(want), "missing {want}");
         }
@@ -4898,5 +5709,121 @@ mod readiness_reasons {
         assert_eq!(ha.len(), 64);
         let text = serde_json::to_string(&crate::config_values::values(&a)).unwrap();
         assert!(!text.contains("secret-one"));
+    }
+
+    /// Sidecar store and P0 registration gauges render the sampled values, with the stake ratio as
+    /// a decimal from 0 to 1 and the 90 percent flag.
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn pq_sidecar_and_p0_registration_gauges_render_after_sampling() {
+        use crate::services::pq_gossip as g;
+        g::record_p0_registration(3, 4, 9_125);
+        let out = encode_all(&Snapshot::default());
+        assert_eq!(series(&out, "xone_pq_p0_registered_candidates"), Some(3));
+        assert_eq!(series(&out, "xone_pq_p0_total_candidates"), Some(4));
+        assert_eq!(series(&out, "xone_pq_p0_registered_stake_bps"), Some(9_125));
+        assert_eq!(series(&out, "xone_pq_p0_meets_90pct"), Some(1));
+        assert!(
+            out.contains("\nxone_pq_registered_stake_ratio 0.9125\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("\nxone_pq_p0_registered_stake_ratio 0.9125\n"),
+            "{out}"
+        );
+        g::record_p0_registration(1, 4, 2_500);
+        let out = encode_all(&Snapshot::default());
+        assert_eq!(series(&out, "xone_pq_p0_meets_90pct"), Some(0));
+        assert!(
+            out.contains("\nxone_pq_p0_registered_stake_ratio 0.2500\n"),
+            "{out}"
+        );
+        for (bps, flag) in [(8_999, 0), (9_000, 1)] {
+            g::record_p0_registration(3, 4, bps);
+            let out = encode_all(&Snapshot::default());
+            assert_eq!(series(&out, "xone_pq_p0_meets_90pct"), Some(flag), "{bps}");
+        }
+        for name in [
+            "xone_pq_epoch_prover_jobs_total{result=\"queued\"}",
+            "xone_pq_epoch_proof_messages_sent_total{kind=\"announcement\"}",
+            "xone_pq_epoch_proof_messages_sent_total{kind=\"answer\"}",
+            "xone_pq_epoch_proof_messages_dropped_total{reason=\"queue\"}",
+            "xone_pq_epoch_proof_messages_dropped_total{reason=\"unusable_answer\"}",
+            "xone_pq_epoch_prover_jobs_total{result=\"completed\"}",
+            "xone_pq_epoch_prover_jobs_total{result=\"failed\"}",
+            "xone_pq_epoch_prover_jobs_total{result=\"panicked\"}",
+            "xone_pq_epoch_prover_jobs_total{result=\"cancelled\"}",
+            "xone_pq_epoch_prover_circuit_open",
+            "xone_pq_epoch_prover_last_prove_ms",
+            "xone_pq_epoch_prover_last_proof_bytes",
+        ] {
+            assert!(series(&out, name).is_some(), "{name}");
+        }
+
+        let node = g::NodePqGossip::new(0, 900);
+        node.publish_sidecar_gauges();
+        let (entries, bytes, unproven) = g::sidecar_store_gauges().expect("sampled");
+        assert_eq!((entries, bytes, unproven), (0, 0, 0));
+        let out = encode_all(&Snapshot::default());
+        assert_eq!(series(&out, "xone_pq_sidecar_entries"), Some(0));
+        assert_eq!(series(&out, "xone_pq_sidecar_bytes"), Some(0));
+        assert_eq!(series(&out, "xone_pq_sidecar_unproven_epochs"), Some(0));
+        assert_eq!(series(&out, "xone_pq_sidecar_peer_bytes"), Some(0));
+        assert_eq!(series(&out, "xone_pq_sidecar_disk_entries"), Some(0));
+        assert_eq!(series(&out, "xone_pq_sidecar_disk_bytes"), Some(0));
+        assert_eq!(
+            series(&out, "xone_pq_sidecar_evictions_total{reason=\"cap\"}"),
+            Some(0)
+        );
+        let stats = xone_net::pq_sidecar_avail::AvailStats {
+            fetch_timeouts: 3,
+            retries: 2,
+            withheld: 1,
+            withhold_penalties: 1,
+        };
+        g::record_sidecar_availability(stats, 1);
+        let out = encode_all(&Snapshot::default());
+        for (name, v) in [
+            ("xone_pq_sidecar_fetch_timeouts_total", 3),
+            ("xone_pq_sidecar_fetch_retries_total", 2),
+            ("xone_pq_sidecar_withheld_total", 1),
+            ("xone_pq_sidecar_withhold_penalties_total", 1),
+            ("xone_pq_sidecar_parked_blocks", 1),
+        ] {
+            assert_eq!(series(&out, name), Some(v), "{name}");
+        }
+    }
+
+    #[test]
+    fn silent_failure_series_are_exported() {
+        STATE_PRUNE_ERRORS.fetch_add(1, Relaxed);
+        P2P_PEERFILE_ERRORS.fetch_add(1, Relaxed);
+        ethstats_error("unauthorized");
+        ethstats_error("not a listed reason");
+        SYNC_PROGRESS_AT.store(1, Relaxed);
+        let o = encode(&snap());
+        for want in [
+            "# TYPE xone_sync_progress_age_seconds gauge",
+            "# TYPE xone_ethstats_connected gauge",
+            "# TYPE xone_ethstats_errors_total counter",
+            "xone_ethstats_errors_total{reason=\"connect\"}",
+            "# TYPE xone_state_prune_errors_total counter",
+            "# TYPE xone_p2p_peerfile_errors_total counter",
+        ] {
+            assert!(o.contains(want), "{want} in\n{o}");
+        }
+        let val = |name: &str| -> u64 {
+            o.lines()
+                .find(|l| l.starts_with(name) && l.as_bytes().get(name.len()) == Some(&b' '))
+                .and_then(|l| l.rsplit(' ').next())
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| panic!("{name} missing in\n{o}"))
+        };
+        assert!(val("xone_state_prune_errors_total") >= 1);
+        assert!(val("xone_p2p_peerfile_errors_total") >= 1);
+        assert!(val("xone_ethstats_errors_total{reason=\"unauthorized\"}") >= 1);
+        assert!(val("xone_ethstats_errors_total{reason=\"io\"}") >= 1);
+        // progress stamped at Unix second 1: the age is the time since then
+        assert!(val("xone_sync_progress_age_seconds") > 1_000_000_000);
     }
 }

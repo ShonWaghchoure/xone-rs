@@ -14,7 +14,7 @@ use alloy_primitives::{keccak256, Address, B256, KECCAK256_EMPTY, U256};
 use xone_evm::frame::{
     FrameTx, Mode, APPROVE_EXECUTION, APPROVE_PAYMENT, APPROVE_SCOPE, ATOMIC_BATCH, EXPIRY_VERIFIER,
 };
-use xone_evm::frame_claim::{is_protocol_verifier_on, ClaimSet, SECP256K1_VERIFIER};
+use xone_evm::frame_claim::{is_protocol_verifier_on, ClaimSet};
 use xone_executor::frame_sim::SimHead;
 use xone_state::StateRead;
 
@@ -127,6 +127,7 @@ pub mod counters {
             &[
                 "no sender claim for default VERIFY",
                 "no sponsor claim for default VERIFY",
+                "secp256k1 claim frozen for default VERIFY",
             ],
         ),
         (
@@ -245,6 +246,7 @@ fn code_hash<S: StateRead>(state: &S, a: Address) -> B256 {
 pub fn check_state<S: StateRead>(
     state: &S,
     head_time: u64,
+    ecdsa_frozen: bool,
     f: &FrameTx,
     sim: Option<Sim<'_>>,
 ) -> Result<Address, Error> {
@@ -280,8 +282,21 @@ pub fn check_state<S: StateRead>(
         let deploy = p
             .deploy
             .then_some(p.proofs + usize::from(p.expiry.is_some()));
+        // A transaction queued above the state nonce is simulated as if its earlier ones were
+        // mined: the sender's nonce is taken as the transaction's, and the check repeats on every
+        // new head, so it is dropped on promotion if the prefix then fails.
+        let next = state.account(f.sender).map_or(0, |a| a.nonce);
+        let mut ahead = xone_state::StateDiff::default();
+        if let Some(mut a) = state.account(f.sender).filter(|_| f.nonce_seq > next) {
+            a.nonce = f.nonce_seq;
+            ahead.accounts.insert(f.sender, Some(a));
+        }
+        let view = xone_state::provider::OverlayRead {
+            base: state,
+            diffs: vec![ahead],
+        };
         sim.run
-            .simulate(state, &sim.head, f, p.len, deploy)
+            .simulate(&view, &sim.head, f, p.len, deploy)
             .map_err(|e| {
                 let why = format!("validation prefix: {e}");
                 counters::refused(&why);
@@ -290,7 +305,7 @@ pub fn check_state<S: StateRead>(
         return Ok(p.payer(f));
     }
     xone_evm::frame::validate(f).map_err(|e| Error::FrameTx(e.to_string()))?;
-    check_proofs_directly(f, &p)?;
+    check_proofs_directly(f, &p, ecdsa_frozen)?;
     Ok(p.payer(f))
 }
 
@@ -298,7 +313,7 @@ pub fn check_state<S: StateRead>(
 /// VERIFY frames run default code: every proof must hold within its frame's limit, and each
 /// approving VERIFY frame needs empty data and the claim (`SECP256K1_VERIFIER`, its target, the
 /// canonical signature hash), as `frame_exec::default_verify` asks.
-fn check_proofs_directly(f: &FrameTx, p: &Prefix) -> Result<(), Error> {
+fn check_proofs_directly(f: &FrameTx, p: &Prefix, ecdsa_frozen: bool) -> Result<(), Error> {
     let sig_hash = f.signature_hash();
     for x in &f.frames[..p.proofs] {
         let holds = xone_evm::frame_proof::protocol_proof_holds(
@@ -313,19 +328,17 @@ fn check_proofs_directly(f: &FrameTx, p: &Prefix) -> Result<(), Error> {
             return refuse("proof frame claim does not hold");
         }
     }
-    let claims = ClaimSet::of(f);
-    let word = |a: Address| U256::from_be_slice(a.as_slice());
+    let claims = ClaimSet::authorizing(f, ecdsa_frozen);
+    let sig_hash_40 = f.signature_hash_40();
     let start = p.proofs + usize::from(p.expiry.is_some());
     for x in &f.frames[start..p.len] {
         let target = f.target(x);
         let proven = x.data.is_empty()
-            && claims.has(
-                word(SECP256K1_VERIFIER),
-                word(target),
-                U256::from_be_bytes(sig_hash.0),
-            );
+            && claims.signed_by_address(f.profile, target, sig_hash, &sig_hash_40);
         if !proven {
-            return refuse(if target == f.sender {
+            return refuse(if ecdsa_frozen {
+                "secp256k1 claim frozen for default VERIFY"
+            } else if target == f.sender {
                 "no sender claim for default VERIFY"
             } else {
                 "no sponsor claim for default VERIFY"
@@ -382,13 +395,15 @@ pub fn check_limits<S: StateRead>(
         .and_then(|f| prefix(f).ok())
         .and_then(|p| p.sponsor)
         .filter(|s| code_hash(state, *s) != KECCAK256_EMPTY);
+    let sender_code = code_hash(state, from) != KECCAK256_EMPTY;
     let mut users = 0usize;
     for t in pool
         .all
         .values()
         .filter(|t| t.tx.frame.is_some() && !replaced(t))
     {
-        if t.from() == from {
+        // a sender with code is bound by its simulated prefix, and queues by nonce
+        if t.from() == from && !sender_code {
             return refuse("one pending frame transaction per sender");
         }
         if payer_of(t) == Some(payer) {
@@ -439,6 +454,7 @@ impl Pool {
         let base = self.pending_base_fee(self.head.number);
         frames.sort_by_key(|t| (std::cmp::Reverse(t.min_tip_value(base)), t.hash));
         let head = self.sim_head();
+        let ecdsa_frozen = xone_evm::spec::ecdsa_freeze_at(&self.spec, head.number);
         let runner = self.sim.clone();
         let mut left: std::collections::HashMap<Address, U256> = Default::default();
         let mut drop = Vec::new();
@@ -447,7 +463,7 @@ impl Pool {
                 continue;
             };
             let sim = runner.as_deref().map(|run| Sim { run, head });
-            let payer = match check_state(state, self.head_time, f, sim) {
+            let payer = match check_state(state, self.head_time, ecdsa_frozen, f, sim) {
                 Ok(p) => p,
                 Err(_) => {
                     drop.push(t.hash);
@@ -486,7 +502,7 @@ mod tests {
     use alloy_primitives::Bytes;
     use k256::ecdsa::SigningKey;
     use xone_evm::frame::{Frame, Profile};
-    use xone_evm::frame_claim::LEANSPHINCS_VERIFIER;
+    use xone_evm::frame_claim::{LEANSPHINCS_VERIFIER, SECP256K1_VERIFIER};
     use xone_state::Account;
 
     #[test]
@@ -703,21 +719,31 @@ mod tests {
         let call = frame(Mode::Sender, 0, Some(Address::repeat_byte(5)), &[]);
         let st = St::default();
         assert_eq!(
-            check_state(&st, 0, &tx(vec![v(3), call.clone()], &[]), None).unwrap(),
+            check_state(&st, 0, false, &tx(vec![v(3), call.clone()], &[]), None).unwrap(),
             sender
         );
         let pay = frame(Mode::Verify, APPROVE_PAYMENT, Some(sponsor), &[]);
         let sponsored = tx(vec![v(2), pay, call.clone()], &[8]);
-        assert_eq!(check_state(&st, 0, &sponsored, None).unwrap(), sponsor);
+        assert_eq!(
+            check_state(&st, 0, false, &sponsored, None).unwrap(),
+            sponsor
+        );
         // the sponsor signed with the wrong key
         let other = key(9).1;
         let pay = frame(Mode::Verify, APPROVE_PAYMENT, Some(other), &[]);
-        assert!(check_state(&st, 0, &tx(vec![v(2), pay, call.clone()], &[8]), None).is_err());
+        assert!(check_state(
+            &st,
+            0,
+            false,
+            &tx(vec![v(2), pay, call.clone()], &[8]),
+            None
+        )
+        .is_err());
         // code at the sender or the sponsor needs simulation
         let st = St::accounts([with_code(sponsor, &[0x00])]);
-        assert!(check_state(&st, 0, &sponsored, None).is_err());
+        assert!(check_state(&st, 0, false, &sponsored, None).is_err());
         let st = St::accounts([with_code(sender, &[0x00])]);
-        assert!(check_state(&st, 0, &tx(vec![v(3), call.clone()], &[]), None).is_err());
+        assert!(check_state(&st, 0, false, &tx(vec![v(3), call.clone()], &[]), None).is_err());
         // expiry: canonical code and a deadline at or after the head
         let exp = frame(
             Mode::Verify,
@@ -726,10 +752,10 @@ mod tests {
             &100u64.to_be_bytes(),
         );
         let t = tx(vec![exp, v(3), call], &[]);
-        assert!(check_state(&St::default(), 0, &t, None).is_err());
+        assert!(check_state(&St::default(), 0, false, &t, None).is_err());
         let st = St::accounts([with_code(EXPIRY_VERIFIER, EXPIRY_VERIFIER_CODE)]);
-        assert!(check_state(&st, 100, &t, None).is_ok());
-        assert!(check_state(&st, 101, &t, None).is_err());
+        assert!(check_state(&st, 100, false, &t, None).is_ok());
+        assert!(check_state(&st, 101, false, &t, None).is_err());
     }
 
     fn funded(list: &[(Address, U256)]) -> St {
@@ -845,7 +871,9 @@ mod tests {
     }
 
     /// An XDC chain takes a frame transaction only when its custom genesis sets
-    /// `bogotaTime`. Mainnet, Apothem and QNet 5051 never do, and still refuse type 6.
+    /// `bogotaTime`. Mainnet and Apothem never do, and still refuse type 6. QNet 5051 sets
+    /// `bogotaTime` in a `pq-devnet` build, but its pool head time here is 0, before that time,
+    /// so it refuses type 6 too.
     #[test]
     fn xdc_chains_take_frame_txs_only_with_bogota_time() {
         use xone_chainspec::Network;
@@ -853,7 +881,11 @@ mod tests {
             |p: &Pool, chain| super::super::validate::basics(p, &self_verified(chain)).unwrap_err();
         for net in [Network::Mainnet, Network::Apothem, Network::Qnet] {
             let spec = net.spec();
-            assert!(spec.time_fork("bogota").is_none(), "{net:?}");
+            if net == Network::Qnet && cfg!(feature = "pq-devnet") {
+                assert_eq!(spec.time_fork("bogota"), Some(1_765_148_583), "{net:?}");
+            } else {
+                assert!(spec.time_fork("bogota").is_none(), "{net:?}");
+            }
             let chain = spec.chain_id;
             let p = xdc_pool(spec, 1 << 40);
             assert!(
@@ -914,10 +946,135 @@ mod tests {
         ));
     }
 
+    /// `0xef0101 || DEFAULT_ACCOUNT`, the code of a `hegota-devnet-1` keyed account.
+    fn keyed_indicator() -> Bytes {
+        let account = alloy_primitives::address!("0000000000000000000000000000000000008141");
+        Bytes::from([&[0xef, 0x01, 0x01][..], account.as_slice()].concat())
+    }
+
+    /// The key storage of a keyed account whose stored key is secp256k1 key `who`.
+    fn key_slots(account: Address, who: u8) -> Vec<((Address, B256), U256)> {
+        let mut words = [SECP256K1_VERIFIER.as_slice(), &[32], &pad(key(who).1)].concat();
+        words.resize(64, 0);
+        let slot = alloy_primitives::uint!(
+            0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500_U256
+        );
+        words
+            .chunks(32)
+            .enumerate()
+            .map(|(i, w)| {
+                let at = B256::from(slot + U256::from(i));
+                ((account, at), U256::from_be_slice(w))
+            })
+            .collect()
+    }
+
+    /// A `hegota-devnet-1` pool whose simulator knows the keyed indicator.
+    fn keyed_pool() -> (Pool, u64) {
+        devnet1_pool(&[&keyed_indicator()])
+    }
+
+    fn devnet1_pool(codes: &[&[u8]]) -> (Pool, u64) {
+        let (mut p, chain) = sim_pool(&[]);
+        p.spec.hegota_devnet1_time = Some(0);
+        let sim = std::sync::Arc::new(Sim {
+            spec: p.spec.clone(),
+            codes: codes
+                .iter()
+                .map(|c| (keccak256(c), Bytes::copy_from_slice(c)))
+                .collect(),
+        });
+        p.set_prefix_simulator(sim.clone());
+        p.set_code_reader(sim);
+        (p, chain)
+    }
+
+    #[test]
+    fn hegota1_admits_a_keyed_sender_by_its_stored_key() {
+        let (mut p, chain) = keyed_pool();
+        assert_eq!(p.frame_profile(), Profile::Hegota1);
+        let sender = key(7).1;
+        let signed_by = |who: u8| {
+            let claim = [&[32, 32][..], &pad(key(who).1), &[0; 32 + 65]].concat();
+            let mut proof = frame(Mode::Proof, 0, Some(SECP256K1_VERIFIER), &claim);
+            proof.execution_gas = 3_100;
+            let mut verify = frame(Mode::Verify, APPROVE_SCOPE, None, &[]);
+            verify.execution_gas = 50_000;
+            let call = frame(Mode::Sender, 0, Some(Address::repeat_byte(5)), &[]);
+            let mut f = proof_tx(chain, vec![verify, call]);
+            f.profile = Profile::Hegota1;
+            f.frames.insert(0, proof);
+            let h = f.signature_hash();
+            let (sig, rec) = key(who).0.sign_prehash_recoverable(h.as_slice()).unwrap();
+            let mut d = f.frames[0].data[..66].to_vec();
+            d.push(rec.to_byte());
+            d.extend_from_slice(&sig.to_bytes());
+            f.frames[0].data = Bytes::from(d);
+            PoolTx::decode_in(&f.encode(), chain, Profile::Hegota1).unwrap()
+        };
+        let t = signed_by(8);
+        let mut st = funded(&[]);
+        st.accounts
+            .extend([coded(sender, &keyed_indicator(), t.cost().unwrap())]);
+        st.slots.extend(key_slots(sender, 8));
+        assert_eq!(p.add_decoded(&st, 1, vec![Ok(t.clone())]), vec![Ok(())]);
+        assert_eq!(p.status(&t.hash), super::super::Status::Pending);
+        // the account's own ECDSA key authenticates nothing
+        let own = p.add_decoded(&st, 1, vec![Ok(signed_by(7))]).remove(0);
+        assert!(matches!(own, Err(Error::FrameTx(_))), "{own:?}");
+        // a set-key in a block drops what the old key signed
+        st.slots.extend(key_slots(sender, 9));
+        p.revalidate_frames(&st);
+        assert_eq!(p.status(&t.hash), super::super::Status::Unknown);
+    }
+
+    /// EIP-7851: a block refuses an ECDSA transaction from a keyed account, under Ethereum rules
+    /// too, so the pool neither admits nor keeps one.
+    #[test]
+    fn hegota1_refuses_an_ecdsa_transaction_from_a_keyed_sender() {
+        let (mut p, chain) = keyed_pool();
+        let sender = key(7).1;
+        let mut t = (*self_verified(chain)).clone();
+        t.tx.ty = 2;
+        t.tx.frame = None;
+        t.tx.from = sender;
+        t.tx.to = Some(Address::repeat_byte(5));
+        t.tx.gas = 21_000;
+        t.tx.gas_price = U256::from(100_000_000_000u64);
+        t.tx.priority_fee = Some(U256::from(1_000_000_000u64));
+        t.tx.blob_hashes.clear();
+        let t = std::sync::Arc::new(t);
+        let balance = U256::from(10u64).pow(U256::from(18));
+
+        let plain = funded(&[(sender, balance)]);
+        p.reset(&plain, 1, 11, 36_000_000).unwrap();
+        assert_eq!(
+            p.add_batch(&plain, 1, std::slice::from_ref(&t)),
+            vec![Ok(())]
+        );
+
+        let mut keyed = plain.clone();
+        keyed
+            .accounts
+            .extend([coded(sender, &keyed_indicator(), balance)]);
+        p.reset(&keyed, 2, 12, 36_000_000).unwrap();
+        assert_eq!(p.status(&t.hash), super::super::Status::Unknown, "swept");
+        assert_eq!(
+            p.add_batch(&keyed, 2, std::slice::from_ref(&t)),
+            vec![Err(Error::RetiredKeySender(sender))]
+        );
+    }
+
     /// An in-memory code store and the real simulator over it.
     struct Sim {
         spec: xone_chainspec::ChainSpec,
         codes: std::collections::BTreeMap<B256, Bytes>,
+    }
+
+    impl super::super::CodeReader for Sim {
+        fn code(&self, h: B256) -> Option<Bytes> {
+            self.codes.get(&h).cloned()
+        }
     }
 
     impl xone_consensus::chain::BlockReader for Sim {
@@ -930,8 +1087,8 @@ mod tests {
     }
 
     impl xone_executor::Env for Sim {
-        fn hash_of(&self, _: u64) -> Option<B256> {
-            None
+        fn hash_of(&self, _: u64) -> Result<Option<B256>, xone_executor::ReadError> {
+            Ok(None)
         }
         fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
             None
@@ -939,8 +1096,8 @@ mod tests {
         fn wide_balances(&self) -> Vec<(Address, xone_primitives::WideBalance)> {
             vec![]
         }
-        fn code(&self, h: B256) -> Option<Bytes> {
-            self.codes.get(&h).cloned()
+        fn code(&self, h: B256) -> Result<Option<Bytes>, xone_executor::ReadError> {
+            Ok(self.codes.get(&h).cloned())
         }
         fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
             None
@@ -1026,7 +1183,7 @@ mod tests {
         // storage of the sender is readable
         admit_with_code(&[&[0x5f, 0x54, 0x50][..], &ok].concat(), &[]).unwrap();
         // banned opcodes
-        for op in [0x42u8, 0x43, 0x48, 0x31, 0x47, 0x3a, 0x41, 0xfe] {
+        for op in [0x42u8, 0x43, 0x48, 0x31, 0x47, 0x3a, 0x41, 0xfe, 0xa7] {
             let e = admit_with_code(&[&[op, 0x50][..], &ok].concat(), &[]).unwrap_err();
             assert!(e.contains("banned opcode"), "{op:#x}: {e}");
         }
@@ -1052,6 +1209,27 @@ mod tests {
         assert!(e.contains("storage read outside"), "{e}");
         let e = admit_with_code(&call(Address::repeat_byte(0x78)), &[h]).unwrap_err();
         assert!(e.contains("not an existing contract"), "{e}");
+    }
+
+    /// A frame account with code can queue transactions above its state nonce.
+    #[test]
+    fn a_frame_account_with_code_queues_future_nonces() {
+        let ok = approve(3);
+        let (mut p, chain) = sim_pool(&[&ok]);
+        let sender = key(7).1;
+        let mk = |n: u64| {
+            let v = frame(Mode::Verify, APPROVE_SCOPE, None, &[]);
+            let call = frame(Mode::Sender, 0, Some(Address::repeat_byte(5)), &[]);
+            PoolTx::decode(&tx_from(7, n, chain, vec![v, call], &[]).encode(), chain).unwrap()
+        };
+        let mut st = funded(&[]);
+        st.accounts
+            .extend([coded(sender, &ok, mk(0).cost().unwrap() * U256::from(20))]);
+        for n in [0, 1, 2] {
+            p.add_decoded(&st, 1, vec![Ok(mk(n))]).remove(0).unwrap();
+        }
+        // a sender without code keeps the one-pending rule:
+        // proof_profile_pool_admits_one_pending_transaction_per_sender
     }
 
     /// A paymaster with code is simulated, and a second pending transaction on it is refused.
@@ -1122,6 +1300,77 @@ mod tests {
         assert!(e.contains("away from the sender"), "{e}");
     }
 
+    /// EIP-7851 public mempool rule: `SETSELFDELEGATE` may only install the sender's code while the
+    /// `deploy` frame creates the sender. The factory and the created sender may not run it.
+    #[test]
+    fn hegota1_setselfdelegate_only_while_the_deploy_frame_creates_the_sender() {
+        let (factory, implementation) = (Address::repeat_byte(0x66), Address::repeat_byte(0x67));
+        let wallet = Address::repeat_byte(0x68);
+        let record = [&[0x73][..], wallet.as_slice(), &[0xa7]].concat();
+        let sender = factory.create2_from_code(B256::ZERO, &record);
+        // with calldata: record the delegate again; without: APPROVE
+        let wallet_code = [&[0x36, 0x60, 0x09, 0x57][..], &approve(3), &[0x5b], &record].concat();
+        let create = [
+            &[0x75][..],
+            &record,
+            &[0x5f, 0x52, 0x5f, 0x60, 22, 0x60, 10, 0x5f, 0xf5, 0x50],
+        ]
+        .concat();
+        let call_sender = [
+            &[0x5f, 0x5f, 0x60, 0x01, 0x5f, 0x5f, 0x73][..],
+            sender.as_slice(),
+            &[0x61, 0xff, 0xff, 0xf1, 0x50],
+        ]
+        .concat();
+        let recorder = Address::repeat_byte(0x69);
+        let delegatecall_recorder = [
+            &[0x5f, 0x5f, 0x5f, 0x5f, 0x73][..],
+            recorder.as_slice(),
+            &[0x61, 0xff, 0xff, 0xf4, 0x50],
+        ]
+        .concat();
+        let factory_code = [&[0xef, 0x01, 0x00][..], implementation.as_slice()].concat();
+
+        let run = |before: &[u8], after: &[u8]| {
+            let code = [before, &create, after].concat();
+            let (mut p, chain) = devnet1_pool(&[&code, &wallet_code, &factory_code, &record]);
+            let mut deploy = frame(Mode::Default, 0, Some(factory), &[]);
+            deploy.execution_gas = 200_000;
+            deploy.state_gas = 400_000;
+            let v = frame(Mode::Verify, APPROVE_SCOPE, None, &[]);
+            let call = frame(Mode::Sender, 0, Some(Address::repeat_byte(5)), &[]);
+            let mut f = proof_tx(chain, vec![deploy, v, call]);
+            f.profile = Profile::Hegota1;
+            f.sender = sender;
+            let t = PoolTx::decode_in(&f.encode(), chain, Profile::Hegota1).unwrap();
+            let mut st = funded(&[(sender, t.cost().unwrap())]);
+            st.accounts.extend([
+                coded(factory, &factory_code, U256::ZERO),
+                coded(implementation, &code, U256::ZERO),
+                coded(wallet, &wallet_code, U256::ZERO),
+                coded(recorder, &record, U256::ZERO),
+            ]);
+            match p.add_decoded(&st, 1, vec![Ok(t)]).remove(0) {
+                Ok(()) => Ok(()),
+                Err(Error::FrameTx(m)) => Err(m),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        assert_eq!(run(&[], &[]), Ok(()), "the initcode of the sender");
+        for (who, r) in [
+            (
+                "factory, before the sender exists",
+                run(&delegatecall_recorder, &[]),
+            ),
+            ("created sender", run(&[], &call_sender)),
+        ] {
+            assert!(
+                matches!(&r, Err(m) if m.contains("banned opcode 0xa7")),
+                "{who}: {r:?}"
+            );
+        }
+    }
+
     #[test]
     fn proof_frames_lead_the_recognized_prefixes() {
         let v = |flags| frame(Mode::Verify, flags, None, &[]);
@@ -1158,7 +1407,7 @@ mod tests {
         let call = frame(Mode::Sender, 0, Some(Address::repeat_byte(5)), &[]);
         let pay = frame(Mode::Verify, APPROVE_PAYMENT, Some(sponsor), &[]);
         let st = St::default();
-        let run = |frames: Vec<Frame>| check_state(&st, 0, &proof_tx(1, frames), None);
+        let run = |frames: Vec<Frame>| check_state(&st, 0, false, &proof_tx(1, frames), None);
         let err = |frames: Vec<Frame>| run(frames).unwrap_err().to_string();
 
         assert_eq!(
@@ -1190,7 +1439,9 @@ mod tests {
         let mut d = t.frames[0].data.to_vec();
         d[100] ^= 1;
         t.frames[0].data = Bytes::from(d);
-        let e = check_state(&st, 0, &t, None).unwrap_err().to_string();
+        let e = check_state(&st, 0, false, &t, None)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("does not hold"), "{e}");
         let mut short = secp_proof(7);
         short.execution_gas = 3_099;
@@ -1219,8 +1470,8 @@ mod tests {
         );
         let t = proof_tx(1, vec![secp_proof(7), exp, v(3), call]);
         let st = St::accounts([with_code(EXPIRY_VERIFIER, EXPIRY_VERIFIER_CODE)]);
-        assert_eq!(check_state(&st, 100, &t, None).unwrap(), sender);
-        assert!(check_state(&st, 101, &t, None).is_err());
+        assert_eq!(check_state(&st, 100, false, &t, None).unwrap(), sender);
+        assert!(check_state(&st, 101, false, &t, None).is_err());
     }
 
     /// The pool at the Bogota fork (hegota-devnet-0 frames), with the real simulator over `codes`.

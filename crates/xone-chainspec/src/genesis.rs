@@ -470,6 +470,7 @@ impl Genesis {
                 None
             },
             slot_number: (!spec.xdpos.subnet && amsterdam).then(|| self.slot_number.unwrap_or(0)),
+            epoch_proof_hash: None,
             block_access_list_hash: (!spec.xdpos.subnet && amsterdam).then_some(EMPTY_BAL_HASH),
             // Official XDC-Subnet ToBlock leaves Validators/NextValidators/Penalties empty
             // on the genesis header; Extra still holds the initial masternodes.
@@ -538,7 +539,7 @@ mod tests {
     // carries the same hash. With `pq-devnet` the PQ rows and the v0.5 stage rows come from the genesis file.
     #[test]
     fn genesis_hash_qnet() {
-        let want = b256!("71de95836cf737a797ee11a96001a81140b74b4956ea12ce563c10505117fe8a");
+        let want = b256!("49c4c4928a2cda5bb846c4e12b36f916812b5d81bc6247a75f8a7f5baebcb294");
         assert_eq!(hash_of(Network::Qnet), want);
         let spec = Network::Qnet.spec();
         assert_eq!((spec.chain_id, spec.genesis_hash), (5051, want));

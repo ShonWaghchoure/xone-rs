@@ -213,6 +213,10 @@ fn main() {
                 .ok_or_else(|| "genesis hash is not 32 bytes".to_string())
         })
         .unwrap_or_else(|e| fail(e));
+    if !verify::live_chain(chain_id, genesis_hash) {
+        eprintln!("unexpected QNet chain id {chain_id} or genesis {genesis_hash}");
+        std::process::exit(1);
+    }
     if let Some(n) = last {
         let head = rpc
             .call("eth_blockNumber", json!([]))

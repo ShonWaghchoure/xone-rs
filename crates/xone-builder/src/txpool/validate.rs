@@ -87,7 +87,7 @@ pub fn basics(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
     }
     // Type 3 is Ethereum-rules only, from Cancun: XDC does not admit blob transactions into the
     // pool. Type 4 is from Prague, on Ethereum rules or on an XDC devnet in Bogota (the
-    // EIP-7702 same-address migration; no built-in XDC network sets `bogotaTime`).
+    // EIP-7702 same-address migration; of the built-in XDC networks only QNet sets `bogotaTime`).
     if t.ty == 3 && (!spec.ethereum_rules || !spec.is_cancun_at(head.number, head.time)) {
         return Err(Error::TypeNotSupported(
             "type 3 rejected, pool not yet in Cancun".into(),
@@ -145,7 +145,7 @@ pub fn basics(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
         return Err(Error::NonceMax);
     }
     // The sender was recovered when the transaction was decoded.
-    if tx.is_special() && !pool.authority.is_signer(&t.from) {
+    if pool.is_special(tx) && !pool.authority.is_signer(&t.from) {
         return Err(Error::SpecialTxNotFromSigner(t.from));
     }
     // A frame transaction's intrinsic cost is outside its frame budgets; decode checked it.
@@ -179,7 +179,7 @@ pub fn basics(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
 /// Operator caps: local policy, checked after every protocol rule so a protocol-invalid
 /// transaction keeps its own (possibly permanent) error. Never for the validators' sign transactions.
 fn operator_caps(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
-    if tx.is_special() {
+    if pool.is_special(tx) {
         return Ok(());
     }
     if tx.size > pool.cfg.max_tx_size {
@@ -200,7 +200,7 @@ fn operator_caps(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
 fn min_tip(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
     // A special transaction is zero-priced by design (`validation.go:198-213`).
     let tip = tx.min_tip_value(pool.pending_base_fee(pool.head.number));
-    if !tx.is_unpriced() && tip < pool.min_tip && !pool.is_local(&tx.from()) {
+    if !pool.is_unpriced(tx) && tip < pool.min_tip && !pool.is_local(&tx.from()) {
         return Err(Error::GasPriceTooLow {
             tip,
             min: pool.min_tip,
@@ -266,6 +266,9 @@ pub fn denylist(spec: &xone_chainspec::ChainSpec, head: u64, tx: &PoolTx) -> Res
 pub fn with_state<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Result<(), Error> {
     denylist(&pool.spec, pool.head.number, tx)?;
     let from = tx.from();
+    if refused_as_ecdsa_frozen(pool, state, tx) {
+        return Err(Error::EcdsaFrozen(tx.tx.ty));
+    }
     if refused_as_hybrid(pool, state, tx) {
         return Err(Error::HybridSender(from));
     }
@@ -295,11 +298,14 @@ pub fn with_state<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Resu
     // pre-charge. A frame transaction moves no value of its own and has no TRC21 path.
     if let Some(f) = tx.tx.frame.as_deref() {
         let head = pool.sim_head();
+        // The pool refuses an ECDSA-approved frame from Stage 3, as it refuses
+        // `0x00`-`0x04`.
+        let ecdsa_frozen = xone_evm::spec::ecdsa_freeze_at(&pool.spec, head.number);
         let sim = pool
             .sim
             .as_deref()
             .map(|run| super::frame::Sim { run, head });
-        let payer = super::frame::check_state(state, pool.head.time, f, sim)?;
+        let payer = super::frame::check_state(state, pool.head.time, ecdsa_frozen, f, sim)?;
         if !super::frame::pays_base_fee(pool, tx) {
             return super::frame::refuse_fee_floor();
         }
@@ -313,6 +319,7 @@ pub fn with_state<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Resu
     }
     // geth-XDC `ValidateTransactionWithState`: to a registered TRC21 token, the token's fee
     // capacity adds to the balance and the cost is at the TRC21 gas price of the pending block.
+    // The capacity pays only the fee: the sender's own balance must cover the value.
     let cost = match (pool.trc21.cost(tx), tx.tx.to) {
         (Some((cap, cost)), Some(to)) => {
             if !xone_state::system_contracts::trc21_issuer::validate_trc21_tx(
@@ -321,6 +328,9 @@ pub fn with_state<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Resu
                 to,
                 tx.tx.data.as_ref(),
             ) {
+                return Err(Error::InsufficientFunds);
+            }
+            if balance < tx.tx.value {
                 return Err(Error::InsufficientFunds);
             }
             balance = balance.saturating_add(cap);
@@ -466,14 +476,14 @@ fn check_delegation_limit<S: StateRead>(
     }
 }
 
-/// EIP-7851 (the XDC devnet row `setSelfDelegateBlock`): the next block refuses this
-/// transaction because its sender holds `0xef0101 || delegate` in `state` (EIP-3607 on the EVM
+/// EIP-7851 (the XDC devnet row `setSelfDelegateBlock`, or Bogota under either rule set): the
+/// next block refuses this transaction because its sender holds `0xef0101 || delegate` in `state` (EIP-3607 on the EVM
 /// route, `SpecialError::SenderKeyRetired` on the 0x89 and XDCx routes). An EIP-8141 frame
 /// transaction is left to its own validation. Off before the row and without a
 /// [`super::CodeReader`].
 pub fn refused_as_retired<S: StateRead>(pool: &Pool, state: &S, tx: &PoolTx) -> bool {
     let next = pool.head.number.saturating_add(1);
-    if pool.spec.ethereum_rules || !pool.retired_key_rule_on(next) || tx.tx.frame.is_some() {
+    if !pool.retired_key_rule_on(next) || tx.tx.frame.is_some() {
         return false;
     }
     let Some(reader) = pool.code_reader.as_deref() else {
@@ -490,6 +500,22 @@ pub fn refused_as_retired<S: StateRead>(pool: &Pool, state: &S, tx: &PoolTx) -> 
 /// PQ transaction type (`pq-tx-type.md` section 3 step 3): the next block refuses this classical transaction
 /// because its sender has a PQ registry entry in `state` ([`xone_executor::hybrid`]). Off
 /// unless the next block is at or past `pqTxBlock`.
+/// v0.5 Stage 3/4 ECDSA freeze: the next block refuses classical ECDSA transactions
+/// (`0x00`-`0x04`), except an `0x88` masternode candidate's `0x89` `SignTx`
+/// ([`xone_executor::hybrid::refuses_ecdsa_frozen`]). EIP-8141 Type `0x06` frame transactions
+/// lose their secp256k1 claims from the same block ([`super::frame::check_state`]). Off unless the
+/// next block is at or past `pqV05Stage3Block` / `pqV05Stage4Block`.
+pub fn refused_as_ecdsa_frozen<S: StateRead>(pool: &Pool, state: &S, tx: &PoolTx) -> bool {
+    let next = pool.head.number.saturating_add(1);
+    xone_executor::hybrid::refuses_ecdsa_frozen(
+        xone_evm::spec::ecdsa_freeze_at(&pool.spec, next),
+        xone_evm::route::route(&pool.head.rules, tx.tx.to) == xone_evm::route::Route::SignTx,
+        tx.tx.ty,
+        tx.from(),
+        state,
+    )
+}
+
 pub fn refused_as_hybrid<S: StateRead>(pool: &Pool, state: &S, tx: &PoolTx) -> bool {
     let next = pool.head.number.saturating_add(1);
     xone_executor::hybrid::refuses_classical(

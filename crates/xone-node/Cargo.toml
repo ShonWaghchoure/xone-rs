@@ -55,6 +55,8 @@ xone-db.workspace = true
 xone-evm.workspace = true
 xone-executor.workspace = true
 xone-net = { path = "../xone-net" }
+# Feature `pq-profiles-lab` only: the lab keys of `pq_profile_keygen` and `pq_xmss`.
+xone-pq-profile = { path = "../xone-pq-profile", optional = true }
 xone-primitives.workspace = true
 xone-rpc.workspace = true
 xone-signer.workspace = true
@@ -83,13 +85,15 @@ profiling = ["dep:pprof"]
 ledger = ["xone-signer/ledger"]
 # `--rlpx.pq on|compat|strict` (BEP-708 RLPx v5, devnet-only). Off by default.
 rlpx-pq = ["xone-net/rlpx-pq"]
+# Monad C9 live-capture integration test feature (off by default).
+monad = ["xone-net/monad", "xone-consensus/monad"]
 # Devnet-only, default off, not enabled by bin/xone: PQ-sized certificate limits and the
 # hybrid scheme for a `pq_devnet` chain spec.
-pq-devnet = ["dep:zeroize", "dep:ml-dsa", "dep:fips205", "xone-net/pq-devnet", "xone-consensus/pq-devnet", "xone-executor/pq-devnet", "xone-rpc/pq-devnet", "xone-builder/pq-devnet"]
+pq-devnet = ["dep:zeroize", "dep:ml-dsa", "dep:fips205", "xone-net/pq-devnet", "xone-consensus/pq-devnet", "xone-executor/pq-devnet", "xone-rpc/pq-devnet", "xone-builder/pq-devnet", "xone-sync/pq-devnet"]
 # Lab only, default off, not enabled by bin/xone, never with `pq-devnet`: the certificate limits of a chain spec that carries
 # a post-quantum signature profile row, and the lab-only `--mine.pq-profile-key` that signs under it. No built-in
 # network has one.
-pq-profiles-lab = ["xone-consensus/pq-profiles-lab", "xone-chainspec/pq-profiles-lab", "xone-primitives/pq-profiles-lab", "xone-builder/pq-profiles-lab", "xone-signer/pq-profiles-lab"]
+pq-profiles-lab = ["dep:xone-pq-profile", "xone-consensus/pq-profiles-lab", "xone-chainspec/pq-profiles-lab", "xone-primitives/pq-profiles-lab", "xone-builder/pq-profiles-lab", "xone-signer/pq-profiles-lab"]
 
 [dev-dependencies]
 # the shared test fake testkit::MemState
@@ -101,10 +105,11 @@ xone-snap = { workspace = true, features = ["testkit"] }
 k256.workspace = true
 proptest.workspace = true
 # real ML-DSA-65 signatures for the 0x50 RPC test (feature `pq-devnet`); same pin as xone-executor
-fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-65"] }
+fips204 = { version = "=0.5.2", default-features = false, features = ["ml-dsa-65"] }
 # a per-test directory (ci/check-added-tests.py)
 tempfile = "3"
 
 [lints.rust]
 # ci/coverage-select.sh builds tests/coverage_blocks.rs with --cfg xone_coverage
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(xone_coverage)"] }
+

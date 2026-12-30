@@ -144,6 +144,41 @@ impl Table {
             .filter_map(|(k, vs)| vs.last().map(|(_, v)| (k.as_slice(), v.as_deref())))
     }
 
+    /// The changes up to sequence `upto` (for a flush: each key's last such version, and the
+    /// range deletes), and the changes after it, which stay in the batch. Returns the bytes the
+    /// second part holds.
+    pub(super) fn split(&self, upto: u64) -> (Table, Table, u64) {
+        let (mut head, mut tail) = (Table::default(), Table::default());
+        let mut bytes = 0;
+        for c in &self.cuts {
+            let cut = Cut {
+                seq: c.seq,
+                from: c.from.clone(),
+                to: c.to.clone(),
+            };
+            if c.seq <= upto {
+                head.cuts.push(cut);
+            } else {
+                bytes += wide(c.from.len()) + c.to.as_ref().map_or(0, |t| wide(t.len()));
+                bytes += ENTRY_COST;
+                tail.cuts.push(cut);
+            }
+        }
+        for (k, vs) in &self.rows {
+            let at = vs.partition_point(|(s, _)| *s <= upto);
+            if let Some(last) = vs[..at].last() {
+                head.rows.insert(k.clone(), vec![last.clone()]);
+            }
+            if at < vs.len() {
+                for (_, v) in &vs[at..] {
+                    bytes += wide(k.len()) + v.as_ref().map_or(0, |v| wide(v.len())) + ENTRY_COST;
+                }
+                tail.rows.insert(k.clone(), vs[at..].to_vec());
+            }
+        }
+        (head, tail, bytes)
+    }
+
     pub(super) fn has_deletes(&self) -> bool {
         self.rows
             .values()
@@ -172,6 +207,16 @@ impl Overlay {
     /// Bytes the overlay holds, an estimate (keys, values and a fixed cost per version).
     pub(super) fn bytes(&self) -> u64 {
         self.bytes.load(AO::Relaxed)
+    }
+
+    /// The overlay that stays after a flush of a prefix: `tables` hold the later changes, and
+    /// the sequence numbers go on from `seq`.
+    pub(super) fn rest(tables: HashMap<String, Table>, seq: u64, bytes: u64) -> Self {
+        Self {
+            tables: RwLock::new(tables),
+            seq: AtomicU64::new(seq),
+            bytes: AtomicU64::new(bytes),
+        }
     }
 
     /// Commits the rows of one write transaction as the next sequence number.
@@ -511,13 +556,15 @@ mod tests {
         #[test]
         fn a_batch_reads_and_writes_as_commits_one_by_one(
             txns in prop::collection::vec(
-                (prop::collection::vec(op(), 1..6), any::<bool>(), any::<bool>()),
+                (prop::collection::vec(op(), 1..6), any::<bool>(), 0u8..3),
                 1..10,
             ),
         ) {
             let (da, db) = (tmp("model-a"), tmp("model-b"));
             let (a, b) = (open(&da), open(&db));
             a.begin_batch();
+            // the sequence numbers a prefix flush may stop at; a whole flush starts them again
+            let mut marks = vec![0u64];
             for (ops, commit, flush) in txns {
                 let (wa, wb) = (a.write().unwrap(), b.write().unwrap());
                 for o in &ops {
@@ -532,9 +579,19 @@ mod tests {
                     drop((wa, wb));
                 }
                 prop_assert_eq!(reads(&a.read().unwrap()), reads(&b.read().unwrap()));
-                if flush {
+                marks.push(a.batch_seq());
+                if flush == 1 {
                     a.flush_batch().unwrap();
+                    marks = vec![0];
                     prop_assert!(a.batch_open());
+                    prop_assert_eq!(reads(&a.read().unwrap()), reads(&b.read().unwrap()));
+                } else if flush == 2 {
+                    let held = a.read().unwrap();
+                    let before = reads(&held);
+                    a.flush_batch_through(marks[marks.len() / 2]).unwrap();
+                    prop_assert!(a.batch_open());
+                    // a reader begun before the flush and one begun after see the same
+                    prop_assert_eq!(&reads(&held), &before);
                     prop_assert_eq!(reads(&a.read().unwrap()), reads(&b.read().unwrap()));
                 }
             }

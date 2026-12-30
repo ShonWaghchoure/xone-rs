@@ -1,0 +1,81 @@
+{
+ "rule": "spec/consensus/pq-v06-first-v2-epoch.md",
+ "profiles": [
+  {
+   "name": "devnet",
+   "epoch": 90,
+   "gap": 45,
+   "pqV06NativeBlock": 90,
+   "derived": {
+    "stage1": 1,
+    "stage2": 90,
+    "stage3": 91,
+    "pqConsensusBlock": 90,
+    "pqLeanSigConsensusBlock": 90
+   },
+   "firstEpochGapBlock": 45,
+   "pqKeysRootEpochCommittedAtGap": 1,
+   "firstEpochSwitchBlock": 91,
+   "r0": 1,
+   "firstBlockSealLeaf": 1,
+   "sidecarFrom": 91,
+   "keysRequired": {
+    "45": true,
+    "44": false,
+    "0": false,
+    "135": true
+   },
+   "refused": [
+    "pqV05Stage1Block",
+    "pqV05Stage2Block",
+    "pqV05Stage3Block",
+    "pqV05Stage4Block",
+    "pqDevnet",
+    "pqConsensusBlock!=S",
+    "pqLeanSigConsensusBlock!=S",
+    "switch block != S",
+    "chain id 50",
+    "chain id 51"
+   ],
+   "qcOfFirstV2BlockHasVoters": false
+  },
+  {
+   "name": "default",
+   "epoch": 900,
+   "gap": 450,
+   "pqV06NativeBlock": 900,
+   "derived": {
+    "stage1": 1,
+    "stage2": 900,
+    "stage3": 901,
+    "pqConsensusBlock": 900,
+    "pqLeanSigConsensusBlock": 900
+   },
+   "firstEpochGapBlock": 450,
+   "pqKeysRootEpochCommittedAtGap": 1,
+   "firstEpochSwitchBlock": 901,
+   "r0": 1,
+   "firstBlockSealLeaf": 1,
+   "sidecarFrom": 901,
+   "keysRequired": {
+    "450": true,
+    "449": false,
+    "0": false,
+    "1350": true
+   },
+   "refused": [
+    "pqV05Stage1Block",
+    "pqV05Stage2Block",
+    "pqV05Stage3Block",
+    "pqV05Stage4Block",
+    "pqDevnet",
+    "pqConsensusBlock!=S",
+    "pqLeanSigConsensusBlock!=S",
+    "switch block != S",
+    "chain id 50",
+    "chain id 51"
+   ],
+   "qcOfFirstV2BlockHasVoters": false
+  }
+ ]
+}

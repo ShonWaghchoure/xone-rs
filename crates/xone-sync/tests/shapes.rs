@@ -101,6 +101,7 @@ fn block(b: &Blk) -> Block {
             transactions: b.txs.iter().map(|t| Bytes::from(bytes(t))).collect(),
             uncles: vec![],
             withdrawals: b.withdrawals.then(Vec::new),
+            epoch_proof: None,
         },
     )
 }
@@ -228,6 +229,7 @@ fn build(sh: &Shape, v2: bool, edit: &dyn Fn(&mut Header)) -> Built {
             blk.header.requests_hash
         },
         aux: Default::default(),
+        codes: Default::default(),
         roots: None,
         tx_diffs: None,
         bal: None,

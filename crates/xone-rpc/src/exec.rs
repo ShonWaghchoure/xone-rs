@@ -197,6 +197,8 @@ pub(crate) fn frame(f: Frame) -> CallFrame {
         value: f.value,
         gas: f.gas,
         gas_used: f.gas_used,
+        regular_gas_used: f.regular_gas_used,
+        state_gas_used: f.state_gas_used,
         input: f.input,
         output: f.output,
         error: f.error,

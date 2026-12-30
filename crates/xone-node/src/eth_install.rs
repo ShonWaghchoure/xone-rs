@@ -296,6 +296,7 @@ pub fn init_state_pivot(
             receipts,
             diff: Default::default(),
             aux: Bytes::new(),
+            codes: Default::default(),
         },
         rows: dump.rows,
         preimages: dump.preimages,

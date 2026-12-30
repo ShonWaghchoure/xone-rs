@@ -22,13 +22,52 @@ const BLOCK_SIGNERS: Address = Address::new([
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x89,
 ]);
 
+/// Maximum byte length of `proof_bytes` inside a WP v0.6 `BlockBody` epoch proof (512 KiB).
+pub const MAX_BODY_EPOCH_PROOF_BYTES: usize = 512 * 1024;
+
+/// Encode a WP v0.6 block-body epoch proof item as `rlp([epoch, proof_bytes])`.
+pub fn encode_body_epoch_proof(epoch: u64, proof_bytes: &[u8]) -> Bytes {
+    let mut inner = Vec::new();
+    epoch.encode(&mut inner);
+    Bytes::copy_from_slice(proof_bytes).encode(&mut inner);
+    let mut out = Vec::new();
+    RlpHeader {
+        list: true,
+        payload_length: inner.len(),
+    }
+    .encode(&mut out);
+    out.extend_from_slice(&inner);
+    Bytes::from(out)
+}
+
+/// Strictly decode a WP v0.6 block-body epoch proof item `rlp([epoch, proof_bytes])`.
+pub fn decode_body_epoch_proof(raw: &[u8]) -> Result<(u64, Bytes), BodyError> {
+    let bad = |msg: &str| BodyError::InvalidEpochProof(msg.to_owned());
+    let mut p = raw;
+    let h = RlpHeader::decode(&mut p).map_err(|_| bad("malformed RLP list header"))?;
+    if !h.list || h.payload_length != p.len() {
+        return Err(bad("malformed RLP list length"));
+    }
+    let epoch = u64::decode(&mut p).map_err(|_| bad("malformed epoch"))?;
+    let proof_bytes = Bytes::decode(&mut p).map_err(|_| bad("malformed proof_bytes"))?;
+    if !p.is_empty() {
+        return Err(bad("trailing bytes in epoch proof item"));
+    }
+    if proof_bytes.is_empty() || proof_bytes.len() > MAX_BODY_EPOCH_PROOF_BYTES {
+        return Err(bad("proof_bytes is empty or exceeds 512 KiB"));
+    }
+    Ok((epoch, proof_bytes))
+}
+
 /// The block body as it travels: consensus-encoded transactions (legacy: the RLP list; typed:
-/// type byte and payload), the uncle headers and, after Shanghai, the encoded withdrawals.
+/// type byte and payload), the uncle headers, after Shanghai the encoded withdrawals, and from
+/// `pqV06SidecarBlock` at most one optional WP v0.6 `rlp([epoch, proof_bytes])` epoch proof.
 #[derive(Debug, Clone, Default)]
 pub struct Body {
     pub transactions: Vec<Bytes>,
     pub uncles: Vec<Header>,
     pub withdrawals: Option<Vec<Bytes>>,
+    pub epoch_proof: Option<Bytes>,
 }
 
 impl Body {
@@ -330,6 +369,12 @@ impl<'a> BodyVerifier<'a> {
         // an empty list after Shanghai is still encoded (`0xc0`), as geth's optional field is set
         if let Some(w) = body.withdrawals.as_ref() {
             payload += list_len(w.iter().map(|b| b.len()).sum());
+        } else if body.epoch_proof.is_some() {
+            // `0x80` placeholder for absent withdrawals before trailing epoch_proof
+            payload += 1;
+        }
+        if let Some(ep) = body.epoch_proof.as_ref() {
+            payload += ep.len();
         }
         list_len(payload)
     }
@@ -454,6 +499,44 @@ impl<'a> BodyVerifier<'a> {
             }
             (None, Some(_)) => return Err(BodyError::WithdrawalsUnexpected),
             (None, None) => {}
+        }
+        let v06_active = spec.pq_v06_sidecar_block.is_active(n);
+        if !v06_active {
+            if body.epoch_proof.is_some() || header.epoch_proof_hash.is_some() {
+                return Err(BodyError::InvalidEpochProof(
+                    "epoch proof present before pqV06SidecarBlock".into(),
+                ));
+            }
+        } else {
+            let expected = header.epoch_proof_hash.ok_or_else(|| {
+                BodyError::InvalidEpochProof(
+                    "v0.6 block omits epoch_proof_hash; must be Some(0) when absent".into(),
+                )
+            })?;
+            match &body.epoch_proof {
+                None => {
+                    if !expected.is_zero() {
+                        return Err(BodyError::InvalidEpochProof(
+                            "header commits to an epoch proof but block body carries none".into(),
+                        ));
+                    }
+                }
+                Some(raw) => {
+                    if expected.is_zero() {
+                        return Err(BodyError::InvalidEpochProof(
+                            "block body carries an epoch proof but header epoch_proof_hash is zero"
+                                .into(),
+                        ));
+                    }
+                    let (_epoch, proof_bytes) = decode_body_epoch_proof(raw)?;
+                    let actual = keccak256(&proof_bytes);
+                    if actual != expected {
+                        return Err(BodyError::InvalidEpochProof(format!(
+                            "header epoch_proof_hash {expected} does not match body {actual}"
+                        )));
+                    }
+                }
+            }
         }
         let blobs: u64 = facts.iter().map(|f| f.blobs).sum();
         match header.blob_gas_used {
@@ -696,6 +779,7 @@ mod tests {
             transactions: vec![Bytes::new()],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         let r = BodyVerifier::new(&spec).verify_body(&Header::default(), &body);
         assert!(matches!(r, Err(BodyError::TxDecode(_))), "{r:?}");
@@ -764,6 +848,7 @@ mod tests {
             transactions: vec![Bytes::from(vec![0xffu8; len])],
             uncles: vec![],
             withdrawals: Some(vec![]),
+            epoch_proof: None,
         };
         let header = |time: u64| Header {
             number: 1,
@@ -970,6 +1055,7 @@ mod tests {
             transactions: vec![raw.into()],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         let at = |number| Header {
             number,
@@ -1004,6 +1090,7 @@ mod tests {
             transactions: vec![tx],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         let h = Header {
             number: 100,
@@ -1057,6 +1144,7 @@ mod tests {
             transactions: vec![make_frame_tx(8, 0)],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         let spec = xone_chainspec::mainnet();
         let r = BodyVerifier::new(&spec).verify_body(&Header::default(), &body);
@@ -1195,6 +1283,7 @@ mod tests {
             transactions: vec![make_legacy_tx(None)],
             uncles: vec![],
             withdrawals: Some(vec![]),
+            epoch_proof: None,
         };
         let mut h = Header {
             number: 100,
@@ -1237,6 +1326,7 @@ mod tests {
                     transactions: vec![make_typed_tx(2, Some(BLOCK_SIGNERS), 0, 0); n],
                     uncles: vec![],
                     withdrawals: None,
+                    epoch_proof: None,
                 };
                 let h = Header {
                     number: bound,
@@ -1278,6 +1368,7 @@ mod tests {
                 transactions: txs.to_vec(),
                 uncles: vec![],
                 withdrawals: Some(vec![]),
+                epoch_proof: None,
             };
             let h = Header {
                 number: 100,
@@ -1353,6 +1444,7 @@ mod tests {
                 transactions: txs,
                 uncles: vec![],
                 withdrawals: None,
+                epoch_proof: None,
             };
             let h = Header {
                 number: n,
@@ -1392,6 +1484,7 @@ mod tests {
                     transactions: vec![make_typed_tx(2, Some(addr), 0, mid)],
                     uncles: vec![],
                     withdrawals: None,
+                    epoch_proof: None,
                 },
             );
             if sz < MAX_BLOCK_SIZE {
@@ -1410,6 +1503,96 @@ mod tests {
         assert!(matches!(
             xv.verify_body(&h_big, &b_big),
             Err(BodyError::BlockOversized(_))
+        ));
+    }
+
+    #[test]
+    fn v06_body_epoch_proof_validation_is_fork_gated_and_hash_checked() {
+        let mut spec = xone_chainspec::Network::Mainnet.spec();
+        spec.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(900);
+        let verifier = BodyVerifier::new(&spec);
+
+        let empty_uncles = keccak256([alloy_rlp::EMPTY_LIST_CODE]);
+        let empty_txs = ordered_trie_root_encoded(&Vec::<Bytes>::new());
+
+        let base_header = |number: u64, epoch_proof_hash: Option<B256>| Header {
+            number,
+            uncle_hash: empty_uncles,
+            tx_root: empty_txs,
+            epoch_proof_hash,
+            ..Default::default()
+        };
+
+        // Pre-fork (block 899): absent proof passes; any body proof or header hash fails.
+        assert!(verifier
+            .verify_body(&base_header(899, None), &Body::default())
+            .is_ok());
+        let ep_bytes = b"epoch-0-proof-bytes";
+        let ep_raw = encode_body_epoch_proof(0, ep_bytes);
+        assert!(matches!(
+            verifier.verify_body(
+                &base_header(899, Some(keccak256(ep_bytes))),
+                &Body {
+                    epoch_proof: Some(ep_raw.clone()),
+                    ..Body::default()
+                },
+            ),
+            Err(BodyError::InvalidEpochProof(_))
+        ));
+
+        // Post-fork (block 900): None header hash is non-canonical and refused.
+        assert!(matches!(
+            verifier.verify_body(&base_header(900, None), &Body::default()),
+            Err(BodyError::InvalidEpochProof(_))
+        ));
+
+        // Post-fork: Some(0) with no body proof passes.
+        assert!(verifier
+            .verify_body(&base_header(900, Some(B256::ZERO)), &Body::default())
+            .is_ok());
+
+        // Post-fork: matching proof hash and body proof passes.
+        assert!(verifier
+            .verify_body(
+                &base_header(900, Some(keccak256(ep_bytes))),
+                &Body {
+                    epoch_proof: Some(ep_raw.clone()),
+                    ..Body::default()
+                },
+            )
+            .is_ok());
+
+        // Post-fork: mismatched hash fails.
+        assert!(matches!(
+            verifier.verify_body(
+                &base_header(900, Some(B256::repeat_byte(0xaa))),
+                &Body {
+                    epoch_proof: Some(ep_raw.clone()),
+                    ..Body::default()
+                },
+            ),
+            Err(BodyError::InvalidEpochProof(_))
+        ));
+
+        // Post-fork: non-zero header hash with missing body proof fails.
+        assert!(matches!(
+            verifier.verify_body(
+                &base_header(900, Some(keccak256(ep_bytes))),
+                &Body::default()
+            ),
+            Err(BodyError::InvalidEpochProof(_))
+        ));
+
+        // Post-fork: zero header hash with unexpected body proof fails.
+        assert!(matches!(
+            verifier.verify_body(
+                &base_header(900, Some(B256::ZERO)),
+                &Body {
+                    epoch_proof: Some(ep_raw),
+                    ..Body::default()
+                },
+            ),
+            Err(BodyError::InvalidEpochProof(_))
         ));
     }
 }

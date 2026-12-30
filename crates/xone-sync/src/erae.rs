@@ -16,8 +16,10 @@
 
 use alloy_primitives::{hex, B256, U256};
 #[cfg(test)]
+use alloy_rlp::Decodable;
+#[cfg(test)]
 use alloy_rlp::Encodable;
-use alloy_rlp::{Decodable, Header as RlpHeader};
+use alloy_rlp::Header as RlpHeader;
 use sha2::{Digest, Sha256};
 use xone_primitives::Header;
 
@@ -68,6 +70,8 @@ pub enum EraeError {
     Proofs,
     #[error("erae: slim receipts of block {0}: {1}")]
     Slim(u64, String),
+    #[error("erae: block {0} has {1}, which an EraE file cannot hold")]
+    Unsupported(u64, &'static str),
 }
 
 /// One block of an EraE file. Body stays RLP; receipts are the slim encoding (an RLP list of
@@ -119,8 +123,13 @@ fn expect_kind(e: &Entry<'_>, want: u16) -> Result<(), EraeError> {
     Ok(())
 }
 
-/// Parse an EraE file. Checks the layout and the component index; [`verify`] checks the content.
+/// Parse an EraE file under the pre-v0.6 header layout.
 pub fn read(bytes: &[u8]) -> Result<Erae, EraeError> {
+    read_pq_v06(bytes, None)
+}
+
+/// Parse an EraE file with fork-aware WP v0.6 header decoding (`pq_v06_from`).
+pub fn read_pq_v06(bytes: &[u8], pq_v06_from: Option<u64>) -> Result<Erae, EraeError> {
     let es = entries(bytes)?;
     if es.is_empty() {
         return Err(EraeError::Truncated(0));
@@ -202,7 +211,7 @@ pub fn read(bytes: &[u8]) -> Result<Erae, EraeError> {
             return Err(EraeError::Index(num, "total difficulty"));
         }
         let header_rlp = unsnappy(headers[i].data)?;
-        let header = Header::decode(&mut header_rlp.as_slice())
+        let header = Header::decode_pq_v06(&mut header_rlp.as_slice(), pq_v06_from)
             .map_err(|e| EraeError::Rlp(num, e.to_string()))?;
         if header.number != num {
             return Err(EraeError::Index(num, "header number"));
@@ -430,6 +439,14 @@ pub fn checksum_for(sums: &str, file_name: &str) -> Option<String> {
 }
 
 pub fn parts_of(b: &Block) -> Result<(Header, xone_consensus::verify::Body), EraeError> {
+    parts_of_pq_v06(b, None)
+}
+
+/// Like [`parts_of`], with fork-aware WP v0.6 header decoding (`pq_v06_from`).
+pub fn parts_of_pq_v06(
+    b: &Block,
+    pq_v06_from: Option<u64>,
+) -> Result<(Header, xone_consensus::verify::Body), EraeError> {
     let mut rest = b.body_rlp.as_slice();
     let h = RlpHeader::decode(&mut rest).map_err(|_| EraeError::Malformed("body rlp"))?;
     if !h.list || h.payload_length != rest.len() {
@@ -437,7 +454,8 @@ pub fn parts_of(b: &Block) -> Result<(Header, xone_consensus::verify::Body), Era
     }
     let mut payload = b.header_rlp.clone();
     payload.extend_from_slice(rest);
-    crate::import::decode_block(&list(&payload)).map_err(|_| EraeError::Malformed("block body"))
+    crate::import::decode_block_pq_v06(&list(&payload), false, pq_v06_from)
+        .map_err(|_| EraeError::Malformed("block body"))
 }
 
 fn list(payload: &[u8]) -> Vec<u8> {
@@ -607,13 +625,20 @@ fn take_raw(s: &mut &[u8]) -> Result<Vec<u8>, String> {
     Ok(item)
 }
 
-/// The era1-style tuple of a stored block, with slim receipts.
+/// The era1-style tuple of a stored block, with slim receipts. A PQ epoch proof or a subnet
+/// header is refused.
 pub fn block_of(
     header: &Header,
     body: &xone_consensus::verify::Body,
     receipts: &[alloy_primitives::Bytes],
     total_difficulty: Option<U256>,
 ) -> Result<Block, EraeError> {
+    if body.epoch_proof.is_some() {
+        return Err(EraeError::Unsupported(header.number, "a PQ epoch proof"));
+    }
+    if header.is_subnet_layout() {
+        return Err(EraeError::Unsupported(header.number, "a subnet header"));
+    }
     let header_rlp = alloy_rlp::encode(header);
     let whole = crate::export::encode_block(header, body);
     let mut rest = whole.as_slice();
@@ -749,6 +774,42 @@ mod tests {
     }
 
     #[test]
+    fn a_block_the_reader_cannot_restore_is_refused() {
+        let body = xone_consensus::verify::Body {
+            epoch_proof: Some(Bytes::from_static(&[0xc0])),
+            ..Default::default()
+        };
+        let mut h = Header {
+            number: 9,
+            ..Header::default()
+        };
+        assert_eq!(
+            block_of(&h, &body, &[], None),
+            Err(EraeError::Unsupported(9, "a PQ epoch proof"))
+        );
+        h.layout = xone_primitives::HeaderLayout::XdcSubnet;
+        assert_eq!(
+            block_of(&h, &Default::default(), &[], None),
+            Err(EraeError::Unsupported(9, "a subnet header"))
+        );
+    }
+
+    #[test]
+    fn slim_receipts_keep_a_pre_byzantium_root_and_the_logs() {
+        let log = alloy_primitives::Log::new(
+            alloy_primitives::Address::repeat_byte(0x89),
+            vec![B256::repeat_byte(1)],
+            Bytes::from_static(b"sign"),
+        )
+        .unwrap();
+        let mut receipt = Receipt::new(0, true, 21_000, 21_000, vec![log]);
+        receipt.post_state = Some(B256::repeat_byte(5));
+        let enc = [Bytes::from(receipt.encode())];
+        let back = consensus_from_slim(&slim_from_consensus(&enc).unwrap()).unwrap();
+        assert_eq!(back, enc);
+    }
+
+    #[test]
     fn checksum_lines_name_the_file() {
         let b = b"hello";
         let line = checksum_line(b, "mainnet-00000-aabbccdd-noproofs.ere");
@@ -766,5 +827,24 @@ mod tests {
         // insert a Proof entry at the end after index — read looks for proofs anywhere
         put(&mut raw, PROOF, &[0u8; 4]).unwrap();
         assert_eq!(read(&raw), Err(EraeError::Proofs));
+    }
+
+    #[test]
+    fn erae_read_pq_v06_gates_slot_9_headers_by_fork_block() {
+        let mut c = chain(2, 900, None);
+        c[1].header.layout = xone_primitives::HeaderLayout::Xdc;
+        c[1].header.extra_data = Bytes::from_static(&[0xaa; 97]);
+        c[1].header.validator = Bytes::from_static(&[0xbb; 65]);
+        c[1].header.epoch_proof_hash = Some(B256::repeat_byte(0x55));
+        c[1].header_rlp = alloy_rlp::encode(&c[1].header);
+        let raw = write(&c).unwrap();
+        assert!(read(&raw).is_err());
+        assert!(read_pq_v06(&raw, Some(902)).is_err());
+        let ok = read_pq_v06(&raw, Some(901)).unwrap();
+        assert_eq!(ok.blocks[0].header.epoch_proof_hash, None);
+        assert_eq!(
+            ok.blocks[1].header.epoch_proof_hash,
+            Some(B256::repeat_byte(0x55))
+        );
     }
 }

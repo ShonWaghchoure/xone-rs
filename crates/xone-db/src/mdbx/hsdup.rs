@@ -400,7 +400,8 @@ pub(crate) fn put(
     // a key the layout cannot hold is refused, never stored under another key
     let (ha, hs) = sh.split(key).ok_or(libmdbx::Error::Corrupted)?;
     del_one(tx, tb, ha, hs)?;
-    Ok(tx.put(tb, ha, data_of(sh, hs, val), WriteFlags::UPSERT)?)
+    tx.put(tb, ha, data_of(sh, hs, val), WriteFlags::UPSERT)?;
+    Ok(())
 }
 
 fn data_of(sh: Shape, hs: &[u8], val: &[u8]) -> Vec<u8> {
@@ -414,22 +415,36 @@ fn data_of(sh: Shape, hs: &[u8], val: &[u8]) -> Vec<u8> {
     data
 }
 
-/// Ordered rows (logical keys rising strictly). The rows of an owner that all lie above the
-/// duplicates it holds (or of an owner not there yet) go in as appended duplicates (`APPENDDUP`: no
-/// page search, full pages), wherever the owner sits in the table; any other row is put as [`put`]
-/// does. Returns the rows and whether every one was appended. The rows are those of [`put`] one by
-/// one either way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerMode {
+    /// New owner strictly above the table's last key: first duplicate uses `MDBX_APPEND`
+    /// (packed main-tree leaf pages), then transitions to `AppendDup`.
+    TailFirst,
+    /// Subsequent duplicates of an appending owner: `MDBX_APPENDDUP` (packed dup-tree pages).
+    AppendDup,
+    /// Overlapping owner/duplicate: fall back to safe upsert.
+    Upsert,
+}
+
+/// Ordered rows (logical keys rising strictly). An owner strictly above the table's last owner
+/// inserts its first duplicate with `MDBX_APPEND` (packed main-tree pages) and its remaining
+/// duplicates with `MDBX_APPENDDUP` (packed dup-tree pages). An overlapping owner whose duplicates
+/// lie above what it already holds uses `MDBX_APPENDDUP`; any other row is put as [`put`] does.
+/// Returns the rows written and whether every row used an append path.
 pub(crate) fn put_ordered<K: AsRef<[u8]>, V: AsRef<[u8]>>(
     sh: Shape,
     tx: &Transaction<'_, RW, WriteMap>,
     tb: &Table<'_>,
     rows: impl IntoIterator<Item = (K, V)>,
-) -> R<(usize, bool)> {
+) -> R<(usize, bool, usize)> {
     let mut cur = tx.cursor(tb)?;
+    let mut tail: Option<Vec<u8>> = cur
+        .last::<Cow<'_, [u8]>, Cow<'_, [u8]>>()?
+        .map(|(k, _)| k.into_owned());
     let (mut n, mut appended) = (0, true);
+    let mut inserted_new = 0usize;
     let mut prev: Option<Vec<u8>> = None;
-    // the owner being written, and whether its rows are appended
-    let mut owner: Option<(Vec<u8>, bool)> = None;
+    let mut owner: Option<(Vec<u8>, OwnerMode)> = None;
     for (k, v) in rows {
         let k = k.as_ref();
         if prev.as_deref().is_some_and(|p| k <= p) {
@@ -437,35 +452,61 @@ pub(crate) fn put_ordered<K: AsRef<[u8]>, V: AsRef<[u8]>>(
         }
         let (ha, hs) = sh.split(k).ok_or(libmdbx::Error::Corrupted)?;
         if owner.as_ref().is_none_or(|(o, _)| o.as_slice() != ha) {
-            let last: Option<Vec<u8>> = match cur.set::<Cow<'_, [u8]>>(ha)? {
-                Some(_) => cur.last_dup::<Cow<'_, [u8]>>()?.map(Cow::into_owned),
-                None => None,
+            let mode = if tail.as_deref().is_none_or(|t| ha > t) {
+                tail = Some(ha.to_vec());
+                OwnerMode::TailFirst
+            } else {
+                let last: Option<Vec<u8>> = match cur.set::<Cow<'_, [u8]>>(ha)? {
+                    Some(_) => cur.last_dup::<Cow<'_, [u8]>>()?.map(Cow::into_owned),
+                    None => None,
+                };
+                let above = last
+                    .as_deref()
+                    .is_none_or(|l| hs > &l[..sh.sub(l).unwrap_or(l.len()).min(l.len())]);
+                if above {
+                    OwnerMode::AppendDup
+                } else {
+                    OwnerMode::Upsert
+                }
             };
-            let above = last
-                .as_deref()
-                .is_none_or(|l| hs > &l[..sh.sub(l).unwrap_or(l.len()).min(l.len())]);
-            owner = Some((ha.to_vec(), above));
+            owner = Some((ha.to_vec(), mode));
         }
-        if owner.as_ref().is_some_and(|(_, a)| *a) {
-            tx.put(tb, ha, data_of(sh, hs, v.as_ref()), WriteFlags::APPEND_DUP)?;
-        } else {
-            put(sh, tx, tb, k, v.as_ref())?;
-            appended = false;
+        match owner.as_mut() {
+            Some((_, mode @ OwnerMode::TailFirst)) => {
+                tx.put(tb, ha, data_of(sh, hs, v.as_ref()), WriteFlags::APPEND)?;
+                inserted_new += 1;
+                *mode = OwnerMode::AppendDup;
+            }
+            Some((_, OwnerMode::AppendDup)) => {
+                tx.put(tb, ha, data_of(sh, hs, v.as_ref()), WriteFlags::APPEND_DUP)?;
+                inserted_new += 1;
+            }
+            _ => {
+                // the delete before the put already finds whether the slot was stored
+                let existed = del_one(tx, tb, ha, hs)?;
+                tx.put(tb, ha, data_of(sh, hs, v.as_ref()), WriteFlags::UPSERT)?;
+                if !existed {
+                    inserted_new += 1;
+                }
+                appended = false;
+            }
         }
         prev = Some(k.to_vec());
         n += 1;
     }
-    Ok((n, appended))
+    Ok((n, appended, inserted_new))
 }
 
-fn del_one(tx: &Transaction<'_, RW, WriteMap>, tb: &Table<'_>, ha: &[u8], hs: &[u8]) -> R<()> {
+/// Deletes the duplicate of `hs`; returns whether it was stored.
+fn del_one(tx: &Transaction<'_, RW, WriteMap>, tb: &Table<'_>, ha: &[u8], hs: &[u8]) -> R<bool> {
     let mut cur = tx.cursor(tb)?;
     if let Some(v) = cur.get_both_range::<Cow<'_, [u8]>>(ha, hs)? {
         if v.starts_with(hs) {
             cur.del(WriteFlags::empty())?;
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(crate) fn del(
@@ -484,7 +525,7 @@ pub(crate) fn del(
         return Ok(());
     }
     match sh.split(key) {
-        Some((ha, hs)) => del_one(tx, tb, ha, hs),
+        Some((ha, hs)) => del_one(tx, tb, ha, hs).map(|_| ()),
         None => Ok(()),
     }
 }

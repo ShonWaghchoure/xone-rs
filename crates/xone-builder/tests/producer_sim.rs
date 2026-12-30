@@ -24,7 +24,7 @@ use xone_builder::producer::{
 };
 use xone_chainspec::{ExpTimeoutConfig, V2Config, V2};
 use xone_consensus::{
-    unit::{Authorized, Backend, SafetyUnit, Sealer, UnitError},
+    unit::{Authorized, Backend, SafetyUnit, Sealer, SigningMode, UnitError},
     v2::{
         bft::{
             drive::{drive, Driven},
@@ -154,7 +154,7 @@ fn settle(net: &Net, nodes: &mut [Node], mut q: VecDeque<(usize, Event)>) {
     while let Some((i, ev)) = q.pop_front() {
         let fx = nodes[i].bft.step(net, Durability::Durable, ev);
         let n = &mut nodes[i];
-        let d: Driven = drive(&n.bft, &mut n.unit, fx).unwrap();
+        let d: Driven = drive(&n.bft, &mut n.unit, fx, |_| SigningMode::HybridPrimary).unwrap();
         n.committed.extend(d.commits.iter().map(|l| l.number));
         for v in d.votes {
             for j in 0..nodes.len() {
@@ -251,7 +251,8 @@ fn three_validators_only_the_leader_proposes_and_every_proposal_commits() {
                 gas_used: 0,
             },
         );
-        let sealed = seal_v2::seal(h.clone(), round, &mut n.unit, false).unwrap();
+        let sealed =
+            seal_v2::seal(h.clone(), round, &mut n.unit, false, SigningMode::Classical).unwrap();
         assert_eq!(sealed.v2_signer().unwrap(), n.unit.address());
         // the round is mined: the guard says so, and another block of the round is refused by the unit
         assert_eq!(
@@ -264,7 +265,7 @@ fn three_validators_only_the_leader_proposes_and_every_proposal_commits() {
         let mut other = h;
         other.gas_used = 1;
         assert!(
-            seal_v2::seal(other, round, &mut n.unit, false).is_err(),
+            seal_v2::seal(other, round, &mut n.unit, false, SigningMode::Classical).is_err(),
             "a second block of the round is not signed"
         );
         proposers.push((round, leader));

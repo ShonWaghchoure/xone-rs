@@ -126,7 +126,7 @@ pub struct MemStore {
     log: Vec<KillPoint>,
     /// `forget_below` has dropped the records below this block.
     forgotten: u64,
-    pending_tx_state: Option<(u64, Vec<StateDiff>)>,
+    pending_tx_state: HashMap<(u64, B256), Vec<StateDiff>>,
     tx_hist: std::collections::HashMap<u64, Vec<StateDiff>>,
 }
 
@@ -216,6 +216,7 @@ impl MemStore {
             receipts: Vec::new(),
             diff: StateDiff::default(),
             aux: Default::default(),
+            codes: Default::default(),
         };
         let mut segs: [Vec<File>; 3] = Default::default();
         let mut segidx = BTreeMap::new();
@@ -290,7 +291,7 @@ impl MemStore {
             committed_on_error: false,
             log: Vec::new(),
             forgotten: 0,
-            pending_tx_state: None,
+            pending_tx_state: HashMap::new(),
             tx_hist: HashMap::new(),
         }
     }
@@ -488,15 +489,10 @@ impl MemStore {
         }
         m.canonical.insert(b.number(), b.hash());
         m.records.insert(b.hash(), rec.clone());
-        if self
-            .pending_tx_state
-            .as_ref()
-            .is_some_and(|(k, _)| *k == b.number())
-        {
-            if let Some((_, d)) = self.pending_tx_state.take() {
-                self.tx_hist.insert(b.number(), d);
-            }
+        if let Some(d) = self.pending_tx_state.remove(&(b.number(), b.hash())) {
+            self.tx_hist.insert(b.number(), d);
         }
+        self.pending_tx_state.retain(|(k, _), _| *k > b.number());
         m.stateless.remove(&b.hash());
         if committed.is_some() {
             m.committed = committed;
@@ -577,8 +573,8 @@ impl Store for MemStore {
         }
     }
 
-    fn queue_tx_state(&mut self, number: u64, diffs: Vec<StateDiff>) {
-        self.pending_tx_state = Some((number, diffs));
+    fn queue_tx_state(&mut self, number: u64, hash: B256, diffs: Vec<StateDiff>) {
+        self.pending_tx_state.insert((number, hash), diffs);
     }
 
     fn tx_state(&self, number: u64) -> Result<Option<Vec<StateDiff>>, StoreError> {
@@ -788,6 +784,34 @@ impl Store for MemStore {
             .retain(|h, r| r.block.number() > below || canon.get(&r.block.number()) == Some(h));
         m.stateless.retain(|_, b| b.header.number > below);
         Ok(before - m.records.len() - m.stateless.len())
+    }
+
+    fn sides(&self) -> Vec<(B256, &Header, bool)> {
+        let m = &self.d.mdbx;
+        let side = |h: &B256, n: u64| m.canonical.get(&n) != Some(h);
+        m.records
+            .iter()
+            .filter(|(h, r)| side(h, r.block.number()))
+            .map(|(h, r)| (*h, &r.block.header, true))
+            .chain(m.stateless.iter().map(|(h, b)| (*h, &b.header, false)))
+            .collect()
+    }
+
+    fn drop_sides(&mut self, hashes: &[B256]) -> Result<(), StoreError> {
+        self.alive()?;
+        self.step(KillPoint::K14)?;
+        let m = &mut self.d.mdbx;
+        for h in hashes {
+            let canonical = m
+                .records
+                .get(h)
+                .is_some_and(|r| m.canonical.get(&r.block.number()) == Some(h));
+            if !canonical {
+                m.records.remove(h);
+            }
+            m.stateless.remove(h);
+        }
+        self.step(KillPoint::K16)
     }
 
     fn side_count(&self) -> usize {

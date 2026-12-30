@@ -18,6 +18,19 @@ import {PQOwnerVault} from "./PQOwnerVault.sol";
 ///   7: pqKeysRoot[epoch]          (per-epoch active-key Merkle root)
 ///   8: latestCommittedEpoch       (watermark)
 ///   9: exitBridgeNonces[owner]    (Exit Path 2 nonce)
+///  10: legacyOwnerBound[owner]    (bound via pre-freeze registerOwnerPQ)
+///  11: isVault[addr]              (deployed PQOwnerVault addresses)
+///  12: ownerNonces[owner]         (owner key registration & rotation nonce)
+///  13: voterNonces[voter]         (voter key registration & rotation nonce)
+///  14: candidateRegisteredOwner[candidate] (0x88 owner that authorized candidate PQ key)
+///  15: candidateBackupKeys[candidate]      (optional second active PQ key, primary + backup <= 2)
+///
+/// Artifacts (solc 0.8.28 --optimize --optimize-runs 200 --evm-version paris --metadata-hash none):
+/// this source is PQRegistry.leansig-p2.bin-runtime (22,297 bytes), installed in place at
+/// pqLeanSigP2Block. PQRegistry.leansig.bin-runtime (22,282 bytes) is this source without
+/// SCHEME_LEANSIG_P2, installed in place at pqLeanSigV06Block. PQRegistry.bin-runtime (22,267 bytes,
+/// keccak 0xbe312ced...ef7e) is this source without SCHEME_LEANSIG and SCHEME_LEANSIG_P2, as of the
+/// commit that added SCHEME_LEANSIG; it stays the genesis and v2-row code.
 ///
 /// Side-channel note: all inputs and 0x0101 STATICCALLs are public on-chain data; off-chain
 /// signers must use constant-time ML-DSA / XMSS implementations and isolate XMSS PoP leaf 0.
@@ -28,6 +41,10 @@ contract PQRegistry {
     address private constant PQ_VERIFY = address(0x0101);
     uint16 private constant SCHEME_XMSS = 0x0006;
     uint16 private constant SCHEME_XMSS_160 = 0x0016;
+    /// leanSig (WP v0.6, leanSig c08a3bae): stateful, proof of possession at leaf 0 like 0x0006 and 0x0016.
+    uint16 private constant SCHEME_LEANSIG = 0x0017;
+    /// leanSig as WP v0.6 writes it (Poseidon2, leanSig f4773484): proof of possession at leaf 0 too.
+    uint16 private constant SCHEME_LEANSIG_P2 = 0x0018;
 
     struct CandidateRecord {
         uint256 activeHeader;
@@ -36,6 +53,12 @@ contract PQRegistry {
         bytes32 pendingKeyHash;
         bytes activePk;
         bytes pendingPk;
+    }
+
+    struct BackupKeyRecord {
+        uint256 header;
+        bytes32 keyHash;
+        bytes pk;
     }
 
     struct RegisterCandidateArgs {
@@ -86,6 +109,8 @@ contract PQRegistry {
     mapping(address => bool) public isVault; // slot 11: deployed PQOwnerVault addresses
     mapping(address => uint64) public ownerNonces; // slot 12: owner key registration & rotation nonce
     mapping(address => uint64) public voterNonces; // slot 13: voter key registration & rotation nonce
+    mapping(address => address) public candidateRegisteredOwner; // slot 14: 0x88 owner that authorized candidate PQ key
+    mapping(address => BackupKeyRecord) private candidateBackupKeys; // slot 15: optional second active PQ key (<= 2 per candidate)
 
     error EcdsaFrozen();
     error AlreadyRegistered();
@@ -146,32 +171,62 @@ contract PQRegistry {
     function registerCandidatePQ(RegisterCandidateArgs calldata a) external {
         _notFrozen();
         CandidateRecord storage rec = candidates[a.candidate];
-        if (rec.activeKeyHash != bytes32(0) || ((rec.activeHeader >> 80) & 1) != 0) {
+        address curOwner = _candidateOwner(a.candidate);
+        bool staleOverwrite = candidateRegisteredOwner[a.candidate] != address(0)
+            && candidateRegisteredOwner[a.candidate] != curOwner;
+        if (!staleOverwrite && (rec.activeKeyHash != bytes32(0) || ((rec.activeHeader >> 80) & 1) != 0)) {
             revert AlreadyRegistered();
         }
-        _checkOwnerKey(_candidateOwner(a.candidate), a.ownerSchemeId, a.ownerPk);
+        _checkOwnerKey(curOwner, a.ownerSchemeId, a.ownerPk);
         bytes32 candKh = _checkKey(a.candSchemeId, a.candPk);
         _checkPopLeaf(a.candSchemeId, a.candPopSig);
-        uint64 nonce = nonces[a.candidate]++;
-        bytes memory payload = abi.encode(a.candSchemeId, candKh);
+        {
+            uint64 nonce = nonces[a.candidate]++;
+            bytes memory payload = abi.encode(a.candSchemeId, candKh);
 
-        // 1. Candidate ECDSA co-signature
-        bytes32 dEcdsa = _digest("XDC-PQ-V05-REG-CAND-ECDSA", a.candidate, nonce, payload);
-        address recov = ecrecover(dEcdsa, a.candEcdsaV, a.candEcdsaR, a.candEcdsaS);
-        if (recov == address(0) || recov != a.candidate) revert BadEcdsaSig();
+            // 1. Candidate ECDSA co-signature
+            address recov = ecrecover(
+                _digest("XDC-PQ-V05-REG-CAND-ECDSA", a.candidate, nonce, payload),
+                a.candEcdsaV,
+                a.candEcdsaR,
+                a.candEcdsaS
+            );
+            if (recov == address(0) || recov != a.candidate) revert BadEcdsaSig();
 
-        // 2. Candidate PQ proof-of-possession
-        bytes32 dPop = _digest("XDC-PQ-V05-REG-CAND-POP", a.candidate, nonce, payload);
-        _verifyPq(a.candSchemeId, a.candPk, dPop, a.candPopSig);
+            // 2. Candidate PQ proof-of-possession
+            _verifyPq(
+                a.candSchemeId,
+                a.candPk,
+                _digest("XDC-PQ-V05-REG-CAND-POP", a.candidate, nonce, payload),
+                a.candPopSig
+            );
 
-        // 3. Cold owner PQ consent
-        bytes32 dOwner = _digest("XDC-PQ-V05-REG-CAND-OWNER", a.candidate, nonce, payload);
-        _verifyPq(a.ownerSchemeId, a.ownerPk, dOwner, a.ownerPqSig);
+            // 3. Cold owner PQ consent
+            _verifyPq(
+                a.ownerSchemeId,
+                a.ownerPk,
+                _digest("XDC-PQ-V05-REG-CAND-OWNER", a.candidate, nonce, payload),
+                a.ownerPqSig
+            );
+        }
 
-        uint64 act = targetEpoch();
-        rec.activeHeader = uint256(a.candSchemeId) | (uint256(act) << 16);
+        if (staleOverwrite) {
+            if (rec.activeKeyHash != bytes32(0)) {
+                retiredKeys[rec.activeKeyHash] = true;
+            }
+            if (rec.pendingKeyHash != bytes32(0)) {
+                retiredKeys[rec.pendingKeyHash] = true;
+                rec.pendingHeader = 0;
+                rec.pendingKeyHash = bytes32(0);
+                delete rec.pendingPk;
+            }
+            _retireAndClearBackup(a.candidate);
+        }
+
+        rec.activeHeader = uint256(a.candSchemeId) | (uint256(targetEpoch()) << 16);
         rec.activeKeyHash = candKh;
         rec.activePk = a.candPk;
+        candidateRegisteredOwner[a.candidate] = curOwner;
     }
 
     /// PQ-only cold owner key rotation (operational before, at, and after freezeBlock; zero ECDSA).
@@ -253,6 +308,7 @@ contract PQRegistry {
         if (rec.activeKeyHash == bytes32(0)) revert NotRegistered();
         if (((rec.activeHeader >> 80) & 1) != 0) revert CandidateRetired();
         _activatePending(rec);
+        _checkRegisteredOwner(a.candidate, _candidateOwner(a.candidate));
 
         bytes32 authKh = keccak256(abi.encode(a.ownerSchemeId, a.ownerPk));
         bool selfRotation = authKh == _effectiveCandidateKey(rec);
@@ -263,7 +319,12 @@ contract PQRegistry {
         }
 
         bytes32 newKh = _checkKey(a.newSchemeId, a.newPk);
-        if (newKh == rec.activeKeyHash || newKh == rec.pendingKeyHash) revert SameKey();
+        if (
+            newKh == rec.activeKeyHash || newKh == rec.pendingKeyHash
+                || newKh == candidateBackupKeys[a.candidate].keyHash
+        ) {
+            revert SameKey();
+        }
         _checkPopLeaf(a.newSchemeId, a.newPopSig);
 
         // A candidate self-rotation reads the candidate nonce but does not bump it, so the holder
@@ -305,6 +366,7 @@ contract PQRegistry {
         if (rec.activeKeyHash == bytes32(0)) revert NotRegistered();
         if (((rec.activeHeader >> 80) & 1) != 0) revert CandidateRetired();
         _activatePending(rec);
+        _checkRegisteredOwner(candidate, _candidateOwner(candidate));
         _checkOwnerKey(_coldOwner(candidate), ownerSchemeId, ownerPk);
 
         uint64 nonce = nonces[candidate]++;
@@ -319,6 +381,117 @@ contract PQRegistry {
             rec.pendingKeyHash = bytes32(0);
             delete rec.pendingPk;
         }
+        _retireAndClearBackup(candidate);
+    }
+
+    /// Cold-owner emergency candidate key switch without permanent candidate retirement or unbonding
+    /// (WP v0.6 section 6.5). Never callable via candidate self-rotation. Immediately retires the
+    /// compromised active, pending, and backup keys and installs the new key active at currentEpoch().
+    function emergencyRotateCandidatePQ(RotateCandidateArgs calldata a) external {
+        CandidateRecord storage rec = candidates[a.candidate];
+        if (rec.activeKeyHash == bytes32(0)) revert NotRegistered();
+        if (((rec.activeHeader >> 80) & 1) != 0) revert CandidateRetired();
+        _activatePending(rec);
+        address curOwner = _candidateOwner(a.candidate);
+        _checkRegisteredOwner(a.candidate, curOwner);
+        _checkOwnerKey(_coldOwner(a.candidate), a.ownerSchemeId, a.ownerPk);
+
+        bytes32 newKh = _checkKey(a.newSchemeId, a.newPk);
+        if (
+            newKh == rec.activeKeyHash || newKh == rec.pendingKeyHash
+                || newKh == candidateBackupKeys[a.candidate].keyHash
+        ) {
+            revert SameKey();
+        }
+        _checkPopLeaf(a.newSchemeId, a.newPopSig);
+
+        uint64 nonce = nonces[a.candidate]++;
+        bytes memory payload = abi.encode(a.newSchemeId, newKh);
+        _verifyPq(
+            a.ownerSchemeId,
+            a.ownerPk,
+            _digest("XDC-PQ-V06-EMERG-ROT-CAND", a.candidate, nonce, payload),
+            a.ownerPqSig
+        );
+        _verifyPq(
+            a.newSchemeId,
+            a.newPk,
+            _digest("XDC-PQ-V06-EMERG-POP-CAND", a.candidate, nonce, payload),
+            a.newPopSig
+        );
+
+        retiredKeys[rec.activeKeyHash] = true;
+        if (rec.pendingKeyHash != bytes32(0)) {
+            retiredKeys[rec.pendingKeyHash] = true;
+            rec.pendingHeader = 0;
+            rec.pendingKeyHash = bytes32(0);
+            delete rec.pendingPk;
+        }
+        _retireAndClearBackup(a.candidate);
+
+        rec.activeHeader = uint256(a.newSchemeId) | (uint256(currentEpoch()) << 16);
+        rec.activeKeyHash = newKh;
+        rec.activePk = a.newPk;
+        candidateRegisteredOwner[a.candidate] = curOwner;
+    }
+
+    /// Register a second simultaneously active (backup) PQ key for a candidate (WP v0.6 section 6.1,
+    /// capped at 2 active keys per candidate). Cold-owner authorized with independent leaf-0 PoP.
+    function registerBackupCandidatePQ(RotateCandidateArgs calldata a) external {
+        CandidateRecord storage rec = candidates[a.candidate];
+        if (rec.activeKeyHash == bytes32(0)) revert NotRegistered();
+        if (((rec.activeHeader >> 80) & 1) != 0) revert CandidateRetired();
+        _activatePending(rec);
+        _checkRegisteredOwner(a.candidate, _candidateOwner(a.candidate));
+        _checkOwnerKey(_coldOwner(a.candidate), a.ownerSchemeId, a.ownerPk);
+
+        BackupKeyRecord storage bak = candidateBackupKeys[a.candidate];
+        if (bak.keyHash != bytes32(0)) revert AlreadyRegistered();
+
+        bytes32 newKh = _checkKey(a.newSchemeId, a.newPk);
+        if (newKh == rec.activeKeyHash || newKh == rec.pendingKeyHash) revert SameKey();
+        _checkPopLeaf(a.newSchemeId, a.newPopSig);
+
+        uint64 nonce = nonces[a.candidate]++;
+        bytes memory payload = abi.encode(a.newSchemeId, newKh);
+        _verifyPq(
+            a.ownerSchemeId,
+            a.ownerPk,
+            _digest("XDC-PQ-V06-REG-BACKUP-CAND", a.candidate, nonce, payload),
+            a.ownerPqSig
+        );
+        _verifyPq(
+            a.newSchemeId,
+            a.newPk,
+            _digest("XDC-PQ-V06-POP-BACKUP-CAND", a.candidate, nonce, payload),
+            a.newPopSig
+        );
+
+        bak.header = uint256(a.newSchemeId) | (uint256(targetEpoch()) << 16);
+        bak.keyHash = newKh;
+        bak.pk = a.newPk;
+    }
+
+    /// Retire and clear a candidate's backup PQ key (cold-owner authorized).
+    function revokeBackupCandidatePQ(
+        address candidate,
+        uint16 ownerSchemeId,
+        bytes calldata ownerPk,
+        bytes calldata ownerPqSig
+    ) external {
+        CandidateRecord storage rec = candidates[candidate];
+        if (rec.activeKeyHash == bytes32(0)) revert NotRegistered();
+        if (((rec.activeHeader >> 80) & 1) != 0) revert CandidateRetired();
+        BackupKeyRecord storage bak = candidateBackupKeys[candidate];
+        if (bak.keyHash == bytes32(0)) revert NotRegistered();
+        _checkRegisteredOwner(candidate, _candidateOwner(candidate));
+        _checkOwnerKey(_coldOwner(candidate), ownerSchemeId, ownerPk);
+
+        uint64 nonce = nonces[candidate]++;
+        bytes32 d = _digest("XDC-PQ-V06-REVOKE-BACKUP-CAND", candidate, nonce, abi.encode(bak.keyHash));
+        _verifyPq(ownerSchemeId, ownerPk, d, ownerPqSig);
+
+        _retireAndClearBackup(candidate);
     }
 
     struct OnboardNewcomerArgs {
@@ -416,6 +589,7 @@ contract PQRegistry {
         if (vault == address(0)) revert DeployFailed();
         vaults[a.candidate] = vault;
         isVault[vault] = true;
+        candidateRegisteredOwner[a.candidate] = vault;
         // A stranger can name the CREATE2-predicted vault address as an onboard owner before the
         // vault exists. Drop any slot 1 key written for that address, so a vault never carries an
         // owner key of its own.
@@ -481,12 +655,30 @@ contract PQRegistry {
     }
 
     function _checkPopLeaf(uint16 schemeId, bytes calldata popSig) private pure {
-        if (schemeId == SCHEME_XMSS || schemeId == SCHEME_XMSS_160) {
+        if (
+            schemeId == SCHEME_XMSS || schemeId == SCHEME_XMSS_160 || schemeId == SCHEME_LEANSIG
+                || schemeId == SCHEME_LEANSIG_P2
+        ) {
             if (popSig.length < 4 || uint32(bytes4(popSig[:4])) != 0) revert BadPopLeaf();
         }
     }
 
-    function _checkOwnerKey(address owner, uint16 ownerSchemeId, bytes calldata ownerPk) private view {
+    function _checkRegisteredOwner(address candidate, address curOwner) private view {
+        address prev = candidateRegisteredOwner[candidate];
+        if (prev != address(0) && prev != curOwner) revert OwnerKeyMismatch();
+    }
+
+    function _retireAndClearBackup(address candidate) private {
+        BackupKeyRecord storage bak = candidateBackupKeys[candidate];
+        if (bak.keyHash != bytes32(0)) {
+            retiredKeys[bak.keyHash] = true;
+            bak.header = 0;
+            bak.keyHash = bytes32(0);
+            delete bak.pk;
+        }
+    }
+
+        function _checkOwnerKey(address owner, uint16 ownerSchemeId, bytes calldata ownerPk) private view {
         bytes32 storedOwner = ownerPqHash[owner];
         if (storedOwner == bytes32(0)) revert OwnerNotRegistered();
         if (keccak256(abi.encode(ownerSchemeId, ownerPk)) != storedOwner) revert OwnerKeyMismatch();

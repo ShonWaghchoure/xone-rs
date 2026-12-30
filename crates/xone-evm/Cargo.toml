@@ -38,6 +38,9 @@ ark-ec = { version = "0.6", default-features = false }
 ark-ff = { version = "0.6", default-features = false }
 c-kzg = { version = "2.1.8", default-features = false, features = ["std", "portable", "ethereum_kzg_settings"] }
 sha2.workspace = true
+# addValidator: the secp256k1 signature is over the BLAKE3 digest of the payload (monad feature); same pin as xone-state.
+blake3 = { version = "=1.8.2", default-features = false, features = ["std", "pure"], optional = true }
+secp256k1 = { workspace = true, optional = true }
 thiserror.workspace = true
 xone-chainspec.workspace = true
 xone-primitives.workspace = true
@@ -74,6 +77,28 @@ fips205 = { version = "=0.5.0", optional = true, default-features = false, featu
     "slh-dsa-sha2-128s", "slh-dsa-sha2-128f", "slh-dsa-sha2-192s", "slh-dsa-sha2-192f", "slh-dsa-sha2-256s", "slh-dsa-sha2-256f",
     "slh-dsa-shake-128s", "slh-dsa-shake-128f", "slh-dsa-shake-192s", "slh-dsa-shake-192f", "slh-dsa-shake-256s", "slh-dsa-shake-256f",
 ] }
+# leanSig (scheme 0x0017, WP v0.6): SIGAbortingTargetSumLifetime32Dim46Base8, Poseidon1 over KoalaBear, verify only
+# (src/pq_leansig.rs). Pinned to one upstream commit ("Devnet 4"); its Plonky3 git dependencies have no rev in
+# leanSig's manifest and are held in Cargo.lock at 369449ef, the revision leanSig's own Cargo.lock pins.
+# UNAUDITED: upstream says it "is not audited and is not meant to be used in production". Devnet only, behind
+# `pq-devnet`; never in a release build (ci/check-release-tree.sh lists `leansig`).
+leansig = { git = "https://github.com/leanEthereum/leanSig", rev = "c08a3bae74b0d85379cab72dcbefa4091546ecbb", optional = true }
+# leanSig as WP v0.6 writes it (scheme 0x0018): the same SIGAbortingTargetSumLifetime32Dim46Base8 instance (leanSig
+# a7bf5a31) over Poseidon2 KoalaBear, built from leanSig f4773484, the last upstream commit before Poseidon2 was
+# replaced by Poseidon1 (82db5278). That commit pins Plonky3 d421e32 in its own manifest (src/pq_leansig_p2.rs).
+# UNAUDITED, devnet only, behind `pq-devnet`, like `leansig`.
+leansig-p2 = { package = "leansig", git = "https://github.com/leanEthereum/leanSig", rev = "f47734844ed1a125d2eb22e693132701893ab400", optional = true }
+# The ChaCha20 stream of a 0x0018 key: leanSig f4773484 takes a rand 0.9 RNG.
+rand_chacha-09 = { package = "rand_chacha", version = "0.9", optional = true, default-features = false }
+# The ChaCha20 stream that expands a stored 32-byte seed into a leanSig key (pq_leansig::SigningKey);
+# the rand version leanSig itself takes. ChaCha20 is named, not StdRng, so the seed-to-key map is fixed.
+rand = { version = "0.10", optional = true, default-features = false, features = ["chacha"] }
+# The encrypted cache of a built leanSig key (pq_leansig::SigningKey::open_cached): ChaCha20-Poly1305 under
+# HKDF-SHA256 of the seed. sha2 0.11 is the digest hkdf 0.13 takes; zeroize wipes the decrypted key bytes.
+chacha20poly1305 = { version = "0.11", optional = true, default-features = false, features = ["alloc", "getrandom"] }
+hkdf = { version = "0.13", optional = true }
+sha2-011 = { package = "sha2", version = "0.11", optional = true }
+zeroize = { workspace = true, optional = true }
 # SHAKE256 of the Falcon-512 and Falcon-1024 verifiers of the devnet PQ registry (same feature). The version fips205 already links.
 sha3 = { version = "=0.10.9", default-features = false }
 
@@ -81,7 +106,10 @@ sha3 = { version = "=0.10.9", default-features = false }
 # Devnet-only ML-DSA-65 (0x0113) and SLH-DSA-SHA2-128s (0x0115) verify precompiles, behind `PrecompileRow::pq_devnet`, and the
 # verifiers of every PQ scheme of the registry (ML-DSA-44/65/87, the 12 SLH-DSA sets, Falcon-512 and Falcon-1024) with the aggregate verify.
 # Off by default; no chain spec row sets it (docs/pq/precompile-devnet.md).
-pq-devnet = ["dep:ml-dsa", "dep:fips205", "xone-chainspec/pq-devnet"]
+pq-devnet = ["dep:ml-dsa", "dep:fips205", "dep:leansig", "dep:leansig-p2", "dep:rand_chacha-09", "dep:rand", "dep:chacha20poly1305", "dep:hkdf", "dep:sha2-011", "dep:zeroize", "xone-chainspec/pq-devnet"]
+# Monad MIP-24 (SLH-DSA-SHA2-128s, 0x1003) and MIP-27 (ML-DSA-44/65/87, 0x1004-0x1006) verify precompiles
+# (src/monad_pq.rs), and the execution rules per revision (src/monad.rs). Off by default; changes nothing on XDC chains.
+monad = ["dep:ml-dsa", "dep:fips205", "dep:blake3", "dep:secp256k1", "xone-chainspec/monad", "revm/memory_limit"]
 # lab only: the author of a block sealed under a signature profile row
 pq-profiles-lab = ["xone-chainspec/pq-profiles-lab"]
 # Build the evm2 backend of `api::run_tx` (`api::Engine::Evm2`). Off by default.
@@ -92,10 +120,12 @@ proptest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 alloy-trie.workspace = true
+# tests/monad_header_hashes.rs recomputes the hashes of real headers; same pin as the optional dependency above.
+alloy-consensus = { version = "2.0.4", default-features = false, features = ["std"] }
 # tests/proof_frames.rs signs the canonical signature hash of each EIP-8141 proof-frame transaction.
 secp256k1.workspace = true
 # tests/pq_devnet_registry.rs signs ML-DSA-65 proofs with a second implementation; dev-only, same pin as labs/pq.
-fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
+fips204 = { version = "=0.5.2", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
 # tests/pq_registry_aggregate.rs signs the SLH-DSA sets the registry verifies with this second implementation (RustCrypto);
 # dev-only, same pin as fuzz.
 slh-dsa = "=0.2.0"
@@ -108,3 +138,5 @@ fips205 = { version = "=0.5.0", default-features = false, features = [
     "slh-dsa-sha2-128s", "slh-dsa-sha2-128f", "slh-dsa-sha2-192s", "slh-dsa-sha2-192f", "slh-dsa-sha2-256s", "slh-dsa-sha2-256f",
     "slh-dsa-shake-128s", "slh-dsa-shake-128f", "slh-dsa-shake-192s", "slh-dsa-shake-192f", "slh-dsa-shake-256s", "slh-dsa-shake-256f",
 ] }
+
+# Gas-versus-time check of the Monad MIP-24 / MIP-27 precompiles against ECRECOVER (spec/monad/README.md).

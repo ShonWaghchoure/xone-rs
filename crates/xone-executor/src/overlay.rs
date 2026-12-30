@@ -20,11 +20,17 @@ use xone_primitives::{WideBalance, WideBalanceError};
 use xone_state::{Account, StateDiff, StateRead};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("a read of the node's store failed: {0}")]
+pub struct ReadError(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OverlayError {
-    #[error("the code {0} is not in the code store")]
+    #[error("the code {0} is not in the code store: the store is damaged or incomplete")]
     MissingCode(B256),
-    #[error("the hash of block {0} is not available")]
+    #[error("the hash of block {0} is not available: the store is damaged or incomplete")]
     MissingHash(u64),
+    #[error(transparent)]
+    Read(#[from] ReadError),
     #[error("account {0} is created after it was deleted in the same block: not supported")]
     #[deprecated(note = "recreation is supported; this variant is never returned")]
     Recreated(Address),
@@ -39,6 +45,7 @@ pub struct Overlay<'a, S, E> {
     env: &'a E,
     accounts: BTreeMap<Address, Option<Account>>,
     storage: BTreeMap<(Address, B256), U256>,
+    unfinalised: BTreeMap<(Address, B256), U256>,
     /// Accounts deleted in this block: their base storage no longer exists.
     wiped: BTreeSet<Address>,
     codes: BTreeMap<B256, Bytes>,
@@ -69,6 +76,7 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
             env,
             accounts: BTreeMap::new(),
             storage: BTreeMap::new(),
+            unfinalised: BTreeMap::new(),
             wiped: BTreeSet::new(),
             codes: BTreeMap::new(),
             rec: RefCell::new(None),
@@ -85,6 +93,7 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
             env: self.env,
             accounts: self.accounts.clone(),
             storage: self.storage.clone(),
+            unfinalised: self.unfinalised.clone(),
             wiped: self.wiped.clone(),
             codes: self.codes.clone(),
             rec: RefCell::new(None),
@@ -193,6 +202,22 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
             self.accounts.insert(a, Some(blank()));
         }
         self.storage.insert((a, k), v);
+    }
+
+    pub(crate) fn set_slot_unfinalised(&mut self, a: Address, k: B256, v: U256) {
+        let before = self.slot(a, k);
+        self.set_slot(a, k, v);
+        if *self.unfinalised.entry((a, k)).or_insert(before) == v {
+            self.unfinalised.remove(&(a, k));
+        }
+    }
+
+    pub(crate) fn finalise(&mut self) {
+        self.unfinalised.clear();
+    }
+
+    pub(crate) fn has_unfinalised(&self) -> bool {
+        !self.unfinalised.is_empty()
     }
 
     /// `SubBalance` with the EIP-161 finalise that follows it.
@@ -397,6 +422,7 @@ impl<S: StateRead, E: Env> CommitState for Overlay<'_, S, E> {
         changes: impl Iterator<Item = (Address, Changed<'c>)>,
         eip158: bool,
     ) -> Result<(), OverlayError> {
+        self.finalise();
         for (a, acct) in changes {
             // EIP-7928: a slot the transaction loaded or wrote, even in a reverted frame or on an
             // account it created, is an access; revm does not read those from this overlay.
@@ -475,6 +501,9 @@ impl<S: StateRead, E: Env> xone_evm::journal::StorageProbe for Overlay<'_, S, E>
             .range((a, B256::ZERO)..=(a, B256::repeat_byte(0xff)))
             .any(|(_, v)| !v.is_zero())
     }
+    fn slot_original(&self, a: Address, k: U256) -> Option<U256> {
+        self.unfinalised.get(&(a, B256::from(k))).copied()
+    }
 }
 
 impl<S: StateRead, E: Env> Overlay<'_, S, E> {
@@ -491,7 +520,7 @@ impl<S: StateRead, E: Env> Overlay<'_, S, E> {
         if let Some(b) = cache.and_then(|c| c.get(&h)) {
             return Ok(b.into_revm());
         }
-        let code = self.env.code(h).ok_or(OverlayError::MissingCode(h))?;
+        let code = self.env.code(h)?.ok_or(OverlayError::MissingCode(h))?;
         Ok(match cache {
             Some(c) => c.analyse(h, code),
             None => xone_evm::code::Code::analyse(code),
@@ -535,7 +564,7 @@ impl<S: StateRead, E: Env> Database for Overlay<'_, S, E> {
         if n >= self.hash_limit {
             return Ok(B256::ZERO);
         }
-        self.env.hash_of(n).ok_or(OverlayError::MissingHash(n))
+        self.env.hash_of(n)?.ok_or(OverlayError::MissingHash(n))
     }
 }
 

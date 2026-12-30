@@ -236,6 +236,107 @@ pub enum HeaderError {
 }
 
 impl HeaderError {
+    pub fn is_verdict(&self) -> bool {
+        match self {
+            Self::SwitchDerivation(e) => e.is_verdict(),
+            Self::NoV2Section
+            | Self::WrongContext(..)
+            | Self::MissingCheckpointHeader(..)
+            | Self::MissingMasternodes
+            | Self::MissingParentCreator
+            | Self::MissingCandidates
+            | Self::MissingPenaltyHeader(..)
+            | Self::MissingSignData
+            | Self::SwitchBlockNotEpochAligned { .. }
+            | Self::ZeroEpoch
+            | Self::NoV2Config(..) => false,
+            #[cfg(feature = "pq-devnet")]
+            Self::QcPqSignature(..)
+            | Self::QcSignatureBytes { .. }
+            | Self::SealPqSignature(..)
+            | Self::PqDevnetOff => true,
+            Self::Genesis
+            | Self::EthereumLayout(..)
+            | Self::UnsealedFields
+            | Self::FutureBlock { .. }
+            | Self::CheckpointBeneficiary
+            | Self::InvalidVote
+            | Self::InvalidCheckpointVote
+            | Self::MissingVanity
+            | Self::MissingSignature
+            | Self::ExtraSigners
+            | Self::InvalidCheckpointSigners
+            | Self::InvalidCheckpointValidators
+            | Self::InvalidMixDigest
+            | Self::InvalidUncleHash
+            | Self::UnknownAncestor(..)
+            | Self::InvalidTimestamp { .. }
+            | Self::InvalidDifficulty { .. }
+            | Self::Seal(..)
+            | Self::Unauthorized(..)
+            | Self::NoValidatorSignature
+            | Self::InvalidValidatorSignature
+            | Self::FailedDoubleValidation { .. }
+            | Self::M2Assignment
+            | Self::InvalidVotingChain
+            | Self::EmptyCheckpointList
+            | Self::CheckpointOrder
+            | Self::InvalidCheckpointPenalties
+            | Self::NoValidatorSignatureV2
+            | Self::ValidatorSignatureLength(..)
+            | Self::ValidatorSignatureHighS
+            | Self::InvalidGasLimit { .. }
+            | Self::GasLimitTooLow(..)
+            | Self::GasUsedExceedsLimit { .. }
+            | Self::InvalidV2Extra(..)
+            | Self::RoundInvalid { .. }
+            | Self::QcEpochInfo
+            | Self::QcSignatureUnrecoverable
+            | Self::QcSignatureHighS
+            | Self::QcSignerNotMasternode(..)
+            | Self::QcBelowThreshold { .. }
+            | Self::QcGapNumber { .. }
+            | Self::QcBlockNumber { .. }
+            | Self::QcSwitchRound(..)
+            | Self::QcRound { .. }
+            | Self::EthTimestamp { .. }
+            | Self::EthDifficulty
+            | Self::EthNonce
+            | Self::EthExtraData(..)
+            | Self::DaoExtra(..)
+            | Self::GasLimitAboveMax(..)
+            | Self::EthNumber { .. }
+            | Self::WithdrawalsBeforeShanghai
+            | Self::WithdrawalsMissingAfterShanghai
+            | Self::BeaconRootField
+            | Self::RequestsHashField
+            | Self::BlobFields
+            | Self::SlotNumberField
+            | Self::PowDifficulty { .. }
+            | Self::TooManyUncles(..)
+            | Self::DuplicateUncle(..)
+            | Self::UncleIsAncestor(..)
+            | Self::DanglingUncle(..)
+            | Self::InvalidBlobGasUsed(..)
+            | Self::InvalidExcessBlobGas { .. }
+            | Self::MissingBaseFee
+            | Self::InvalidBaseFee { .. }
+            | Self::EmptyEpochSwitchValidators
+            | Self::ValidatorsNotLegit
+            | Self::ValidatorsOrder
+            | Self::PenaltiesNotLegit
+            | Self::InvalidFieldInNonEpochSwitch
+            | Self::NextEpochValidatorsNotLegit
+            | Self::InvalidFieldInNonGapPlusOne
+            | Self::EmptyMasternodes
+            | Self::ValidatorNotWithinMasternodes(..)
+            | Self::CoinbaseAndValidatorMismatch { .. }
+            | Self::NotItsTurn(..) => true,
+        }
+    }
+}
+
+impl HeaderError {
     pub fn code(&self) -> String {
         code_of(format!("{self:?}"))
     }
@@ -284,6 +385,8 @@ pub enum BodyError {
     BloomMismatch { header: String, computed: String },
     #[error("receipt root: header {header}, computed {computed}")]
     ReceiptRootMismatch { header: B256, computed: B256 },
+    #[error("block body epoch proof: {0}")]
+    InvalidEpochProof(String),
 }
 
 impl BodyError {

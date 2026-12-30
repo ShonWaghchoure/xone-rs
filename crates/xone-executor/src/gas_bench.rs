@@ -78,8 +78,8 @@ impl Env for Mem {
     fn as_sync(&self) -> Option<&(dyn Env + Sync)> {
         Some(self)
     }
-    fn hash_of(&self, n: u64) -> Option<B256> {
-        Some(keccak256(n.to_be_bytes()))
+    fn hash_of(&self, n: u64) -> Result<Option<B256>, crate::ReadError> {
+        Ok(Some(keccak256(n.to_be_bytes())))
     }
     // no system calls: the figure is the transactions' execution
     fn block_ops(&self) -> bool {
@@ -91,8 +91,8 @@ impl Env for Mem {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         vec![]
     }
-    fn code(&self, h: B256) -> Option<Bytes> {
-        self.codes.get(&h).cloned()
+    fn code(&self, h: B256) -> Result<Option<Bytes>, crate::ReadError> {
+        Ok(self.codes.get(&h).cloned())
     }
     fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
         None
@@ -236,6 +236,7 @@ fn run(spec: &ChainSpec, w: &Workload) -> (u64, f64) {
         transactions: w.txs.iter().map(tx::Tx::unsigned_raw).collect(),
         uncles: vec![],
         withdrawals: Some(vec![]),
+        epoch_proof: None,
     };
     let senders: Vec<Address> = w.txs.iter().map(|t| t.from).collect();
     let t0 = Instant::now();
@@ -411,6 +412,7 @@ fn run_block_of(
         transactions: w.txs.iter().map(tx::Tx::unsigned_raw).collect(),
         uncles: vec![],
         withdrawals: Some(vec![]),
+        epoch_proof: None,
     };
     let senders: Vec<Address> = w.txs.iter().map(|t| t.from).collect();
     let t0 = Instant::now();

@@ -18,6 +18,9 @@ Options:
       --state.eth
           Use Ethereum fork rules (EIP-2028 at Istanbul, EIP-2929 at Berlin, no XDCx precompiles) so official EEST fixtures can run.
 
+      --state.hegota-devnet1
+          Run Bogota networks with the hegota-devnet-1 rules (EEST tests-hegota-devnet@v1.0.0) instead of the hegota-devnet-0 rules. Needs --state.eth.
+
       --json
           Print the EIP-3155 trace of each case to stderr, one JSON object per opcode, then {"output","gasUsed"} and {"stateRoot"}, as geth's `evm statetest --json` (the goevmlab xone driver).
 

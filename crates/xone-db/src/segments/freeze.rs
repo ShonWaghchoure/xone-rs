@@ -108,7 +108,7 @@ pub fn read_head(f: &impl SegFile) -> Result<FileHead, SegError> {
     })
 }
 
-fn v2_header_bytes(s: Segment, first: u64, dict: &[u8]) -> Vec<u8> {
+pub fn v2_header_bytes(s: Segment, first: u64, dict: &[u8]) -> Vec<u8> {
     let mut v = b"XSEG".to_vec();
     v.extend_from_slice(&XSEG_V2.to_le_bytes());
     v.push(s as u8);
@@ -120,7 +120,7 @@ fn v2_header_bytes(s: Segment, first: u64, dict: &[u8]) -> Vec<u8> {
     v
 }
 
-fn wrap_zstd(raw: &[u8], dict: &[u8]) -> Result<Vec<u8>, SegError> {
+pub fn wrap_zstd(raw: &[u8], dict: &[u8]) -> Result<Vec<u8>, SegError> {
     let packed = if dict.is_empty() {
         zstd::bulk::compress(raw, 3)
     } else {
@@ -244,6 +244,14 @@ impl<D: SegDir> Segs<D> {
         let mut n = 0;
         for s in Segment::ALL {
             for c in self.chunks(s)? {
+                // an evicted chunk whose cold volume is not available is present but offline:
+                // nothing about it is known to be stale, so nothing is deleted
+                if [chunk_path(s, c), v2_path(s, c), v2_tmp_path(s, c)]
+                    .iter()
+                    .any(|n| self.dir.offline_link(n))
+                {
+                    continue;
+                }
                 let stale = if self.frozen.contains(&(idx(s), c)) {
                     // never unlink v1 unless its v2 replacement is on disk
                     if self.dir.open(&v2_path(s, c))?.is_none() {
@@ -301,6 +309,7 @@ impl<D: SegDir> Segs<D> {
             segs: self.id,
             gen: self.gen_of(s, chunk),
             len: f.size()?,
+            pack_static: self.pack_static,
         })
     }
 
@@ -358,6 +367,9 @@ pub struct FreezeJob {
     segs: u64,
     gen: u64,
     len: u64,
+    /// Pack body and receipt payloads (`XPK1`). False while `--db.compat-schema previous` is
+    /// active, so the chunk is frozen in the unpacked v2 format the previous release reads.
+    pack_static: bool,
 }
 
 /// Writes and verifies the v2 sidecar of `job` (tmp file, fsync, re-read of every frame, rename, directory
@@ -384,11 +396,20 @@ pub fn build_frozen<D: SegDir>(
     if frames.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "empty chunk").into());
     }
-    let samples: Vec<&[u8]> = frames
+    // bodies and receipts: pack each payload (shared log fields once, repeated transactions once)
+    let kind = match s {
+        Segment::Bodies if job.pack_static => Some(super::packed::Kind::Bodies),
+        Segment::Receipts if job.pack_static => Some(super::packed::Kind::Receipts),
+        _ => None,
+    };
+    let stored: Vec<Vec<u8>> = frames
         .iter()
-        .map(|fr| fr.payload.as_slice())
-        .take(64)
+        .map(|fr| match kind {
+            Some(k) => super::packed::pack(k, &fr.payload),
+            None => fr.payload.clone(),
+        })
         .collect();
+    let samples: Vec<&[u8]> = stored.iter().map(Vec::as_slice).take(64).collect();
     let dict = zstd::dict::from_samples(&samples, 4 << 10).unwrap_or_default();
     let dict = if dict.len() > DICT_MAX {
         Vec::new()
@@ -408,11 +429,11 @@ pub fn build_frozen<D: SegDir>(
         let _ = dir.remove(&tmp);
         io::Error::new(io::ErrorKind::Interrupted, "freeze stopped").into()
     };
-    for fr in &frames {
+    for (fr, payload) in frames.iter().zip(stored.iter()) {
         if stop.load(Ordering::Relaxed) {
             return Err(stopped());
         }
-        let wrapped = wrap_zstd(&fr.payload, &dict)?;
+        let wrapped = wrap_zstd(payload, &dict)?;
         let bytes = frame(fr.block, &wrapped);
         w.write_at(at, &bytes)?;
         last_digest = keccak256(&bytes);
@@ -439,6 +460,7 @@ pub fn build_frozen<D: SegDir>(
             return Err(stopped());
         }
         let raw = unwrap_zstd(&b.payload, &vh.dict)?;
+        let raw = super::packed::unpack_or_same(&raw).ok_or(SegError::Corrupt(a.block))?;
         if a.block != b.block || raw != a.payload {
             let _ = dir.remove(&tmp);
             return Err(SegError::Corrupt(a.block));
@@ -457,6 +479,45 @@ pub fn build_frozen<D: SegDir>(
         len: at,
         tail_digest: last_digest,
     })
+}
+
+/// Whether a frozen chunk holds an XPK1 payload. Reads one frame at a time and stops at the
+/// first packed payload.
+pub fn frozen_chunk_is_packed(f: &impl SegFile) -> Result<bool, SegError> {
+    let head = read_head(f)?;
+    let size = f.size()?;
+    let mut at = head.len;
+    while at < size {
+        if size - at < (FRAME_HEAD + FRAME_TAIL) as u64 {
+            return Err(SegError::Corrupt(head.first));
+        }
+        let mut h = [0u8; FRAME_HEAD];
+        f.read_at(at, &mut h)?;
+        let len = le_u32(&h[..4]) as usize;
+        let block = le_u64(&h[4..]);
+        let end = at + FRAME_HEAD as u64 + len as u64 + FRAME_TAIL as u64;
+        if len > MAX_PAYLOAD || end > size {
+            return Err(SegError::Corrupt(block));
+        }
+        let mut payload = vec![0u8; len];
+        f.read_at(at + FRAME_HEAD as u64, &mut payload)?;
+        let mut tail = [0u8; FRAME_TAIL];
+        f.read_at(end - FRAME_TAIL as u64, &mut tail)?;
+        let crc = !crc32c_update(crc32c_update(!0u32, &h), &payload);
+        if le_u32(&tail) != crc {
+            return Err(SegError::Corrupt(block));
+        }
+        let raw = if head.is_zstd() {
+            unwrap_zstd(&payload, &head.dict)?
+        } else {
+            payload
+        };
+        if super::packed::is_packed(&raw) {
+            return Ok(true);
+        }
+        at = end;
+    }
+    Ok(false)
 }
 
 /// Encode frozen (segment, chunk) rows for the Meta table.
@@ -719,5 +780,161 @@ mod off_lock_tests {
         assert!(!has(&sg, &v2_tmp_path(h, 0)) && !has(&sg, &v2_tmp_path(b, 7)));
         assert!(has(&sg, &chunk_path(h, 0)), "v1 stays");
         assert_eq!(sg.drop_freeze_leftovers().unwrap(), 0);
+    }
+
+    /// Receipts with the same log address and topics in several receipts, as a consensus RLP list.
+    fn receipts_payload() -> Vec<u8> {
+        fn s(b: &[u8]) -> Vec<u8> {
+            let mut o = vec![0x80 + b.len() as u8];
+            o.extend_from_slice(b);
+            o
+        }
+        fn l(parts: &[Vec<u8>]) -> Vec<u8> {
+            let body: Vec<u8> = parts.concat();
+            let mut o = Vec::new();
+            if body.len() < 56 {
+                o.push(0xc0 + body.len() as u8);
+            } else {
+                let l = body.len().to_be_bytes();
+                let l = &l[l.iter().position(|&x| x != 0).unwrap()..];
+                o.push(0xf7 + l.len() as u8);
+                o.extend_from_slice(l);
+            }
+            o.extend_from_slice(&body);
+            o
+        }
+        let log = l(&[
+            s(&[0x11; 20]),
+            l(&[s(&[0x22; 32]), s(&[0x33; 32])]),
+            s(&[0x44; 30]),
+        ]);
+        // bloom must be 256 bytes: rebuild with a long string
+        let mut bloom = vec![0xb9, 0x01, 0x00];
+        bloom.extend_from_slice(&[0u8; 256]);
+        let rcpt = { l(&[s(&[1]), s(&[0x52, 0x08]), bloom, l(&[log.clone(), log])]) };
+        l(&[rcpt.clone(), rcpt.clone(), rcpt])
+    }
+
+    #[test]
+    fn frozen_receipts_and_bodies_are_packed_and_read_back_byte_for_byte() {
+        let (_tmp, mut sg) = segs("packed");
+        let r = receipts_payload();
+        let body = {
+            // [ [tx, tx, tx], [] ]
+            let tx = {
+                let mut t = vec![0xb8, 120];
+                t.extend_from_slice(&[7u8; 120]);
+                t
+            };
+            let txs: Vec<u8> = [tx.clone(), tx.clone(), tx].concat();
+            let lh = |n: usize| -> Vec<u8> {
+                if n < 56 {
+                    vec![0xc0 + n as u8]
+                } else {
+                    let l = n.to_be_bytes();
+                    let l = &l[l.iter().position(|&x| x != 0).unwrap()..];
+                    let mut h = vec![0xf7 + l.len() as u8];
+                    h.extend_from_slice(l);
+                    h
+                }
+            };
+            let mut inner = lh(txs.len());
+            inner.extend_from_slice(&txs);
+            let mut b = lh(inner.len() + 1);
+            b.extend_from_slice(&inner);
+            b.push(0xc0);
+            b
+        };
+        for (s, payload) in [(Segment::Receipts, &r), (Segment::Bodies, &body)] {
+            let mut frames = frame(0, payload);
+            frames.extend_from_slice(&frame(1, payload));
+            sg.write_chunk(s, 0, &frames).unwrap();
+            let job = sg.freeze_job(s, 0).unwrap();
+            let frozen = build_frozen(&sg.dir, &job, &AtomicBool::new(false)).unwrap();
+            sg.set_frozen(s, 0);
+            // the stored frame payload is packed
+            let f = sg.dir.open(&v2_path(s, 0)).unwrap().unwrap();
+            let head = read_head(&f).unwrap();
+            let raw = iter_raw_frames(&f, head.len, f.size().unwrap()).unwrap();
+            let stored = unwrap_zstd(&raw[0].payload, &head.dict).unwrap();
+            assert!(super::super::packed::is_packed(&stored), "{s:?} is packed");
+            assert!(
+                stored.len() < payload.len(),
+                "{s:?}: {} < {}",
+                stored.len(),
+                payload.len()
+            );
+            for (block, start) in &frozen.starts {
+                assert_eq!(
+                    &sg.read(s, *block, *start).unwrap(),
+                    payload,
+                    "{s:?} {block}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_frozen_chunk_of_the_unpacked_format_still_reads() {
+        let (_tmp, mut sg) = segs("unpacked");
+        let s = Segment::Receipts;
+        sg.write_chunk(s, 0, &two_frames(b"first")).unwrap();
+        // a v2 file as an earlier build wrote it: zstd of the stored payload, not packed
+        let job = sg.freeze_job(s, 0).unwrap();
+        let f = sg.dir.open(&chunk_path(s, 0)).unwrap().unwrap();
+        let frames = iter_raw_frames(&f, HEADER_LEN, job.len).unwrap();
+        let hdr = v2_header_bytes(s, 0, &[]);
+        let mut w = sg.dir.create(&v2_path(s, 0)).unwrap();
+        w.write_at(0, &hdr).unwrap();
+        let mut at = hdr.len() as u64;
+        let mut starts = Vec::new();
+        for fr in &frames {
+            let bytes = frame(fr.block, &wrap_zstd(&fr.payload, &[]).unwrap());
+            w.write_at(at, &bytes).unwrap();
+            starts.push((fr.block, at));
+            at += bytes.len() as u64;
+        }
+        w.sync_all().unwrap();
+        sg.set_frozen(s, 0);
+        for (block, start) in starts {
+            assert_eq!(sg.read(s, block, start).unwrap(), b"first");
+        }
+    }
+
+    #[test]
+    fn crash_during_packed_freeze_keeps_v1_readable_and_restarts_cleanly() {
+        let (_tmp, mut sg) = segs("crash-packed");
+        let s = Segment::Receipts;
+        let payload = receipts_payload();
+        let mut frames = frame(0, &payload);
+        let start1 = frames.len() as u64 + HEADER_LEN;
+        frames.extend_from_slice(&frame(1, &payload));
+        sg.write_chunk(s, 0, &frames).unwrap();
+
+        // Interrupt mid-freeze via the stop flag: v1 stays authoritative and no v2 file is published.
+        let job = sg.freeze_job(s, 0).unwrap();
+        let stop = AtomicBool::new(true);
+        assert!(build_frozen(&sg.dir, &job, &stop).is_err());
+        assert!(!has(&sg, &v2_tmp_path(s, 0)), "tmp cleaned up on stop");
+        assert!(!has(&sg, &v2_path(s, 0)), "v2 not published on stop");
+        assert_eq!(sg.read(s, 0, HEADER_LEN).unwrap(), payload);
+        assert_eq!(sg.read(s, 1, start1).unwrap(), payload);
+
+        // Simulate an uncommitted .seg.v2 left by a crash before manifest commit: leftovers are dropped,
+        // v1 stays readable, and a fresh freeze completes cleanly.
+        let job = sg.freeze_job(s, 0).unwrap();
+        let _uncommitted = build_frozen(&sg.dir, &job, &AtomicBool::new(false)).unwrap();
+        assert!(has(&sg, &v2_path(s, 0)));
+        assert_eq!(sg.drop_freeze_leftovers().unwrap(), 1);
+        assert!(!has(&sg, &v2_path(s, 0)));
+        assert_eq!(sg.read(s, 0, HEADER_LEN).unwrap(), payload);
+        assert_eq!(sg.read(s, 1, start1).unwrap(), payload);
+
+        let job = sg.freeze_job(s, 0).unwrap();
+        let frozen = build_frozen(&sg.dir, &job, &AtomicBool::new(false)).unwrap();
+        sg.set_frozen(s, 0);
+        for (block, start) in &frozen.starts {
+            assert_eq!(sg.read(s, *block, *start).unwrap(), payload);
+        }
     }
 }

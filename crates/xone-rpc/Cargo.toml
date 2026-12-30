@@ -10,6 +10,8 @@ publish.workspace = true
 workspace = true
 
 [features]
+# Monad JSON-RPC behaviour (C11, C12), history routing and the archive writer (C17).  Off by default; changes nothing on XDC.
+monad = ["xone-sync/monad", "xone-executor/monad"]
 # JSON-RPC 2.0 server: core, handlers over traits, HTTP/WS/IPC transports, subscriptions.
 # The node wires the traits (chain, state, pool, peers, consensus) and the ADR-007 quotas' clock.
 # Devnet-only, default off: `eth_getPqRoleKey`, a read of the PQ role-key registry predeploy
@@ -53,6 +55,8 @@ xone-primitives.workspace = true
 xone-state.workspace = true
 xone-sync.workspace = true
 xone-tls.workspace = true
+aws-config = { version = "=1.15.0", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"], optional = true }
+aws-sdk-s3 = { version = "=1.167.0", default-features = false, features = ["rt-tokio", "default-https-client", "sigv4a"], optional = true }
 
 
 [dev-dependencies]
@@ -62,3 +66,5 @@ xone-state = { workspace = true, features = ["testkit"] }
 # the shared test fake test_env::MemEnv
 xone-executor = { workspace = true, features = ["testkit"] }
 k256.workspace = true
+memmap2 = "0.9"
+

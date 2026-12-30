@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use alloy_primitives::{Bytes, B256, U256};
+
 use xone_db::{
     mdbx::{Env, T},
     segments::SegDir,
@@ -542,6 +543,140 @@ impl DiskSnap {
         Ok(next)
     }
 
+    /// xpre/3: accounts and their slots in key order from `start` (and slot `from_slot` of it),
+    /// through account `end`, up to about `budget` uncompressed bytes. `None` when this view is
+    /// not the state at `root`. The continuation says where the next chunk starts.
+    pub fn state_chunk(
+        &self,
+        root: B256,
+        start: B256,
+        from_slot: Option<B256>,
+        end: B256,
+        budget: usize,
+    ) -> Result<Option<xone_snap::chunks::ChunkBody>, Missing> {
+        use xone_snap::chunks::{ChunkAccount, ChunkBody};
+        const ACCOUNT_PAGE: usize = 256;
+        if root != self.root {
+            return Ok(None);
+        }
+        let Some(rd) = self.answer_rd()? else {
+            return Ok(None);
+        };
+        let mut body = ChunkBody::default();
+        let mut used = 0usize;
+        let mut cut: Option<(B256, Option<B256>)> = None;
+        let mut cursor = Some(start);
+        let mut first_account = true;
+        let mut page: Vec<(B256, Account)> = Vec::with_capacity(ACCOUNT_PAGE + 1);
+        let mut from = [0u8; 64];
+
+        while let Some(page_start) = cursor {
+            if page_start > end {
+                break;
+            }
+            page.clear();
+            let mut after_end = false;
+            self.walk_accounts(&rd, page_start.as_slice(), |h, a| {
+                if h > end {
+                    after_end = true;
+                    return false;
+                }
+                page.push((h, a));
+                page.len() <= ACCOUNT_PAGE
+            })?;
+            if page.is_empty() {
+                break;
+            }
+            let has_more_in_page = page.len() > ACCOUNT_PAGE;
+            let process_len = page.len().min(ACCOUNT_PAGE);
+            let mut hit_budget = false;
+            for i in 0..process_len {
+                let (h, acc) = page[i].clone();
+                let acc = self.with_storage_root(&rd, h, acc)?;
+                let has_storage = acc.storage_root != alloy_trie::EMPTY_ROOT_HASH;
+                let mut row = ChunkAccount {
+                    hash: h,
+                    account: acc,
+                    slots_done: true,
+                    slots: Vec::new(),
+                };
+                used += 48 + row.account.slim_rlp().len();
+                let resume = if first_account && h == start {
+                    from_slot
+                } else {
+                    None
+                };
+                let is_first = first_account;
+                first_account = false;
+                let mut stopped = None;
+                if has_storage || resume.is_some() {
+                    from[..32].copy_from_slice(h.as_slice());
+                    from[32..].copy_from_slice(resume.unwrap_or(B256::ZERO).as_slice());
+                    self.walk_slots(&rd, &from, |a, k, v| {
+                        if a != h {
+                            return false;
+                        }
+                        if used > budget && !(is_first && row.slots.is_empty()) {
+                            stopped = Some(k);
+                            return false;
+                        }
+                        used += 72;
+                        row.slots.push((k, v));
+                        true
+                    })?;
+                }
+                if let Some(k) = stopped {
+                    row.slots_done = false;
+                    body.accounts.push(row);
+                    cut = Some((h, Some(k)));
+                    hit_budget = true;
+                    break;
+                }
+                body.accounts.push(row);
+                if used > budget {
+                    match page.get(i + 1) {
+                        Some((n, _)) => cut = Some((*n, None)),
+                        None if !after_end => {
+                            let mut next = None;
+                            if let Some(n) = inc_key(h) {
+                                self.walk_accounts(&rd, n.as_slice(), |x, _| {
+                                    next = Some(x);
+                                    false
+                                })?;
+                            }
+                            cut = next.filter(|x| *x <= end).map(|x| (x, None));
+                        }
+                        None => cut = None,
+                    }
+                    hit_budget = true;
+                    break;
+                }
+            }
+            if hit_budget {
+                break;
+            }
+            if has_more_in_page {
+                cursor = Some(page[ACCOUNT_PAGE].0);
+            } else if after_end {
+                break;
+            } else {
+                cursor = inc_key(page[process_len - 1].0);
+            }
+        }
+        match cut {
+            Some((a, s)) => {
+                body.done = false;
+                body.next_account = a;
+                body.next_slot = s;
+            }
+            None => {
+                body.done = true;
+                body.next_account = end;
+            }
+        }
+        Ok(Some(body))
+    }
+
     /// The trie row at packed `key` of this block: the window's, else the head's.
     fn row(win: Option<&Window>, rd: &xone_db::mdbx::Rd<'_>, key: &[u8]) -> Option<Vec<u8>> {
         match win {
@@ -1018,7 +1153,7 @@ impl DiskSnap {
             // builds storage tries) for one request, which on mainnet held the one serving task for
             // hours while every other peer timed out; a root it does not hold is answered
             // empty, as geth does
-            if self.trie_root_matches(&rd) {
+            if self.windowed || self.trie_root_matches(&rd) {
                 return Ok(out);
             }
             return match self.account_with_storage_root(&rd, req.root)? {
@@ -1209,27 +1344,26 @@ fn node_at(
     if let Some(w) = win {
         return w.node(rd, &key).map_or_else(Bytes::new, Bytes::from);
     }
-    if let Ok(Some(v)) = rd.get(T::TrieNodes, &key) {
-        return Bytes::from(v);
-    }
-    let mut legacy = prefix.to_vec();
-    legacy.extend(pos.to_vec());
-    #[allow(
-        clippy::unwrap_or_default,
-        reason = "a missing legacy node is an empty node here; the clippy.toml ban on unwrap_or_default asks for a typed error where a miss is a fault"
-    )]
-    let node = rd
-        .get(T::TrieNodes, &legacy)
-        .ok()
-        .flatten()
-        .map(Bytes::from)
-        .unwrap_or(Bytes::new());
-    node
+    // `trienode` also tries the legacy key, and makes the leaf rows a leafless datadir omits
+    trierows::trienode(rd, &key).map_or_else(Bytes::new, Bytes::from)
 }
 
 /// Header check plus an environment clone: the caller may drop the chain lock before `handle`.
 pub fn view<D: SegDir>(store: &MdbxStore<D>, hash: B256) -> Result<DiskSnap, Missing> {
     DiskSnap::open(store, hash)
+}
+
+/// The key after `h`, or `None` for the last key.
+fn inc_key(h: B256) -> Option<B256> {
+    let mut b = h.0;
+    for x in b.iter_mut().rev() {
+        if *x < 0xff {
+            *x += 1;
+            return Some(B256::from(b));
+        }
+        *x = 0;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1530,6 +1664,151 @@ mod tests {
         assert!(
             !r.accounts.iter().any(|a| a.hash == new),
             "an account of block n+1 served for root n"
+        );
+        drop((snap, s));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disk_state_chunk_streams_window_root_and_rejects_unknown_root() {
+        let (dir, s) = disk_store("chunk");
+        let (_, head) = s.head();
+        let root = Store::header(&s, head).unwrap().state_root;
+        let snap = view(&s, head).unwrap();
+
+        // Unknown root -> None
+        assert!(snap
+            .state_chunk(
+                B256::repeat_byte(0x99),
+                B256::ZERO,
+                None,
+                B256::repeat_byte(0xff),
+                4096
+            )
+            .unwrap()
+            .is_none());
+
+        // Stream the whole state in small chunks and verify every chunk passes open() and check()
+        let mut at = B256::ZERO;
+        let mut slot = None;
+        let end = B256::repeat_byte(0xff);
+        let mut chunks = 0usize;
+        let mut total_accounts = 0usize;
+        loop {
+            let body = snap
+                .state_chunk(root, at, slot, end, 256)
+                .unwrap()
+                .expect("window root should serve chunk");
+            let wire = xone_snap::chunks::StateChunks::seal(
+                u64::try_from(chunks).unwrap() + 1,
+                &body,
+                &xone_snap::chunks::CODECS,
+            );
+            let opened = wire.open().unwrap();
+            opened.check(at, slot, end).unwrap();
+            chunks += 1;
+            total_accounts += opened.accounts.len();
+            if opened.done {
+                break;
+            }
+            at = opened.next_account;
+            slot = opened.next_slot;
+            assert!(chunks < 500, "chunk continuation did not terminate");
+        }
+        assert!(total_accounts > 0, "expected accounts in fixture state");
+        drop((snap, s));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A `GetTrieNodes` whose root this node does not hold is answered empty CHEAPLY at the head
+    /// view (the `trie_root_matches` guard), but on a WINDOWED view - the state a disk-state node
+    /// is at for an unknown-root request between a block's store-head commit (`chain.insert`) and
+    /// its history push (`hist.push`) - the same request walks the WHOLE state and rebuilds a
+    /// storage trie for every account, although the node holds the window's trie rows. geth
+    /// answers an unknown root empty in both cases. (Incomplete fix of the unknown-root response.)
+    #[test]
+    fn a_windowed_view_answers_an_unknown_trie_root_empty_without_a_walk() {
+        use crate::store::{Block, Record};
+        use xone_consensus::verify::Body;
+        use xone_primitives::Header;
+
+        let (dir, mut s) = disk_store("hunt-windowed");
+        let (_, genesis) = s.head();
+        let groot = Store::header(&s, genesis).unwrap().state_root;
+        // one empty block so the head moves above the genesis; the state is unchanged, so the
+        // genesis header's state root is still valid for block 1
+        let h1 = Header {
+            number: 1,
+            parent_hash: genesis,
+            state_root: groot,
+            gas_limit: 8_000_000,
+            timestamp: 1,
+            ..Default::default()
+        };
+        let rec = Record {
+            block: Block::new(h1.clone(), Body::default()),
+            receipts: vec![],
+            diff: Default::default(),
+            aux: Default::default(),
+            codes: Default::default(),
+        };
+        s.commit_block(&rec, None).unwrap();
+        s.steady().unwrap();
+        let (head_n, head_hash) = s.head();
+        assert_eq!(head_n, 1, "the head moved to block 1");
+
+        // a root this serving node does not hold
+        let unknown = B256::repeat_byte(0xcd);
+        let mut path = vec![0x00u8];
+        path.extend_from_slice(&[0xab; 32]);
+        let req = |root| {
+            Message::GetTrieNodes(GetTrieNodes {
+                id: 1,
+                root,
+                paths: vec![vec![Bytes::copy_from_slice(&path)]],
+                bytes: SOFT_RESPONSE_LIMIT,
+            })
+        };
+
+        // head view (number == head): the guard answers the unknown root empty, no walk
+        REBUILDS.with(|c| c.set(0));
+        let at_head = view(&s, head_hash).unwrap().handle(&req(unknown)).unwrap();
+        let head_rebuilds = REBUILDS.with(|c| c.get());
+        let Message::TrieNodes(h) = at_head else {
+            panic!("not TrieNodes");
+        };
+        assert!(
+            h.nodes.iter().all(|n| n.is_empty()),
+            "unknown root -> empty at head"
+        );
+
+        // windowed view at the genesis (number 0 != head 1): the import-window state
+        REBUILDS.with(|c| c.set(0));
+        let snap = DiskSnap::open(&s, genesis).unwrap();
+        assert!(
+            snap.windowed,
+            "a block below the head on a disk-state node is a windowed view"
+        );
+        let win = snap.handle(&req(unknown)).unwrap();
+        let win_rebuilds = REBUILDS.with(|c| c.get());
+        let Message::TrieNodes(w) = win else {
+            panic!("not TrieNodes");
+        };
+        assert!(
+            w.nodes.iter().all(|n| n.is_empty()),
+            "unknown root -> empty answer"
+        );
+
+        println!(
+            "HUNT unknown-root GetTrieNodes: head view rebuilt {head_rebuilds} storage tries; windowed view rebuilt {win_rebuilds} (one per account walked)"
+        );
+        assert_eq!(
+            head_rebuilds, 0,
+            "the head view answers an unknown root without a walk"
+        );
+        assert_eq!(
+            win_rebuilds, 0,
+            "a windowed view must also answer an unknown root without walking the whole state and rebuilding every storage trie (it holds the window's trie rows)"
         );
         drop((snap, s));
         let _ = std::fs::remove_dir_all(dir);

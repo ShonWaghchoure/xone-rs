@@ -17,6 +17,7 @@ pub struct MemEnv {
     pub slots: BTreeMap<(Address, B256), U256>,
     pub codes: BTreeMap<B256, Bytes>,
     pub hashes: BTreeMap<u64, B256>,
+    pub unreadable_hash: Option<u64>,
     /// Every account the state was asked for, in order.
     pub reads: Mutex<Vec<Address>>,
     /// Every key list the state was asked to warm, in order.
@@ -47,8 +48,11 @@ impl BlockReader for MemEnv {
     }
 }
 impl Env for MemEnv {
-    fn hash_of(&self, n: u64) -> Option<B256> {
-        self.hashes.get(&n).copied()
+    fn hash_of(&self, n: u64) -> Result<Option<B256>, crate::ReadError> {
+        match self.unreadable_hash == Some(n) {
+            true => Err(crate::ReadError(format!("the hash of block {n}"))),
+            false => Ok(self.hashes.get(&n).copied()),
+        }
     }
     fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
         None
@@ -56,8 +60,8 @@ impl Env for MemEnv {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         vec![]
     }
-    fn code(&self, h: B256) -> Option<Bytes> {
-        self.codes.get(&h).cloned()
+    fn code(&self, h: B256) -> Result<Option<Bytes>, crate::ReadError> {
+        Ok(self.codes.get(&h).cloned())
     }
     fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
         None

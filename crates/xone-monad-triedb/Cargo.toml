@@ -1,0 +1,30 @@
+[package]
+name = "xone-monad-triedb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alloy-primitives = { workspace = true, optional = true }
+alloy-rlp = { workspace = true, optional = true }
+alloy-trie = { workspace = true, optional = true }
+blake3 = { version = "=1.8.2", default-features = false, features = ["std", "pure"], optional = true }
+thiserror = { workspace = true, optional = true }
+
+[features]
+# Native writer for Monad's TrieDB format: snapshot reader, MONAD008 metadata, node codec, builder.
+# Off by default; nothing on XDC links this crate.
+monad = ["dep:alloy-primitives", "dep:alloy-rlp", "dep:alloy-trie", "dep:blake3", "dep:thiserror"]
+
+[dev-dependencies]
+tempfile = "3"
+blake3 = { version = "=1.8.2", default-features = false, features = ["std", "pure"] }
+
+[[example]]
+name = "state_root"
+required-features = ["monad"]

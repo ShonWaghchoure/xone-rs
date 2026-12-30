@@ -3,22 +3,37 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Make the validator's three role keys (seal, vote, timeout), ML-DSA-65 unless --scheme mldsa87, each from its own operating-system random seed, as <prefix>-seal.json, <prefix>-vote.json and <prefix>-timeout.json (xone-pq-2, mode 0600) under one password. No file is written if any of the three is already there. Prints each file and the keccak256 of its public key; never a seed or the password. The files are what xone pq register --pq.keyfile <prefix>-seal.json and --mine.pq-key read.
+Make validator post-quantum keys: three ML-DSA role keys (mldsa65/mldsa87) or an encrypted EIP-8310 stateful XMSS/leanSig candidate keystore (xmss/leanxmss160), mode 0600, never overwriting existing files.
 
-Usage: xone pq keygen [OPTIONS] --out <prefix> --password <file>
+Usage: xone pq keygen [OPTIONS] --out <path> --password <file>
 
 Options:
-      --out <prefix>
-          Path prefix of the three key files: <prefix>-seal.json, <prefix>-vote.json, <prefix>-timeout.json
+      --out <path>
+          Path prefix for ML-DSA role files (<prefix>-{seal,vote,timeout}.json) or output path for an XMSS keystore (<path>.json + <path>.cache)
 
       --scheme <scheme>
-          Hybrid consensus scheme of the three keys: mldsa65 (id 0x0002, default; the keys xone pq register sends to the registry 0x...5051) or mldsa87 (id 0x0003, the ecdsa+mldsa87 pair; the registry does not take them, they go in the genesis)
+          Consensus PQ scheme: mldsa65 (0x0002), mldsa87 (0x0003), or xmss / leanxmss160 (0x0016, stateful EIP-8310 keystore)
 
           [default: mldsa65]
-          [possible values: mldsa65, mldsa87]
+          [possible values: mldsa65, mldsa87, xmss, leanxmss160]
 
       --password <file>
-          Password file (mode 0600) that encrypts all three keys
+          Password file (mode 0600) that encrypts the keystore
+
+      --leaves <n>
+          Number of XMSS leaves to build (leaf 0 reserved for PoP, leaves 1.. for signing; --scheme xmss only)
+
+          [default: 4096]
+
+      --first-leaf <n>
+          First XMSS leaf index (must be 0 so leaf 0 is available for PoP; --scheme xmss only)
+
+          [default: 0]
+
+      --threads <n>
+          Parallel threads for XMSS tree build (1..=256; --scheme xmss only)
+
+          [default: 1]
 
       --lightkdf
           scrypt N = 2^12 instead of 2^18 (test keys only)

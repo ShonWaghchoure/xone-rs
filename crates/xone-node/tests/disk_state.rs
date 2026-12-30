@@ -82,8 +82,19 @@ fn disk_state_follows_and_restarts() {
 /// state read at that block holds. The net2040 blocks change balances and the 0x88 storage.
 #[test]
 fn disk_state_proves_every_block_of_the_window() {
+    proves_blocks("diskproof", false);
+}
+
+/// The same with `--state.archive-proofs` on an archive whose window is 16 blocks: every block,
+/// below the window too, is proved from the versioned rows.
+#[test]
+fn archive_proofs_serve_every_block_below_the_window() {
+    proves_blocks("archiveproof", true);
+}
+
+fn proves_blocks(tag: &str, archive_proofs: bool) {
     const HEAD: usize = 60;
-    let dir = scratch("diskproof");
+    let dir = scratch(tag);
     let blocks = common::vectors_of("net2040-0-899.jsonl.gz", HEAD);
     let net = Network::Net2040;
     let core = Arc::new(
@@ -94,6 +105,13 @@ fn disk_state_proves_every_block_of_the_window() {
             50,
             Opts {
                 disk_state: true,
+                archive: archive_proofs,
+                archive_proofs: archive_proofs.then(Default::default),
+                retention: if archive_proofs {
+                    16
+                } else {
+                    Opts::default().retention
+                },
                 ..Opts::default()
             },
         )
@@ -122,6 +140,28 @@ fn disk_state_proves_every_block_of_the_window() {
     for n in [HEAD, HEAD - 1, HEAD - 25, 20, 10, 1, 0] {
         let b = &blocks[n];
         roots.insert(b.header.state_root);
+        let stored = core
+            .chain
+            .with_store(|s| s.archived_proofs(n as u64, b.header.hash(), b.header.state_root, &[]))
+            .unwrap();
+        assert_eq!(stored.is_some(), archive_proofs, "block {n}");
+        let multi = rpc
+            .get_multi_proof(
+                b.header.hash(),
+                &[(Address::with_last_byte(0x88), vec![slot])],
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            multi[0].1,
+            rpc.get_proof(
+                b.header.hash(),
+                Address::with_last_byte(0x88),
+                &[slot],
+                &Default::default()
+            )
+            .unwrap()
+        );
         for a in addrs.iter().chain([&Address::with_last_byte(0x88)]) {
             let p = rpc
                 .get_proof(b.header.hash(), *a, &[slot], &Default::default())

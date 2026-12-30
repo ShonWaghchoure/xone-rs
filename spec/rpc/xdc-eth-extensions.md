@@ -18,6 +18,8 @@ Oracle: geth-XDC at `conformance/PIN`. Code: `crates/xone-rpc/src/{xdc_ext,json,
 
 `header_json` is `RPCMarshalHeader` (`internal/ethapi/api.go:996`): `number, hash, parentHash, nonce, mixHash, sha3Uncles, logsBloom, stateRoot, miner, difficulty, extraData, gasLimit, gasUsed, timestamp, transactionsRoot, receiptsRoot` and, always, **`validators`, `validator`, `penalties`**; then `baseFeePerGas, withdrawalsRoot, blobGasUsed, excessBlobGas, parentBeaconBlockRoot, requestsHash, blockAccessListHash, slotNumber` when set. A block adds `size` (the length of the block RLP), `transactions` (hashes, or objects when full) and `uncles` (hashes) and, after Shanghai, `withdrawals` (always `[]` on XDC) (`RPCMarshalBlock`, `:1048`). There is no `totalDifficulty` at this pin.
 
+On XDC v0.6 headers, xOne also returns `epochProofHash` as a 32-byte hex string. A zero hash means the block carries no epoch proof. A pre-fork header omits the key in JSON-RPC and returns `null` when the field is selected on the GraphQL `Block` type.
+
 A transaction is `newRPCTransaction` (`:1110`): `type, from, gas, gasPrice, hash, input, nonce, to, value, v, r, s`, the location fields (`null` in the pool), `chainId` for typed and EIP-155 legacy, `yParity` and `accessList` for typed, `maxFeePerGas`/`maxPriorityFeePerGas` for type 2; a mined type 2 transaction's `gasPrice` is `min(tip + baseFee, feeCap)` (`:1204`). The sender is recovered from the signature (`xone_executor::tx::decode`).
 
 A receipt is `MarshalReceipt` (`:1612`): `status` or `root`, `contractAddress` `null` unless the transaction creates (`keccak(rlp([from, nonce]))[12..]`), `effectiveGasPrice` (0 for the 0x89 sign transaction), `logs` with `logIndex` counted over the block.

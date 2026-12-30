@@ -17,8 +17,8 @@ pub mod plan;
 pub mod retention;
 
 pub use anchor::{
-    verify_anchor, walk_pins, Anchor, AnchorError, Context, PinChain, PinSource, PinWalk,
-    Provenance, Walked, FORMAT_VERSION,
+    verify_anchor, verify_anchor_pq, walk_pins, Anchor, AnchorError, AnchorSidecar, Context,
+    PinChain, PinSource, PinWalk, PqAnchorContext, Provenance, Walked, FORMAT_VERSION,
 };
 pub use plan::{header_pool, pivot_plan, plan_at, HeaderPool, HeaderPoolError, Need, Plan};
 pub use retention::{Class, Error, Missing, ReceiptKeep, Retention, Rule};

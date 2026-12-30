@@ -12,7 +12,10 @@ use std::{
     io,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, Mutex,
+    },
 };
 
 use alloy_primitives::{keccak256, Keccak256, B256};
@@ -23,7 +26,10 @@ use crate::{
     Cause,
 };
 
+pub mod checkpoint;
 pub mod freeze;
+pub mod history;
+pub mod packed;
 
 pub const BLOCKS_PER_FILE: u64 = 100_000;
 /// Default byte ceiling for a segment chunk file. `0` on a `Segs` means no ceiling:
@@ -99,6 +105,8 @@ pub trait SegFile {
     fn map(&self) -> io::Result<Option<Mapped>> {
         Ok(None)
     }
+    /// Hint the kernel to bring `[off, off+len)` into the page cache. Default: nothing.
+    fn prefetch(&self, _off: u64, _len: u64) {}
 }
 
 /// A generation-safe view of a sealed chunk: the bytes stay valid until the last
@@ -149,12 +157,18 @@ impl SegFile for SliceFile<'_> {
     fn sync_all(&mut self) -> io::Result<()> {
         Ok(())
     }
+    fn prefetch(&self, off: u64, len: u64) {
+        let (Ok(off), Ok(len)) = (usize::try_from(off), usize::try_from(len)) else {
+            return;
+        };
+        let _ = crate::prefetch_io::willneed_range(self.0, off, len);
+    }
 }
 
 /// A datadir as the segment writer and the journal see it. Names are relative paths such as
 /// `static/headers/0000000000.seg`; `dir` arguments are directory paths such as `static/headers`.
 pub trait SegDir {
-    type File: SegFile;
+    type File: SegFile + Send + 'static;
     /// A new empty file, or an existing one cut to zero. Missing parent directories are made.
     fn create(&self, name: &str) -> io::Result<Self::File>;
     fn open(&self, name: &str) -> io::Result<Option<Self::File>>;
@@ -171,6 +185,16 @@ pub trait SegDir {
     /// the in-memory disk of `fault` (tests only) can.
     fn probe(&self, _point: &'static str) -> Option<Probe> {
         None
+    }
+    /// Before a file is changed in place: one that is a link to the cold volume
+    /// ([`crate::cold`]) becomes a local copy again, so the cold copy is never written.
+    fn materialize(&self, _name: &str) -> io::Result<()> {
+        Ok(())
+    }
+    /// True when `name` is a link to the cold volume ([`crate::cold`]) whose target is not
+    /// available: the chunk is present but offline, and startup cleanup leaves it alone.
+    fn offline_link(&self, _name: &str) -> bool {
+        false
     }
 }
 
@@ -540,6 +564,11 @@ pub struct Segs<D: SegDir> {
     gens: HashMap<(usize, u64), u64>,
     /// Mapped closed chunks, keyed by `(segment, chunk, generation)`.
     maps: Mutex<HashMap<(usize, u64, u64), Mapped>>,
+    /// Pack body and receipt payloads when a chunk freezes (default). Cleared while
+    /// `--db.compat-schema previous` is active.
+    pack_static: bool,
+    /// The eviction count the cached handles were opened under.
+    evictions: AtomicU64,
 }
 
 impl<D: SegDir> Segs<D> {
@@ -566,7 +595,15 @@ impl<D: SegDir> Segs<D> {
             frozen: HashSet::new(),
             gens: HashMap::new(),
             maps: Mutex::new(HashMap::new()),
+            evictions: AtomicU64::new(0),
+            pack_static: true,
         }
+    }
+
+    /// Sets whether freezing a body or receipt chunk packs its payloads (`XPK1`). Off keeps the
+    /// unpacked v2 format, which the previous release reads.
+    pub fn set_pack_static(&mut self, pack: bool) {
+        self.pack_static = pack;
     }
 
     /// Chunk file that holds `block` of `s`.
@@ -631,6 +668,15 @@ impl<D: SegDir> Segs<D> {
     /// Read handles open now (never above the budget).
     pub fn open_readers(&self) -> usize {
         self.lock_readers().lru.len()
+    }
+
+    /// After an eviction the cached handles pin the unlinked hot files: drop them.
+    fn release_evicted(&self) {
+        let n = crate::cold::EVICTIONS.load(Relaxed);
+        if self.evictions.swap(n, Relaxed) != n {
+            self.lock_readers().lru.clear();
+            self.maps.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
     }
 
     fn drop_readers(&mut self, s: Segment, chunk: u64) {
@@ -730,6 +776,7 @@ impl<D: SegDir> Segs<D> {
         let mut start = match self.visible[i] {
             Some((c, len)) if c == chunk => {
                 if !self.writers.contains_key(&key) {
+                    self.dir.materialize(&path)?;
                     let f = self.dir.open(&path)?.ok_or(SegError::LenMismatch {
                         file: 0,
                         committed: len,
@@ -926,6 +973,7 @@ impl<D: SegDir> Segs<D> {
 
     fn read_from(
         &self,
+        s: Segment,
         f: &impl SegFile,
         published: Option<u64>,
         block: u64,
@@ -969,31 +1017,39 @@ impl<D: SegDir> Segs<D> {
         if le_u32(&tail) != crc {
             return Err(SegError::Corrupt(block));
         }
-        if file_head.is_zstd() {
-            freeze::unwrap_zstd(&payload, &file_head.dict)
+        let payload = if file_head.is_zstd() {
+            freeze::unwrap_zstd(&payload, &file_head.dict)?
+        } else {
+            payload
+        };
+        // only body and receipt frames are packed; header frames are never unpacked
+        if matches!(s, Segment::Bodies | Segment::Receipts) && packed::is_packed(&payload) {
+            packed::unpack(&payload).ok_or(SegError::Corrupt(block))
         } else {
             Ok(payload)
         }
     }
 
     pub fn read(&self, s: Segment, block: u64, start: u64) -> Result<Vec<u8>, SegError> {
+        self.release_evicted();
         let chunk = self.chunk(s, block);
         let (published, closed) = self.frame_bounds(s, chunk, block)?;
         if closed {
             if let Some(m) = self.mapped(s, chunk, block)? {
                 if m.gen == self.gens.get(&(idx(s), chunk)).copied().unwrap_or(0) {
-                    return self.read_from(&SliceFile(m.bytes()), published, block, start);
+                    return self.read_from(s, &SliceFile(m.bytes()), published, block, start);
                 }
             }
         }
         let f = self.reader(s, chunk, closed, block)?;
-        self.read_from(&*f, published, block, start)
+        self.read_from(s, &*f, published, block, start)
     }
 
     /// Cuts the chunk file `chunk` to `len`. Not durable until [`Self::sync_chunk`] and a directory sync.
     pub fn truncate(&mut self, s: Segment, chunk: u64, len: u64) -> Result<(), SegError> {
         self.writers.remove(&(idx(s), chunk));
         self.drop_readers(s, chunk);
+        self.dir.materialize(&chunk_path(s, chunk))?;
         if let Some(mut f) = self.dir.open(&chunk_path(s, chunk))? {
             f.set_len(len)?;
         }
@@ -1006,6 +1062,13 @@ impl<D: SegDir> Segs<D> {
             f.sync_all()?;
         }
         Ok(())
+    }
+
+    /// True when the chunk that holds `block` of `s` is a link to the cold volume whose target
+    /// is not available: the block is stored, but it cannot be read until the volume is back.
+    pub fn chunk_offline(&self, s: Segment, block: u64) -> bool {
+        let c = self.chunk(s, block);
+        self.dir.offline_link(&chunk_path(s, c)) || self.dir.offline_link(&freeze::v2_path(s, c))
     }
 
     /// Chunk files of `s`, by first block.
@@ -1211,6 +1274,13 @@ pub const JOURNAL_TMP: &str = "journal/intent.tmp";
 
 pub struct OsFile(File);
 
+impl OsFile {
+    /// One segment file for reading; a write through it fails.
+    pub fn open_read_only(path: &Path) -> io::Result<Self> {
+        File::open(path).map(Self)
+    }
+}
+
 impl SegFile for OsFile {
     fn write_at(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
         self.0.write_all_at(data, off)
@@ -1244,6 +1314,9 @@ impl SegFile for OsFile {
             gen: 0,
         }))
     }
+    fn prefetch(&self, off: u64, len: u64) {
+        crate::prefetch_io::willneed_file(&self.0, off, len);
+    }
 }
 
 /// A datadir on disk. Holds the exclusive lock of `datadir/LOCK` while it lives (ADR-005 N5, P1); a
@@ -1254,8 +1327,16 @@ pub struct OsDir {
     /// Where the `static/` names live: `root/static`, or the path recorded in
     /// [`STATIC_PATH_FILE`] (`--datadir.ancient`).
     static_root: PathBuf,
-    _lock: Arc<File>,
-    _static_lock: Arc<File>,
+    /// `None`: opened by [`OsDir::open_read_only`]; every change is refused.
+    _lock: Option<Arc<File>>,
+    _static_lock: Option<Arc<File>>,
+}
+
+fn refuse_change() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "the datadir is open read-only",
+    )
 }
 
 /// The file in the datadir naming a segment tree kept outside it (one absolute path, one line).
@@ -1327,7 +1408,7 @@ fn mismatch(tree: &Path, why: &str) -> io::Error {
 }
 
 fn has_segment_files(tree: &Path) -> io::Result<bool> {
-    for s in ["headers", "bodies", "receipts"] {
+    for s in ["headers", "bodies", "receipts", "history"] {
         match fs::read_dir(tree.join(s)) {
             Ok(mut rd) => {
                 if rd.next().is_some() {
@@ -1424,13 +1505,14 @@ impl OsDir {
         let d = Self {
             root: root.to_owned(),
             static_root,
-            _lock: Arc::new(lock),
-            _static_lock: Arc::new(static_lock),
+            _lock: Some(Arc::new(lock)),
+            _static_lock: Some(Arc::new(static_lock)),
         };
         for p in [
             "static/headers",
             "static/bodies",
             "static/receipts",
+            "static/history",
             "journal",
             "quarantine",
         ] {
@@ -1440,6 +1522,7 @@ impl OsDir {
             "static/headers",
             "static/bodies",
             "static/receipts",
+            "static/history",
             "static",
             "journal",
             "quarantine",
@@ -1448,6 +1531,20 @@ impl OsDir {
             d.sync(p)?;
         }
         Ok(d)
+    }
+
+    /// Reads the files of `root` as they are: no lock, nothing created, every change refused.
+    pub fn open_read_only(root: &Path) -> io::Result<Self> {
+        Ok(Self {
+            root: root.to_owned(),
+            static_root: static_root_of(root)?,
+            _lock: None,
+            _static_lock: None,
+        })
+    }
+
+    fn writable(&self) -> io::Result<()> {
+        self._lock.as_ref().map(|_| ()).ok_or_else(refuse_change)
     }
 
     /// The file a datadir-relative name resolves to: `static/...` under the segment tree.
@@ -1474,24 +1571,103 @@ impl OsDir {
 impl SegDir for OsDir {
     type File = OsFile;
     fn create(&self, name: &str) -> io::Result<OsFile> {
+        self.writable()?;
+        let path = self.path(name);
+        // never truncate the cold copy behind a link: the new empty file is written beside the
+        // link and renamed over it, so a crash never leaves the name without its cold copy
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+            let mut tmp = path.clone().into_os_string();
+            tmp.push(".hot.tmp");
+            let tmp = PathBuf::from(tmp);
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            f.sync_all()?;
+            fs::rename(&tmp, &path)?;
+            path.parent()
+                .map_or(Ok(()), |d| File::open(d)?.sync_all())?;
+            return Ok(OsFile(f));
+        }
         OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
-            .open(self.path(name))
+            .open(&path)
             .map(OsFile)
     }
     fn open(&self, name: &str) -> io::Result<Option<OsFile>> {
+        let path = self.path(name);
+        // a link to the cold volume is only read: the cold copy may be read-only (mode 0444 or a
+        // read-only mount), and a write goes through materialize first
+        let link = fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink());
         match OpenOptions::new()
             .read(true)
-            .write(true)
-            .open(self.path(name))
+            .write(self._lock.is_some() && !link)
+            .open(&path)
         {
-            Ok(f) => Ok(Some(OsFile(f))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Ok(f) => {
+                if crate::cold::ACTIVE.load(Relaxed)
+                    && fs::symlink_metadata(self.path(name)).is_ok_and(|m| m.is_symlink())
+                {
+                    crate::cold::COLD_FALLBACK_READS.fetch_add(1, Relaxed);
+                }
+                Ok(Some(OsFile(f)))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match fs::read_link(self.path(name)) {
+                    // the kind stays NotFound: the freezer skips such a chunk
+                    Ok(to) => Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("cold volume file {} is not available", to.display()),
+                    )),
+                    Err(_) => Ok(None),
+                }
+            }
             Err(e) => Err(e),
         }
+    }
+    fn materialize(&self, name: &str) -> io::Result<()> {
+        let path = self.path(name);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+            return Ok(());
+        }
+        self.writable()?;
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".hot.tmp");
+        fs::copy(&path, &tmp)?;
+        File::open(&tmp)?.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        path.parent().map_or(Ok(()), |d| File::open(d)?.sync_all())
+    }
+    fn offline_link(&self, name: &str) -> bool {
+        let path = self.path(name);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) || path.exists() {
+            return false;
+        }
+        let Ok(target) = fs::read_link(&path) else {
+            return false;
+        };
+        // The link names <cold>/static/<segment>/<file>. The chunk is offline only when the
+        // cold volume itself is away: its directory is gone, or the mount point is empty and
+        // does not hold the owner marker. A missing file while that marker is present is a
+        // lost cold copy, not a detached volume.
+        let target = if target.is_absolute() {
+            target
+        } else {
+            path.parent().map(|d| d.join(&target)).unwrap_or(target)
+        };
+        let Some(volume) = target
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+        else {
+            return true;
+        };
+        !volume.join(crate::cold::OWNER).is_file()
     }
     fn list(&self, dir: &str) -> io::Result<Vec<String>> {
         let rd = match fs::read_dir(self.path(dir)) {
@@ -1507,15 +1683,18 @@ impl SegDir for OsDir {
         Ok(v)
     }
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.writable()?;
         fs::rename(self.path(from), self.path(to))
     }
     fn remove(&self, name: &str) -> io::Result<()> {
+        self.writable()?;
         match fs::remove_file(self.path(name)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             r => r,
         }
     }
     fn sync(&self, dir: &str) -> io::Result<()> {
+        self.writable()?;
         File::open(self.path(dir))?.sync_all()
     }
     fn boot_id(&self) -> String {
@@ -1549,6 +1728,28 @@ mod read_bounds_tests {
             b"second, the last frame"
         );
         let _ = fs::remove_dir_all(&p);
+    }
+
+    /// a closed-chunk read copies the frame. A per-read `WILLNEED` hint before the same
+    /// range added wait on a cold file, so the default path issues no hint. Re-enabling
+    /// the hint raises the hint counter and fails this test.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_segment_read_issues_no_frame_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sg = Segs::new(OsDir::open(dir.path()).unwrap(), 10);
+        let frames = frame(0, b"prefetch-me");
+        sg.write_chunk(Segment::Headers, 0, &frames).unwrap();
+        let before = crate::prefetch_io::hints();
+        assert_eq!(
+            sg.read(Segment::Headers, 0, HEADER_LEN).unwrap(),
+            b"prefetch-me"
+        );
+        assert_eq!(
+            crate::prefetch_io::hints(),
+            before,
+            "the XSEG read path leaves page hints off"
+        );
     }
 
     /// a staged rewrite never touches the live chunk; at open it is finished when the

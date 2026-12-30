@@ -695,7 +695,7 @@ fn set_upgrades(n: &mut Value, m: &Value, u: Upgrades) {
 
 /// The `effective` rows of the devnet row `n` from its `blocks`, as `xone_chainspec` derives them for a geth
 /// genesis.
-fn set_effective(n: &mut Value) {
+pub(crate) fn set_effective(n: &mut Value) {
     let blocks = n["blocks"].as_object().cloned().unwrap_or_default();
     let num = |k: &str| {
         blocks
@@ -1242,9 +1242,13 @@ fn canonical_pq_rows(g: &mut Value, period: u64) -> Result<(), String> {
         xone_chainspec::PQ_VERIFY_BLOCK_KEY,
         xone_chainspec::PQ_VERIFY_EXTENDED_BLOCK_KEY,
         xone_chainspec::PQ_FIXED_VERIFY_BLOCK_KEY,
+        xone_chainspec::PQ_MEASURED_GAS_BLOCK_KEY,
+        xone_chainspec::PQ_EXTENDED_MEASURED_GAS_BLOCK_KEY,
         xone_chainspec::PQ_REGISTRY_UPGRADE_BLOCK_KEY,
         xone_chainspec::PQ_REGISTRY_V2_UPGRADE_BLOCK_KEY,
         xone_chainspec::PQ_V05_STAGE1_BLOCK_KEY,
+        xone_chainspec::PQ_GAP_COMMIT_SPEC_EPOCH_BLOCK_KEY,
+        xone_chainspec::PQ_POST_FREEZE_ONBOARDING_BLOCK_KEY,
     ] {
         c.insert(k.into(), json!(PQ_BLOCK));
     }
@@ -1258,6 +1262,19 @@ fn canonical_pq_rows(g: &mut Value, period: u64) -> Result<(), String> {
     );
     c.insert(
         xone_chainspec::PQ_V05_STAGE3_BLOCK_KEY.into(),
+        json!(PQ_V05_STAGE3_BLOCK),
+    );
+    c.insert(
+        xone_chainspec::RESTRICTED_ECRECOVER_KEY.into(),
+        json!(PQ_V05_STAGE3_BLOCK),
+    );
+    // a new chain has no classical transaction after Stage 3 to keep: blocks freeze with the pool
+    c.insert(
+        xone_chainspec::PQ_ECDSA_FREEZE_BLOCK_KEY.into(),
+        json!(PQ_V05_STAGE3_BLOCK),
+    );
+    c.insert(
+        xone_chainspec::PQ_FRAME_ECDSA_FREEZE_BLOCK_KEY.into(),
         json!(PQ_V05_STAGE3_BLOCK),
     );
     c.insert(
@@ -2296,11 +2313,16 @@ mod owned_dir_tests {
                 ("pqVerifyBlock", 5400),
                 ("pqVerifyExtendedBlock", 5400),
                 ("pqFixedVerifyBlock", 5400),
+                ("pqMeasuredGasBlock", 5400),
+                ("pqExtendedMeasuredGasBlock", 5400),
                 ("pqRegistryV2UpgradeBlock", 5400),
                 ("pqV05Stage1Block", 5400),
                 ("pqConsensusBlock", 6300),
                 ("pqV05Stage2Block", 6300),
                 ("pqV05Stage3Block", 7200),
+                ("restrictedEcrecoverBlock", 7200),
+                ("pqEcdsaFreezeBlock", 7200),
+                ("pqFrameEcdsaFreezeBlock", 7200),
                 ("pqV05Stage4Block", 8100),
             ] {
                 assert_eq!(c[k], json!(b), "{k}");

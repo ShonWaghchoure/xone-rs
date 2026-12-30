@@ -142,7 +142,7 @@ pub(crate) fn protocol_of(code: u64, base_len: u64, subs: &[(Sub, u64)]) -> usiz
         if (*first..first + s.codes()).contains(&c) {
             return match s {
                 Sub::Snap | Sub::Snap2 => 2,
-                Sub::Xpre => 3,
+                Sub::Xpre | Sub::Xpre3 => 3,
             };
         }
     }

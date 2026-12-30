@@ -1,0 +1,4 @@
+# Pinned training inputs of ci/pgo-train.sh. Checked with sha256sum before training.
+# kind  path  network-or-sha256  sha256
+blocks conformance/vectors/replay/apothem-0-1800.jsonl.gz apothem 792d0cbab585d6fbcccdebe674afec22460c25aa3c20d64356f3b60e16427408
+rpc ci/pgo/rpc-corpus.jsonl f9fa17ef13422420dd04148b78d0143f0c432c182ef475605cb1da60c79752c1

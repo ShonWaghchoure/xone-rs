@@ -43,7 +43,9 @@ fn the_pq_version_is_local_above_the_xdc_versions_and_not_default() {
     assert!(!eth::PUBLIC_VERSIONS.contains(&v));
     assert_ne!(v, sender_announce::VERSION);
     let offered = eth::with_pq_wire(eth::default_versions());
-    assert_eq!(offered[0], v);
+    // the announce-and-fetch version 111 is offered above 110
+    assert_eq!(offered[0], codes::PQ_AF_WIRE_VERSION);
+    assert_eq!(offered[1], v);
     assert_eq!(eth::with_pq_wire(offered.clone()), offered);
     assert_eq!(codes::message_count(v), 233);
     assert!(eth::carries_pq_wire(v));

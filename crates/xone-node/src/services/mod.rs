@@ -7,30 +7,40 @@ mod bounded_ops;
 pub mod chain;
 pub mod ckpt_bin;
 pub mod cl_watch;
+pub mod cold_tier;
 pub mod core;
 pub mod custody;
 pub mod engine_journal;
 pub mod engine_sync;
+#[cfg(feature = "pq-devnet")]
+mod epoch_attestations;
 pub mod gapreplay;
 pub mod gaprpc;
 pub mod hist;
 pub mod historical;
 pub mod light;
+mod local_fork;
 pub mod net;
+mod payload_warm;
 pub mod peerfile;
 pub mod pending;
 pub mod pool;
 pub mod pool_backup;
 pub mod pq_epoch_prover;
+pub mod pq_equivocation_monitor;
 #[cfg(feature = "pq-devnet")]
 pub mod pq_gossip;
+pub mod pq_stark_lib;
 pub mod producer;
 #[cfg(test)]
 mod proof_fixtures;
 pub mod reexec;
 pub mod rpc;
+pub mod rpc_ro;
 pub mod safety_file;
 pub mod senders;
+pub mod shed;
+mod side_prune;
 pub mod snap;
 mod snapauth;
 pub mod snapfallback;
@@ -38,7 +48,9 @@ mod snapflight;
 mod snaprpc;
 pub mod snapsync;
 pub mod snapview;
+mod snapwindow;
 pub mod stall;
+pub mod state_prune;
 pub mod statesvc;
 pub mod stats;
 pub mod store;
@@ -50,7 +62,6 @@ use crate::config::SyncMode;
 use crate::lifecycle::Service;
 use alloy_primitives::Bytes;
 use xone_net::eth::Raw;
-use xone_sync::store::Store;
 
 fn rand_u64() -> u64 {
     let mut b = [0u8; 8];
@@ -191,6 +202,66 @@ pub fn snap_pin_check(
     .map_err(|e| e.to_string())
 }
 
+/// Stores installed by a snap sync whose compaction this process deferred for its follower.
+static DEFERRED_AFTER_SNAP: std::sync::Mutex<
+    Option<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::Mutex::new(None);
+
+fn mark_deferred_after_snap(store: &std::path::Path) {
+    if let Ok(mut guard) = DEFERRED_AFTER_SNAP.lock() {
+        guard
+            .get_or_insert_with(std::collections::HashSet::new)
+            .insert(store.to_path_buf());
+    }
+}
+
+fn take_deferred_after_snap(store: &std::path::Path) -> bool {
+    DEFERRED_AFTER_SNAP
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.as_mut().map(|set| set.remove(store)))
+        .unwrap_or(false)
+}
+
+/// After a snap install finished and its store was dropped: records deferred compaction work
+/// when `chain.mdbx` has free pages worth reclaiming (so the follower starts immediately with its
+/// open peer sessions instead of blocking launch-to-tip), then builds `slot-filter.bin`
+/// (`slot_filter_mb`, when the filter is on) stamped with the transaction id the node's open finds.
+fn finish_snap_install(datadir: &std::path::Path, slot_filter_mb: Option<u32>) {
+    let store = datadir.join("xone");
+    match crate::autocompact::defer_after_snap_sync(
+        &store,
+        crate::autocompact::SNAP_COMPACT_FREELIST_PCT,
+    ) {
+        Ok(crate::autocompact::DeferredCompact::Deferred { used, reclaim }) => {
+            mark_deferred_after_snap(&store);
+            eprintln!(
+                "snap: post-sync compaction deferred ({} MiB free pages out of {} MiB used); follower starting immediately (to reclaim, run `xone db compact` while the node is stopped, or cleanly stop / restart the node with --db.autocompact)",
+                reclaim >> 20,
+                used >> 20,
+            );
+        }
+        Ok(crate::autocompact::DeferredCompact::Skipped(why)) => {
+            eprintln!("snap: post-sync compaction skipped: {why}");
+        }
+        Err(e) => {
+            eprintln!("WARN snap: post-sync compaction check failed: {e}");
+        }
+    }
+    // the last write of the install is done and the snap store is dropped, so the filter is
+    // stamped with the transaction id the node's open finds
+    if let Some(mb) = slot_filter_mb {
+        let t = std::time::Instant::now();
+        match crate::autocompact::build_slot_filter(&store, mb) {
+            Ok(n) => eprintln!(
+                "snap: absent-slot filter built over {n} storage rows in {} ms",
+                t.elapsed().as_millis()
+            ),
+            Err(e) => eprintln!("snap: the absent-slot filter was not built: {e}"),
+        }
+    }
+}
+
 /// `--syncmode snap` on an empty datadir: fills it from peers (`snapsync`) before [`build`] opens
 /// it. On a datadir that holds a chain, and in full mode, it does nothing.
 pub fn snap_sync(
@@ -200,6 +271,9 @@ pub fn snap_sync(
     stamp: &str,
     stop: &crate::lifecycle::Shutdown,
 ) -> Result<(), snapsync::SnapSyncError> {
+    // the snap phase speaks to peers before [`build`] runs: a PQ chain's message caps must hold
+    // from the first frame, or every peer's vote, timeout or sync info is Oversized
+    activate_pq_limits(spec).map_err(snapsync::SnapSyncError::Io)?;
     // the snap phase dials peers too: it takes the node's `--rlpx.pq` policy first, or a strict
     // network (QNet) closes its classical handshakes. [`build`] sets the same mode again.
     xone_net::rlpx::set_pq_mode(
@@ -210,6 +284,7 @@ pub fn snap_sync(
     if cfg.sync.mode != SyncMode::Snap {
         return Ok(());
     }
+    snapsync::snap_geometry(cfg)?;
     if !snapsync::is_fresh(&cfg.datadir).map_err(snapsync::SnapSyncError::Io)? {
         eprintln!(
             "snap: the datadir holds a chain: continuing it (snap sync fills an empty datadir only)"
@@ -224,6 +299,8 @@ pub fn snap_sync(
             "earlier runs counted {after} or more waits without a usable snap/1 pivot on this datadir (--snap.fallback-full-after {after})"
         )));
     }
+    // past the checks that skip snap sync: this start fills an empty datadir
+    watchdog::note_snap_work_began();
     // before any listener or peer, so a refused mainnet start leaves nothing behind
     let pins = snapsync::effective_pins(cfg, spec.chain_id)?;
     if let Some(w) = snapsync::pin_policy(
@@ -284,8 +361,10 @@ pub fn snap_sync(
             view: view.clone(),
         },
     );
+    let mut installed = false;
     let r = match snapsync::run(cfg, spec, genesis, stamp, stop, &view) {
         Ok(()) => {
+            installed = true;
             snapfallback::clear(&cfg.datadir);
             Ok(())
         }
@@ -308,6 +387,13 @@ pub fn snap_sync(
     }
     if let Some(mut b) = board {
         b.stop();
+    }
+    // only a start that filled the datadir from peers: a start that synced nothing leaves
+    // `slot-filter.bin` to the attach check at open and to the refresh after a compaction
+    if installed {
+        let mb =
+            (cfg.state_disk() && cfg.sync.slot_filter_mb > 0).then_some(cfg.sync.slot_filter_mb);
+        finish_snap_install(&cfg.datadir, mb);
     }
     r
 }
@@ -704,16 +790,27 @@ fn build_with(
     }
     let geometry = cfg.db_geometry().map_err(|e| e.to_string())?;
     let store = cfg.datadir.join("xone");
-    match crate::autocompact::maybe_at_start(
+    let deferred_in_process = take_deferred_after_snap(&store);
+    watchdog::note_compaction_stop_grace(cfg.db_autocompact);
+    match crate::autocompact::maybe_at_start_after_snap(
         &store,
         cfg.db_autocompact,
         cfg.db_autocompact_interval,
+        deferred_in_process,
     ) {
         Ok(Some(msg)) => eprintln!("db: {msg}"),
         Ok(None) => {}
-        Err(e) => eprintln!("db: automatic compaction skipped: {e}"),
+        Err(e) => tracing::warn!("db: automatic compaction skipped: {e}"),
     }
     set_multilane_keccak(cfg.sync.keccak_lanes);
+    if let Some(line) = xone_db::prefetch_io::configure_io_uring(cfg.sync.db_io_uring) {
+        eprintln!("{line}");
+    }
+    let retain_logs = xone_sync::bootstrap::retention::parse_retain_logs(&cfg.sync.retain_logs)
+        .map_err(|e| format!("--history.retain-logs: {e}"))?;
+    if producer_key.is_some() && cfg.sync.persistence_threshold > 0 {
+        tracing::warn!("--engine.persistence-threshold is ignored: a node that signs writes and syncs every block");
+    }
     let open = |minimal: bool| {
         core::Core::open_opts(
             spec.clone(),
@@ -727,23 +824,39 @@ fn build_with(
                 disk_state: cfg.state_disk(),
                 cache_mb: cfg.sync.cache_mb,
                 trie_cache_mb: cfg.sync.trie_cache_mb,
+                slot_filter_mb: cfg.sync.slot_filter_mb,
                 warm_start: cfg.sync.warm_start,
                 segment_readers: cfg.sync.db_segment_readers,
                 archive: cfg.sync.gcmode == "archive",
                 geometry,
                 chunk_bytes: cfg.sync.chunk_bytes,
-                retention: cfg.sync.state_history.unwrap_or(core::RETENTION),
-                history_state: cfg.sync.state_history,
+                log_catchup: cfg.sync.log_catchup,
+                retention: cfg.state_window().unwrap_or(core::RETENTION),
+                history_state: cfg.state_window(),
                 preimages: cfg.sync.preimage_policy(),
                 readahead: cfg.sync.readahead_policy(),
                 body_history: cfg.sync.body_history,
                 receipt_history: cfg.sync.receipt_history,
                 pre_merge_drop: cfg.sync.pre_merge_drop,
+                history_cut: cfg.sync.history_cut.parse().ok(),
                 log_history: cfg.sync.log_history,
                 tx_history: cfg.sync.tx_history,
+                segment_modes: cfg.segment_modes(),
+                retain_logs: retain_logs.clone(),
                 defer_index: true,
                 batch_blocks: cfg.sync.batch_blocks,
+                buffer: Some(xone_sync::mdbx::BufferLimits {
+                    threshold: cfg.sync.persistence_threshold,
+                    target: cfg.sync.memory_block_buffer_target,
+                    max_blocks: cfg.sync.max_buffered_blocks,
+                }),
                 replay_fault: None,
+                archive_proofs: cfg.sync.archive_proofs.then_some(
+                    xone_sync::mdbx::archive_trie::Intervals {
+                        shallow: cfg.sync.archive_proofs_shallow,
+                        deep: cfg.sync.archive_proofs_deep,
+                    },
+                ),
             },
         )
     };
@@ -760,11 +873,7 @@ fn build_with(
     let mut core = core.map_err(|e| e.to_string())?;
     mark("store and core open");
     core.chain.set_overlap(cfg.overlap_enabled());
-    if !cfg.sync.retain_logs.trim().is_empty() {
-        let rules = xone_sync::bootstrap::retention::parse_retain_logs(&cfg.sync.retain_logs)
-            .map_err(|e| format!("--history.retain-logs: {e}"))?;
-        core.chain.with_store_mut(|s| s.set_retain_logs(rules));
-    }
+    core.record_prune_modes().map_err(|e| e.to_string())?;
     // checked in the peer sessions (below), and for every block and header the chain takes
     let required = cfg
         .required_blocks_of_chain(cfg.network_id.unwrap_or(marker.chain_id))
@@ -823,6 +932,8 @@ fn build_with(
         )?);
     }
     let core = Arc::new(core);
+    // `--state.warm-start`: periodic hot-key checkpoint, so a crash or SIGKILL keeps a recent file
+    core.start_warm_checkpoints(Duration::from_secs(crate::warm_keys::CHECKPOINT_SECS));
     if let Some(idx) = &core.ots_index {
         if cfg.ots_index_frames {
             // trace each indexed block for its internal-call addresses
@@ -977,6 +1088,10 @@ fn build_with(
         pc.versions = xone_net::eth::PUBLIC_VERSIONS.to_vec();
     }
     pc.subnet = core.spec.xdpos.subnet;
+    pc.pq_v06_sidecar_from = match core.spec.pq_v06_sidecar_block {
+        xone_chainspec::ForkBlock::At(fork) => Some(fork),
+        _ => None,
+    };
     if core.spec.ethereum_rules || cfg.p2p.offer_snap2 {
         pc.offer_snap2 = true;
     }
@@ -1073,7 +1188,18 @@ fn build_with(
     pool.set_priority(cfg.txpool.priority_addrs().map_err(|e| e.to_string())?);
     // blob sidecars live on disk under Ethereum rules; XDC has no blob transactions
     if core.spec.ethereum_rules {
-        let dir = core.dir.join("blobpool");
+        xone_builder::txpool::BLOB_PRICE_BUMP_PCT.store(
+            cfg.txpool.blob_price_bump,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        custody::FETCH_PROBABILITY.store(
+            u8::try_from(cfg.txpool.blob_fetch_probability).unwrap_or(15),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let dir = match cfg.txpool.blob_datadir.as_str() {
+            "" => core.dir.join("blobpool"),
+            d => std::path::PathBuf::from(d),
+        };
         if let Err(e) = pool.set_blob_store(&dir) {
             eprintln!(
                 "pool: blob store {} not used: {e}; sidecars stay in memory",
@@ -1129,14 +1255,26 @@ fn build_with(
     // the Engine API path (newPayload, forkchoiceUpdated, backfill) obeys them too
     core.set_engine_limits(gate.clone(), stop_at, halt.clone());
     core.set_proof_views_mb(cfg.limits.rpc_proof_views_mb);
+    core.set_max_reorg_depth(cfg.sync.max_reorg_depth);
     let wants = chain::BlockWants::default();
     mark("pool");
     let standby = is_standby_producer(&spec);
+    // a chain with the STARK epoch row needs the C ABI library to import its epoch proofs
+    if spec.pq_stark_epoch_block != xone_chainspec::ForkBlock::Never
+        || cfg.pq_epoch_prover.backend == pq_epoch_prover::EpochProverBackendKind::Stark
+    {
+        pq_stark_lib::register_from_env();
+    }
     #[cfg(feature = "pq-devnet")]
     let epoch_prover = if cfg.pq_epoch_prover.enabled {
         let signer = cfg.mining.mine || cfg.mining.shadow || producer_key.is_some();
+        let backends = (cfg.pq_epoch_prover.backend
+            == pq_epoch_prover::EpochProverBackendKind::Stark)
+            .then(|| {
+                pq_epoch_prover::builtin_stark_backends(spec.pq_stark_epoch_block, spec.xdpos.epoch)
+            });
         Some(std::sync::Arc::new(
-            pq_epoch_prover::EpochProverDaemon::start(&cfg.pq_epoch_prover, signer, None)
+            pq_epoch_prover::EpochProverDaemon::start(&cfg.pq_epoch_prover, signer, backends)
                 .map_err(|e| e.to_string())?,
         ))
     } else {
@@ -1160,6 +1298,11 @@ fn build_with(
     .with_serve_cells(serve_cells)
     .with_wants(wants.clone());
     #[cfg(feature = "pq-devnet")]
+    let chain_svc = chain_svc
+        .with_retain_pq_sidecars(cfg.retain_pq_sidecars())
+        .with_pq_sidecar_disk(cfg.pq_sidecar_disk_bytes, cfg.pq_sidecar_disk_entries)
+        .with_pq_sidecar_retain_blocks(cfg.pq_sidecar_retain_blocks);
+    #[cfg(feature = "pq-devnet")]
     let epoch_attestation_signer = if spec.pq_devnet() && !spec.ethereum_rules {
         if let (Some(pk), Some(seal), Some(pw_path)) = (
             producer_key.as_ref(),
@@ -1177,8 +1320,43 @@ fn build_with(
                         keys.push(k);
                     }
                 }
-                (!keys.is_empty()).then(|| {
-                    std::sync::Arc::new(chain::EpochAttestationSigner::new(pk.address(), keys))
+                // the leanSig key beside the role keys signs the attestations of leanSig epochs
+                let leansig = std::path::PathBuf::from(format!("{prefix}-leansig.json"));
+                let leansig = leansig
+                    .is_file()
+                    .then(|| xone_consensus::v2::hybrid::LeanSigKey::open(&leansig, &pw));
+                let leansig = match leansig {
+                    Some(Err(e)) => return Err(e),
+                    Some(Ok(k)) => Some(k),
+                    None => None,
+                };
+                // The next key of a rotation, beside the current one
+                let next = std::path::PathBuf::from(format!("{prefix}-leansig-next.json"));
+                let next = match next.is_file() {
+                    true => Ok(xone_consensus::v2::hybrid::LeanSigKey::open(&next, &pw)?),
+                    false => Err(next),
+                };
+                (!keys.is_empty() || leansig.is_some()).then(|| {
+                    let s = chain::EpochAttestationSigner::new(pk.address(), keys);
+                    let s = match leansig {
+                        Some(k) => s.with_leansig(
+                            k,
+                            cfg.datadir
+                                .join("xone")
+                                .join("pq-keys")
+                                .join("leansig-attestation.json"),
+                        ),
+                        None => s,
+                    };
+                    let s = match next {
+                        Ok(k) => s.with_next_leansig(k),
+                        // not there yet: loaded when the file appears, no restart
+                        Err(file) => s.with_next_leansig_watch(producer::NextLeanSigWatch::new(
+                            file,
+                            pw_path.to_path_buf(),
+                        )),
+                    };
+                    std::sync::Arc::new(s)
                 })
             } else {
                 None
@@ -1264,6 +1442,7 @@ fn build_with(
         gate: gate.clone(),
         datadir: cfg.datadir.clone(),
         tallies: tallies.clone(),
+        mining: mining.clone(),
         storage_sample: std::sync::Mutex::new((0, 0)),
         solo: cfg.dev.enabled,
         initial_sync: std::sync::atomic::AtomicBool::new(false),
@@ -1335,6 +1514,28 @@ fn build_with(
             });
         }
     }
+    // --pruning.full-trigger-*: the online prune of the state trie rows (admin_prune)
+    if cfg.pruning_full_trigger_free_mb != 0 || cfg.pruning_full_trigger_size_gb != 0 {
+        if core.archive || !core.disk_state {
+            eprintln!("xone-node: --pruning.full-trigger-* ignored: needs --state.disk and not --gcmode archive");
+        } else {
+            let (c, env) = (core.clone(), core.chain.with_store(|s| s.env()));
+            guard = guard.with_full_prune(crate::diskguard::FullPruneTrigger {
+                below: cfg.pruning_full_trigger_free_mb.saturating_mul(1 << 20),
+                above: cfg.pruning_full_trigger_size_gb.saturating_mul(1 << 30),
+                // live bytes: up to the last used page, less the free pages
+                size: Arc::new(move || {
+                    let used = env.size().map_or(0, |(_, used)| used);
+                    used.saturating_sub(env.freelist_bytes().unwrap_or(0))
+                }),
+                cooldown: std::time::Duration::from_secs(cfg.pruning_full_trigger_cooldown),
+                run: Arc::new(move || {
+                    let status = c.prune_state();
+                    eprintln!("xone-node: triggered state prune: {status}");
+                }),
+            });
+        }
+    }
     node.add(Box::new(guard));
     // a segment tree on another filesystem (--datadir.ancient) has its own free space: its guard
     // owns a second gate bit, so block writes stop when either volume runs low
@@ -1371,6 +1572,19 @@ fn build_with(
         )?));
     } else {
         node.add(Box::new(chain_svc.with_supervisor(node.supervisor())));
+        if let Some(dir) = cfg.cold_datadir.clone() {
+            node.add(Box::new(cold_tier::ColdTierService::new(
+                core.clone(),
+                cfg.datadir.join("xone"),
+                cold_tier::ColdOpts {
+                    dir,
+                    batch: cfg.cold_copy_batch,
+                    evict: cfg.cold_evict_hot,
+                    keep: cfg.cold_hot_keep_blocks,
+                    poll: std::time::Duration::from_millis(cfg.cold_poll_interval_ms),
+                },
+            )));
+        }
         if cfg.sync.bodies_from.is_some() || cfg.sync.receipts_from.is_some() {
             node.add(Box::new(backfill::BackfillService::new(
                 core.clone(),
@@ -1585,6 +1799,18 @@ fn build_with(
             ),
         ));
     }
+    if let Some(url) = &cfg.health_webhook_url {
+        node.add(Box::new(crate::observe::health_webhook::Webhook::new(
+            crate::observe::health_webhook::WebhookCfg {
+                url: url.clone(),
+                interval: Duration::from_secs(cfg.health_webhook_interval_secs),
+                cooldown: Duration::from_secs(cfg.health_webhook_cooldown_secs),
+                chain_id: core.spec.chain_id,
+                max_head_age_secs: cfg.readyz_max_head_age_secs,
+            },
+            stats.clone(),
+        )?));
+    }
     if let Some(url) = &cfg.metrics_push.url {
         node.add(Box::new(crate::observe::push::Pusher::new(
             &crate::observe::push::PushCfg {
@@ -1592,6 +1818,13 @@ fn build_with(
                 job: cfg.metrics_push.job.clone(),
                 interval: Duration::from_secs(cfg.metrics_push.interval_secs),
             },
+            stats.clone(),
+        )?));
+    }
+    if let Some(url) = &cfg.metrics_push.otlp {
+        node.add(Box::new(crate::observe::otlp_metrics::OtlpMetrics::new(
+            url,
+            Duration::from_secs(cfg.metrics_push.otlp_interval_secs),
             stats.clone(),
         )?));
     }
@@ -1936,11 +2169,21 @@ mod auto_snap_tests {
         assert!(matches!(snap_pin_check(&cfg, &spec), Ok(Some(_))));
         spec.ethereum_rules = true;
         assert_eq!(snap_pin_check(&cfg, &spec), Ok(None));
-        // QNet: snap refused whatever the pins (hybrid QCs)
+        // QNet: snap anchors on hybrid QCs in pq-devnet builds; refused without pq-devnet.
         spec.chain_id = 5051;
-        assert!(snap_pin_check(&cfg, &spec).is_err_and(|e| e.contains("refused on QNet")));
-        cfg.sync.snap_pins = Some(pins);
-        assert!(snap_pin_check(&cfg, &spec).is_err_and(|e| e.contains("hybrid QCs")));
+        spec.ethereum_rules = false;
+        #[cfg(feature = "pq-devnet")]
+        {
+            assert!(matches!(snap_pin_check(&cfg, &spec), Ok(Some(_))));
+            cfg.sync.snap_pins = Some(pins);
+            assert_eq!(snap_pin_check(&cfg, &spec), Ok(None));
+        }
+        #[cfg(not(feature = "pq-devnet"))]
+        {
+            assert!(snap_pin_check(&cfg, &spec).is_err_and(|e| e.contains("refused on QNet")));
+            cfg.sync.snap_pins = Some(pins);
+            assert!(snap_pin_check(&cfg, &spec).is_err_and(|e| e.contains("hybrid QCs")));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2182,5 +2425,215 @@ mod pq_extra_row_tests {
         for (name, pq_block, row, want) in rows {
             assert_eq!(first_block(pq_block, row), want, "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod snap_slot_filter_tests {
+    use super::*;
+    use xone_db::mdbx::{Env, T};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let p =
+            std::env::temp_dir().join(format!("xone-snap-filter-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(p.join("xone")).unwrap();
+        p
+    }
+
+    /// A datadir whose `xone/chain.mdbx` holds storage rows, as a finished snap install leaves it.
+    fn installed(name: &str) -> std::path::PathBuf {
+        let datadir = scratch(name);
+        let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+        let env = Env::open_packed_hs(&datadir.join("xone").join("chain.mdbx"), &names).unwrap();
+        let w = env.write().unwrap();
+        for s in 0..32u8 {
+            let mut k = [3u8; 64];
+            k[32..].fill(s);
+            w.put(T::HashedStorages, &k, &[1u8; 32]).unwrap();
+        }
+        w.commit().unwrap();
+        // free pages, so the post-sync compaction has something to reclaim
+        for s in 0..32u8 {
+            let mut k = [4u8; 64];
+            k[32..].fill(s);
+            let w = env.write().unwrap();
+            w.put(T::HashedStorages, &k, &[2u8; 32]).unwrap();
+            w.commit().unwrap();
+        }
+        drop(env);
+        datadir
+    }
+
+    /// Attaches `slot-filter.bin` as the next node open does: `slotfilter::ENABLED`.
+    fn enabled_after_attach(datadir: &std::path::Path) -> u64 {
+        let store = datadir.join("xone");
+        let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+        let env = Env::open_packed_hs(&store.join("chain.mdbx"), &names).unwrap();
+        xone_db::slotfilter::ENABLED.store(0, std::sync::atomic::Ordering::Relaxed);
+        let _ = env.attach_slot_filter(
+            &store.join(xone_db::slotfilter::FILE_NAME),
+            1 << 20,
+            xone_db::B256::ZERO,
+        );
+        xone_db::slotfilter::ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test (a): after a snap install, the post-sync compaction and the filter build
+    /// leave a `slot-filter.bin` that the next open attaches.
+    #[test]
+    fn a_finished_snap_install_leaves_the_slot_filter_attached() {
+        let datadir = installed("install");
+        let file = datadir.join("xone").join(xone_db::slotfilter::FILE_NAME);
+        finish_snap_install(&datadir, Some(1));
+        assert!(file.exists(), "the filter is built after the install");
+        assert_eq!(enabled_after_attach(&datadir), 1);
+        let _ = std::fs::remove_dir_all(&datadir);
+    }
+
+    /// After a snap install with free pages, `finish_snap_install` defers compaction instead of
+    /// blocking follower startup, records `compact-work`, and still builds an attachable
+    /// `slot-filter.bin`.
+    #[test]
+    fn finish_snap_install_defers_compaction_and_builds_slot_filter() {
+        let datadir = installed("install-deferred");
+        let store = datadir.join("xone");
+        let file = store.join(xone_db::slotfilter::FILE_NAME);
+        finish_snap_install(&datadir, Some(1));
+        assert!(file.exists(), "the filter is built after the install");
+        assert_eq!(enabled_after_attach(&datadir), 1);
+        assert!(
+            crate::autocompact::has_work(&store),
+            "compaction work must be recorded for deferred reclaim"
+        );
+        assert!(
+            crate::autocompact::last_compact_secs(&store).is_none(),
+            "finish_snap_install must not run synchronous compaction on the critical path"
+        );
+        let _ = std::fs::remove_dir_all(&datadir);
+    }
+
+    /// Exercise the real install and build path. The invalid log-retention setting stops
+    /// build immediately after its compaction step, without starting node services.
+    #[test]
+    fn build_consumes_the_snap_install_deferral_and_a_later_build_compacts() {
+        use xone_chainspec::Network;
+
+        // Leave free pages, as a finished snap install does, so the install defers compaction.
+        let fragmented = |name: &str| {
+            let dir = scratch(name);
+            let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+            {
+                let env =
+                    Env::open_packed_hs(&dir.join("xone").join("chain.mdbx"), &names).unwrap();
+                let val = vec![9u8; 4096];
+                for chunk in 0..8u32 {
+                    let w = env.write().unwrap();
+                    for i in 0..256u32 {
+                        w.put(T::SegIdx, &(chunk * 256 + i).to_be_bytes(), &val)
+                            .unwrap();
+                    }
+                    w.commit().unwrap();
+                }
+                let w = env.write().unwrap();
+                w.del_range(T::SegIdx, &[], Some(&(1900u32).to_be_bytes()))
+                    .unwrap();
+                w.commit().unwrap();
+            }
+            dir
+        };
+
+        let datadir = fragmented("build-deferred");
+        let other = fragmented("build-deferred-other");
+        let store = datadir.join("xone");
+        let other_store = other.join("xone");
+        let call_build = |dir: &std::path::Path| {
+            let spec = Network::Mainnet.spec();
+            let genesis = Network::Mainnet.genesis().unwrap();
+            let marker = crate::datadir::Marker {
+                chain_id: spec.chain_id,
+                genesis_hash: String::new(),
+                schedule: None,
+                schedule_version: 0,
+            };
+            let mut cfg = crate::Config {
+                datadir: dir.to_path_buf(),
+                db_autocompact: true,
+                db_autocompact_interval: 0,
+                ..Default::default()
+            };
+            cfg.sync.retain_logs = "invalid-address".into();
+            let err = build(&cfg, &marker, spec, &genesis, "t")
+                .err()
+                .expect("build stops before opening node services");
+            assert!(err.starts_with("--history.retain-logs:"), "{err}");
+        };
+
+        finish_snap_install(&datadir, None);
+        assert!(crate::autocompact::has_work(&store));
+
+        // Installing one store must not defer another store's start.
+        crate::autocompact::note_work(&other_store).unwrap();
+        call_build(&other);
+        assert!(!crate::autocompact::has_work(&other_store));
+        assert!(crate::autocompact::last_compact_secs(&other_store).is_some());
+        assert!(crate::autocompact::has_work(&store));
+
+        call_build(&datadir);
+        assert!(crate::autocompact::has_work(&store));
+        assert!(crate::autocompact::last_compact_secs(&store).is_none());
+        assert!(
+            !take_deferred_after_snap(&store),
+            "build consumes the handoff"
+        );
+
+        // With the in-memory handoff absent, the next build compacts.
+        call_build(&datadir);
+        assert!(!crate::autocompact::has_work(&store));
+        assert!(crate::autocompact::last_compact_secs(&store).is_some());
+
+        // A fresh in-process install still leaves reclamation to the clean stop.
+        let third = fragmented("build-deferred-stop");
+        let third_store = third.join("xone");
+        finish_snap_install(&third, None);
+        call_build(&third);
+        assert!(crate::autocompact::has_work(&third_store));
+        assert!(crate::autocompact::last_compact_secs(&third_store).is_none());
+        assert!(crate::autocompact::maybe_at_stop(&third_store, true, 0).is_some());
+        assert!(!crate::autocompact::has_work(&third_store));
+
+        for dir in [datadir, other, third] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A start in full mode, which does not snap sync, does not rescan the storage rows or rewrite `slot-filter.bin`.
+    #[test]
+    fn a_start_without_a_snap_install_does_not_build_the_slot_filter() {
+        use xone_chainspec::Network;
+        let genesis = Network::Mainnet.genesis().unwrap();
+        let name = "restart-full";
+        let datadir = installed(name);
+        let file = datadir.join("xone").join(xone_db::slotfilter::FILE_NAME);
+        let mut cfg = crate::Config {
+            datadir: datadir.clone(),
+            ..Default::default()
+        };
+        cfg.sync.state_disk = Some(true);
+        cfg.sync.slot_filter_mb = 1;
+        snap_sync(
+            &cfg,
+            &Network::Mainnet.spec(),
+            &genesis,
+            "t",
+            &crate::lifecycle::Shutdown::default(),
+        )
+        .unwrap();
+        assert!(
+            !file.exists(),
+            "{name}: no filter is built without a snap install"
+        );
+        let _ = std::fs::remove_dir_all(&datadir);
     }
 }

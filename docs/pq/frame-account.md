@@ -18,9 +18,10 @@ calls, and a proof frame's data cannot be read by a frame). What the current tes
 - Valid: executes, gas used 384,800, which is the calldata floor (intrinsic execution 110,977, floor 384,800).
 - A flipped signature byte, a short signature and a changed transaction are rejected with "proof frame claim does not
   hold"; an account holding another key is rejected with "VERIFY frame failed"; a replayed nonce with "nonce too low".
-- The public pool admits the prefix when its frame limits plus the proof's 21,300 gas fit `MAX_VERIFY_GAS`
-  (100,000) and refuses one gas above, so the cap no longer excludes this account. The earlier claim that the
-  verifier does not fit the cap applies to the EVM verifier only.
+- As of 21 December 2026, the [public pool](../../crates/xone-builder/src/txpool/frame.rs) caps the combined
+  execution gas limits of the validation prefix at 300,000 (`MAX_VERIFY_GAS`). In the [native proof test](../../labs/pq/tests/frame_account.rs),
+  PROOF reserves 21,300 gas. The pool admits a VERIFY limit of 278,700 and refuses 278,701.
+  The 384,800 calldata floor applies to the whole transaction.
 - One test of the earlier design, `pool_refuses_the_real_verifier_prefix`, passed for the wrong reason on main: the
   VERIFY frame failed on retired opcodes, not on gas. It is replaced by `pool_admits_the_native_prefix_within_the_cap`.
 - The warm EVM verifier call on the probe's own input is 137,156 gas inside and outside a frame.
@@ -143,6 +144,8 @@ Not covered: two ECDSA co-signers together (the loop reads up to two signatures,
 signature types other than ECDSA, module and guard logic, and a Safe that holds a PQ key of its own.
 
 ## Public pool
+
+The earlier payload used a 100,000 gas cap. The native proof test above covers the current pool.
 
 `cargo test -p pq-lab --test frame_account` runs the real simulator of the pool (`simulate_prefix`) in memory.
 

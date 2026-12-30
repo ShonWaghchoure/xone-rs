@@ -110,9 +110,18 @@ fn tx(sender: Address, frames: Vec<Frame>) -> FrameTx {
 /// Sign the signature hash into proof frame `i` with `k`. The hash elides each proof to its
 /// length, so it does not change when the proof is filled in.
 fn sign_claim(t: &mut FrameTx, i: usize, k: &Key) {
+    let end = if t.profile == Profile::Hegota1 {
+        let d = t.frames[i].data.to_vec();
+        if d[..2] != [32, 32] {
+            t.frames[i].data = Bytes::from([&[32, 32][..], &d[..]].concat());
+        }
+        66
+    } else {
+        64
+    };
     let h = t.signature_hash();
     let mut d = t.frames[i].data.to_vec();
-    d.truncate(64);
+    d.truncate(end);
     d.extend_from_slice(&sign(k, h));
     t.frames[i].data = Bytes::from(d);
     assert_eq!(t.signature_hash(), h);
@@ -753,4 +762,642 @@ fn lean160_direct_proof_evaluation_uses_the_40_byte_shake256_digest() {
         Some(false)
     );
     assert_eq!(holds(Profile::Hegota0), Some(false));
+}
+
+/// hegota-devnet-1 (EIP-4758): `0xFF` in a frame transaction runs at any call depth, as on
+/// `Profile::Hegota0`.
+#[test]
+fn hegota1_runs_selfdestruct_in_frames_as_hegota0_does() {
+    let k = key(11);
+    let empty_stack_sd = Address::with_last_byte(0xd2);
+    let nested_callee = Address::with_last_byte(0xd3);
+    let nested_caller = Address::with_last_byte(0xd4);
+    let beneficiary = Address::with_last_byte(0xd5);
+
+    // 1. Bare SELFDESTRUCT with empty stack: on Hegota1 it must REVERT before reading the stack
+    //    (consuming 0 gas on 0xFF, NOT halting with StackUnderflow which burns all frame gas).
+    let bare_sd_code = vec![0xff];
+
+    // 2. Callee pushes beneficiary and runs SELFDESTRUCT.
+    let mut callee_code = push20(beneficiary);
+    callee_code.push(0xff);
+
+    // 3. Caller calls nested_callee with gas=40_000; stores (1 + call_ret*2 + returndatasize*4)
+    //    at slot 0 so value 1 proves ran + reverted (call_ret=0) + empty returndata (size=0).
+    let mut caller_code = vec![0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00];
+    caller_code.extend(push20(nested_callee));
+    caller_code.extend_from_slice(&[0x61, 0x9c, 0x40, 0xf1]); // PUSH2 40000, CALL
+    caller_code.extend_from_slice(&[
+        0x3d, // RETURNDATASIZE
+        0x60, 0x04, 0x02, // * 4
+        0x90, // SWAP1 (call_ret on top)
+        0x60, 0x02, 0x02, // * 2
+        0x01, // ADD
+        0x60, 0x01, 0x01, // + 1
+        0x60, 0x00, 0x55, // SSTORE(slot 0, marker)
+        0x00, // STOP
+    ]);
+
+    let build = |profile: Profile| {
+        let mut t = tx(
+            k.address,
+            vec![
+                proof(SECP256K1_VERIFIER, pad(k.address), PROOF_GAS),
+                verify(),
+                frame(Mode::Default, 0, Some(empty_stack_sd), 50_000, vec![]),
+                Frame {
+                    mode: Mode::Default,
+                    flags: 0,
+                    to: Some(nested_caller),
+                    execution_gas: 100_000,
+                    state_gas: 500_000,
+                    value: U256::ZERO,
+                    data: Bytes::new(),
+                },
+            ],
+        );
+        t.profile = profile;
+        sign_claim(&mut t, 0, &k);
+        t
+    };
+
+    let funded = |bytes: &[u8], bal: u64| AccountInfo {
+        balance: U256::from(bal),
+        nonce: 1,
+        code_hash: keccak256(bytes),
+        code: Some(Bytecode::new_raw(Bytes::copy_from_slice(bytes))),
+        account_id: None,
+    };
+
+    let run_with = |profile: Profile| {
+        let t = build(profile);
+        let spec = spec_with(true);
+        let mut db = CacheDB::new(EmptyDB::default());
+        db.insert_account_info(
+            t.sender,
+            AccountInfo {
+                balance: U256::from(10u64).pow(U256::from(18)),
+                ..Default::default()
+            },
+        );
+        db.insert_account_info(empty_stack_sd, funded(&bare_sd_code, 1_000));
+        db.insert_account_info(nested_callee, funded(&callee_code, 2_000));
+        db.insert_account_info(nested_caller, funded(&caller_code, 0));
+        let block = XdcBlock {
+            number: 1,
+            timestamp: 1,
+            gas_limit: 30_000_000,
+            base_fee: Some(7),
+            ..Default::default()
+        };
+        let checked = validate(&t).unwrap();
+        let mut evm = build_evm(&mut db, &spec, &block, None).unwrap();
+        let res = run(&mut evm, &t, &checked).unwrap();
+        let callee_bal = evm
+            .ctx
+            .journaled_state
+            .load_account(nested_callee)
+            .unwrap()
+            .data
+            .info
+            .balance;
+        let benef_bal = evm
+            .ctx
+            .journaled_state
+            .load_account(beneficiary)
+            .unwrap()
+            .data
+            .info
+            .balance;
+        let slot0 = evm
+            .ctx
+            .journaled_state
+            .sload(nested_caller, U256::ZERO)
+            .unwrap()
+            .data;
+        (res, callee_bal, benef_bal, slot0)
+    };
+
+    // hegota-devnet-1 replaced the frame ban with EIP-4758, so both profiles run 0xFF alike
+    for profile in [Profile::Hegota1, Profile::Hegota0] {
+        let (r, callee_bal, benef_bal, slot0) = run_with(profile);
+        assert_eq!(r.receipts[2].status, FAILURE, "{profile:?}");
+        assert_eq!(
+            r.receipts[2].gas_used.execution, 50_000,
+            "{profile:?}: an empty stack halts"
+        );
+        assert_eq!(r.receipts[3].status, SUCCESS, "{profile:?}");
+        assert_eq!(
+            slot0,
+            U256::from(3),
+            "{profile:?}: the nested call succeeds"
+        );
+        assert_eq!(callee_bal, U256::ZERO, "{profile:?}");
+        assert_eq!(benef_bal, U256::from(2_000), "{profile:?}");
+    }
+}
+
+/// EIP-4758: `0xFF` on hegota-devnet-1 deletes no account, not even one the transaction created.
+#[test]
+fn hegota1_keeps_a_contract_that_runs_sendall_in_its_own_creating_frame() {
+    let to = Address::with_last_byte(0xd5);
+    let mut initcode = push20(to);
+    initcode.push(0xff);
+    let (r, made) = create_in_frame(initcode, &[]);
+    assert_ne!(made, Address::ZERO, "{:?}", r.run);
+    let account = r.state.get(&made).unwrap();
+    assert!(!account.is_selfdestructed());
+    assert_eq!(account.info.nonce, 1);
+}
+
+fn devnet1_tx(k: &Key, frames: Vec<Frame>) -> FrameTx {
+    let mut all = vec![
+        proof(SECP256K1_VERIFIER, pad(k.address), PROOF_GAS),
+        verify(),
+    ];
+    all.extend(frames);
+    let mut t = tx(k.address, all);
+    t.profile = Profile::Hegota1;
+    sign_claim(&mut t, 0, k);
+    t
+}
+
+#[test]
+fn hegota1_takes_a_length_prefixed_claim_and_hashes_to_the_signature_hash() {
+    let t = devnet1_tx(&key(12), vec![]);
+    assert_eq!(exec(&t, &[]).expect("runs").receipts[1].status, SUCCESS);
+    assert_eq!(t.identifying_hash(), t.signature_hash());
+}
+
+#[test]
+fn hegota1_refuses_bad_claims_wide_fees_and_a_total_gas_above_the_cap() {
+    let ok = devnet1_tx(&key(13), vec![]);
+    validate(&ok).unwrap();
+    for (lengths, keep) in [([31, 32], 131), ([32, 65], 131), ([32, 32], 65)] {
+        let mut t = ok.clone();
+        let mut d = t.frames[0].data.to_vec();
+        d[..2].copy_from_slice(&lengths);
+        d.truncate(keep);
+        t.frames[0].data = Bytes::from(d);
+        assert!(
+            matches!(validate(&t), Err(FrameError::Format(_))),
+            "{lengths:?} {keep}"
+        );
+    }
+    let mut fee = ok.clone();
+    fee.max_fee = Bytes::from(U256::from(u128::MAX).to_be_bytes_trimmed_vec());
+    validate(&fee).unwrap();
+    fee.max_fee = Bytes::from((U256::from(u128::MAX) + U256::from(1)).to_be_bytes_trimmed_vec());
+    assert_eq!(validate(&fee).unwrap_err(), FrameError::MaxFeeOverflow);
+    let mut tip = ok.clone();
+    tip.max_priority_fee = fee.max_fee.clone();
+    assert_eq!(validate(&tip).unwrap_err(), FrameError::PriorityOverflow);
+    let mut gas = ok.clone();
+    gas.frames[1].state_gas = u64::from(u32::MAX);
+    assert_eq!(validate(&gas).unwrap_err(), FrameError::GasCap);
+    // sums past u64: state gas alone, and execution with state gas
+    gas.frames[1].state_gas = u64::MAX;
+    assert_eq!(validate(&gas).unwrap_err(), FrameError::GasCap);
+    gas.frames[1].execution_gas = u64::MAX;
+    assert_eq!(validate(&gas).unwrap_err(), FrameError::GasCap);
+}
+
+#[test]
+fn hegota1_prices_a_protocol_proof_at_48_gas_per_floor_byte() {
+    let t = devnet1_tx(&key(14), vec![]);
+    let mut other = t.clone();
+    other.frames[0].to = Some(Address::repeat_byte(0x77));
+    let floor = |t: &FrameTx| xone_evm::frame::intrinsic(t).calldata_floor;
+    assert_eq!(floor(&other) - floor(&t), 65 * 16);
+}
+
+#[test]
+fn hegota1_halts_approve_in_a_static_call() {
+    let k = key(15);
+    let caller = Address::with_last_byte(0xe1);
+    let callee = Address::with_last_byte(0xe2);
+    let mut c = vec![0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00];
+    c.extend(push20(callee));
+    c.extend_from_slice(&[0x61, 0x9c, 0x40, 0xfa, 0x00]);
+    let accounts = [
+        (caller, code(&c)),
+        (callee, code(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0xaa])),
+    ];
+    let t = devnet1_tx(
+        &k,
+        vec![frame(Mode::Default, 0, Some(caller), 100_000, vec![])],
+    );
+    let r = exec(&t, &accounts).expect("runs");
+    assert!(r.receipts[2].gas_used.execution > 40_000, "{r:?}");
+}
+
+#[test]
+fn hegota1_hasclaim_reads_the_claim_from_memory() {
+    let k = key(16);
+    let probe = Address::with_last_byte(0xe3);
+    let claim = |key: Address| [&[32, 32][..], &pad(key), &[0; 32]].concat();
+    let answers = |len: u8, data: Vec<u8>, want: u8| {
+        let mut c = vec![
+            0x60, len, 0x60, 0x00, 0x60, 0x00, 0x37, 0x60, len, 0x60, 0x00,
+        ];
+        c.extend(push20(SECP256K1_VERIFIER));
+        c.extend_from_slice(&[0xb4, 0x60, want, 0x14, 0x60, 40, 0x57, 0xfe, 0x5b, 0x00]);
+        let t = devnet1_tx(
+            &k,
+            vec![frame(Mode::Default, 0, Some(probe), 100_000, data)],
+        );
+        let r = exec(&t, &[(probe, code(&c))]).expect("runs");
+        assert_eq!(r.receipts[2].status, SUCCESS, "{len} bytes, {want}");
+    };
+    answers(66, claim(k.address), 1);
+    answers(66, claim(key(20).address), 0);
+    answers(65, claim(k.address), 0);
+}
+
+#[test]
+fn hegota1_runs_no_code_for_a_delegation_to_a_protocol_verifier() {
+    let k = key(17);
+    let authority = Address::with_last_byte(0xe4);
+    let mut delegation = vec![0xef, 0x01, 0x00];
+    delegation.extend_from_slice(SECP256K1_VERIFIER.as_slice());
+    let accounts = [
+        (authority, code(&delegation)),
+        (SECP256K1_VERIFIER, code(&[0xfe])),
+    ];
+    let t = devnet1_tx(
+        &k,
+        vec![frame(Mode::Default, 0, Some(authority), 100_000, vec![])],
+    );
+    let spec = spec_with(true);
+    let mut db = CacheDB::new(EmptyDB::default());
+    db.insert_account_info(
+        t.sender,
+        AccountInfo {
+            balance: U256::from(10u64).pow(U256::from(18)),
+            ..Default::default()
+        },
+    );
+    for (a, info) in accounts {
+        db.insert_account_info(a, info);
+    }
+    let block = XdcBlock {
+        number: 1,
+        timestamp: 12,
+        gas_limit: 30_000_000,
+        base_fee: Some(7),
+        ..Default::default()
+    };
+    let mut evm = build_evm(db, &spec, &block, None).unwrap();
+    evm.ctx.chain.rules.hegota_devnet1 = true;
+    let checked = validate(&t).unwrap();
+    let r = run(&mut evm, &t, &checked).unwrap();
+    assert_eq!(r.receipts[2].status, SUCCESS, "{r:?}");
+}
+
+/// A keyed account (`0xef0101 || DEFAULT_ACCOUNT`) whose stored key is `stored`'s address, in a
+/// transaction proven by `signer`. Each `ops` entry is the gas and data of a SENDER frame at the
+/// account; the last frame recovers a signature of the account's own ECDSA key and halts when
+/// `ecrecover` returns nothing. With `then_recover`, the result is that of a second transaction
+/// on the same EVM, as in a block, with no operation of its own.
+fn keyed_vouch(
+    stored: &Key,
+    signer: &Key,
+    then_recover: bool,
+    ops: impl FnOnce([u8; 32]) -> Vec<(u64, Vec<u8>)>,
+) -> Result<FrameRun, FrameError> {
+    let account = key(18);
+    let probe = Address::with_last_byte(0xe5);
+    let digest = B256::repeat_byte(0x42);
+    let sig = sign(&account, digest);
+    let mut input = digest.to_vec();
+    input.extend_from_slice(&[0; 31]);
+    input.push(27 + sig[0]);
+    input.extend_from_slice(&sig[1..]);
+
+    let mut frames = vec![
+        proof(SECP256K1_VERIFIER, pad(signer.address), PROOF_GAS),
+        verify(),
+    ];
+    for (gas, data) in ops(keccak256(&input).0) {
+        frames.push(frame(Mode::Sender, 0, None, gas, data));
+    }
+    frames.push(frame(Mode::Default, 0, Some(probe), 100_000, input));
+    let mut t = tx(account.address, frames);
+    t.profile = Profile::Hegota1;
+    sign_claim(&mut t, 0, signer);
+
+    let mut indicator = vec![0xef, 0x01, 0x01];
+    indicator.extend_from_slice(Address::from_word(U256::from(0x8141).into()).as_slice());
+    let mut db = CacheDB::new(EmptyDB::default());
+    db.insert_account_info(
+        account.address,
+        AccountInfo {
+            balance: U256::from(10u64).pow(U256::from(18)),
+            code_hash: keccak256(&indicator),
+            // `new_raw` panics on this version of the delegation prefix
+            code: Some(Bytecode::new_legacy(indicator.into())),
+            ..Default::default()
+        },
+    );
+    let mut words = SECP256K1_VERIFIER.to_vec();
+    words.push(32);
+    words.extend_from_slice(&pad(stored.address));
+    words.resize(64, 0);
+    let slot = key_slot();
+    for (i, w) in words.chunks(32).enumerate() {
+        db.insert_account_storage(
+            account.address,
+            slot + U256::from(i),
+            U256::from_be_slice(w),
+        )
+        .unwrap();
+    }
+    // CALLDATACOPY(0, 0, 128); STATICCALL(gas, 1, 0, 128, 0, 0); INVALID unless 32 bytes returned
+    let c = [
+        0x60, 0x80, 0x5f, 0x5f, 0x37, 0x5f, 0x5f, 0x60, 0x80, 0x5f, 0x60, 0x01, 0x5a, 0xfa, 0x50,
+        0x3d, 0x60, 0x20, 0x14, 0x60, 23, 0x57, 0xfe, 0x5b, 0x00,
+    ];
+    db.insert_account_info(probe, code(&c));
+    let block = XdcBlock {
+        number: 1,
+        timestamp: 12,
+        gas_limit: 30_000_000,
+        base_fee: Some(7),
+        ..Default::default()
+    };
+    let mut spec = spec_with(true);
+    spec.hegota_devnet1_time = Some(0);
+    let mut evm = build_evm(db, &spec, &block, None).unwrap();
+    let mut go = |t: &FrameTx| match run(&mut evm, t, &validate(t)?) {
+        Ok(r) => Ok(r),
+        Err(RunError::Invalid(e)) => Err(e),
+        Err(RunError::Evm(e)) => panic!("evm error: {e:?}"),
+    };
+    let first = go(&t)?;
+    if !then_recover {
+        return Ok(first);
+    }
+    assert_eq!(statuses(&first, 1), [SUCCESS, SUCCESS, SUCCESS]);
+    t.nonce_seq += 1;
+    t.frames.retain(|f| f.mode != Mode::Sender);
+    sign_claim(&mut t, 0, signer);
+    go(&t)
+}
+
+/// `KEY_SLOT` of the release's `frame_transaction.py`.
+fn key_slot() -> U256 {
+    "0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500"
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn hegota1_keyed_account_verifies_and_vouches_with_its_stored_key() {
+    let k = key(19);
+    let op = |hash: [u8; 32], value: u8| {
+        let mut d = vec![0x02];
+        d.extend_from_slice(&hash);
+        d.extend_from_slice(&[0; 31]);
+        d.push(value);
+        d
+    };
+    // the frame's warm access, two warm key words and the vouch: 100 gas each
+    let cost = 400;
+    let r = keyed_vouch(&k, &k, false, |h| vec![(cost, op(h, 1))]).unwrap();
+    assert_eq!(statuses(&r, 1), [SUCCESS, SUCCESS, SUCCESS], "{r:?}");
+    assert_eq!(r.receipts[2].gas_used.execution, cost);
+
+    let r = keyed_vouch(&k, &k, false, |h| vec![(cost, op(h, 1)), (cost, op(h, 0))]).unwrap();
+    assert_eq!(
+        statuses(&r, 1),
+        [SUCCESS, SUCCESS, SUCCESS, FAILURE],
+        "zero clears"
+    );
+
+    let r = keyed_vouch(&k, &k, false, |h| vec![(cost - 1, op(h, 1))]).unwrap();
+    assert_eq!(statuses(&r, 2), [FAILURE, FAILURE], "one gas short");
+    assert_eq!(r.receipts[2].gas_used.execution, cost - 1);
+
+    for len in [64, 66] {
+        let r = keyed_vouch(&k, &k, false, |h| {
+            let mut d = op(h, 1);
+            d.resize(len, 1);
+            vec![(50_000, d)]
+        })
+        .unwrap();
+        assert_eq!(statuses(&r, 2), [FAILURE, FAILURE], "{len} bytes");
+        assert_eq!(r.receipts[2].gas_used.execution, 100, "{len} bytes");
+    }
+
+    let r = keyed_vouch(&k, &k, true, |h| vec![(cost, op(h, 1))]).unwrap();
+    assert_eq!(statuses(&r, 1), [SUCCESS, FAILURE], "the next transaction");
+
+    assert!(
+        keyed_vouch(&k, &key(18), false, |_| vec![]).is_err(),
+        "the account's own ECDSA key does not authenticate it"
+    );
+}
+
+fn retired(delegate: Address) -> Vec<u8> {
+    [&[0xef, 0x01, 0x01][..], delegate.as_slice()].concat()
+}
+
+fn default_account() -> Address {
+    Address::from_word(U256::from(0x8141).into())
+}
+
+struct Devnet1Run {
+    run: FrameRun,
+    state: revm::state::EvmState,
+    sender: Address,
+}
+
+impl Devnet1Run {
+    fn code(&self, a: Address) -> Vec<u8> {
+        self.state
+            .get(&a)
+            .and_then(|x| x.info.code.as_ref())
+            .map_or_else(Vec::new, |c| c.original_byte_slice().to_vec())
+    }
+
+    fn slot(&self, a: Address, slot: U256) -> U256 {
+        self.state
+            .get(&a)
+            .and_then(|x| x.storage.get(&slot))
+            .map_or(U256::ZERO, |s| s.present_value)
+    }
+}
+
+/// `[proof by each signer, VERIFY, frames...]` from the first signer on devnet-1.
+fn run_devnet1(
+    signers: &[&Key],
+    frames: Vec<Frame>,
+    accounts: &[(Address, AccountInfo)],
+) -> Devnet1Run {
+    let sender = signers[0].address;
+    let mut all: Vec<Frame> = signers
+        .iter()
+        .map(|k| proof(SECP256K1_VERIFIER, pad(k.address), PROOF_GAS))
+        .collect();
+    all.push(verify());
+    all.extend(frames);
+    let mut t = tx(sender, all);
+    t.profile = Profile::Hegota1;
+    for (i, k) in signers.iter().enumerate() {
+        sign_claim(&mut t, i, k);
+    }
+    for (i, k) in signers.iter().enumerate() {
+        sign_claim(&mut t, i, k);
+    }
+    let mut db = CacheDB::new(EmptyDB::default());
+    db.insert_account_info(
+        sender,
+        AccountInfo {
+            balance: U256::from(10u64).pow(U256::from(18)),
+            ..Default::default()
+        },
+    );
+    for (a, info) in accounts {
+        db.insert_account_info(*a, info.clone());
+    }
+    let block = XdcBlock {
+        number: 1,
+        timestamp: 12,
+        gas_limit: 30_000_000,
+        base_fee: Some(7),
+        ..Default::default()
+    };
+    let mut spec = spec_with(true);
+    spec.hegota_devnet1_time = Some(0);
+    let mut evm = build_evm(db, &spec, &block, None).unwrap();
+    let run = match run(&mut evm, &t, &validate(&t).unwrap()) {
+        Ok(r) => r,
+        Err(RunError::Invalid(e)) => panic!("invalid: {e:?}"),
+        Err(RunError::Evm(e)) => panic!("evm error: {e:?}"),
+    };
+    Devnet1Run {
+        run,
+        state: evm.ctx.journaled_state.finalize(),
+        sender,
+    }
+}
+
+fn operation(data: Vec<u8>) -> Frame {
+    Frame {
+        state_gas: 1_000_000,
+        ..frame(Mode::Sender, 0, None, 200_000, data)
+    }
+}
+
+#[test]
+fn hegota1_sets_the_delegation_with_the_one_byte_selector() {
+    let k = key(21);
+    let delegate = Address::repeat_byte(0x5d);
+    let set = |data: Vec<u8>| run_devnet1(&[&k], vec![operation(data)], &[]);
+
+    let r = set([&[0][..], delegate.as_slice()].concat());
+    assert_eq!(r.run.receipts[2].status, SUCCESS, "{:?}", r.run);
+    assert_eq!(r.run.receipts[2].gas_used.execution, 9_100);
+    assert_eq!(r.code(r.sender), retired(delegate));
+
+    for bad in [
+        [&[0][..], Address::ZERO.as_slice()].concat(),
+        [&[0][..], default_account().as_slice()].concat(),
+        [&[0][..], delegate.as_slice(), &[0]].concat(),
+    ] {
+        let r = set(bad);
+        assert_eq!(r.run.receipts[2].status, FAILURE);
+        assert!(r.code(r.sender).is_empty());
+    }
+
+    let r = set(set_delegate_data(delegate));
+    assert_eq!(r.run.receipts[2].status, SUCCESS);
+    assert!(r.code(r.sender).is_empty(), "the devnet-0 selector");
+}
+
+#[test]
+fn hegota1_set_key_stores_the_new_key_when_both_keys_are_proven() {
+    let (k, new) = (key(22), key(23));
+    let data = [&[1][..], SECP256K1_VERIFIER.as_slice(), &pad(new.address)].concat();
+
+    let r = run_devnet1(&[&k, &new], vec![operation(data.clone())], &[]);
+    assert_eq!(r.run.receipts[3].status, SUCCESS, "{:?}", r.run);
+    assert_eq!(r.code(r.sender), retired(default_account()));
+    let mut words = SECP256K1_VERIFIER.to_vec();
+    words.push(32);
+    words.extend_from_slice(&pad(new.address));
+    words.resize(64, 0);
+    for (i, w) in words.chunks(32).enumerate() {
+        let slot = key_slot() + U256::from(i);
+        assert_eq!(r.slot(r.sender, slot), U256::from_be_slice(w), "word {i}");
+    }
+
+    let r = run_devnet1(&[&k], vec![operation(data)], &[]);
+    assert_eq!(r.run.receipts[2].status, FAILURE);
+    assert!(r.code(r.sender).is_empty());
+    assert_eq!(r.slot(r.sender, key_slot()), U256::ZERO);
+}
+
+#[test]
+fn hegota1_runs_no_code_and_loads_no_delegate_at_a_keyed_account() {
+    let k = key(24);
+    let other = Address::with_last_byte(0xe6);
+    let indicator = retired(default_account());
+    let keyed = AccountInfo {
+        code_hash: keccak256(&indicator),
+        code: Some(Bytecode::new_legacy(indicator.into())),
+        ..Default::default()
+    };
+    let r = run_devnet1(
+        &[&k],
+        vec![frame(Mode::Default, 0, Some(other), 100_000, vec![0x01])],
+        &[(other, keyed), (default_account(), code(&[0xfe]))],
+    );
+    assert_eq!(r.run.receipts[2].status, SUCCESS, "{:?}", r.run);
+    assert_eq!(r.run.receipts[2].gas_used.execution, 3_000);
+}
+
+/// Runs a factory that CREATEs `initcode` and keeps the address in slot 0. Returns the run and
+/// the created address, zero when the creation failed.
+fn create_in_frame(initcode: Vec<u8>, helper: &[u8]) -> (Devnet1Run, Address) {
+    let factory = Address::with_last_byte(0xe7);
+    let c = [
+        0x36, 0x5f, 0x5f, 0x37, 0x36, 0x5f, 0x5f, 0xf0, 0x5f, 0x55, 0x00,
+    ];
+    let r = run_devnet1(
+        &[&key(25)],
+        vec![Frame {
+            state_gas: 1_000_000,
+            ..frame(Mode::Default, 0, Some(factory), 500_000, initcode)
+        }],
+        &[
+            (factory, code(&c)),
+            (Address::with_last_byte(0xe8), code(helper)),
+        ],
+    );
+    assert_eq!(r.run.receipts[2].status, SUCCESS, "{:?}", r.run);
+    let made = Address::from_word(r.slot(factory, U256::ZERO).into());
+    (r, made)
+}
+
+#[test]
+fn hegota1_initcode_deposits_the_delegation_setselfdelegate_records() {
+    let delegate = Address::repeat_byte(0x5d);
+    let mut record = push20(delegate);
+    record.push(0xa7);
+
+    let (r, made) = create_in_frame(record.clone(), &[]);
+    assert_eq!(r.code(made), retired(delegate));
+
+    let mut via_helper = vec![0x5f, 0x5f, 0x5f, 0x5f];
+    via_helper.extend(push20(Address::with_last_byte(0xe8)));
+    via_helper.extend_from_slice(&[0x5a, 0xf4, 0x50]);
+
+    let stops = [&via_helper[..], &[0x00]].concat();
+    let (r, made) = create_in_frame(stops, &record);
+    assert_eq!(r.code(made), retired(delegate));
+
+    let returns_code = [&via_helper[..], &[0x60, 0x01, 0x5f, 0xf3]].concat();
+    let (_, made) = create_in_frame(returns_code, &record);
+    assert_eq!(made, Address::ZERO);
 }

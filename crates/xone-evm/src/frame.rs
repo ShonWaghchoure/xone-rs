@@ -38,6 +38,8 @@ pub mod gas {
     /// `TX_FRAME_FLOOR_PER_BYTE`: `4 * TOKEN_FLOOR`.
     pub const TX_FRAME_FLOOR_PER_BYTE: u64 = 4 * TOKEN_FLOOR;
     pub const TX_MAX_GAS_LIMIT: u64 = 16_777_216;
+    pub const TX_MAX_TOTAL_GAS_LIMIT: u64 = 4_294_967_295;
+    pub const TX_FRAME_PROOF_FLOOR_PER_BYTE: u64 = 48;
     pub const COST_PER_STATE_BYTE: u64 = 1_530;
     /// `StateGasCosts.NEW_ACCOUNT`.
     pub const NEW_ACCOUNT: u64 = 120 * COST_PER_STATE_BYTE;
@@ -64,6 +66,10 @@ pub enum Profile {
     /// Only a genesis that sets [`xone_chainspec::LEAN_SPHINCS_SET_KEY`] to `"160"` selects it. Its
     /// sizes are lean-sphincs'; EIP-8141 has not pinned them, and its gas is a target (OPEN).
     Hegota0Lean160,
+    /// `hegota-devnet-1` EIP-8141 frame profile ([`xone_chainspec::HEGOTA_DEVNET1_TIME_KEY`]):
+    /// 160-bit leanSPHINCS with 40-byte SHAKE256 signing and no `TXPARAM(8)`, and
+    /// length-prefixed claims.
+    Hegota1,
 }
 
 impl Profile {
@@ -71,13 +77,22 @@ impl Profile {
     pub const fn lean_sphincs(self) -> &'static crate::frame_sphincs::Params {
         match self {
             Self::Hegota0 => &crate::frame_sphincs::LEAN_SPHINCS_144,
-            Self::Hegota0Lean160 => &crate::frame_sphincs::LEAN_SPHINCS_160,
+            Self::Hegota0Lean160 | Self::Hegota1 => &crate::frame_sphincs::LEAN_SPHINCS_160,
         }
     }
 
-    /// Whether the payload and frame rules are hegota-devnet-0's (true for every profile today).
+    /// Whether this profile signs with the 40-byte SHAKE256 digest and removes `TXPARAM(8)`.
+    pub const fn uses_shake256_40(self) -> bool {
+        matches!(self, Self::Hegota0Lean160 | Self::Hegota1)
+    }
+
+    pub const fn length_prefixed_claims(self) -> bool {
+        matches!(self, Self::Hegota1)
+    }
+
+    /// Whether the payload and frame wire rules are the hegota family's.
     pub const fn hegota0_frames(self) -> bool {
-        matches!(self, Self::Hegota0 | Self::Hegota0Lean160)
+        matches!(self, Self::Hegota0 | Self::Hegota0Lean160 | Self::Hegota1)
     }
 }
 
@@ -314,9 +329,10 @@ impl FrameTx {
     /// [`Self::signature_hash_40`]; [`Profile::Hegota0`] keeps `keccak256(signing_preimage)`, so
     /// blocks and fixture vectors of that profile keep their hashes.
     pub fn signature_hash(&self) -> B256 {
-        match self.profile {
-            Profile::Hegota0Lean160 => B256::from_slice(&self.signature_hash_40()[..32]),
-            Profile::Hegota0 => keccak256(self.signing_preimage()),
+        if self.profile.uses_shake256_40() {
+            B256::from_slice(&self.signature_hash_40()[..32])
+        } else {
+            keccak256(self.signing_preimage())
         }
     }
 
@@ -340,6 +356,9 @@ impl FrameTx {
 
     /// Identifying hash: `keccak(0x06 || rlp([sig_hash, witness_hash]))`.
     pub fn identifying_hash(&self) -> B256 {
+        if self.profile.length_prefixed_claims() {
+            return self.signature_hash();
+        }
         let mut payload = Vec::new();
         self.signature_hash().encode(&mut payload);
         self.witness_hash().encode(&mut payload);
@@ -425,10 +444,15 @@ fn rlp_list(out: &mut Vec<u8>, payload: &[u8]) {
 }
 
 /// One frame as the RLP list `[mode, flags, to, [execution, state], value, data]`.
-fn write_frame(f: &Frame, elide: bool, out: &mut Vec<u8>) {
+fn write_frame(f: &Frame, elide: Option<Profile>, out: &mut Vec<u8>) {
     let mut one = Vec::new();
     f.mode.byte().encode(&mut one);
-    f.flags.encode(&mut one);
+    let elided_claim = elide
+        .filter(|p| p.length_prefixed_claims() && f.mode == Mode::Proof)
+        .and_then(|_| claim_len(&f.data));
+    elided_claim
+        .map_or(f.flags, |_| f.flags | ELIDED)
+        .encode(&mut one);
     match f.to {
         Some(a) => a.encode(&mut one),
         None => Bytes::new().encode(&mut one),
@@ -438,7 +462,12 @@ fn write_frame(f: &Frame, elide: bool, out: &mut Vec<u8>) {
     f.state_gas.encode(&mut limits);
     rlp_list(&mut one, &limits);
     f.value.encode(&mut one);
-    if elide && f.mode == Mode::Proof {
+    if let Some(end) = elided_claim {
+        let mut data = f.data[..end].to_vec();
+        let proof = u32::try_from(f.data.len() - end).unwrap_or(u32::MAX);
+        data.extend_from_slice(&proof.to_be_bytes());
+        Bytes::from(data).encode(&mut one);
+    } else if elide.is_some_and(|p| !p.length_prefixed_claims()) && f.mode == Mode::Proof {
         write_elided_claim(&mut one, f);
     } else {
         f.data.encode(&mut one);
@@ -456,7 +485,7 @@ fn write_payload(tx: &FrameTx, elide: bool, out: &mut Vec<u8>) {
     tx.sender.encode(&mut body);
     let mut frames = Vec::new();
     for f in &tx.frames {
-        write_frame(f, elide, &mut frames);
+        write_frame(f, elide.then_some(tx.profile), &mut frames);
     }
     rlp_list(&mut body, &frames);
     let mut fees = Vec::new();
@@ -483,6 +512,20 @@ fn write_elided_claim(out: &mut Vec<u8>, f: &Frame) {
     rlp_list(out, &body);
 }
 
+const ELIDED: u8 = 0x40;
+const CLAIM_FIELD: std::ops::RangeInclusive<usize> = 32..=64;
+
+pub fn claim_len(data: &[u8]) -> Option<usize> {
+    let (&k, &m) = (data.first()?, data.get(1)?);
+    let (k, m) = (usize::from(k), usize::from(m));
+    let end = 2 + k + m;
+    (CLAIM_FIELD.contains(&k)
+        && CLAIM_FIELD.contains(&m)
+        && data.len() >= end
+        && data[2..2 + k].iter().any(|b| *b != 0))
+    .then_some(end)
+}
+
 /// Static rules of a `PROOF` frame (EIP-8141 constraints). Other modes are unchanged.
 fn check_proof_frame(tx: &FrameTx, i: usize, f: &Frame) -> Result<(), FrameError> {
     if f.mode != Mode::Proof {
@@ -502,6 +545,11 @@ fn check_proof_frame(tx: &FrameTx, i: usize, f: &Frame) -> Result<(), FrameError
         return Err(FrameError::Format("proof frame value"));
     }
     let data = f.data.as_ref();
+    if tx.profile.length_prefixed_claims() {
+        return claim_len(data)
+            .map(|_| ())
+            .ok_or(FrameError::Format("proof frame claim"));
+    }
     let Some((key, msg)) = data.get(..32).zip(data.get(32..64)) else {
         return Err(FrameError::Format("proof frame key"));
     };
@@ -517,8 +565,12 @@ fn check_proof_frame(tx: &FrameTx, i: usize, f: &Frame) -> Result<(), FrameError
 /// `count_tokens_in_data`.
 /// EIP-8141 `frame_data_tokens` of a proof frame: the claim as usual, the proof as if all of it
 /// were non-zero, since only its length is committed by the signature hash.
-fn proof_tokens(d: &[u8]) -> u64 {
-    let claim = d.len().min(64);
+fn proof_tokens(profile: Profile, d: &[u8]) -> u64 {
+    let claim = if profile.length_prefixed_claims() {
+        claim_len(d).unwrap_or(d.len())
+    } else {
+        d.len().min(64)
+    };
     tokens(&d[..claim]) + n(d.len() - claim) * 4
 }
 
@@ -548,25 +600,36 @@ pub struct Intrinsic {
 /// floor prices every byte of every frame as encoded at [`gas::TX_FRAME_FLOOR_PER_BYTE`].
 fn intrinsic_hegota0(tx: &FrameTx) -> Intrinsic {
     let (mut toks, mut content, mut value_gas) = (0u64, 0u64, 0u64);
+    let mut protocol_proof = 0u64;
     for f in &tx.frames {
+        if tx.profile.length_prefixed_claims()
+            && f.mode == Mode::Proof
+            && f.to
+                .is_some_and(|a| crate::frame_claim::is_protocol_verifier_on(tx.profile, a))
+        {
+            protocol_proof += claim_len(&f.data).map_or(0, |end| n(f.data.len() - end));
+        }
         toks += if f.mode == Mode::Proof {
-            proof_tokens(&f.data)
+            proof_tokens(tx.profile, &f.data)
         } else {
             tokens(&f.data)
         };
         let mut enc = Vec::new();
-        write_frame(f, false, &mut enc);
+        write_frame(f, None, &mut enc);
         content += n(enc.len());
         if !f.value.is_zero() && f.to.is_some_and(|a| a != tx.sender) {
             value_gas += gas::TX_VALUE_COST;
         }
     }
+    let base = gas::TX_FRAME_INTRINSIC;
     Intrinsic {
-        execution: gas::TX_FRAME_INTRINSIC
+        execution: base
             + n(tx.frames.len()) * gas::TX_PER_FRAME
             + value_gas
             + toks * gas::TOKEN_STANDARD,
-        calldata_floor: gas::TX_FRAME_INTRINSIC + content * gas::TX_FRAME_FLOOR_PER_BYTE,
+        calldata_floor: base
+            + (content - protocol_proof) * gas::TX_FRAME_FLOOR_PER_BYTE
+            + protocol_proof * gas::TX_FRAME_PROOF_FLOOR_PER_BYTE,
     }
 }
 
@@ -595,10 +658,15 @@ pub fn validate(tx: &FrameTx) -> Result<Checked, FrameError> {
     if tx.nonce_seq == MAX_NONCE_SEQ {
         return Err(FrameError::NonceMax);
     }
-    if big(&tx.max_fee).is_none() {
+    let fee_bytes = if tx.profile.length_prefixed_claims() {
+        16
+    } else {
+        32
+    };
+    if tx.max_fee.len() > fee_bytes {
         return Err(FrameError::MaxFeeOverflow);
     }
-    if big(&tx.max_priority_fee).is_none() {
+    if tx.max_priority_fee.len() > fee_bytes {
         return Err(FrameError::PriorityOverflow);
     }
     if tx.blob_hashes.len() > BLOB_COUNT_LIMIT {
@@ -618,7 +686,8 @@ pub fn validate(tx: &FrameTx) -> Result<Checked, FrameError> {
         exec = exec.saturating_add(f.execution_gas);
         state = state.saturating_add(f.state_gas);
         total += u128::from(f.execution_gas) + u128::from(f.state_gas);
-        if total > u128::from(u64::MAX) {
+        // hegota-devnet-1 reports it as the total gas cap, below
+        if total > u128::from(u64::MAX) && !tx.profile.length_prefixed_claims() {
             return Err(FrameError::Format("total frame gas overflows"));
         }
         check_proof_frame(tx, i, f)?;
@@ -658,7 +727,10 @@ pub fn validate(tx: &FrameTx) -> Result<Checked, FrameError> {
         .execution
         .saturating_add(exec)
         .max(intrinsic.calldata_floor);
-    if cap_usage > gas::TX_MAX_GAS_LIMIT {
+    if cap_usage > gas::TX_MAX_GAS_LIMIT
+        || (tx.profile.length_prefixed_claims()
+            && cap_usage.saturating_add(state) > gas::TX_MAX_TOTAL_GAS_LIMIT)
+    {
         return Err(FrameError::GasCap);
     }
     Ok(Checked {

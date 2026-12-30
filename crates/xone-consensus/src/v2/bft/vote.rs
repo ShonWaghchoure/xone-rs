@@ -57,18 +57,20 @@ pub(super) fn on_proposal<S: Scheme, C: Chain>(
             &info,
             qc.proposed_block_info.round,
         ) {
-            let digest = vote_digest(&info, epoch.gap);
-            let intent = Intent::vote(
-                info.round,
-                digest,
-                qc.proposed_block_info.round,
-                extends_lock,
-            );
-            let out = Outbound::Vote {
-                info: info.clone(),
-                gap: epoch.gap,
-            };
-            m.authorize(intent, out, fx);
+            if m.pq_sign_ready(c, Role::Vote, epoch.gap) {
+                let digest = vote_digest(&info, epoch.gap);
+                let intent = Intent::vote(
+                    info.round,
+                    digest,
+                    qc.proposed_block_info.round,
+                    extends_lock,
+                );
+                let out = Outbound::Vote {
+                    info: info.clone(),
+                    gap: epoch.gap,
+                };
+                m.authorize(intent, out, fx);
+            }
         }
     }
     // votes that came before the block can make its QC now (geth waits for one more vote, `vote.go:189`)
@@ -134,6 +136,9 @@ pub(super) fn on_vote<S: Scheme, C: Chain>(
     };
     m.verified = true;
     let (info, gap) = (v.proposed_block_info.clone(), v.gap_number);
+    m.relayable = from.is_none()
+        || m.votes_relayed
+            .admit(m.round, info.round, signer, 0, &alloy_rlp::encode(&v));
     let held = m.votes.entries(info.round).find(|(a, _)| **a == signer);
     if let Some((_, h)) = held {
         let first = h.proposed_block_info.hash;

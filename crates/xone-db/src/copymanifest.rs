@@ -106,6 +106,18 @@ pub fn list_files(dir: &Path) -> Result<Vec<String>, CopyError> {
                 walk(base, &p, out)?;
             } else if ft.is_file() && !skip_copy_name(&name) {
                 out.push(name);
+            } else if ft.is_symlink()
+                && name.starts_with("static/")
+                && (name.ends_with(".seg") || name.ends_with(".seg.v2"))
+            {
+                // a chunk evicted to the cold volume: leaving it out would make a short copy
+                if !p.is_file() {
+                    return Err(io_err(format!(
+                        "{}: the cold volume is not available",
+                        p.display()
+                    )));
+                }
+                out.push(name);
             }
         }
         Ok(())

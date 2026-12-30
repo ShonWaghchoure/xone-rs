@@ -35,6 +35,10 @@ fn sender() -> Address {
 
 /// A signed EIP-155 legacy transaction with no value and no data.
 fn signed(to: Address, nonce: u64, chain_id: u64) -> Bytes {
+    signed_call(to, nonce, chain_id, U256::ZERO, Bytes::new())
+}
+
+fn signed_call(to: Address, nonce: u64, chain_id: u64, value: U256, data: Bytes) -> Bytes {
     #[derive(alloy_rlp::RlpEncodable)]
     struct L {
         nonce: u64,
@@ -52,8 +56,8 @@ fn signed(to: Address, nonce: u64, chain_id: u64) -> Bytes {
         gas_price: FEE,
         gas: 500_000,
         to,
-        value: U256::ZERO,
-        data: Bytes::new(),
+        value,
+        data,
         v: U256::from(chain_id),
         r: U256::ZERO,
         s: U256::ZERO,
@@ -68,8 +72,7 @@ fn signed(to: Address, nonce: u64, chain_id: u64) -> Bytes {
     alloy_rlp::encode(&l).into()
 }
 
-/// The devnet with Prague and Amsterdam from block 0, as QNet 5051 has from block 1,750, and
-/// `row` as its `receiptGasFixBlock`.
+/// The devnet with Prague and Amsterdam from block 0 and `row` as its `receiptGasFixBlock`.
 fn spec(row: ForkBlock) -> ChainSpec {
     let mut s = xone_chainspec::devnet();
     s.eip1559 = ForkBlock::At(0);
@@ -79,9 +82,7 @@ fn spec(row: ForkBlock) -> ChainSpec {
     s
 }
 
-/// Block `N`, the 65,656 shape: two sign transactions, a call that writes a new storage word,
-/// then two more sign transactions.
-fn run(spec: &ChainSpec) -> BlockOutcome {
+fn funded_world(code: Bytes) -> World {
     let mut w = World::default();
     w.accounts.insert(
         sender(),
@@ -90,7 +91,6 @@ fn run(spec: &ChainSpec) -> BlockOutcome {
             ..Account::default()
         },
     );
-    let code = Bytes::from_static(&STORE);
     w.accounts.insert(
         STORER,
         Account {
@@ -100,20 +100,30 @@ fn run(spec: &ChainSpec) -> BlockOutcome {
         },
     );
     w.codes.insert(keccak256(&code), code);
-    let base_fee = xone_evm::basefee::base_fee_for_block(spec, N).map(U256::from);
+    w
+}
+
+fn execute(spec: &ChainSpec, w: &World, number: u64, body: &Body) -> BlockOutcome {
+    let base_fee = xone_evm::basefee::base_fee_for_block(spec, number).map(U256::from);
     let parent = Header {
-        number: N - 1,
+        number: number - 1,
         gas_limit: 30_000_000,
         ..Header::default()
     };
     let header = Header {
         parent_hash: parent.hash(),
-        number: N,
+        number,
         gas_limit: 30_000_000,
-        timestamp: N,
+        timestamp: number,
         base_fee,
         ..Header::default()
     };
+    execute_unsealed(spec, w, &header, Address::ZERO, body, &parent, w).expect("the block executes")
+}
+
+/// Block `N`, the 65,656 shape: two sign transactions, a call that writes a new storage word,
+/// then two more sign transactions.
+fn run(spec: &ChainSpec) -> BlockOutcome {
     let id = spec.chain_id;
     let body = Body {
         transactions: vec![
@@ -125,9 +135,115 @@ fn run(spec: &ChainSpec) -> BlockOutcome {
         ],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
-    execute_unsealed(spec, &w, &header, Address::ZERO, &body, &parent, &w)
-        .expect("the block executes")
+    execute(spec, &funded_world(Bytes::from_static(&STORE)), N, &body)
+}
+
+fn qnet_fixture() -> ChainSpec {
+    let mut spec = xone_chainspec::qnet();
+    // No quorum certificates or reward history in this single-transaction fixture.
+    spec.xdpos.v2 = None;
+    spec.xdpos.reward_checkpoint = 10_000;
+    spec
+}
+
+/// EIP-7708. STOP emits no contract logs, so the only possible log is the transfer.
+#[test]
+fn qnet_transfer_logs_start_at_amsterdam() {
+    let spec = qnet_fixture();
+    let world = funded_world(Bytes::from_static(&[0x00]));
+    let from = sender();
+    for (to, value) in [
+        (STORER, U256::from(1)),
+        (STORER, U256::ZERO),
+        (from, U256::from(1)),
+    ] {
+        let body = Body {
+            transactions: vec![signed_call(to, 0, spec.chain_id, value, Bytes::new())],
+            ..Body::default()
+        };
+        for number in [4_499, 4_500] {
+            let out = execute(&spec, &world, number, &body);
+            let receipt = out.receipts.first().unwrap();
+            assert!(receipt.success);
+            let emits = number == 4_500 && to == STORER && !value.is_zero();
+            assert_eq!(
+                receipt.logs.len(),
+                usize::from(emits),
+                "block {number}, to {to}, value {value}"
+            );
+            if emits {
+                let log = &receipt.logs[0];
+                assert_eq!(
+                    log.address,
+                    alloy_primitives::address!("fffffffffffffffffffffffffffffffffffffffe")
+                );
+                assert_eq!(
+                    log.data.topics(),
+                    &[
+                        keccak256("Transfer(address,address,uint256)"),
+                        from.into_word(),
+                        to.into_word()
+                    ]
+                );
+                assert_eq!(log.data.data.as_ref(), &value.to_be_bytes::<32>());
+            }
+        }
+    }
+}
+
+/// EIP-7976. STOP consumes no execution gas, so the calldata floor sets both totals.
+#[test]
+fn qnet_calldata_floor_sets_receipt_and_header_gas_at_amsterdam() {
+    let spec = qnet_fixture();
+    let world = funded_world(Bytes::from_static(&[0x00]));
+    for (byte, before) in [(0, 31_000), (1, 61_000)] {
+        let data = Bytes::from(vec![byte; 1_000]);
+        let body = Body {
+            transactions: vec![signed_call(STORER, 0, spec.chain_id, U256::ZERO, data)],
+            ..Body::default()
+        };
+        for (number, floor) in [(4_499, before), (4_500, 79_000)] {
+            let out = execute(&spec, &world, number, &body);
+            let receipt = out.receipts.first().unwrap();
+            assert!(receipt.success);
+            assert_eq!(receipt.gas_used, floor, "block {number}, byte {byte}");
+            assert_eq!(out.gas_used, floor, "block {number}, byte {byte}");
+        }
+    }
+}
+
+/// EIP-7778. Clearing a nonzero slot costs the same up front as overwriting it.
+/// Only the clear earns a refund. Amsterdam keeps that refund out of the header.
+#[test]
+fn qnet_amsterdam_excludes_storage_refunds_from_block_gas() {
+    let spec = qnet_fixture();
+    let body = Body {
+        transactions: vec![signed(STORER, 0, spec.chain_id)],
+        ..Body::default()
+    };
+    let store = |number, value| {
+        let mut code = STORE;
+        code[1] = value;
+        let mut w = funded_world(Bytes::from(code.to_vec()));
+        w.slots.insert((STORER, B256::ZERO), U256::from(2));
+        let out = execute(&spec, &w, number, &body);
+        let receipt = out.receipts.first().unwrap();
+        assert!(receipt.success);
+        assert_eq!(receipt.gas_used, receipt.cumulative_gas_used);
+        (out.gas_used, receipt.gas_used)
+    };
+    for number in [4_499, 4_500] {
+        let (gross, overwrite) = store(number, 1);
+        let (header, clear) = store(number, 0);
+        assert_eq!(gross, overwrite);
+        assert!(
+            clear < overwrite,
+            "the clear must earn a refund at {number}"
+        );
+        assert_eq!(header, if number == 4_499 { clear } else { gross });
+    }
 }
 
 fn cumulative(out: &BlockOutcome) -> Vec<u64> {

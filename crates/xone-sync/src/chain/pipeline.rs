@@ -142,11 +142,14 @@ impl<S: Store, B: StateRead> StateRead for WaitingRoot<S, B> {
     fn storage(&self, address: alloy_primitives::Address, slot: B256) -> alloy_primitives::U256 {
         self.inner.storage(address, slot)
     }
+    fn read_failed(&self) -> bool {
+        self.inner.read_failed()
+    }
     fn root_with(&self, diff: &StateDiff) -> Result<B256, Missing> {
         match self.inner.root_with(diff) {
             Ok(r) => Ok(r),
             Err(Missing::NoRoot) => {
-                self.pipeline.flush().map_err(|_| Missing::NoRoot)?;
+                self.pipeline.flush().map_err(|_| Missing::ReadFailed)?;
                 super::lock_rank::assert_store_before_history();
                 let g = self.store.read().unwrap_or_else(PoisonError::into_inner);
                 let root = g.state_at(self.parent)?.root_with(diff);
@@ -154,6 +157,52 @@ impl<S: Store, B: StateRead> StateRead for WaitingRoot<S, B> {
             }
             Err(e) => Err(e),
         }
+    }
+}
+
+/// Published head pinned on its committed tables, plus the diff of the block in flight, read with
+/// no store lock: the import thread executes N+1 while N's commit takes the store's write lock.
+/// The root is computed under a short read lock: over the head plus N's diff while N is still in
+/// flight, on a scratch copy of the head trie (N's commit then finds no held diff of N+1), or on
+/// N's own post-state once N published.
+struct PinnedOverlay<S> {
+    inner: OverlayRead<Box<dyn StateRead + Send>>,
+    parent: B256,
+    grand: B256,
+    parent_diff: StateDiff,
+    store: Arc<RwLock<S>>,
+}
+
+impl<S: Store> StateRead for PinnedOverlay<S> {
+    fn account(&self, address: alloy_primitives::Address) -> Option<xone_state::Account> {
+        self.inner.account(address)
+    }
+    fn storage(&self, address: alloy_primitives::Address, slot: B256) -> alloy_primitives::U256 {
+        self.inner.storage(address, slot)
+    }
+    fn read_failed(&self) -> bool {
+        self.inner.read_failed()
+    }
+    fn root_with(&self, diff: &StateDiff) -> Result<B256, Missing> {
+        self.root_with_side(diff)
+    }
+    fn root_with_side(&self, diff: &StateDiff) -> Result<B256, Missing> {
+        super::lock_rank::assert_store_before_history();
+        let g = self.store.read().unwrap_or_else(PoisonError::into_inner);
+        let head = g.head().1;
+        if head == self.grand {
+            if let Some(r) = g.root_detached_over(self.grand, &self.parent_diff, diff) {
+                return r;
+            }
+            let view = g
+                .state_with(self.grand, &self.parent_diff)
+                .ok_or(Missing::NoRoot)?;
+            return view.root_with_side(diff);
+        }
+        if head == self.parent {
+            return g.state_at(self.parent)?.root_with(diff);
+        }
+        Err(Missing::Block(self.parent))
     }
 }
 
@@ -227,9 +276,13 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: super::HeaderCheck> 
         if let Some((h, parent, diff)) = self.inflight_block().filter(|(h, _, _)| *h == hash) {
             let g = self.rd();
             if g.head().1 == parent && h == hash {
+                let before = g.failed_reads();
                 if let Some(view) = g.state_with(parent, &diff) {
                     f(&*view);
-                    return Ok(());
+                    return match g.failed_reads() != before || view.read_failed() {
+                        true => Err(Missing::ReadFailed),
+                        false => Ok(()),
+                    };
                 }
             }
         }
@@ -243,6 +296,32 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: super::HeaderCheck> 
         self.inflight_parent_diff(parent)
     }
 
+    /// Whether the head state is read from the tables on disk.
+    pub(crate) fn state_on_disk(&self) -> bool {
+        self.rd().state_on_disk()
+    }
+
+    /// [`Self::parent_view_with_overlay`] on the disk state: the same pinned head plus the parent's
+    /// diff, whose root does not wait for the parent's publication and leaves no held diff behind.
+    pub(crate) fn pinned_overlay(
+        &self,
+        parent: B256,
+        grand: B256,
+        diff: StateDiff,
+    ) -> Result<Box<dyn StateRead + Send>, Missing> {
+        let base = self.rd().snapshot_state(grand)?;
+        Ok(Box::new(PinnedOverlay {
+            inner: OverlayRead {
+                base,
+                diffs: vec![diff.clone()],
+            },
+            parent,
+            grand,
+            parent_diff: diff,
+            store: Arc::clone(&self.store),
+        }))
+    }
+
     /// Parent state for execution while the parent commits: a snapshot of the published head plus the parent's
     /// diff; `root_with` waits for publication.
     pub(crate) fn parent_view_with_overlay(
@@ -250,14 +329,8 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: super::HeaderCheck> 
         parent: B256,
         published: B256,
         diff: StateDiff,
-    ) -> Result<Box<dyn StateRead + Send>, InsertError> {
-        let base = self
-            .rd()
-            .snapshot_state(published)
-            .map_err(|_| InsertError::UnknownParent {
-                number: 0,
-                parent: published,
-            })?;
+    ) -> Result<Box<dyn StateRead + Send>, Missing> {
+        let base = self.rd().snapshot_state(published)?;
         Ok(Box::new(WaitingRoot {
             inner: OverlayRead {
                 base,

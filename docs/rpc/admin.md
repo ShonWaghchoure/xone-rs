@@ -76,6 +76,20 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"admin_bannedPeers","params":[]}'
 ```
 
+## `admin_beaconLightStatus`
+
+- Class: C0 (1 units, 2 s)
+- Parameters: none
+- Result: `{"enabled":false}` without the in-process beacon light client. Otherwise `enabled` is true. `checkpointRoot` identifies the saved or configured checkpoint used at bootstrap. `finalizedSlot`, `finalizedRoot`, `finalizedExecutionBlock` and `syncCommitteePeriod` describe the verified beacon state, even if execution sync is behind. These fields are null until bootstrap succeeds. `optimisticSlot` and `optimisticRoot` are null unless `--beacon.light.head` has verified a newer head. Roots are 0x-prefixed 32-byte hex strings. Numbers are JSON integers. `lastUpdateUnix` is the local time in seconds of the last verified bootstrap or update, or null before verification.
+- Errors: `-32601` without the admin namespace, `-32602` for extra arguments. Bootstrap or poll failures appear in `lastError` alongside the last verified values. A successful bootstrap or clean poll clears the error.
+
+Example:
+
+```sh
+curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"admin_beaconLightStatus","params":[]}'
+```
+
 ## `admin_chainStatus`
 
 - Class: C0 (1 units, 2 s)
@@ -480,6 +494,20 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"admin_peerDiagnostics","params":[]}'
 ```
 
+## `admin_peerScores`
+
+- Class: C1 (5 units, 10 s)
+- Parameters: none
+- Result: JSON-RPC result for this method (shape is method-specific)
+- Errors: the common set above; `-32000` when the block or state is outside the retained window
+
+Example:
+
+```sh
+curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"admin_peerScores","params":[]}'
+```
+
 ## `admin_peers`
 
 - Class: C1 (5 units, 10 s)
@@ -496,7 +524,7 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
 
 ## `admin_prune`
 
-- Class: C0 (1 units, 2 s)
+- Class: C1 (5 units, 10 s)
 - Parameters: none
 - Result: JSON-RPC result for this method (shape is method-specific)
 - Errors: the common set above; `-32000` when the block or state is outside the retained window
@@ -808,6 +836,20 @@ Example:
 ```sh
 curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"admin_stopWS","params":[]}'
+```
+
+## `admin_storageStats`
+
+- Class: C1 (5 units, 10 s)
+- Parameters: none
+- Result: JSON-RPC result for this method (shape is method-specific)
+- Errors: the common set above; `-32000` when the block or state is outside the retained window
+
+Example:
+
+```sh
+curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"admin_storageStats","params":[]}'
 ```
 
 ## `admin_syncDiagnostics`

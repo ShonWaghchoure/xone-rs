@@ -440,6 +440,8 @@ pub fn halt_top_frame<T: Tracer>(t: &mut T, rules: &XdcRules, cap: u64, tx: &TxI
         output: &Bytes::new(),
         gas_left: 0,
         created: None,
+        state_gas: 0,
+        state_spilled: 0,
     });
 }
 

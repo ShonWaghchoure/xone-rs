@@ -446,6 +446,41 @@ impl Message {
     }
 }
 
+/// Why a storage answer ended, for the log of a storage download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageEnd {
+    /// No slots and no proof: a busy refusal, or a peer without the data.
+    Empty,
+    /// The slots reached the byte budget of the request that was sent.
+    Budget,
+    /// The accounts of the request ended below the byte budget.
+    AccountsDone,
+}
+
+/// Slot bytes of a storage answer, counted as the server counts them against its budget: the
+/// 32-byte hash and the value of each slot.
+pub fn storage_slot_bytes(answer: &StorageRanges) -> u64 {
+    answer
+        .slots
+        .iter()
+        .flatten()
+        .map(|s| 32 + u64::try_from(s.body.len()).unwrap_or(u64::MAX))
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Why the storage answer ended, for a request sent with byte budget sent_bytes. The server
+/// starts no new account once its slots reach the budget and cuts a range only past it, so an
+/// answer whose slots stay below the budget ended because its accounts (or its range) ended.
+pub fn storage_end(answer: &StorageRanges, sent_bytes: u64) -> StorageEnd {
+    if answer.slots.iter().all(Vec::is_empty) && answer.proof.is_empty() {
+        StorageEnd::Empty
+    } else if storage_slot_bytes(answer) >= sent_bytes {
+        StorageEnd::Budget
+    } else {
+        StorageEnd::AccountsDone
+    }
+}
+
 fn list_into(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
     let mut p = Vec::new();
     f(&mut p);
@@ -646,5 +681,44 @@ mod tests {
             access_lists(nested(MAX_ACCESS_LIST_DEPTH + 1)),
             Err(TOO_DEEP)
         );
+    }
+
+    fn slot(body_len: usize) -> StorageData {
+        StorageData {
+            hash: B256::ZERO,
+            body: vec![0u8; body_len].into(),
+        }
+    }
+
+    #[test]
+    fn a_storage_answer_ends_at_the_budget_when_its_slots_reach_it() {
+        let budget = 64 * 1024;
+        // 1024 slots of 32-byte hash + 32-byte value = 64 KiB
+        let full = StorageRanges {
+            id: 1,
+            slots: vec![vec![slot(32); 1024]],
+            proof: vec![vec![0xc0].into()],
+        };
+        assert_eq!(storage_slot_bytes(&full), budget);
+        assert_eq!(storage_end(&full, budget), StorageEnd::Budget);
+        let small = StorageRanges {
+            id: 1,
+            slots: vec![vec![slot(32); 100]],
+            proof: vec![],
+        };
+        assert_eq!(storage_end(&small, budget), StorageEnd::AccountsDone);
+        let empty = StorageRanges {
+            id: 1,
+            slots: vec![],
+            proof: vec![],
+        };
+        assert_eq!(storage_end(&empty, budget), StorageEnd::Empty);
+        // a proven empty range is not a refusal
+        let proven_empty = StorageRanges {
+            id: 1,
+            slots: vec![],
+            proof: vec![vec![0xc0].into()],
+        };
+        assert_eq!(storage_end(&proven_empty, budget), StorageEnd::AccountsDone);
     }
 }

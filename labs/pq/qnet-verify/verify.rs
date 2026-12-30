@@ -23,18 +23,27 @@ use serde_json::Value;
 pub const CHAIN_ID: u64 = 5051;
 /// Genesis hash of QNet, as in `crates/xone-chainspec/genesis/qnet-forks.json`.
 pub const GENESIS_HASH: B256 =
+    b256!("49c4c4928a2cda5bb846c4e12b36f916812b5d81bc6247a75f8a7f5baebcb294");
+/// The earlier reset used the same candidate registry. Accept its captures offline only.
+const RESET_GENESIS: B256 =
+    b256!("71de95836cf737a797ee11a96001a81140b74b4956ea12ce563c10505117fe8a");
+/// Only offline captures made before the reset use the old role registry.
+const LEGACY_GENESIS: B256 =
     b256!("cffb1130d4226cb6864ae75ad61e6990a8266bd2051127dc426fa620cf5303e6");
 /// XDPoS epoch and gap of QNet (blocks).
 pub const EPOCH: u64 = 900;
 pub const GAP: u64 = 450;
 /// `pqConsensusBlock` of the QNet genesis: an epoch whose switch block is below it is classical.
-pub const PQ_CONSENSUS_BLOCK: u64 = 2700;
+pub const PQ_CONSENSUS_BLOCK: u64 = 6300;
 /// `certificateThreshold` of every V2 config of the QNet genesis.
 pub const CERT_THRESHOLD: f64 = 0.667;
-/// The role-key registry predeploy.
-pub const REGISTRY: Address = Address::new([
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x50, 0x51,
-]);
+/// QNet v0.5 standalone candidate registry.
+pub const REGISTRY: Address =
+    alloy_primitives::address!("000000000000000000000000000000000000009b");
+
+pub fn live_chain(chain_id: u64, genesis: B256) -> bool {
+    chain_id == CHAIN_ID && genesis == GENESIS_HASH
+}
 
 const SECP256K1: u16 = 0x0001;
 const ML_DSA_65: u16 = 0x0002;
@@ -402,6 +411,55 @@ pub enum Key {
     Revoked,
 }
 
+/// Slot 3 of the v0.5 registry (spec/consensus/pq-registry-a1.md, sections 2–3).
+/// The same candidate key signs seals and votes. Only fetch a fixed-size ML-DSA-65 key.
+pub fn candidate_key(
+    st: &dyn Storage,
+    block: u64,
+    validator: Address,
+    index: u64,
+) -> Result<Key, String> {
+    let mut preimage = [0u8; 64];
+    preimage[12..32].copy_from_slice(validator.as_slice());
+    preimage[63] = 3;
+    let base = keccak256(preimage);
+    let slots = [0, 1, 2, 3, 4, 5].map(|i| slot_plus(base, i));
+    let record = st.get(block, &slots)?;
+    if U256::from_be_bytes(record[0].0).bit(80) {
+        return Ok(Key::Revoked);
+    }
+    // A pending rotation takes precedence starting at its activation epoch.
+    for (header, data) in [(2, 5), (0, 4)] {
+        let word = U256::from_be_bytes(record[header].0);
+        let alg_id = word.wrapping_to::<u16>();
+        let activation = (word >> 16usize).wrapping_to::<u64>();
+        if alg_id == 0 || record[header + 1].is_zero() || activation > index {
+            continue;
+        }
+        if alg_id != ML_DSA_65 {
+            return Ok(Key::Active {
+                alg_id,
+                public_key: Vec::new(),
+            });
+        }
+        // Solidity long bytes store 2 * length + 1 in the slot and data at keccak256(slot).
+        if U256::from_be_bytes(record[data].0) != U256::from(2 * PQ_PK_LEN + 1) {
+            return Err("invalid candidate ML-DSA-65 public key length".into());
+        }
+        let start = keccak256(slots[data]);
+        let words: Vec<_> = (0..PQ_PK_LEN.div_ceil(32) as u64)
+            .map(|i| slot_plus(start, i))
+            .collect();
+        let public_key = st
+            .get(block, &words)?
+            .into_iter()
+            .flat_map(|w| w.0)
+            .collect();
+        return Ok(Key::Active { alg_id, public_key });
+    }
+    Ok(Key::Unregistered)
+}
+
 /// Reads the registry record pair of `(validator, role)` at `block` and picks the key valid in
 /// `index` (the later `valid_from` when both are). Head word: `alg_id << 128 | valid_from << 64 |
 /// valid_to` (`valid_to` exclusive, 0 open-ended); key words follow from `base + 1`.
@@ -481,8 +539,13 @@ impl Epoch {
     }
 
     /// Whether the epoch is hybrid (`pqConsensusBlock` rule).
-    pub fn hybrid(&self) -> bool {
-        self.switch_block >= PQ_CONSENSUS_BLOCK
+    pub fn hybrid(&self, genesis: B256) -> bool {
+        self.switch_block
+            >= if genesis == LEGACY_GENESIS {
+                2700
+            } else {
+                PQ_CONSENSUS_BLOCK
+            }
     }
 }
 
@@ -589,7 +652,13 @@ fn check_sig(
     legacy_digest: &B256,
     sig: &[u8],
 ) -> Result<Sig, String> {
-    let key = |who: Address| read_key(input.storage, epoch.gap_block(), who, role, epoch.index());
+    let key = |who: Address| {
+        if input.genesis_hash == LEGACY_GENESIS {
+            read_key(input.storage, epoch.gap_block(), who, role, epoch.index())
+        } else {
+            candidate_key(input.storage, epoch.gap_block(), who, epoch.index())
+        }
+    };
     match sig.len() {
         EC_LEN => {
             let who = match ecrecover(legacy_digest, sig) {
@@ -658,7 +727,11 @@ pub fn verify(input: &Input<'_>) -> Result<Report, String> {
     };
     r.push(
         "chain",
-        input.chain_id == CHAIN_ID && input.genesis_hash == GENESIS_HASH,
+        input.chain_id == CHAIN_ID
+            && matches!(
+                input.genesis_hash,
+                GENESIS_HASH | RESET_GENESIS | LEGACY_GENESIS
+            ),
         format!(
             "chain id {}, genesis {}",
             input.chain_id, input.genesis_hash
@@ -683,14 +756,14 @@ pub fn verify(input: &Input<'_>) -> Result<Report, String> {
     ] {
         r.push(
             name,
-            e.hybrid() && !e.masternodes.is_empty(),
+            e.hybrid(input.genesis_hash) && !e.masternodes.is_empty(),
             format!(
                 "switch block {}, {} masternodes, registry index {}, keys at the post-state of gap block {}{}",
                 e.switch_block,
                 e.masternodes.len(),
                 e.index(),
                 e.gap_block(),
-                if e.hybrid() { "" } else { " (classical epoch: out of scope)" }
+                if e.hybrid(input.genesis_hash) { "" } else { " (classical epoch: out of scope)" }
             ),
         );
     }

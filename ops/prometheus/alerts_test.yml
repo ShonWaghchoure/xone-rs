@@ -270,3 +270,47 @@ tests:
       - eval_time: 4m
         alertname: XonePqVerifyErrors
         exp_alerts: []
+  # The breaker opens, holds and closes; a one-minute blip and a node without the series stay quiet.
+  # The backlog sits at K = 10, passes it, then drains; a short excursion stays quiet.
+  - interval: 1m
+    input_series:
+      - series: 'xone_pq_epoch_prover_circuit_open{instance="tripped",job="xone"}'
+        values: '0x4 1x9 0x25'
+      - series: 'xone_pq_epoch_prover_circuit_open{instance="blip",job="xone"}'
+        values: '0x4 1 0x34'
+      - series: 'xone_pq_sidecar_unproven_epochs{instance="backlog",job="xone"}'
+        values: '10x14 11x14 2x10'
+      - series: 'xone_pq_sidecar_unproven_epochs{instance="at-limit",job="xone"}'
+        values: '10x40'
+      - series: 'xone_pq_sidecar_unproven_epochs{instance="short",job="xone"}'
+        values: '3x14 12x4 3x20'
+      - series: 'up{instance="no-pq",job="xone"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: XonePqEpochProverCircuitOpen
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: XonePqEpochProverCircuitOpen
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: tripped, job: xone}
+            exp_annotations:
+              summary: "tripped: epoch prover circuit breaker is open; the node has stopped taking proof work, check the prover logs"
+      - eval_time: 15m
+        alertname: XonePqEpochProverCircuitOpen
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: XonePqSidecarBacklog
+        exp_alerts: []
+      - eval_time: 24m
+        alertname: XonePqSidecarBacklog
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: XonePqSidecarBacklog
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: backlog, job: xone}
+            exp_annotations:
+              summary: "backlog: 11 stored sidecar epochs have no epoch proof (retention window is 10)"
+      - eval_time: 30m
+        alertname: XonePqSidecarBacklog
+        exp_alerts: []

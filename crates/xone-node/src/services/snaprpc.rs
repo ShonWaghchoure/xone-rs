@@ -238,6 +238,10 @@ pub(crate) fn start(
         Some(Err(e)) => return skip(e),
         a => a.and_then(Result::ok).unwrap_or_default(),
     };
+    let filter = match cfg.method_filter() {
+        Err(e) => return skip(e),
+        Ok(f) => f,
+    };
     if let Some(ns) = unknown_api(&stub.apis) {
         eprintln!(
             "WARN snap: --http.api names the unknown namespace `{ns}`: the sync-status RPC ignores it, \
@@ -252,6 +256,7 @@ pub(crate) fn start(
         jwt,
         prefix: cfg.http.rpc_prefix.clone(),
         acl,
+        filter,
     };
     let at = match super::rpc::listen_addr(&cfg.http.addr, cfg.http.port) {
         Ok(a) => a,
@@ -1006,6 +1011,29 @@ mod tests {
         );
         rt.shutdown_timeout(Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_method_filter_applies_without_a_jwt() {
+        let path = std::env::temp_dir().join(format!("xone-snaprpc-filter-{}", std::process::id()));
+        std::fs::write(&path, "deny net_version\n").unwrap();
+        let mut cfg = local_cfg();
+        cfg.rpc_method_filter = Some(path.clone());
+        let (rt, at) = start(&cfg, stub(&["eth", "net", "web3"])).expect("bound");
+        let call = |method: &str| {
+            post_with(
+                at,
+                "localhost",
+                "",
+                &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}"}}"#),
+            )
+        };
+        let r = call("net_version");
+        assert!(r.contains(r#""code":-32601"#), "{r}");
+        let r = call("eth_syncing");
+        assert!(r.contains("startingBlock"), "{r}");
+        rt.shutdown_timeout(Duration::from_secs(2));
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// Framing over HTTP: a chunked body is decoded, another transfer coding is 501, a body over

@@ -1,0 +1,45 @@
+# White paper v0.6 leaf rule vectors: leaf = (round - activation_round) * 4 + msg_type, checked arithmetic only.
+# columns: round, activation_round, slot, expected_literal, expected_pop_reserved
+#   slot: 0 = seal, 1 = vote, 2 = timeout, 3 = epoch attestation (differs from v0.5 stride-3: 0 = vote, 1 = timeout, 2 = seal)
+#   expected_literal: base_offset = 0 (literal Appendix B / Section 5.5 formula with stride 4, kept for comparison only)
+#   expected_pop_reserved: base_offset = 1 (leaf 0 reserved for proof of possession); the normative v0.6 value
+#   reject reasons: BeforeOrigin, UnassignedSlot, Overflow, PastLastLeaf
+#   activation_round (r0): the round of the quorum certificate in the activation switch block, plus one. That block is the
+#   first epoch-switch block at or above pqLeanSigConsensusBlock (spec/consensus/pq-v06-params.md, section 6).
+1791	1791	0	0	1
+1791	1791	1	1	2
+1791	1791	2	2	3
+1791	1791	3	3	4
+1791	1791	4	reject:UnassignedSlot	reject:UnassignedSlot
+1792	1791	0	4	5
+1792	1791	1	5	6
+1792	1791	2	6	7
+1792	1791	3	7	8
+1790	1791	0	reject:BeforeOrigin	reject:BeforeOrigin
+0	0	0	0	1
+0	0	1	1	2
+0	0	2	2	3
+0	0	3	3	4
+100	100	0	0	1
+100	100	1	1	2
+100	100	2	2	3
+100	100	3	3	4
+101	100	0	4	5
+101	100	1	5	6
+101	100	2	6	7
+101	100	3	7	8
+1073741923	100	0	4294967292	4294967293
+1073741923	100	1	4294967293	4294967294
+1073741923	100	2	4294967294	4294967295
+1073741923	100	3	4294967295	reject:PastLastLeaf
+1073741924	100	0	reject:PastLastLeaf	reject:PastLastLeaf
+1073741924	100	1	reject:PastLastLeaf	reject:PastLastLeaf
+4611686018427389694	1791	0	reject:PastLastLeaf	reject:PastLastLeaf
+4611686018427389695	1791	0	reject:Overflow	reject:Overflow
+989	990	2	reject:BeforeOrigin	reject:BeforeOrigin
+990	990	0	0	1
+990	990	2	2	3
+991	990	2	6	7
+992	990	0	8	9
+1079	990	3	359	360
+1080	990	0	360	361

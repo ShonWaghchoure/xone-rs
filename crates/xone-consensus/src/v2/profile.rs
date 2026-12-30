@@ -32,7 +32,7 @@ use xone_primitives::{BlockInfo, ExtraFieldsV2, Header, QuorumCert, TimeoutCert}
 use super::{
     bft::{Chain, EpochFacts},
     cert::{verify_qc_batched, verify_sync_info_tc_with, Scheme, Secp, TcContext},
-    epoch_switch::is_epoch_switch,
+    epoch_switch::seal_gap,
     Error,
 };
 
@@ -454,28 +454,9 @@ pub fn seal_signer(
     extra: &ExtraFieldsV2,
     parent_epoch_switch: u64,
 ) -> Result<Address, Error> {
-    let gap = seal_gap(spec, h, extra, parent_epoch_switch)?;
+    let gap = seal_gap(spec, h, parent_epoch_switch)?;
     let epoch =
         epoch_number(spec, extra.round).ok_or_else(|| pending(p, "the header's epoch number"))?;
     let intent = seal_intent(spec, extra.round, gap, epoch, spec.v2_sig_hash(h));
     scheme(spec, p, &intent).recover(&B256::ZERO, &h.validator)
-}
-
-/// The gap a seal of `h` is signed for: that of the epoch of the header, `parent_epoch_switch` being
-/// the switch block of the parent's epoch (used when `h` is not itself a switch block). The one function
-/// the verifier ([`seal_signer`]) and the proposer's signer both use.
-pub fn seal_gap(
-    spec: &ChainSpec,
-    h: &Header,
-    extra: &ExtraFieldsV2,
-    parent_epoch_switch: u64,
-) -> Result<u64, Error> {
-    let x = &spec.xdpos;
-    let v2 = x.v2.as_ref().ok_or(Error::NoV2)?;
-    let switch = match is_epoch_switch(v2, x.epoch, h.number, Some(extra))?.0 {
-        true => h.number,
-        false => parent_epoch_switch,
-    };
-    let base = switch - switch.checked_rem(x.epoch).unwrap_or(0);
-    Ok(base.saturating_sub(x.gap))
 }

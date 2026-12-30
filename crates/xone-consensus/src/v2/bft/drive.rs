@@ -19,7 +19,7 @@ pub type Equivocated = (
     Box<(xone_primitives::Vote, xone_primitives::Vote)>,
 );
 use crate::{
-    unit::{Sealer, UnitError},
+    unit::{Sealer, SigningMode, UnitError},
     v2::{
         cert::Scheme,
         commit::Link,
@@ -55,10 +55,13 @@ pub struct Driven {
 /// Runs `fx`, the effects of `bft.step`, against the unit. An error is a failed write or a failed signature:
 /// the caller stops (ADR-010 section 6), and nothing after the failure was sent. A signature the closed quiet
 /// window refuses is not an error: it is skipped with its message and noted in [`Driven::fenced`].
+/// `mode_of` gives the signing family of each outbound message from its own epoch, so two
+/// messages of one step in two epochs are each signed in their own.
 pub fn drive<S: Scheme, U: Sealer>(
     bft: &Bft<S>,
     unit: &mut U,
     fx: Vec<Effect>,
+    mode_of: impl Fn(&Outbound) -> SigningMode,
 ) -> Result<Driven, UnitError> {
     let mut out = Driven::default();
     let mut signed: Option<(Intent, xone_primitives::Signature)> = None;
@@ -69,17 +72,21 @@ pub fn drive<S: Scheme, U: Sealer>(
             Effect::PersistIntent { .. } => {}
             // the message follows its `Sign` (`Bft::authorize`); a hybrid unit signs its bytes
             Effect::Sign(i) => {
+                let mode = match fx.peek() {
+                    Some(Effect::Send(o)) => mode_of(o),
+                    _ => SigningMode::Classical,
+                };
                 // lab only: under a signature profile the typed action of the message follows its `Sign`
                 #[cfg(feature = "pq-profiles-lab")]
                 if let Some(t) = typed(fx.peek()) {
-                    match unit.sign_typed(i, &t, &payload(fx.peek()), Some(bft.record())) {
+                    match unit.sign_typed(i, &t, &payload(fx.peek()), Some(bft.record()), mode) {
                         Ok(s) => signed = Some((i, s)),
                         Err(UnitError::FenceClosed) => out.fenced = Some(i.round),
                         Err(e) => return Err(e),
                     }
                     continue;
                 }
-                match unit.sign_payload(i, &payload(fx.peek()), Some(bft.record())) {
+                match unit.sign_payload(i, &payload(fx.peek()), Some(bft.record()), mode) {
                     Ok(s) => signed = Some((i, s)),
                     Err(UnitError::FenceClosed) => out.fenced = Some(i.round),
                     Err(e) => return Err(e),

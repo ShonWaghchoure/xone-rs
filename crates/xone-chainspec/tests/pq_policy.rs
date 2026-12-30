@@ -198,7 +198,7 @@ fn the_check_runs_the_start_up_rules_in_every_build() {
             p.policy_hash()
         );
     }
-    let missing = with_row(base.clone(), PQ_POLICY_KEY, row(&base, &[2, 0x17]));
+    let missing = with_row(base.clone(), PQ_POLICY_KEY, row(&base, &[2, 0x19]));
     for r in [
         ChainSpec::check_pq_policy_json(&missing.to_string()).map(|_| ()),
         load(&missing).map(drop),
@@ -207,7 +207,7 @@ fn the_check_runs_the_start_up_rules_in_every_build() {
             Err(Error::InvalidValue { field, value }) => {
                 assert_eq!(field, PQ_POLICY_KEY);
                 assert!(
-                    value.contains("0x0017") || (!PQ_BUILD && value.contains("cannot enforce")),
+                    value.contains("0x0019") || (!PQ_BUILD && value.contains("cannot enforce")),
                     "{value}"
                 );
             }

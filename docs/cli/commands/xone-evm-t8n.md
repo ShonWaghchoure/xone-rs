@@ -38,6 +38,9 @@ Options:
       --state.eth
           Use Ethereum fork rules so official EEST fixtures can run.
 
+      --state.hegota-devnet1
+          Run Bogota networks with the hegota-devnet-1 rules (EEST tests-hegota-devnet@v1.0.0) instead of the hegota-devnet-0 rules. Needs --state.eth.
+
   -h, --help
           Print help
 ```

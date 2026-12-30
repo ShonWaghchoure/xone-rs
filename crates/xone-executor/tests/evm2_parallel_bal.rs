@@ -155,6 +155,7 @@ fn the_list_path_runs_on_evm2_and_the_block_equals_serial_revm() {
         transactions: txs.iter().map(Tx::unsigned_raw).collect(),
         uncles: vec![],
         withdrawals: Some(vec![]),
+        epoch_proof: None,
     };
     let senders: Vec<Address> = txs.iter().map(|t| t.from).collect();
 

@@ -27,7 +27,7 @@ const fn row(t: T, key: &'static str, value: &'static str, codec: &'static str) 
 }
 
 /// Every table, in the order of [`T::ALL`].
-pub const TABLES: [Table; 36] = [
+pub const TABLES: [Table; 39] = [
     row(
         T::Meta,
         "ascii name",
@@ -80,8 +80,8 @@ pub const TABLES: [Table; 36] = [
     row(
         T::HashedStorages,
         "keccak(address) || keccak(slot) (64 B)",
-        "value 32 B BE",
-        "raw",
+        "value BE, leading zeros stripped (32 B also reads)",
+        "codec::enc_slot_value",
     ),
     row(
         T::Preimages,
@@ -164,7 +164,7 @@ pub const TABLES: [Table; 36] = [
     row(
         T::TrieNodes,
         "0 || nibbles, or 1 || keccak(address) || nibbles (one byte per nibble)",
-        "node RLP",
+        "node RLP (schema 8: no leaf row that the flat tables give)",
         "raw",
     ),
     row(
@@ -198,9 +198,15 @@ pub const TABLES: [Table; 36] = [
         "raw",
     ),
     row(
+        T::LogBitmaps,
+        "0 || address(20) || chunk u32 BE, or 1 || topic(32) || chunk u32 BE",
+        "0 || offsets u16 BE, 1 || 8 KiB bitset, or 2 || u16 runs",
+        "raw",
+    ),
+    row(
         T::SelectiveReceipts,
         "block u64 BE || index u32 BE",
-        "0xff || block hash(32) || tx hash(32) || log offset u64 BE || receipt MarshalBinary; or a bare receipt (old format)",
+        "0xfe || block hash(32) || tx hash(32) || log offset u64 BE || previous cumulative gas u64 BE || gas sum before u64 BE || receipt MarshalBinary; 0xff the same without the two gas fields; or a bare receipt (old format)",
         "raw",
     ),
     row(
@@ -238,6 +244,18 @@ pub const TABLES: [Table; 36] = [
         "paying block u64 BE",
         "block hash B256 || reward record JSON",
         "xone-node services::core (reward row)",
+    ),
+    row(
+        T::ArchiveTrie,
+        "1 || packed trie path || block u64 BE, or 2 || block u64 BE",
+        "0 || node RLP, or 1 || base block u64 BE || diff runs; or the path keys the block wrote",
+        "archive_trie",
+    ),
+    row(
+        T::PruneCheckpoints,
+        "segment u8",
+        "1 || mode u8 || mode argument u64 BE || first held block u64 BE",
+        "prune::read",
     ),
 ];
 

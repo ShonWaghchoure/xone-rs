@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use xone_chainspec::{EthereumNetwork, Network};
+use xone_sync::mdbx::prune::PruneMode;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -94,6 +95,16 @@ pub struct Config {
     /// The frozen history segment tree kept outside the datadir (`--datadir.ancient`).
     /// None: the tree recorded in the datadir, else `<datadir>/xone/static`.
     pub datadir_ancient: Option<PathBuf>,
+    /// `--cold.datadir`: a second volume finalized history chunks are copied to. None: off.
+    pub cold_datadir: Option<PathBuf>,
+    /// `--cold.copy-batch`: blocks of chunks one cold-tier pass copies (at least one chunk).
+    pub cold_copy_batch: u64,
+    /// `--cold.evict-hot`: replace verified hot chunks with links to the cold copies.
+    pub cold_evict_hot: bool,
+    /// `--cold.hot-keep-blocks`: chunks within this many blocks below `cold_head` stay hot.
+    pub cold_hot_keep_blocks: u64,
+    /// `--cold.poll-interval-ms`: the pause between two cold-tier passes.
+    pub cold_poll_interval_ms: u64,
     /// Deprecated and ignored: nothing reads it. Kept so a config file that sets it still loads;
     /// the node warns at start (`--datadir.staging` is the same, an ignored flag).
     pub datadir_staging: Option<PathBuf>,
@@ -130,6 +141,11 @@ pub struct Config {
     pub graphql: bool,
     /// `--exec.parallel`: opt-in parallel transaction execution with serial fallback.
     pub exec_parallel: bool,
+    /// `--engine.prewarm-workers`: threads that run a block's later transactions ahead of the
+    /// serial loop. `None`: `min(cores / 2, 4)`.
+    pub engine_prewarm_workers: Option<usize>,
+    /// `--engine.prewarm-reuse`: commit a worker's result whose reads still hold.
+    pub engine_prewarm_reuse: bool,
     /// `--exec.backend`: engine of the block executor's transactions, `revm` or `evm2` (needs a
     /// build with `--features evm2-backend`). `None` takes the network's default,
     /// [`Config::exec_engine`].
@@ -180,6 +196,15 @@ pub struct Config {
     pub prune_trigger_free_space: u64,
     /// `--prune.trigger.cooldown`: minimum seconds between two triggered prunes (default 3600).
     pub prune_trigger_cooldown: u64,
+    /// `--pruning.full-trigger-free-mb`: MiB free on the datadir volume below which the online
+    /// state prune starts (0 = off, the default).
+    pub pruning_full_trigger_free_mb: u64,
+    /// `--pruning.full-trigger-size-gb`: GiB of live state database above which the online state
+    /// prune starts (0 = off, the default).
+    pub pruning_full_trigger_size_gb: u64,
+    /// `--pruning.full-trigger-cooldown`: minimum seconds between two triggered state prunes
+    /// (default 86400).
+    pub pruning_full_trigger_cooldown: u64,
     /// `--history.serve`: listen address of the read-only closed-XSEG seed. Empty disables it.
     pub history_serve: Option<String>,
     /// `--history.serve-pin`: `<number>=<0x hash>` bound into the seed manifest.
@@ -227,12 +252,33 @@ pub struct Config {
     #[serde(skip)]
     #[schemars(skip)]
     pub pq_epoch_prover: crate::services::pq_epoch_prover::EpochProverConfig,
+    /// `--pq.sidecar.disk-entries`: disk budget of the post-quantum sidecar store, in files.
+    /// Flag only, like `pq_epoch_prover`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub pq_sidecar_disk_entries: usize,
+    /// `--pq.sidecar.disk-bytes`: disk budget of the post-quantum sidecar store, in bytes.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub pq_sidecar_disk_bytes: u64,
+    /// `--pq.sidecar.retain-blocks`: blocks a proven epoch's sidecars are kept after its proof is final.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub pq_sidecar_retain_blocks: u64,
     pub txpool: TxPool,
     pub logging: Logging,
     pub metrics: Listen,
     pub metrics_push: MetricsPush,
     /// `--metrics.readyz.maxheadage`: /readyz stale_head threshold, seconds.
     pub readyz_max_head_age_secs: u64,
+    /// `--health.webhook-url`: a URL that gets one JSON POST when the node's health changes; off when unset.
+    pub health_webhook_url: Option<String>,
+    /// `--health.webhook-interval-secs`: seconds between health samples.
+    #[schemars(range(min = 1))]
+    pub health_webhook_interval_secs: u64,
+    /// `--health.webhook-cooldown-secs`: seconds between reminders while the node stays unhealthy.
+    #[schemars(range(min = 1))]
+    pub health_webhook_cooldown_secs: u64,
     /// `--metrics.compat geth,besu`: other clients' series names; 0 is off.
     pub metrics_compat: u8,
     /// `--metrics.categories`: bit i is `observe::metrics::CATEGORIES[i]`; all by default.
@@ -254,6 +300,9 @@ pub struct Config {
     pub rpc_endpoints: Vec<Endpoint>,
     /// `--rpc.acl`: JSON map of JWT `sub` to allowed method patterns (`*`, `eth_*`, or exact).
     pub rpc_acl: Option<PathBuf>,
+    /// `--rpc.method-filter`: `allow <method>` and `deny <method>` rules for HTTP and WebSocket callers, with or
+    /// without a JWT. Not applied to IPC or the Engine API. Off when None.
+    pub rpc_method_filter: Option<PathBuf>,
     /// `--rpc.tls.policy`: TLS policy for the HTTP and WebSocket listeners.
     #[schemars(extend("enum" = ["compatible", "tls13", "pq-only", "mlkem1024"]))]
     pub rpc_tls_policy: String,
@@ -334,6 +383,11 @@ pub struct MetricsPush {
     pub url: Option<String>,
     pub job: String,
     pub interval_secs: u64,
+    /// `--metrics.otlp`: OTLP/HTTP collector for metrics (`http://` or `https://`, no credentials).
+    /// Off when unset.
+    pub otlp: Option<String>,
+    /// `--metrics.otlp.interval`: seconds between exports.
+    pub otlp_interval_secs: u64,
     /// InfluxDB v1 HTTP endpoint (`http://host:port`). Off when unset.
     pub influx_endpoint: Option<String>,
     pub influx_database: String,
@@ -464,6 +518,13 @@ pub struct SyncCfg {
     /// over a finished download. `auto` (default): when Amsterdam is active at the pivot; `on`;
     /// `off`. Without a snap/2 peer or a window it heals as before.
     pub snap_v2: String,
+    /// `--snap.xpre3`: download snap state with xpre/3 chunks when a peer shares that capability.
+    /// `off` (default) keeps the download on snap/1. `on` uses chunks and falls back to snap/1.
+    pub snap_xpre3: String,
+    /// `--snap.shard-build`: hold snap rows above the download frontier in sorted runs on disk
+    /// instead of writing them early, keep the bulk-load sessions over a pivot move, and move the
+    /// pivot forward before snap peers drop its root. Default off.
+    pub snap_shard_build: bool,
     /// `--light.checkpoint`: the pinned header hash light-follow starts from.
     pub light_checkpoint: Option<String>,
     /// `--light.upstream`: optional HTTPS (or loopback HTTP) archive used only as a source of
@@ -477,6 +538,8 @@ pub struct SyncCfg {
     /// genesis chains. Read it with [`Config::state_disk`].
     pub state_disk: Option<bool>,
     /// full, or archive: the state of every block from genesis (`gc_mode`, [`Config::check`]).
+    /// Archive mode (`--gcmode archive` or `--prune archive`) also retains post-quantum consensus
+    /// sidecars across all epochs instead of pruning after `K = 10` epochs.
     #[schemars(extend("enum" = ["full", "archive"]))]
     pub gcmode: String,
     /// `--prune full|minimal|archive`: a named disk profile. Not a file key: when
@@ -492,6 +555,15 @@ pub struct SyncCfg {
     /// `--sync.batch-blocks`: during catch-up, up to this many blocks share one MDBX write
     /// transaction on a node that does not sign; 0 or 1 is one transaction per block.
     pub batch_blocks: u64,
+    /// `--engine.persistence-threshold`: blocks kept in memory before a persistence thread
+    /// writes them, on a node that does not sign; 0 (the default) writes each block as it commits.
+    pub persistence_threshold: u64,
+    /// `--engine.maxreorgdepth`: the deepest head rewind `engine_forkchoiceUpdated` follows; 0 is no cap.
+    pub max_reorg_depth: u64,
+    /// `--engine.memory-block-buffer-target`: newest blocks a persist leaves in memory.
+    pub memory_block_buffer_target: u64,
+    /// `--engine.max-buffered-blocks`: buffered blocks at which an import waits for the persist.
+    pub max_buffered_blocks: u64,
     /// Deprecated and ignored: the commit journal is gone. Kept so a config file that sets
     /// `sync.commit-per-run` still loads; the node warns at start (`--sync.commit-per-run` is the
     /// same, an ignored flag).
@@ -499,6 +571,9 @@ pub struct SyncCfg {
     pub cache_mb: u32,
     /// `--state.trie-cache`: megabytes of storage tries kept across flushes on disk state; 0 is off.
     pub trie_cache_mb: u32,
+    /// `--state.slot-filter-mb`: megabytes of the absent-slot filter over `HashedStorages` on disk
+    /// state; 0 is off.
+    pub slot_filter_mb: u32,
     /// `--state.warm-start`: keep the keys (never the values) of the disk-state caches, the revm
     /// code cache and the kept-trie cache across a clean restart and fill them at start. The
     /// default engine's code cache is not written or warmed. Default off.
@@ -518,6 +593,13 @@ pub struct SyncCfg {
     /// `--witness.keep`: also keep the witness of each new head in the datadir, the last
     /// this many; 0 is off. It makes the witnesses even when `witness_precompute` is 0.
     pub witness_keep: u64,
+    /// `--state.archive-proofs`: keep every version of the state trie rows, so `eth_getProof`
+    /// answers for any block recorded since. With `--state.disk` and `--gcmode archive` only.
+    pub archive_proofs: bool,
+    /// `--state.archive-proofs.shallow-interval`: blocks between checkpoints of a top-level node.
+    pub archive_proofs_shallow: u64,
+    /// `--state.archive-proofs.deep-interval`: blocks between checkpoints of a deeper node.
+    pub archive_proofs_deep: u64,
     /// `--cpu-cores`: cap every compute pool at this many cores; `None`: all available.
     pub cpu_cores: Option<usize>,
     /// Blocks of transaction index kept; 0 is the whole chain.
@@ -535,9 +617,14 @@ pub struct SyncCfg {
     pub db_page_size: u64,
     /// `--db.readahead`: `auto`, `on`, or `off`.
     pub readahead: String,
+    /// `--db.io-uring`: Linux batched read queue for cold DiskFlat and XSEG ranges. Off by default.
+    pub db_io_uring: bool,
     /// `--db.segment-readers`: read handles of closed segment chunks kept open (0 opens a file for
     /// every read).
     pub db_segment_readers: usize,
+    /// `--db.compat-schema`: `current` or `previous` (a new or snap-synced datadir stays at the
+    /// schema of the previous release).
+    pub db_compat_schema: String,
     /// `--snapshot.chunk-bytes`: rotate a history segment file when it would exceed this size;
     /// 0 keeps rotation on the block grid only.
     pub chunk_bytes: u64,
@@ -547,9 +634,13 @@ pub struct SyncCfg {
     pub receipt_history: u64,
     /// `--history.pre-merge=drop`: no bodies or receipts below the merge block (Ethereum networks).
     pub pre_merge_drop: bool,
+    /// `--history.chain postprague|postosaka|<number>:<hash>`; empty is none.
+    pub history_cut: String,
     /// `--history.logs`: recent blocks whose logs are served; 0 is the whole chain.
     /// Disk follows `--history.receipts` (logs live in receipts); this is the RPC window.
     pub log_history: u64,
+    /// `--logindex.catchup`: blocks the log index catch-up adds after a head; 0 is off.
+    pub log_catchup: usize,
     /// `--history.bodies-from`: backfill bodies down to this block after snap.
     /// `None` keeps the snap floor; `Some(0)` backfills to genesis.
     pub bodies_from: Option<u64>,
@@ -561,6 +652,26 @@ pub struct SyncCfg {
     /// after receipt pruning, each with an optional `:full`, `:distance:N` or `:before:B`
     /// window. Empty: no selection.
     pub retain_logs: String,
+    /// `--prune.bodies`: `full`, `distance:N`, `before:B` or `minimal`; replaces `body_history`.
+    pub prune_bodies: Option<String>,
+    /// `--prune.receipts`: as `prune_bodies`, for receipts.
+    pub prune_receipts: Option<String>,
+    /// `--prune.transaction-lookup`: as `prune_bodies`, for the transaction index.
+    pub prune_transaction_lookup: Option<String>,
+    /// `--prune.account-history`: `distance:N` or `minimal`; the state window, so it must equal
+    /// `prune_storage_history`.
+    pub prune_account_history: Option<String>,
+    /// `--prune.storage-history`: as `prune_account_history`.
+    pub prune_storage_history: Option<String>,
+    /// `--history all|cl-window|none|<N>epochs`: one retention profile over the `--history.*`
+    /// settings. Applied by [`Config::validate`] through [`Config::apply_history_profile`].
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub history_profile: Option<String>,
+    /// Retention keys set by a flag, the environment or the file, for the `--history` conflict check.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub retention_given: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -820,6 +931,8 @@ pub struct TxPool {
     /// (the default).
     #[schemars(range(min = 1, max = 131072))]
     pub max_tx_size: u64,
+    /// `--txpool.account-share-pct`: percent of `global_slots` one sender may hold; 0 is off.
+    pub account_share_pct: u8,
     /// Remote transaction ingress (`--txpool.ingress`): `all` (the default), `trusted`
     /// (only from trusted and static peers) or `none`. Blocks, consensus messages, local RPC
     /// submissions and the validators' sign transactions (to 0x89 or 0x90) are never limited.
@@ -856,6 +969,14 @@ pub struct TxPool {
     pub blob_datacap: u64,
     /// `--blobpool.maxperaccount`: blob transactions one sender may hold; 0 is no limit.
     pub blob_per_account: u64,
+    /// `--blobpool.datadir`: where blob sidecars are kept; empty is `<datadir>/blobpool`.
+    pub blob_datadir: String,
+    /// `--blobpool.pricebump`: percent a blob replacement raises every fee cap (at least 100).
+    #[schemars(range(min = 100))]
+    pub blob_price_bump: u64,
+    /// `--blobpool.fetchprobability`: percent of blob announcements fetched in full (15 to 100).
+    #[schemars(range(min = 15, max = 100))]
+    pub blob_fetch_probability: u64,
     /// `--txpool.journal`: the journal of local RPC submissions, relative to the chain directory.
     /// Empty: no journal.
     pub journal: String,
@@ -966,6 +1087,7 @@ impl TxPool {
             lifetime_secs: self.lifetime_secs,
             max_tx_gas: self.max_tx_gas,
             max_tx_size: self.max_tx_size,
+            account_share_pct: self.account_share_pct,
         }
         .sanitized()
     }
@@ -984,6 +1106,7 @@ impl Default for TxPool {
             lifetime_secs: d.lifetime_secs,
             max_tx_gas: d.max_tx_gas,
             max_tx_size: d.max_tx_size,
+            account_share_pct: d.account_share_pct,
             ingress: "all".into(),
             gossip: "all".into(),
             gossip_mode: "sqrt".into(),
@@ -997,6 +1120,9 @@ impl Default for TxPool {
             censor_blocks: 5,
             blob_datacap: 1 << 30,
             blob_per_account: 16,
+            blob_datadir: String::new(),
+            blob_price_bump: 100,
+            blob_fetch_probability: 15,
             journal: "txpool-locals.bin".into(),
             rejournal_secs: 3600,
         }
@@ -1012,6 +1138,9 @@ pub struct Mining {
     /// `--mine.mainnet`: acknowledge real block production on XDC mainnet (chain id 50). `--mine` there
     /// is refused without it; every other producer check still applies.
     pub mainnet: bool,
+    /// `--producer.tx-select-max-ms`: wall-clock budget of a custom transaction selector per block
+    /// (`NodeBuilder::with_tx_selector`). After it the default fee order fills the block.
+    pub tx_select_max_ms: u64,
     pub etherbase: Option<String>,
     /// File with the account password. The password itself is never a flag or a key.
     pub password_file: Option<PathBuf>,
@@ -1035,6 +1164,14 @@ pub struct Mining {
     #[serde(skip)]
     #[schemars(skip)]
     pub pq_leaf_log_strict: bool,
+    /// `--mine.pq-leaf-safety-margin N`: lab only (a `pq-profiles-lab` build), the pre-exhaustion safety
+    /// stop margin of the profile signer: it refuses to sign once a stateful key has `N` or fewer leaves
+    /// left. Default 4096 (the production policy). Never read from a config file and not in its schema:
+    /// only the flag sets it.
+    #[cfg(feature = "pq-profiles-lab")]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub pq_leaf_safety_margin: u64,
     pub unlock: Vec<String>,
     /// The signer's quiet window in seconds (`--miner.quietwindow`, ADR-010 section 8). Only a value
     /// at or above the network's (`ChainSpec::quiet_window`) is accepted.
@@ -1295,6 +1432,10 @@ pub struct Limits {
     pub rpc_evm_timeout_ms: u64,
     /// `--rpc.slow`: log each RPC request that runs at least this long; 0 is off.
     pub rpc_slow_ms: u64,
+    /// `--rpc.method-concurrency`: `method=N` pairs, comma-separated; empty is no cap.
+    pub rpc_method_concurrency: String,
+    /// `--rpc.method-timeout`: `method=duration` pairs, comma-separated; empty is none.
+    pub rpc_method_timeout: String,
     /// `--rpc.rangelimit`: max `eth_getLogs` / `trace_filter` / `debug_getModifiedAccountsByNumber` / `debug_getModifiedAccountsByHash` block range; 0 is no limit.
     pub rpc_range_limit: u64,
     /// `--rpc.proof-views-mb`: memory the state views of `eth_getProof` and snap serving may use
@@ -1387,6 +1528,11 @@ defaults!(Config {
     network_id: None,
     datadir: PathBuf::from("xone-data"),
     datadir_ancient: None,
+    cold_datadir: None,
+    cold_copy_batch: 1024,
+    cold_evict_hot: false,
+    cold_hot_keep_blocks: 4096,
+    cold_poll_interval_ms: 2000,
     datadir_staging: None,
     identity: None,
     pid_file: None,
@@ -1404,6 +1550,8 @@ defaults!(Config {
     http: Http::default(),
     graphql: false,
     exec_parallel: false,
+    engine_prewarm_workers: None,
+    engine_prewarm_reuse: false,
     exec_backend: None,
     debug_rpc_consensus_url: None,
     debug_engine_record: false,
@@ -1425,6 +1573,9 @@ defaults!(Config {
     db_autocompact_interval: 24 * 60 * 60,
     prune_trigger_free_space: 0,
     prune_trigger_cooldown: 60 * 60,
+    pruning_full_trigger_free_mb: 0,
+    pruning_full_trigger_size_gb: 0,
+    pruning_full_trigger_cooldown: 24 * 60 * 60,
     history_serve: None,
     history_serve_pin: None,
     snapshot_serve: None,
@@ -1450,16 +1601,26 @@ defaults!(Config {
     authrpc: AuthRpc::default(),
     ipc: Ipc::default(),
     mining: Mining::default(),
+    pq_sidecar_disk_entries: 64 * 1024,
+    pq_sidecar_disk_bytes: 4 << 30,
+    pq_sidecar_retain_blocks: 50_000,
     pq_epoch_prover: crate::services::pq_epoch_prover::EpochProverConfig {
         enabled: false,
         threads: 1,
-        backend: crate::services::pq_epoch_prover::EpochProverBackendKind::None,
+        backend: crate::services::pq_epoch_prover::EpochProverBackendKind::OptionB,
+        batch: xone_consensus::v2::pq_epoch_prover::StreamingBatchConfig {
+            max_blocks_per_batch: xone_consensus::v2::pq_epoch_prover::DEFAULT_BATCH_BLOCKS,
+            max_signatures_per_batch: xone_consensus::v2::pq_epoch_prover::DEFAULT_BATCH_SIGNATURES,
+        },
     },
     txpool: TxPool::default(),
     logging: Logging::default(),
     metrics: Listen::default(),
     metrics_push: MetricsPush::default(),
     readyz_max_head_age_secs: 180,
+    health_webhook_url: None,
+    health_webhook_interval_secs: 30,
+    health_webhook_cooldown_secs: 300,
     metrics_compat: 0,
     metrics_categories: 0x7f,
     permissions_accounts: None,
@@ -1470,6 +1631,7 @@ defaults!(Config {
     rpc_record: None,
     rpc_endpoints: vec![],
     rpc_acl: None,
+    rpc_method_filter: None,
     rpc_tls_policy: "compatible".into(),
     rpc_historical: None,
     rpc_txforward: None,
@@ -1489,10 +1651,11 @@ defaults!(Config {
     limits: Limits::default(),
     dev: Dev::default(),
 });
-/// The `--cache` default in MB for a memory limit in bytes (geth #34947): a quarter of the
-/// limit, at least 256 and at most the fixed 4096; no known limit keeps 4096.
+/// The `--cache` default in MB for a memory limit in bytes: a quarter of the limit, at least
+/// 256 and at most the fixed 1024; no known limit keeps 1024. Explicit `--cache` values above
+/// 1024 remain honored up to [`capped_cache_mb`].
 pub fn default_cache_mb(limit_bytes: Option<u64>) -> u32 {
-    const FIXED: u64 = 4096;
+    const FIXED: u64 = 1024;
     limit_bytes.map_or(FIXED, |l| ((l / 4) >> 20).clamp(256, FIXED)) as u32
 }
 
@@ -1526,6 +1689,8 @@ defaults!(MetricsPush {
     url: None,
     job: "xone".into(),
     interval_secs: 15,
+    otlp: None,
+    otlp_interval_secs: 15,
     influx_endpoint: None,
     influx_database: "xone".into(),
     influx_username: None,
@@ -1556,6 +1721,8 @@ defaults!(SyncCfg {
     beacon_light_head: false,
     beacon_api_headers: Vec::new(),
     snap_v2: "auto".into(),
+    snap_xpre3: "off".into(),
+    snap_shard_build: false,
     light_checkpoint: None,
     light_upstream: None,
     state_disk: None,
@@ -1564,15 +1731,23 @@ defaults!(SyncCfg {
     minimal: false,
     overlap: false,
     batch_blocks: 0,
+    persistence_threshold: 0,
+    max_reorg_depth: 0,
+    memory_block_buffer_target: 0,
+    max_buffered_blocks: 32,
     commit_per_run: false,
-    cache_mb: 4096,
+    cache_mb: 1024,
     trie_cache_mb: 0,
+    slot_filter_mb: 0,
     warm_start: false,
     keccak_lanes: false,
     cache_nocap: false,
     cache_prewarm_pool: false,
     witness_precompute: 0,
     witness_keep: 0,
+    archive_proofs: false,
+    archive_proofs_shallow: 32,
+    archive_proofs_deep: 256,
     cpu_cores: None,
     tx_history: 2_350_000,
     state_history: None,
@@ -1581,16 +1756,27 @@ defaults!(SyncCfg {
     db_growth_step: 64 << 20,
     db_page_size: 0,
     readahead: "auto".into(),
+    db_io_uring: false,
     db_segment_readers: 16,
+    db_compat_schema: "current".into(),
     chunk_bytes: xone_db::segments::DEFAULT_CHUNK_BYTES,
     body_history: 0,
     receipt_history: 0,
     pre_merge_drop: false,
+    history_cut: String::new(),
     log_history: 0,
+    log_catchup: crate::services::core::LOG_CATCHUP,
     bodies_from: None,
     epoch_backfill: false,
     receipts_from: None,
     retain_logs: "".into(),
+    prune_bodies: None,
+    prune_receipts: None,
+    prune_transaction_lookup: None,
+    prune_account_history: None,
+    prune_storage_history: None,
+    history_profile: None,
+    retention_given: Vec::new(),
 });
 impl P2p {
     /// Copy the peer and handshake limits into the peer manager's config (node and snap sync).
@@ -1693,6 +1879,7 @@ defaults!(Mining {
     mine: false,
     shadow: false,
     mainnet: false,
+    tx_select_max_ms: 50,
     etherbase: None,
     password_file: None,
     keystore: None,
@@ -1701,6 +1888,8 @@ defaults!(Mining {
     pq_profile_key: None,
     #[cfg(feature = "pq-profiles-lab")]
     pq_leaf_log_strict: true,
+    #[cfg(feature = "pq-profiles-lab")]
+    pq_leaf_safety_margin: 4_096,
     unlock: vec![],
     quiet_window: None,
     handover: None,
@@ -1758,6 +1947,8 @@ defaults!(Limits {
     rpc_xdc_prefix: false,
     rpc_evm_timeout_ms: 5_000,
     rpc_slow_ms: 0,
+    rpc_method_concurrency: String::new(),
+    rpc_method_timeout: String::new(),
     rpc_range_limit: 10_000,
     rpc_proof_views_mb: 0,
     rpc_logs_max_results: 10_000,
@@ -1886,6 +2077,19 @@ fn pos_dur(key: &str, v: &str) -> Result<u64, ConfigError> {
 
 /// A Go `time.ParseDuration` value (`5s`, `1m30s`, `250ms`, `0`) in whole milliseconds; `None` when
 /// malformed, negative or beyond `u64`.
+/// Parses `a=1,b=2` into pairs with `f` on each value; `None` when any pair is malformed.
+pub(crate) fn method_pairs<T>(v: &str, f: impl Fn(&str) -> Option<T>) -> Option<Vec<(String, T)>> {
+    v.split(',')
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| {
+            let (m, x) = p.split_once('=')?;
+            let m = m.trim();
+            (!m.is_empty()).then_some(())?;
+            Some((m.to_owned(), f(x.trim())?))
+        })
+        .collect()
+}
+
 fn go_duration_ms(v: &str) -> Option<u64> {
     crate::observe::slow::parse_duration(v)
         .ok()
@@ -2042,7 +2246,132 @@ pub fn recorded_state_disk(datadir: &std::path::Path) -> bool {
     std::fs::read_to_string(datadir.join(STATE_MODE_FILE)).is_ok_and(|t| t.trim() == "disk")
 }
 
+fn prune_mode(key: &str, v: &str) -> Result<PruneMode, ConfigError> {
+    v.parse().map_err(|_| {
+        invalid(
+            key,
+            v,
+            "full, minimal, distance:N (N at least 64) or before:B",
+        )
+    })
+}
+
+/// The effective `--prune.<segment>` modes of the body, receipt and transaction index segments;
+/// `None`: the `--history.*` value decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SegmentModes {
+    pub bodies: Option<PruneMode>,
+    pub receipts: Option<PruneMode>,
+    pub transactions: Option<PruneMode>,
+}
+
 impl Config {
+    /// The `--prune.*` modes. A value [`Config::check_prune`] refuses reads as unset.
+    pub fn segment_modes(&self) -> SegmentModes {
+        let m = |v: &Option<String>| v.as_deref().and_then(|v| v.parse().ok());
+        SegmentModes {
+            bodies: m(&self.sync.prune_bodies),
+            receipts: m(&self.sync.prune_receipts),
+            transactions: m(&self.sync.prune_transaction_lookup),
+        }
+    }
+
+    /// The state window of `--history.state`, or of `--prune.account-history` and
+    /// `--prune.storage-history`.
+    pub fn state_window(&self) -> Option<u64> {
+        match self
+            .sync
+            .prune_account_history
+            .as_deref()
+            .and_then(|v| v.parse().ok())
+        {
+            Some(PruneMode::Distance(n)) => Some(n),
+            Some(PruneMode::Minimal) => Some(crate::services::core::MIN_RETENTION),
+            _ => self.sync.state_history,
+        }
+    }
+
+    /// Refuses, before anything is opened, a `--prune.*` value that would delete something other
+    /// than what was asked: pruning cannot be undone.
+    pub fn check_prune(&self) -> Result<(), ConfigError> {
+        let s = &self.sync;
+        let d = Self::default().sync;
+        // under a `--prune` preset the history values are its own, and a `--prune.*` flag wins
+        let explicit = |v: u64, def: u64| s.prune.is_none() && v != def;
+        for (key, value, old, old_key) in [
+            (
+                "prune.bodies",
+                &s.prune_bodies,
+                explicit(s.body_history, d.body_history),
+                "history.bodies",
+            ),
+            (
+                "prune.receipts",
+                &s.prune_receipts,
+                explicit(s.receipt_history, d.receipt_history),
+                "history.receipts",
+            ),
+            (
+                "prune.transaction-lookup",
+                &s.prune_transaction_lookup,
+                explicit(s.tx_history, d.tx_history),
+                "history.transactions",
+            ),
+        ] {
+            let Some(v) = value else { continue };
+            let mode = prune_mode(key, v)?;
+            if old {
+                return Err(invalid(
+                    key,
+                    v,
+                    match old_key {
+                        "history.bodies" => "conflicts with --history.bodies: give one of them",
+                        "history.receipts" => "conflicts with --history.receipts: give one of them",
+                        _ => "conflicts with --history.transactions: give one of them",
+                    },
+                ));
+            }
+            if s.gcmode == "archive" && mode != PruneMode::Full {
+                return Err(invalid(key, v, "--gcmode archive does not prune"));
+            }
+        }
+        let (a, st) = (&s.prune_account_history, &s.prune_storage_history);
+        if a.is_none() && st.is_none() {
+            return Ok(());
+        }
+        let v = a.as_deref().or(st.as_deref()).unwrap_or_default();
+        let key = "prune.account-history";
+        if a != st {
+            return Err(invalid(
+                key,
+                v,
+                "account and storage history share one state window: give --prune.account-history and --prune.storage-history the same value",
+            ));
+        }
+        let window = match prune_mode(key, v)? {
+            PruneMode::Distance(n) if n >= crate::services::core::MIN_RETENTION => n,
+            PruneMode::Minimal => crate::services::core::MIN_RETENTION,
+            _ => {
+                return Err(invalid(
+                    key,
+                    v,
+                    "the state window takes minimal or distance:N with N at least 3213; --gcmode archive keeps every block",
+                ));
+            }
+        };
+        if s.gcmode == "archive" {
+            return Err(invalid(key, v, "--gcmode archive does not prune"));
+        }
+        if s.prune.is_none() && s.state_history.is_some_and(|n| n != window) {
+            return Err(invalid(
+                key,
+                v,
+                "conflicts with --history.state: give one of them",
+            ));
+        }
+        Ok(())
+    }
+
     /// Expand a `--prune` preset into the history settings that are still at their
     /// defaults, so an explicit `--history.*`, `--gcmode` or file value is kept.
     /// - `archive`: `--gcmode archive`, the state of every block, the whole transaction index.
@@ -2082,10 +2411,59 @@ impl Config {
     }
 }
 
+/// `(archive, blocks kept)` of a `--history` profile.
+/// [sync] file keys that set retention, as Config::set records the flag names.
+const RETENTION_FILE_KEYS: [&str; 12] = [
+    "gcmode",
+    "state_history",
+    "body_history",
+    "receipt_history",
+    "log_history",
+    "tx_history",
+    "pre_merge_drop",
+    "prune_bodies",
+    "prune_receipts",
+    "prune_transaction_lookup",
+    "prune_account_history",
+    "prune_storage_history",
+];
+
+fn history_profile_target(v: &str) -> Result<(bool, u64), ConfigError> {
+    let floor = crate::services::core::MIN_RETENTION;
+    match v {
+        "all" => Ok((true, 0)),
+        "cl-window" | "none" => Ok((false, floor)),
+        _ => {
+            let n = v
+                .strip_suffix("epochs")
+                .and_then(|n| n.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    invalid(
+                        "history",
+                        v,
+                        "not a profile (all, cl-window, none or <N>epochs with N at least 1)",
+                    )
+                })?;
+            let keep = n
+                .checked_mul(xone_consensus::v2::pq_rollout::EPOCH_BLOCKS)
+                .ok_or_else(|| invalid("history", v, "too many epochs"))?;
+            Ok((false, keep.max(floor)))
+        }
+    }
+}
+
 fn snap_v2(key: &str, v: &str) -> Result<String, ConfigError> {
     match v {
         "auto" | "on" | "off" => Ok(v.to_owned()),
         _ => Err(invalid(key, v, "not an allowed value (auto, on or off)")),
+    }
+}
+
+fn snap_xpre3(key: &str, v: &str) -> Result<String, ConfigError> {
+    match v {
+        "on" | "off" => Ok(v.to_owned()),
+        _ => Err(invalid(key, v, "not an allowed value (on or off)")),
     }
 }
 
@@ -2100,6 +2478,17 @@ fn preimage_mode(key: &str, v: &str) -> Result<String, ConfigError> {
     match v {
         "all" | "required" => Ok(v.to_owned()),
         _ => Err(invalid(key, v, "not an allowed value (all or required)")),
+    }
+}
+
+fn compat_schema_mode(key: &str, v: &str) -> Result<String, ConfigError> {
+    match v {
+        "current" | "previous" => Ok(v.to_owned()),
+        _ => Err(invalid(
+            key,
+            v,
+            "not an allowed value (current or previous)",
+        )),
     }
 }
 
@@ -2150,6 +2539,12 @@ impl Config {
         self.sync
             .state_disk
             .unwrap_or(self.ethereum_chain.is_some())
+    }
+
+    /// Whether post-quantum consensus sidecars are retained across all epochs (bypassing `K = 10`
+    /// pruning). Enabled whenever `--gcmode archive` or `--prune archive` is active.
+    pub fn retain_pq_sidecars(&self) -> bool {
+        self.sync.gcmode == "archive"
     }
 
     /// An XDC mainnet (50) or Apothem (51) config with no custom genesis, chain spec or `--dev`.
@@ -2209,19 +2604,19 @@ impl Config {
         std::fs::write(self.datadir.join(STATE_MODE_FILE), "disk\n")
     }
 
-    /// Whether import overlaps a block with its parent's commit: `--sync.overlap`, except on the
-    /// disk state. There each flush undoes the held diff, prunes the trie and applies the diff
-    /// again, which reads the pruned nodes back: the commit takes 2.2x as long and the import
-    /// 1.2x as long as without overlap (Hoodi 1..1000).
+    /// Whether import overlaps a block with its parent's commit: `--sync.overlap`, on the memory
+    /// state and on the disk state. On the disk state the next block executes on a pinned snapshot
+    /// of the committed tables plus the diff of the block in flight, with no store lock held, and
+    /// roots on a scratch copy of the head trie, so the commit of the block in flight holds no
+    /// diff of the next block and does not undo and apply it again. Off by default.
     pub fn overlap_enabled(&self) -> bool {
-        self.sync.overlap && !self.state_disk()
+        self.sync.overlap
     }
 
-    /// The start-up warning for `--sync.overlap` on the disk state, where it is ignored.
+    /// No start-up warning for `--sync.overlap`: it is honoured on the memory state and on the
+    /// disk state.
     pub fn overlap_warning(&self) -> Option<&'static str> {
-        (self.sync.overlap && self.state_disk()).then_some(
-            "--sync.overlap is ignored with --state.disk: overlap makes the disk-state import slower and its commit 2x longer; the block waits for its parent's commit",
-        )
+        None
     }
 
     /// The start-up warning for the retired net2040 profile (`--net2040`, `--network net2040`):
@@ -2291,7 +2686,39 @@ impl Config {
             .then_some("XDC mainnet (the default network)")
     }
 
+    /// Applies `--history` to a copy: `all` keeps every block of state, bodies, receipts and the
+    /// transaction index (`--gcmode archive`); `cl-window` and `none` keep the consensus lookback
+    /// ([`crate::services::core::MIN_RETENTION`]) of each; `<N>epochs` keeps the latest `N` epochs
+    /// of 900 blocks, never below that lookback. A retention flag given beside it is refused.
+    pub fn apply_history_profile(&self) -> Result<Self, ConfigError> {
+        let Some(p) = self.sync.history_profile.clone() else {
+            return Ok(self.clone());
+        };
+        if !self.sync.retention_given.is_empty() {
+            return Err(invalid(
+                "history",
+                &p,
+                "conflicts with a retention flag (--gcmode, --prune, --history.* or --prune.*): give the profile or the retention flags",
+            ));
+        }
+        let (archive, keep) = history_profile_target(&p)?;
+        let mut c = self.clone();
+        let s = &mut c.sync;
+        // the copy is resolved: its own validation does not apply the profile again
+        s.history_profile = None;
+        s.gcmode = if archive { "archive" } else { "full" }.into();
+        s.state_history = Some(if archive { 0 } else { keep });
+        s.body_history = keep;
+        s.receipt_history = keep;
+        s.log_history = keep;
+        s.tx_history = keep;
+        Ok(c)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.sync.history_profile.is_some() {
+            return self.apply_history_profile()?.validate();
+        }
         self.limits.check_gpo()?;
         self.rpc_tls_policy().map_err(ConfigError::Other)?;
         self.signer_tls_policy().map_err(ConfigError::Other)?;
@@ -2302,6 +2729,7 @@ impl Config {
                 why: "a JSON array of 0x addresses",
             })?;
         }
+        self.method_filter().map_err(ConfigError::Other)?;
         if let Some(path) = &self.rpc_send_policy {
             let journal = self
                 .rpc_send_policy_journal
@@ -2489,6 +2917,10 @@ impl Config {
         for (k, v) in [
             ("db_autocompact_interval", self.db_autocompact_interval),
             ("prune_trigger_cooldown", self.prune_trigger_cooldown),
+            (
+                "pruning_full_trigger_cooldown",
+                self.pruning_full_trigger_cooldown,
+            ),
             ("snapshot_keep", u64::from(self.snapshot_keep)),
         ] {
             if v == 0 {
@@ -2775,11 +3207,13 @@ impl Config {
                 }
             }
             type Check = fn(&str, &str) -> Result<String, ConfigError>;
-            let checks: [(&str, Check); 4] = [
+            let checks: [(&str, Check); 6] = [
                 ("gcmode", gc_mode),
                 ("snap_v2", snap_v2),
+                ("snap_xpre3", snap_xpre3),
                 ("preimages", preimage_mode),
                 ("readahead", readahead_mode),
+                ("db_compat_schema", compat_schema_mode),
             ];
             for (key, check) in checks {
                 if let Some(raw) = t.get(key).and_then(toml::Value::as_str) {
@@ -2787,9 +3221,45 @@ impl Config {
                 }
             }
         }
-        let c: Self = v
+        // retention keys the file sets, for the --history conflict check (set records the
+        // flag and environment ones)
+        let present: Vec<&str> = v
+            .get("sync")
+            .and_then(toml::Value::as_table)
+            .map(|t| {
+                RETENTION_FILE_KEYS
+                    .iter()
+                    .copied()
+                    .filter(|k| t.contains_key(*k))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut c: Self = v
             .try_into()
             .map_err(|e: toml::de::Error| ConfigError::Toml(e.to_string()))?;
+        // dumpconfig writes every key, defaults included: only a value off its default is a
+        // retention choice the file makes
+        let (s, d) = (&c.sync, SyncCfg::default());
+        c.sync.retention_given = present
+            .into_iter()
+            .filter(|k| match *k {
+                "gcmode" => s.gcmode != d.gcmode,
+                "state_history" => s.state_history != d.state_history,
+                "body_history" => s.body_history != d.body_history,
+                "receipt_history" => s.receipt_history != d.receipt_history,
+                "log_history" => s.log_history != d.log_history,
+                "tx_history" => s.tx_history != d.tx_history,
+                "pre_merge_drop" => s.pre_merge_drop != d.pre_merge_drop,
+                "prune_bodies" => s.prune_bodies != d.prune_bodies,
+                "prune_receipts" => s.prune_receipts != d.prune_receipts,
+                "prune_transaction_lookup" => {
+                    s.prune_transaction_lookup != d.prune_transaction_lookup
+                }
+                "prune_account_history" => s.prune_account_history != d.prune_account_history,
+                _ => s.prune_storage_history != d.prune_storage_history,
+            })
+            .map(str::to_owned)
+            .collect();
         c.logging.levels()?;
         c.logging.slow_block_threshold()?;
         c.logging.slow_tx_threshold()?;
@@ -3066,6 +3536,14 @@ impl Config {
                 ));
             }
         }
+        if self.sync.archive_proofs && self.sync.gcmode != "archive" {
+            return Err(invalid(
+                "state.archive-proofs",
+                "true",
+                "requires --gcmode archive",
+            ));
+        }
+        self.check_prune()?;
         if let Some(n) = self.sync.state_history {
             if n == 0 {
                 if self.sync.gcmode != "archive" {
@@ -3177,6 +3655,28 @@ impl Config {
             ));
         }
         Ok(())
+    }
+
+    /// The rules of `--rpc.method-filter`.
+    pub fn method_filter(
+        &self,
+    ) -> Result<Option<std::sync::Arc<xone_rpc::policy::MethodFilter>>, String> {
+        self.rpc_method_filter
+            .as_deref()
+            .map(|p| xone_rpc::policy::MethodFilter::load(p).map(std::sync::Arc::new))
+            .transpose()
+    }
+
+    /// Rules of `--rpc.method-filter` that are probably a mistake, one line each.
+    pub fn method_filter_warnings(&self) -> Result<Vec<String>, String> {
+        let Some(filter) = self.method_filter()? else {
+            return Ok(Vec::new());
+        };
+        Ok(filter
+            .warnings(&crate::exex::every_method()?)
+            .into_iter()
+            .map(|w| format!("--rpc.method-filter {w}"))
+            .collect())
     }
 
     /// TLS version and key exchange policy of both RPC listeners.
@@ -3384,6 +3884,8 @@ impl Config {
             c.rpc_txforward.as_mut(),
             c.mining.signer_remote.as_mut(),
             c.metrics_push.url.as_mut(),
+            c.metrics_push.otlp.as_mut(),
+            c.health_webhook_url.as_mut(),
             c.pprof_push.url.as_mut(),
             c.logging.otlp.as_mut(),
             c.logging.logs_otlp.as_mut(),
@@ -3407,9 +3909,33 @@ impl Config {
 
     /// Apply one flag by its geth name. Bool flags take "true" or "false".
     pub fn set(&mut self, key: &str, v: &str) -> Result<(), ConfigError> {
+        const RETENTION: [&str; 14] = [
+            "gcmode",
+            "prune",
+            "history.bodies",
+            "history.receipts",
+            "history.logs",
+            "history.transactions",
+            "txlookuplimit",
+            "history.state",
+            "prune.bodies",
+            "prune.receipts",
+            "prune.transaction-lookup",
+            "prune.account-history",
+            "history.chain",
+            "history.pre-merge",
+        ];
+        if RETENTION.contains(&key) || key == "prune.storage-history" {
+            self.sync.retention_given.push(key.to_owned());
+        }
         match key {
             "datadir" => self.datadir = v.into(),
             "datadir.ancient" | "datadir.segments" => self.datadir_ancient = Some(v.into()),
+            "cold.datadir" => self.cold_datadir = (!v.is_empty()).then(|| v.into()),
+            "cold.copy-batch" => self.cold_copy_batch = num(key, v)?,
+            "cold.evict-hot" => self.cold_evict_hot = flag(key, v)?,
+            "cold.hot-keep-blocks" => self.cold_hot_keep_blocks = num(key, v)?,
+            "cold.poll-interval-ms" => self.cold_poll_interval_ms = num::<u64>(key, v)?.max(10),
             "networkid" => self.network_id = Some(num(key, v)?),
             "identity" => self.identity = Some(v.to_owned()),
             "override.genesis" => self.override_genesis = Some(v.into()),
@@ -3484,6 +4010,10 @@ impl Config {
             "halt.time" => self.sync.halt_time = Some(num(key, v)?),
             "gcmode" => self.sync.gcmode = gc_mode(key, v)?,
             "prune" => self.apply_prune(key, v)?,
+            "history" => {
+                history_profile_target(v)?;
+                self.sync.history_profile = Some(v.to_owned());
+            }
             "snap.pins" => self.sync.snap_pins = Some(v.into()),
             "snap.pin-chain" => self.sync.snap_pin_chain = flag(key, v)?,
             "snap.builtin-root" => self.sync.snap_builtin_root = flag(key, v)?,
@@ -3497,6 +4027,8 @@ impl Config {
             "beacon.api.header" => self.sync.beacon_api_headers = list(v),
             "beacon.light.head" => self.sync.beacon_light_head = flag(key, v)?,
             "snap.v2" => self.sync.snap_v2 = snap_v2(key, v)?,
+            "snap.xpre3" => self.sync.snap_xpre3 = snap_xpre3(key, v)?,
+            "snap.shard-build" => self.sync.snap_shard_build = flag(key, v)?,
             "light" => {
                 if flag(key, v)? {
                     self.sync.mode = SyncMode::Light;
@@ -3508,15 +4040,28 @@ impl Config {
             "minimal" => self.sync.minimal = flag(key, v)?,
             "sync.overlap" => self.sync.overlap = flag(key, v)?,
             "sync.batch-blocks" => self.sync.batch_blocks = num(key, v)?,
+            "engine.persistence-threshold" => self.sync.persistence_threshold = num(key, v)?,
+            "engine.memory-block-buffer-target" => {
+                self.sync.memory_block_buffer_target = num(key, v)?
+            }
+            "engine.max-buffered-blocks" => self.sync.max_buffered_blocks = num(key, v)?,
             "sync.commit-per-run" => self.sync.commit_per_run = flag(key, v)?,
             "cache" => self.sync.cache_mb = num(key, v)?,
             "state.trie-cache" => self.sync.trie_cache_mb = num(key, v)?,
+            "state.slot-filter-mb" => self.sync.slot_filter_mb = num(key, v)?,
             "state.warm-start" => self.sync.warm_start = flag(key, v)?,
             "state.keccak-lanes" => self.sync.keccak_lanes = flag(key, v)?,
             "cache.nocap" => self.sync.cache_nocap = flag(key, v)?,
-            "cache.prewarm-pool" => self.sync.cache_prewarm_pool = flag(key, v)?,
+            "cache.prewarm-pool" | "engine.txpool-prewarm" => {
+                self.sync.cache_prewarm_pool = flag(key, v)?
+            }
             "witness.precompute" => self.sync.witness_precompute = num(key, v)?,
             "witness.keep" => self.sync.witness_keep = num(key, v)?,
+            "state.archive-proofs" => self.sync.archive_proofs = flag(key, v)?,
+            "state.archive-proofs.shallow-interval" => {
+                self.sync.archive_proofs_shallow = num(key, v)?
+            }
+            "state.archive-proofs.deep-interval" => self.sync.archive_proofs_deep = num(key, v)?,
             "cpu-cores" => {
                 let n: usize = num(key, v)?;
                 if n == 0 {
@@ -3536,15 +4081,20 @@ impl Config {
             // geth `--history.chain`: `all` and `postmerge` are the two cut points this
             // store defines; geth's later ones and `<n>:<hash>` are not
             "history.chain" => {
+                self.sync.history_cut = String::new();
                 self.sync.pre_merge_drop = match v {
                     "all" => false,
                     "postmerge" => true,
                     _ => {
-                        return Err(invalid(
-                            key,
-                            v,
-                            "all or postmerge (postprague, postosaka and <number>:<hash> are not supported; see --history.bodies-from)",
-                        ));
+                        v.parse::<xone_chainspec::HistoryCut>().map_err(|_| {
+                            invalid(
+                                key,
+                                v,
+                                "all, postmerge, postprague, postosaka or <number>:<0x-hash>",
+                            )
+                        })?;
+                        self.sync.history_cut = v.to_owned();
+                        false
                     }
                 }
             }
@@ -3558,28 +4108,36 @@ impl Config {
                     ));
                 }
             }
-            // geth `--engine.maxreorgdepth`: 0 = no limit, the only behaviour here
-            "engine.maxreorgdepth" => {
-                if num::<u64>(key, v)? != 0 {
-                    return Err(invalid(
-                        key,
-                        v,
-                        "0 (no limit; this node does not cap Engine API rewinds)",
-                    ));
-                }
-            }
+            // geth `--engine.maxreorgdepth`: 0 = no cap; N refuses a forkchoice rewind deeper than N
+            "engine.maxreorgdepth" => self.sync.max_reorg_depth = num(key, v)?,
             "history.receipts" => self.sync.receipt_history = num(key, v)?,
             "history.logs" => self.sync.log_history = num(key, v)?,
+            "logindex.catchup" => self.sync.log_catchup = num(key, v)?,
             "history.bodies-from" => self.sync.bodies_from = Some(num(key, v)?),
             "history.epoch-backfill" => self.sync.epoch_backfill = flag(key, v)?,
             "history.receipts-from" => self.sync.receipts_from = Some(num(key, v)?),
-            "history.retain-logs" => self.sync.retain_logs = v.to_owned(),
+            "history.retain-logs" | "prune.receipts.log-filter" => {
+                self.sync.retain_logs = v.to_owned()
+            }
+            "prune.bodies" => self.sync.prune_bodies = Some(prune_mode(key, v)?.to_string()),
+            "prune.receipts" => self.sync.prune_receipts = Some(prune_mode(key, v)?.to_string()),
+            "prune.transaction-lookup" => {
+                self.sync.prune_transaction_lookup = Some(prune_mode(key, v)?.to_string())
+            }
+            "prune.account-history" => {
+                self.sync.prune_account_history = Some(prune_mode(key, v)?.to_string())
+            }
+            "prune.storage-history" => {
+                self.sync.prune_storage_history = Some(prune_mode(key, v)?.to_string())
+            }
             "history.state" => self.sync.state_history = Some(num(key, v)?),
             "history.preimages" => self.sync.preimages = preimage_mode(key, v)?,
             "db.max-size" => self.sync.db_max_size = byte_size(key, v)?,
             "db.growth-step" => self.sync.db_growth_step = byte_size(key, v)?,
             "db.page-size" => self.sync.db_page_size = byte_size(key, v)?,
             "db.readahead" => self.sync.readahead = readahead_mode(key, v)?,
+            "db.io-uring" => self.sync.db_io_uring = flag(key, v)?,
+            "db.compat-schema" => self.sync.db_compat_schema = compat_schema_mode(key, v)?,
             "db.segment-readers" => {
                 let n: usize = num(key, v)?;
                 if n > 4096 {
@@ -3668,6 +4226,8 @@ impl Config {
             "http" => self.http.enabled = flag(key, v)?,
             "graphql" => self.graphql = flag(key, v)?,
             "exec.parallel" => self.exec_parallel = flag(key, v)?,
+            "engine.prewarm-workers" => self.engine_prewarm_workers = Some(num(key, v)?),
+            "engine.prewarm-reuse" => self.engine_prewarm_reuse = flag(key, v)?,
             "exec.backend" => {
                 let e: xone_evm::api::Engine =
                     v.parse().map_err(|_| invalid(key, v, "revm or evm2"))?;
@@ -3700,6 +4260,11 @@ impl Config {
                 })?;
             }
             "prune.trigger.cooldown" => self.prune_trigger_cooldown = interval_secs(key, v)?,
+            "pruning.full-trigger-free-mb" => self.pruning_full_trigger_free_mb = num(key, v)?,
+            "pruning.full-trigger-size-gb" => self.pruning_full_trigger_size_gb = num(key, v)?,
+            "pruning.full-trigger-cooldown" => {
+                self.pruning_full_trigger_cooldown = interval_secs(key, v)?;
+            }
             "history.tx-state" => self.history_tx_state = flag(key, v)?,
             "store-reward" => self.store_reward = flag(key, v)?,
             "ots.index" => self.ots_index = flag(key, v)?,
@@ -3795,6 +4360,7 @@ impl Config {
                 self.ws.jwt_secret = Some(v.into());
             }
             "rpc.acl" => self.rpc_acl = (!v.is_empty()).then(|| v.into()),
+            "rpc.method-filter" => self.rpc_method_filter = Some(v.into()),
             "rpc.tls.policy" => {
                 v.parse::<xone_rpc::tls::Policy>()
                     .map_err(|why| invalid(key, v, why))?;
@@ -3833,16 +4399,31 @@ impl Config {
             "pidfile" => self.pid_file = Some(v.into()),
             "mine" => self.mining.mine = flag(key, v)?,
             "mine.shadow" => self.mining.shadow = flag(key, v)?,
+            "producer.tx-select-max-ms" => self.mining.tx_select_max_ms = num(key, v)?,
             "pq.epoch-prover" => self.pq_epoch_prover.enabled = flag(key, v)?,
             "pq.epoch-prover.threads" => {
+                let max_threads = crate::services::pq_epoch_prover::max_prover_threads();
                 self.pq_epoch_prover.threads = num::<u64>(key, v)?
                     .try_into()
                     .ok()
-                    .filter(|n| {
-                        (1..=crate::services::pq_epoch_prover::MAX_PROVER_THREADS).contains(n)
-                    })
-                    .ok_or_else(|| invalid(key, v, "a thread count from 1 to 4"))?;
+                    .filter(|n| (1..=max_threads).contains(n))
+                    .ok_or_else(|| {
+                        invalid(key, v, "a thread count from 1 to max(4, num_cpus / 2)")
+                    })?;
             }
+            "pq.sidecar.disk-entries" => {
+                self.pq_sidecar_disk_entries = num::<usize>(key, v)
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| invalid(key, v, "at least 1"))?;
+            }
+            "pq.sidecar.disk-bytes" => {
+                self.pq_sidecar_disk_bytes = num::<u64>(key, v)
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| invalid(key, v, "at least 1"))?;
+            }
+            "pq.sidecar.retain-blocks" => self.pq_sidecar_retain_blocks = num::<u64>(key, v)?,
             "pq.epoch-prover.backend" => {
                 self.pq_epoch_prover.backend =
                     crate::services::pq_epoch_prover::EpochProverBackendKind::parse(v)
@@ -3866,6 +4447,10 @@ impl Config {
             "mine.pq-profile-key" => self.mining.pq_profile_key = Some(v.into()),
             #[cfg(feature = "pq-profiles-lab")]
             "mine.pq-leaf-log-strict" => self.mining.pq_leaf_log_strict = flag(key, v)?,
+            #[cfg(feature = "pq-profiles-lab")]
+            "mine.pq-leaf-safety-margin" => {
+                self.mining.pq_leaf_safety_margin = num(key, v)?;
+            }
             "signer.remote" => self.mining.signer_remote = Some(v.into()),
             "signer.address" => self.mining.signer_address = Some(v.into()),
             "signer.timeout" => self.mining.signer_timeout_ms = Some(num(key, v)?),
@@ -3981,6 +4566,16 @@ impl Config {
             "metrics" => self.metrics.enabled = flag(key, v)?,
             "metrics.addr" => self.metrics.addr = v.to_owned(),
             "metrics.port" => self.metrics.port = num(key, v)?,
+            "health.webhook-url" => {
+                if !v.is_empty() {
+                    crate::observe::health_webhook::target(v).map_err(|_| {
+                        invalid(key, "<url>", "an http:// or https:// URL without userinfo")
+                    })?;
+                }
+                self.health_webhook_url = (!v.is_empty()).then(|| v.to_owned());
+            }
+            "health.webhook-interval-secs" => self.health_webhook_interval_secs = pos_num(key, v)?,
+            "health.webhook-cooldown-secs" => self.health_webhook_cooldown_secs = pos_num(key, v)?,
             "metrics.readyz.maxheadage" => self.readyz_max_head_age_secs = num(key, v)?,
             "metrics.compat" => {
                 self.metrics_compat = crate::observe::metrics::parse_compat(v)
@@ -4080,6 +4675,8 @@ impl Config {
             "metrics.push.url" => self.metrics_push.url = (!v.is_empty()).then(|| v.to_owned()),
             "metrics.push.job" => self.metrics_push.job = v.to_owned(),
             "metrics.push.interval" => self.metrics_push.interval_secs = num(key, v)?,
+            "metrics.otlp" => self.metrics_push.otlp = (!v.is_empty()).then(|| v.to_owned()),
+            "metrics.otlp.interval" => self.metrics_push.otlp_interval_secs = num(key, v)?,
             "metrics.influxdb.endpoint" => {
                 self.metrics_push.influx_endpoint = (!v.is_empty()).then(|| v.to_owned())
             }
@@ -4148,6 +4745,17 @@ impl Config {
             "rpc.evmtimeout" => {
                 self.limits.rpc_evm_timeout_ms =
                     go_duration_ms(v).ok_or_else(|| invalid(key, v, "a duration such as 5s"))?;
+            }
+            "rpc.method-concurrency" => {
+                method_pairs(v, |n| n.parse::<usize>().ok())
+                    .ok_or_else(|| invalid(key, v, "method=count pairs such as eth_getLogs=4"))?;
+                self.limits.rpc_method_concurrency = v.into();
+            }
+            "rpc.method-timeout" => {
+                method_pairs(v, |d| go_duration_ms(d).filter(|ms| *ms > 0)).ok_or_else(|| {
+                    invalid(key, v, "method=duration pairs such as eth_getLogs=30s")
+                })?;
+                self.limits.rpc_method_timeout = v.into();
             }
             "rpc.slow" => {
                 self.limits.rpc_slow_ms =
@@ -4230,6 +4838,13 @@ impl Config {
             "txpool.accountqueue" => self.txpool.account_queue = num(key, v)?,
             "txpool.globalqueue" => self.txpool.global_queue = num(key, v)?,
             "txpool.max-tx-gas" => self.txpool.max_tx_gas = num(key, v)?,
+            "txpool.account-share-pct" => {
+                let n: u8 = num(key, v)?;
+                if n > 100 {
+                    return Err(invalid(key, v, "0 to 100"));
+                }
+                self.txpool.account_share_pct = n;
+            }
             "txpool.max-tx-size" => {
                 let n = parse_size(v, 0)
                     .filter(|n| (1..=xone_builder::txpool::TX_MAX_SIZE).contains(n))
@@ -4303,6 +4918,21 @@ impl Config {
                 })?
             }
             "blobpool.maxperaccount" => self.txpool.blob_per_account = num(key, v)?,
+            "blobpool.datadir" => self.txpool.blob_datadir = v.to_owned(),
+            "blobpool.pricebump" => {
+                let n: u64 = num(key, v)?;
+                if n < 100 {
+                    return Err(invalid(key, v, "at least 100 (percent)"));
+                }
+                self.txpool.blob_price_bump = n;
+            }
+            "blobpool.fetchprobability" => {
+                let n: u64 = num(key, v)?;
+                if !(15..=100).contains(&n) {
+                    return Err(invalid(key, v, "15 to 100 (percent)"));
+                }
+                self.txpool.blob_fetch_probability = n;
+            }
             "txpool.rejournal" => {
                 self.txpool.rejournal_secs = duration_secs(v)
                     .filter(|s| *s > 0)
@@ -4383,6 +5013,17 @@ fn redact_url(u: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn archive_proofs_need_the_archive_gcmode() {
+        let mut c = Config::default();
+        c.set("state.archive-proofs", "true")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let err = c.check().unwrap_err().to_string();
+        assert!(err.contains("requires --gcmode archive"), "{err}");
+        c.set("gcmode", "archive").unwrap_or_else(|e| panic!("{e}"));
+        c.check().unwrap_or_else(|e| panic!("{e}"));
+    }
+
     /// Lab builds refuse a leaf log that is behind the safety record unless the flag is set false.
     #[cfg(feature = "pq-profiles-lab")]
     #[test]
@@ -4559,6 +5200,17 @@ mod tests {
         c.set("db.segment-readers", "4096").unwrap();
         assert!(c.set("db.segment-readers", "4097").is_err());
         assert!(c.set("db.segment-readers", "-1").is_err());
+    }
+
+    #[test]
+    fn db_io_uring_defaults_off_and_takes_a_flag() {
+        let mut c = Config::default();
+        assert!(!c.sync.db_io_uring);
+        c.set("db.io-uring", "true").unwrap();
+        assert!(c.sync.db_io_uring);
+        c.set("db.io-uring", "false").unwrap();
+        assert!(!c.sync.db_io_uring);
+        assert!(c.set("db.io-uring", "maybe").is_err());
     }
 
     #[test]
@@ -4890,6 +5542,60 @@ mod tests {
         let (p, o) = c.p2p_proxy().unwrap();
         assert_eq!(p, Some("127.0.0.1:9050".parse().unwrap()));
         assert_eq!(o, xone_net::socks5::OnlyNet::Proxy);
+    }
+
+    /// `--rpc.method-concurrency` and `--rpc.method-timeout` take method=value pairs.
+    /// `--blobpool.pricebump`, `--blobpool.fetchprobability` and `--blobpool.datadir`.
+    #[test]
+    fn blobpool_tuning_flags_are_validated() {
+        let mut c = Config::default();
+        assert_eq!(
+            (c.txpool.blob_price_bump, c.txpool.blob_fetch_probability),
+            (100, 15)
+        );
+        c.set("blobpool.pricebump", "150").unwrap();
+        c.set("blobpool.fetchprobability", "50").unwrap();
+        c.set("blobpool.datadir", "/tmp/blobs").unwrap();
+        assert_eq!(
+            (c.txpool.blob_price_bump, c.txpool.blob_fetch_probability),
+            (150, 50)
+        );
+        assert_eq!(c.txpool.blob_datadir, "/tmp/blobs");
+        assert!(c.set("blobpool.pricebump", "99").is_err());
+        assert!(c.set("blobpool.fetchprobability", "14").is_err());
+        assert!(c.set("blobpool.fetchprobability", "101").is_err());
+    }
+
+    #[test]
+    fn rpc_method_limits_take_pairs() {
+        let mut c = Config::default();
+        c.set(
+            "rpc.method-concurrency",
+            "eth_getLogs=4,debug_traceBlockByNumber=1",
+        )
+        .unwrap();
+        c.set("rpc.method-timeout", "eth_getLogs=30s").unwrap();
+        assert!(c.set("rpc.method-concurrency", "eth_getLogs").is_err());
+        assert!(c.set("rpc.method-timeout", "eth_getLogs=abc").is_err());
+        assert_eq!(c.limits.rpc_method_timeout, "eth_getLogs=30s");
+    }
+
+    /// `--health.webhook-*`: off by default, the URL is checked when it is set.
+    #[test]
+    fn health_webhook_flags_are_validated() {
+        let mut c = Config::default();
+        assert_eq!(c.health_webhook_url, None);
+        c.set("health.webhook-url", "http://127.0.0.1:9/hook")
+            .unwrap();
+        assert!(c.health_webhook_url.is_some());
+        assert!(c.set("health.webhook-url", "hooks.example/x").is_err());
+        assert!(c
+            .set("health.webhook-url", "ftp://hooks.example/x")
+            .is_err());
+        c.set("health.webhook-interval-secs", "10").unwrap();
+        assert!(c.set("health.webhook-cooldown-secs", "0").is_err());
+        c.set("health.webhook-url", "").unwrap();
+        assert_eq!(c.health_webhook_url, None);
     }
 
     /// `--rpc.slow` takes a duration; off by default.
@@ -5275,6 +5981,18 @@ mod tests {
         assert!(c.set("snap.v2", "yes").is_err());
     }
 
+    /// `--snap.xpre3` takes on or off. Default off keeps a snap download on snap/1.
+    #[test]
+    fn snap_xpre3_values() {
+        let mut c = Config::default();
+        assert_eq!(c.sync.snap_xpre3, "off");
+        for v in ["on", "off"] {
+            c.set("snap.xpre3", v).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(c.sync.snap_xpre3, v);
+        }
+        assert!(c.set("snap.xpre3", "auto").is_err());
+    }
+
     /// and then synced in full from genesis; fast is snap.
     #[test]
     fn sync_modes() {
@@ -5340,8 +6058,10 @@ mod tests {
         for (key, bad, good) in [
             ("gcmode", "pruned", "archive"),
             ("snap_v2", "of", "off"),
+            ("snap_xpre3", "auto", "on"),
             ("preimages", "some", "required"),
             ("readahead", "Off", "off"),
+            ("db_compat_schema", "prev", "previous"),
         ] {
             match Config::from_toml(&format!("[sync]\n{key} = \"{bad}\"\n")) {
                 Err(ConfigError::Invalid { key: k, .. }) => assert_eq!(k, format!("sync.{key}")),
@@ -5352,10 +6072,29 @@ mod tests {
             let got = match key {
                 "gcmode" => &c.sync.gcmode,
                 "snap_v2" => &c.sync.snap_v2,
+                "snap_xpre3" => &c.sync.snap_xpre3,
                 "preimages" => &c.sync.preimages,
+                "db_compat_schema" => &c.sync.db_compat_schema,
                 _ => &c.sync.readahead,
             };
             assert_eq!(got, good);
+        }
+    }
+
+    #[test]
+    fn a_config_file_db_compat_schema_other_than_current_or_previous_is_refused() {
+        for bad in ["prev", "Previous", "PREVIOUS", "previous ", " 10", "10", ""] {
+            match Config::from_toml(&format!("[sync]\ndb_compat_schema = \"{bad}\"\n")) {
+                Err(ConfigError::Invalid { key, .. }) => {
+                    assert_eq!(key, "sync.db_compat_schema", "{bad:?}");
+                }
+                other => panic!("db_compat_schema = {bad:?} loaded: {other:?}"),
+            }
+        }
+        for good in ["current", "previous"] {
+            let c = Config::from_toml(&format!("[sync]\ndb_compat_schema = \"{good}\"\n"))
+                .unwrap_or_else(|e| panic!("{good}: {e}"));
+            assert_eq!(c.sync.db_compat_schema, good);
         }
     }
 
@@ -5452,15 +6191,22 @@ mod tests {
         c.set("history.chain", "all")
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(!c.sync.pre_merge_drop);
-        for bad in ["postprague", "postosaka", "123:0xabc"] {
+        for bad in ["postfoo", "123:0xabc", "123", ":"] {
             assert!(c.set("history.chain", bad).is_err(), "{bad}");
         }
+        c.set("history.chain", "postprague").unwrap();
+        assert_eq!(c.sync.history_cut, "postprague");
+        assert!(!c.sync.pre_merge_drop);
+        c.set("history.chain", "postmerge").unwrap();
+        assert!(c.sync.history_cut.is_empty() && c.sync.pre_merge_drop);
         c.set("state.scheme", "hash")
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(c.set("state.scheme", "path").is_err());
         c.set("engine.maxreorgdepth", "0")
             .unwrap_or_else(|e| panic!("{e}"));
-        assert!(c.set("engine.maxreorgdepth", "64").is_err());
+        c.set("engine.maxreorgdepth", "64")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.sync.max_reorg_depth, 64);
         // XDC unchanged: no preset without --chain, and the defaults do not move
         let mut x = Config::default();
         x.set("prune", "minimal").unwrap_or_else(|e| panic!("{e}"));
@@ -5696,10 +6442,9 @@ mod tests {
         assert!(!e.state_disk(), "explicit false wins");
     }
 
-    /// `--sync.overlap` on the disk state warns at start and is ignored; on the memory state it
-    /// does not warn and stays on.
+    /// `--sync.overlap` stays on for the memory state and for the disk state, with no warning.
     #[test]
-    fn overlap_on_disk_state_warns_and_is_ignored() {
+    fn overlap_on_disk_state_is_enabled_without_warning() {
         let mut c = Config::default();
         c.set("sync.overlap", "true")
             .unwrap_or_else(|e| panic!("{e}"));
@@ -5707,8 +6452,8 @@ mod tests {
         assert!(c.overlap_enabled(), "memory state");
         c.set("state.disk", "true")
             .unwrap_or_else(|e| panic!("{e}"));
-        assert!(c.overlap_warning().is_some());
-        assert!(!c.overlap_enabled(), "disk state");
+        assert_eq!(c.overlap_warning(), None, "disk state");
+        assert!(c.overlap_enabled(), "disk state");
     }
 
     /// The retired net2040 profile warns at start; the other built-in networks do not.
@@ -6695,5 +7440,170 @@ disk_stop_pct = 5
             .to_string()
             .contains("32-byte hex hash"));
         assert!(Config::default().check().is_ok());
+    }
+
+    #[test]
+    fn archive_prune_and_gcmode_enable_pq_sidecar_retention() {
+        let def = Config::default();
+        assert!(!def.retain_pq_sidecars());
+
+        let mut via_gcmode = Config::default();
+        via_gcmode.set("gcmode", "archive").unwrap();
+        assert!(via_gcmode.retain_pq_sidecars());
+
+        let mut via_prune_archive = Config::default();
+        via_prune_archive.set("prune", "archive").unwrap();
+        assert_eq!(via_prune_archive.sync.gcmode, "archive");
+        assert!(via_prune_archive.retain_pq_sidecars());
+
+        let mut via_prune_full = Config::default();
+        via_prune_full.set("prune", "full").unwrap();
+        assert!(!via_prune_full.retain_pq_sidecars());
+
+        let mut via_prune_minimal = Config::default();
+        via_prune_minimal.set("prune", "minimal").unwrap();
+        assert!(!via_prune_minimal.retain_pq_sidecars());
+    }
+}
+
+#[cfg(test)]
+mod prune_mode_tests {
+    use super::*;
+
+    fn check(rows: &[(&str, &str)]) -> bool {
+        let mut c = Config::default();
+        rows.iter().all(|(k, v)| c.set(k, v).is_ok()) && c.check_prune().is_ok()
+    }
+
+    #[test]
+    fn a_prune_flag_is_refused_when_it_could_delete_more_than_asked() {
+        assert!(check(&[("prune.bodies", "before:100")]));
+        assert!(!check(&[("prune.bodies", "distance:63")]));
+        assert!(!check(&[("prune.bodies", "full"), ("history.bodies", "5")]));
+        assert!(!check(&[
+            ("prune.receipts", "minimal"),
+            ("gcmode", "archive")
+        ]));
+        assert!(check(&[("prune.receipts", "full"), ("gcmode", "archive")]));
+        // one state window holds both histories
+        assert!(!check(&[("prune.account-history", "minimal")]));
+        assert!(!check(&[
+            ("prune.account-history", "distance:100"),
+            ("prune.storage-history", "distance:100"),
+        ]));
+        assert!(!check(&[
+            ("prune.account-history", "minimal"),
+            ("prune.storage-history", "minimal"),
+            ("history.state", "5000"),
+        ]));
+        assert!(check(&[
+            ("prune.account-history", "distance:5000"),
+            ("prune.storage-history", "distance:5000"),
+        ]));
+    }
+
+    #[test]
+    fn the_modes_reach_the_node() {
+        let mut c = Config::default();
+        c.set("prune.transaction-lookup", "minimal").unwrap();
+        c.set("prune.account-history", "distance:5000").unwrap();
+        c.set("prune.storage-history", "distance:5000").unwrap();
+        assert_eq!(c.segment_modes().transactions, Some(PruneMode::Minimal));
+        assert_eq!(c.segment_modes().bodies, None);
+        assert_eq!(c.state_window(), Some(5000));
+    }
+}
+
+#[cfg(test)]
+mod history_profile_tests {
+    use super::*;
+
+    fn applied(rows: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let mut c = Config::default();
+        for (k, v) in rows {
+            c.set(k, v)?;
+        }
+        c.validate()?;
+        c.apply_history_profile()
+    }
+
+    #[test]
+    fn history_profiles_set_their_retention_floors() {
+        let floor = crate::services::core::MIN_RETENTION;
+        let a = applied(&[("history", "all")]).unwrap();
+        assert_eq!(a.sync.gcmode, "archive");
+        assert_eq!(a.sync.state_history, Some(0));
+        assert_eq!(
+            (
+                a.sync.body_history,
+                a.sync.receipt_history,
+                a.sync.tx_history
+            ),
+            (0, 0, 0)
+        );
+        for p in ["cl-window", "none", "1epochs", "3epochs"] {
+            let c = applied(&[("history", p)]).unwrap();
+            assert_eq!(c.sync.gcmode, "full", "{p}");
+            assert_eq!(c.sync.state_history, Some(floor), "{p}");
+            assert_eq!(c.sync.body_history, floor, "{p}");
+        }
+        let c = applied(&[("history", "8epochs")]).unwrap();
+        assert_eq!(c.sync.state_history, Some(7200));
+        assert_eq!(
+            (
+                c.sync.receipt_history,
+                c.sync.log_history,
+                c.sync.tx_history
+            ),
+            (7200, 7200, 7200)
+        );
+        for bad in ["0epochs", "epochs", "some", "-1epochs", "alll"] {
+            assert!(applied(&[("history", bad)]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn history_profile_refuses_retention_flags_given_beside_it() {
+        for (k, v) in [
+            ("history.state", "5000"),
+            ("history.bodies", "100"),
+            ("gcmode", "archive"),
+            ("prune.receipts", "minimal"),
+            ("prune.account-history", "minimal"),
+            ("history.pre-merge", "drop"),
+            ("history.chain", "postmerge"),
+        ] {
+            let e = applied(&[("history", "cl-window"), (k, v)])
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("conflicts"), "{k}: {e}");
+            let e = applied(&[(k, v), ("history", "all")])
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("conflicts"), "{k} before: {e}");
+        }
+        assert!(applied(&[("history", "all")]).is_ok());
+        let e = applied(&[("history", "all"), ("history.pre-merge", "drop")])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("conflicts"), "{e}");
+    }
+
+    #[test]
+    fn history_profile_refuses_retention_set_in_the_config_file() {
+        for file in [
+            "[sync]\ngcmode = \"archive\"\n",
+            "[sync]\nprune_bodies = \"minimal\"\n",
+            "[sync]\nbody_history = 100\n",
+            "[sync]\npre_merge_drop = true\n",
+        ] {
+            let mut c = Config::from_toml(file).unwrap();
+            c.set("history", "none").unwrap();
+            let e = c.validate().unwrap_err().to_string();
+            assert!(e.contains("conflicts"), "{file}: {e}");
+        }
+        let mut c = Config::from_toml("[sync]\ncache_mb = 64\n").unwrap();
+        c.set("history", "none").unwrap();
+        c.validate().unwrap();
     }
 }

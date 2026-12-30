@@ -20,6 +20,7 @@ fn small() -> Config {
         request_bytes: 32 * 1024,
         // the request counts of these runs were made with geth's client count
         codes: 84,
+        range_workers: 4,
         ..Config::default()
     }
 }
@@ -44,9 +45,15 @@ struct Pipe {
     reported: Vec<u64>,
     /// Requests of each kind that were answered or timed out: account, storage, code, node.
     asked: [usize; 4],
+    /// Paths of each `GetTrieNodes` request served.
+    node_paths: Vec<usize>,
+    /// The most `GetTrieNodes` requests that were queued at once.
+    most_nodes: usize,
     /// The kind (index of `asked`) of each request served, in order.
     kinds: Vec<usize>,
     canceled: usize,
+    /// Accounts named by each storage request, in order.
+    storage_accounts: Vec<usize>,
 }
 
 impl Pipe {
@@ -62,8 +69,11 @@ impl Pipe {
             tamper: None,
             reported: Vec::new(),
             asked: [0; 4],
+            node_paths: Vec::new(),
+            most_nodes: 0,
             kinds: Vec::new(),
             canceled: 0,
+            storage_accounts: Vec::new(),
         }
     }
 }
@@ -77,6 +87,12 @@ impl PeerSource for Pipe {
     }
     fn submit(&mut self, req: Message) {
         self.queue.push_back(req);
+        let nodes = self
+            .queue
+            .iter()
+            .filter(|r| matches!(r, Message::GetTrieNodes(_)))
+            .count();
+        self.most_nodes = self.most_nodes.max(nodes);
         self.most = self.most.max(self.queue.len());
     }
     fn poll(&mut self) -> Option<(u64, Result<Message, PeerError>)> {
@@ -97,6 +113,17 @@ impl PeerSource for Pipe {
         if let Some(k) = kind {
             self.asked[k] += 1;
             self.kinds.push(k);
+        }
+        if let Message::GetStorageRanges(r) = &req {
+            self.storage_accounts.push(r.accounts.len());
+        }
+        if let Message::GetTrieNodes(g) = &req {
+            self.node_paths.push(
+                g.paths
+                    .iter()
+                    .map(|p| p.len().saturating_sub(1).max(1))
+                    .sum(),
+            );
         }
         let id = req.id();
         if self.timeouts.contains(&n) || self.silent_from.is_some_and(|s| n >= s) {
@@ -354,4 +381,133 @@ fn heal_requests_overlap_and_reach_the_new_root() {
     assert_eq!(store.progress.verified, Some(root_b));
     assert_eq!(store.snapshot().root(), root_b);
     assert!(p.asked[3] >= 2, "{} trie-node requests", p.asked[3]);
+}
+
+/// With pipeline depth > 1, storage and bytecode requests start as soon as the first account
+/// ranges commit rather than waiting for all account ranges to finish, while still reaching the
+/// exact verified state root.
+#[test]
+fn accounts_storage_and_codes_overlap_in_pipeline() {
+    let (flat, codes) = flat_state(3_000);
+    let mut p = Pipe::new(&flat, &codes, 16);
+    let mut store = StateStore::new(flat_root(&flat));
+    let cfg = Config {
+        request_bytes: 8 * 1024,
+        range_workers: 4,
+        codes: 84,
+        ..Config::default()
+    };
+    sync(&mut store, &mut p, &cfg).unwrap();
+    assert_synced(&store, &flat, &codes);
+    let last_account = p.kinds.iter().rposition(|k| *k == 0).unwrap();
+    let first_storage = p.kinds.iter().position(|k| *k == 1).unwrap();
+    let first_code = p.kinds.iter().position(|k| *k == 2).unwrap();
+    let last_storage = p.kinds.iter().rposition(|k| *k == 1).unwrap();
+    assert!(
+        first_storage < last_account,
+        "storage started at {first_storage}, after last account at {last_account}"
+    );
+    assert!(
+        first_code < last_storage,
+        "codes started at {first_code}, after last storage at {last_storage}"
+    );
+    assert!(p.reported.is_empty(), "no answer was bad");
+}
+
+/// Small accounts end their storage answers below the byte budget, so the next requests name
+/// more accounts, up to the lookup bound; every range is still proven and the state is exact.
+#[test]
+fn storage_requests_name_more_accounts_when_answers_end_below_the_budget() {
+    let (flat, codes) = flat_state(20_000);
+    let mut p = Pipe::new(&flat, &codes, 4);
+    let mut store = StateStore::new(flat_root(&flat));
+    let cfg = Config {
+        request_bytes: 2 * 1024 * 1024,
+        ..Config::default()
+    };
+    sync(&mut store, &mut p, &cfg).unwrap();
+    assert_synced(&store, &flat, &codes);
+    let most = p.storage_accounts.iter().copied().max().unwrap_or(0);
+    assert!(
+        most > cfg.storage_accounts,
+        "accounts per storage request stayed at {most}: {:?}",
+        p.storage_accounts
+    );
+    assert!(most <= MAX_LOOKUPS, "{most}");
+    assert_eq!(
+        p.storage_accounts.first().copied(),
+        Some(cfg.storage_accounts)
+    );
+}
+/// A pivot move whose changed paths fit in fewer full batches than the pipeline holds is healed
+/// with the paths split over the pipeline, several trie-node requests at once.
+#[test]
+fn heal_node_batches_split_to_fill_the_pipeline() {
+    let (flat_a, codes_a) = flat_state(2_000);
+    let (mut flat_b, codes_b) = flat_state(2_300);
+    for i in (0..2_000).step_by(13) {
+        if let Some(mut a) = flat_b.account(addr(i)) {
+            a.nonce += 1;
+            flat_b.set_account(addr(i), Some(a));
+        }
+    }
+    let (root_a, root_b) = (flat_root(&flat_a), flat_root(&flat_b));
+    let mut store = StateStore::new(root_a);
+    sync(&mut store, &mut Pipe::new(&flat_a, &codes_a, 6), &small()).unwrap();
+    store.set_root(root_b);
+    // batches of 1024 paths: without the split every round of this heal is one request
+    let mut p = Pipe::new(&flat_b, &codes_b, 6);
+    sync(&mut store, &mut p, &small()).unwrap();
+    assert_eq!(store.progress.verified, Some(root_b));
+    assert_eq!(store.snapshot().root(), root_b);
+    assert!(p.asked[3] >= 2, "{} trie-node requests", p.asked[3]);
+    assert!(
+        p.node_paths.iter().all(|&n| n < 1024),
+        "split batches: {:?}",
+        p.node_paths
+    );
+    assert!(
+        p.most_nodes >= 2,
+        "most trie-node requests out at once: {}",
+        p.most_nodes
+    );
+}
+
+/// A trie-node request that times out, or that a peer answers empty, goes out again, and the
+/// heal still reaches the new root with every node checked by its hash.
+#[test]
+fn heal_node_requests_that_time_out_or_come_back_empty_are_asked_again() {
+    let (flat_a, codes_a) = flat_state(2_000);
+    let (mut flat_b, codes_b) = flat_state(2_300);
+    for i in (0..2_000).step_by(13) {
+        if let Some(mut a) = flat_b.account(addr(i)) {
+            a.nonce += 1;
+            flat_b.set_account(addr(i), Some(a));
+        }
+    }
+    let (root_a, root_b) = (flat_root(&flat_a), flat_root(&flat_b));
+    let mut store = StateStore::new(root_a);
+    sync(&mut store, &mut Pipe::new(&flat_a, &codes_a, 6), &small()).unwrap();
+    store.set_root(root_b);
+    let mut p = Pipe::new(&flat_b, &codes_b, 6);
+    p.timeouts = vec![1];
+    p.tamper = Some((2, empty_nodes));
+    let cfg = Config {
+        nodes: 8,
+        ..small()
+    };
+    sync(&mut store, &mut p, &cfg).unwrap();
+    assert_eq!(store.progress.verified, Some(root_b));
+    assert_eq!(store.snapshot().root(), root_b);
+    assert!(!p.reported.is_empty(), "the empty answer is reported");
+}
+
+fn empty_nodes(m: Message) -> Message {
+    match m {
+        Message::TrieNodes(mut t) => {
+            t.nodes.clear();
+            Message::TrieNodes(t)
+        }
+        m => m,
+    }
 }

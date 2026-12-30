@@ -44,6 +44,7 @@ use super::{
 };
 
 pub mod drive;
+pub mod relay;
 pub mod rule;
 pub mod timeout;
 pub mod vote;
@@ -251,6 +252,10 @@ pub struct Bft<S: Scheme = Secp> {
     /// The message of the last step passed its signature check (geth `verifyVote`, `VerifyTimeoutMessage`,
     /// `VerifySyncInfoMessage` returned `verified`). An ignored message is not verified.
     pub(super) verified: bool,
+    pub(super) relayable: bool,
+    pub(super) tc_dropped: bool,
+    pub(super) votes_relayed: relay::Relayed,
+    pub(super) timeouts_relayed: relay::Relayed,
 }
 
 struct Links<'a, C>(&'a C);
@@ -329,6 +334,10 @@ impl<S: Scheme> Bft<S> {
             forensics: Forensics::default(),
             equivocated: Default::default(),
             verified: false,
+            relayable: false,
+            tc_dropped: false,
+            votes_relayed: Default::default(),
+            timeouts_relayed: Default::default(),
         })
     }
 
@@ -351,10 +360,19 @@ impl<S: Scheme> Bft<S> {
         self.init
     }
     /// Whether the vote, timeout or SyncInfo of the last step had its signatures checked and passed. Only such
-    /// a message counts as valid gossip and is relayed: one the machine ignored (another round, an unknown
+    /// a message counts as valid gossip: one the machine ignored (another round, an unknown
     /// gap, not newer) was never checked.
     pub fn verified(&self) -> bool {
         self.verified
+    }
+    /// Whether the message of the last step is verified and to be relayed (geth `RelayVote`, `RelayTimeout`,
+    /// `engine_v2/relay.go`): of a peer's votes and timeouts only the first of each signer, round and scope (the
+    /// gap number of a timeout), or that same message again, up to [`relay::RELAY_ROUNDS_AHEAD`] rounds ahead.
+    pub fn relayable(&self) -> bool {
+        self.verified && self.relayable
+    }
+    pub fn tc_dropped(&self) -> bool {
+        self.tc_dropped
     }
     /// The votes the machine holds for `round`, by signer (for a node's diagnostics).
     pub fn votes_at(&self, round: u64) -> impl Iterator<Item = (&Address, &Vote)> {
@@ -371,9 +389,12 @@ impl<S: Scheme> Bft<S> {
         let mut fx = Vec::new();
         self.dur = dur;
         self.verified = false;
+        self.relayable = true;
+        self.tc_dropped = false;
         if !self.init && !self.try_init(c, &mut fx) {
             return fx;
         }
+        let mut r = self.round;
         match ev {
             Event::Synced => {}
             Event::Proposal(h) => vote::on_proposal(self, c, h, &mut fx),
@@ -382,11 +403,17 @@ impl<S: Scheme> Bft<S> {
             Event::SyncInfo(s, from) => syncinfo::on_sync_info(self, c, s, from, &mut fx),
             Event::Timer(token) => timeout::on_timer(self, c, token, &mut fx),
         }
+        if self.round != r {
+            timeout::on_round_start(self, c, &mut fx);
+        }
         // a proposal that came before the TC of its round is voted when the round starts
-        let r = self.round;
+        r = self.round;
         self.stash.retain(|k, _| *k >= r);
         if let Some(h) = self.stash.remove(&r) {
             vote::on_proposal(self, c, h, &mut fx);
+        }
+        if self.round != r {
+            timeout::on_round_start(self, c, &mut fx);
         }
         fx
     }
@@ -461,7 +488,7 @@ impl<S: Scheme> Bft<S> {
         let (token, after) = self
             .timer
             .reset(round, self.highest_qc.proposed_block_info.round);
-        self.timeouts.clear();
+        self.timeouts.prune_below(round);
         self.votes
             .prune_below(round.saturating_sub(POOL_HYGIENE_ROUND));
         let keep = round.saturating_sub(POOL_HYGIENE_ROUND);
@@ -490,7 +517,10 @@ impl<S: Scheme> Bft<S> {
         // whose QC is the round-0 QC of the switch block leaves the placeholder, and a SyncInfo made from
         // it names no block and is refused by every peer; here the first QC replaces it.
         let unset = self.highest_qc.proposed_block_info.hash.is_zero();
-        if unset || info.round > self.highest_qc.proposed_block_info.round {
+        if unset
+            || info.round > self.highest_qc.proposed_block_info.round
+            || self.signs_highest_qc(qc)
+        {
             self.highest_qc = qc.clone();
             self.rec.observe_qc(block_ref(info), None);
             fx.push(Effect::Store(syncinfo::originate(self)));
@@ -531,6 +561,15 @@ impl<S: Scheme> Bft<S> {
             self.set_new_round(info.round.saturating_add(1), fx)?;
         }
         Ok(())
+    }
+
+    /// Whether `qc` is the highest QC with the signatures the machine lacks. An Extra v3 header names
+    /// its QC without them, so a highest QC read from a header is unsigned until a signed copy comes.
+    pub(super) fn signs_highest_qc(&self, qc: &QuorumCert) -> bool {
+        self.highest_qc.signatures.is_empty()
+            && !qc.signatures.is_empty()
+            && self.highest_qc.proposed_block_info == qc.proposed_block_info
+            && self.highest_qc.gap_number == qc.gap_number
     }
 
     /// geth `processTC` (`timeout.go:474-486`).
@@ -585,6 +624,47 @@ impl<S: Scheme> Bft<S> {
         #[cfg(not(feature = "pq-devnet"))]
         let _ = (c, role, gap, payload, Domain::VoteV2);
         Ok(Pick::Base(&self.scheme))
+    }
+
+    /// Whether `me` holds a signing key that peers will accept for `(role, gap)`.
+    ///
+    /// In v0.5 Stage 4 (`is_pq_v05_pure_pq_gap(gap)`), `pqStrictBlock` (`is_pq_strict_switch`),
+    /// a leanSig epoch (`is_pq_leansig_consensus_gap`) or a backup-family epoch
+    /// (`is_pq_backup_epoch`), classical ECDSA fallback is forbidden,
+    /// and an empty registry entry (`Revoked` or unregistered under strict/backup) cannot be
+    /// verified by peers. Authorizing a signature anyway would burn the round in `safety.rec`
+    /// and broadcast unverifiable messages that peers score as `Offence::Invalid`
+    /// (`Offence::Malformed`, 10 pts x 10 = 100 pts mutual peer ban).
+    pub(super) fn pq_sign_ready<C: Chain>(&self, c: &C, role: Role, gap: u64) -> bool {
+        #[cfg(feature = "pq-devnet")]
+        {
+            let Some(me) = self.cfg.me else {
+                return true;
+            };
+            let no_classical_fallback = |spec: &xone_chainspec::ChainSpec| -> bool {
+                let switch = gap.saturating_add(spec.xdpos.gap);
+                let backup = matches!(role, Role::Vote | Role::Timeout)
+                    && super::hybrid::keys_required(spec, gap)
+                    && spec.is_pq_backup_epoch(switch);
+                // a leanSig epoch counts only a registered leanSig key: no classical fallback
+                spec.is_pq_v05_pure_pq_gap(gap)
+                    || spec.is_pq_strict_switch(switch)
+                    || spec.is_pq_leansig_consensus_gap(gap)
+                    || backup
+            };
+            if let Some((spec, keys)) = c.pq_keys(role, gap) {
+                return match keys.get(&me) {
+                    Some(entry) => !entry.is_empty(),
+                    None => !no_classical_fallback(spec),
+                };
+            }
+            if c.pq_spec().is_some_and(no_classical_fallback) {
+                return false;
+            }
+        }
+        #[cfg(not(feature = "pq-devnet"))]
+        let _ = (c, role, gap);
+        true
     }
 
     /// The only place that makes `Sign` and `Send`: the safety unit decides, the record is persisted

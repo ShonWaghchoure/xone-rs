@@ -256,6 +256,12 @@ impl SealChain {
         self
     }
 
+    /// True when the last header accepted was an Extra v3 header: its signatures are in the
+    /// sidecar and were not checked, only the QC link, the signer bitmap and the leader.
+    pub fn last_was_v3(&self) -> bool {
+        matches!(&self.state, State::V2(l) if l.last_was_v3())
+    }
+
     /// Checks `h`, whose parent must be the last header accepted: `Ok(true)` when it is sealed,
     /// `Ok(false)` when it is a V2 epoch switch whose list cannot be verified or a V1 checkpoint
     /// sealed by a creator outside the old epoch's list, or whose list the old one does not vouch

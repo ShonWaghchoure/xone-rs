@@ -22,14 +22,26 @@ const SLH: Address = Address::new([
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x15,
 ]);
 
-/// Every named network at blocks before, at and after its fork rows (QNet has `pqBlock` 1).
-fn rows() -> Vec<(String, PrecompileRow)> {
+const QNET_START: u64 = 5_400;
+const BLOCKS: &[u64] = &[
+    0,
+    1,
+    1_800,
+    1_801,
+    QNET_START - 1,
+    QNET_START,
+    QNET_START + 1,
+    19_800,
+    80_000_000,
+    120_000_000,
+];
+
+fn rows() -> Vec<(Network, u64, PrecompileRow)> {
     let mut out = Vec::new();
     for net in Network::ALL {
         let spec = net.spec();
-        for n in [0, 1, 1_800, 1_801, 19_800, 80_000_000, 120_000_000] {
-            let r = row(&spec, &rules(&spec, n).unwrap(), n);
-            out.push((format!("{} block {n}", net.name()), r));
+        for &n in BLOCKS {
+            out.push((net, n, row(&spec, &rules(&spec, n).unwrap(), n)));
         }
     }
     out
@@ -86,8 +98,9 @@ fn executed_pq(r: &PrecompileRow) -> BTreeSet<Address> {
 #[test]
 fn the_list_is_every_pq_verify_precompile_the_executor_runs_on_every_network_row() {
     let rows = rows();
-    assert_eq!(rows.len(), 6 * 7);
-    for (name, r) in rows {
+    assert_eq!(rows.len(), Network::ALL.len() * BLOCKS.len());
+    for (net, n, r) in rows {
+        let name = format!("{} block {n}", net.name());
         for flag in [false, true] {
             let r = PrecompileRow {
                 pq_devnet: flag,
@@ -117,28 +130,18 @@ fn the_list_is_every_pq_verify_precompile_the_executor_runs_on_every_network_row
     }
 }
 
-/// Only QNet has the flag from its own row, from block 1; chains 50 and 51 never.
 #[test]
 fn only_qnet_lists_a_verifier_from_its_own_row() {
-    for (name, r) in rows() {
-        let qnet_active = name.starts_with("qnet") && !matches!(name.as_str(), "qnet block 0");
-        // a build without the feature has no QNet row
-        assert_eq!(
-            r.pq_devnet,
-            qnet_active && cfg!(feature = "pq-devnet"),
-            "{name}"
-        );
-        let n = r.pq_verify_precompiles().len();
-        // QNet also runs the generic 0x0101 PQ_VERIFY from `pqVerifyBlock` 1
-        assert_eq!(
-            n,
-            if cfg!(feature = "pq-devnet") && qnet_active {
-                3
-            } else {
-                0
-            },
-            "{name}"
-        );
+    for (net, n, r) in rows() {
+        let active = cfg!(feature = "pq-devnet") && net == Network::Qnet && n >= QNET_START;
+        assert_eq!(r.pq_devnet, active, "{net:?} at {n}");
+        let expected: &[Address] = if active { &PQ_VERIFY_ADDRESSES } else { &[] };
+        let addresses: Vec<_> = r
+            .pq_verify_precompiles()
+            .into_iter()
+            .map(|v| v.address)
+            .collect();
+        assert_eq!(addresses, expected, "{net:?} at {n}");
     }
 }
 
@@ -225,7 +228,7 @@ mod with_feature {
 #[test]
 fn hunt_h44_qnet_lists_every_pq_verify_precompile_it_executes() {
     let spec = Network::Qnet.spec();
-    let r = row(&spec, &rules(&spec, 1_000).unwrap(), 1_000);
+    let r = row(&spec, &rules(&spec, QNET_START).unwrap(), QNET_START);
     let exec = r.executing();
     let list = listed(&r);
     assert!(
@@ -248,7 +251,8 @@ fn hunt_h44_qnet_lists_every_pq_verify_precompile_it_executes() {
     );
     assert_eq!((e.base_gas, e.word_gas), (0, 6));
     // before pqVerifyBlock / pqBlock nothing is listed
-    let r0 = row(&spec, &rules(&spec, 0).unwrap(), 0);
+    let before = QNET_START - 1;
+    let r0 = row(&spec, &rules(&spec, before).unwrap(), before);
     assert!(listed(&r0).is_empty());
 }
 
@@ -267,7 +271,15 @@ fn fixed_layout_verifiers_are_listed_when_pq_fixed_verify_is_on() {
     assert_eq!(listed(&r), executed_pq(&r));
     let got: Vec<_> = list
         .iter()
-        .map(|v| (v.name, v.base_gas, v.word_gas, v.input))
+        .map(|v| {
+            (
+                v.name,
+                v.base_gas,
+                v.word_gas,
+                v.gas_is_placeholder,
+                v.input,
+            )
+        })
         .collect();
     assert_eq!(
         got,
@@ -276,24 +288,28 @@ fn fixed_layout_verifiers_are_listed_when_pq_fixed_verify_is_on() {
                 "VERIFY_MLDSA87",
                 30_000,
                 0,
+                false,
                 "message(32) || signature || publicKey"
             ),
             (
                 "VERIFY_MLDSA65",
                 16_000,
                 6,
+                true,
                 "publicKey || signature || message"
             ),
             (
                 "MLDSA44VERIFY",
                 13_000,
                 0,
+                false,
                 "publicKey || message(32) || signature"
             ),
             (
                 "VERIFY_SLHDSA_SHA2_128S",
                 60_000,
                 6,
+                true,
                 "publicKey || signature || message"
             ),
         ]
@@ -312,4 +328,69 @@ fn fixed_layout_verifiers_are_listed_when_pq_fixed_verify_is_on() {
             other => panic!("not a success: {other:?}"),
         }
     }
+}
+
+/// Fork-boundary listing test at `N - 1 / N / N + 1` for `pqMeasuredGasBlock`, verifying both
+/// base gas and truthful `gas_is_placeholder` (including `0x0101` staying placeholder when
+/// `pqVerifyExtendedBlock` exposes placeholder-priced Falcon / SLH-DSA extended sets).
+#[cfg(feature = "pq-devnet")]
+#[test]
+fn measured_gas_fork_boundary_lists_measured_gas_and_truthful_placeholder_flags() {
+    use xone_chainspec::ForkBlock;
+    const FORK: u64 = 23_400;
+    let mut spec = Network::Net2040.spec();
+    spec.pq_block = ForkBlock::At(5_400);
+    spec.pq_tx_block = ForkBlock::At(5_400);
+    spec.pq_fixed_verify_block = ForkBlock::At(5_400);
+    spec.pq_verify_block = ForkBlock::At(5_400);
+    spec.pq_measured_gas_block = ForkBlock::At(FORK);
+
+    let summary = |r: &PrecompileRow| -> Vec<_> {
+        r.pq_verify_precompiles()
+            .into_iter()
+            .map(|v| (v.name, v.base_gas, v.gas_is_placeholder))
+            .collect()
+    };
+
+    let pre = row(&spec, &rules(&spec, FORK - 1).unwrap(), FORK - 1);
+    assert_eq!(
+        summary(&pre),
+        [
+            ("VERIFY_MLDSA87", 30_000, false),
+            ("PQ_VERIFY", 0, true),
+            ("VERIFY_MLDSA65", 16_000, true),
+            ("MLDSA44VERIFY", 13_000, false),
+            ("VERIFY_SLHDSA_SHA2_128S", 60_000, true),
+        ]
+    );
+
+    for n in [FORK, FORK + 1] {
+        let post = row(&spec, &rules(&spec, n).unwrap(), n);
+        assert_eq!(
+            summary(&post),
+            [
+                ("VERIFY_MLDSA87", 30_000, false),
+                ("PQ_VERIFY", 0, false),
+                ("VERIFY_MLDSA65", 20_000, false),
+                ("MLDSA44VERIFY", 13_000, false),
+                ("VERIFY_SLHDSA_SHA2_128S", 105_000, false),
+            ],
+            "block {n} without extended 0x0101"
+        );
+    }
+
+    // With pqVerifyExtendedBlock active, 0x0101 also serves placeholder-priced Falcon / SLH-DSA
+    // sets, so 0x0101 must keep gas_is_placeholder == true even at/after pqMeasuredGasBlock.
+    spec.pq_verify_extended_block = ForkBlock::At(5_400);
+    let post_ext = row(&spec, &rules(&spec, FORK).unwrap(), FORK);
+    assert_eq!(
+        summary(&post_ext),
+        [
+            ("VERIFY_MLDSA87", 30_000, false),
+            ("PQ_VERIFY", 0, true),
+            ("VERIFY_MLDSA65", 20_000, false),
+            ("MLDSA44VERIFY", 13_000, false),
+            ("VERIFY_SLHDSA_SHA2_128S", 105_000, false),
+        ]
+    );
 }

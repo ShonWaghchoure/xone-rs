@@ -75,18 +75,26 @@ fn legacy_raw(to: Option<Address>) -> String {
 }
 
 fn rpc() -> (Arc<Rpc>, Arc<Pool>) {
+    rpc_with(Limits::default())
+}
+
+fn rpc_with(limits: Limits) -> (Arc<Rpc>, Arc<Pool>) {
+    rpc_on(xone_chainspec::apothem(), limits)
+}
+
+fn rpc_on(spec: xone_chainspec::ChainSpec, limits: Limits) -> (Arc<Rpc>, Arc<Pool>) {
     let pool = Arc::new(Pool {
         admitted: AtomicU64::new(0),
     });
     let mut r = Rpc::new(
         Backend {
-            chain: Arc::new(Chain::new(xone_chainspec::apothem())),
+            chain: Arc::new(Chain::new(spec)),
             state: Arc::new(St),
             pool: pool.clone(),
             net: Arc::new(Net),
             consensus: Arc::new(Cons),
         },
-        Limits::default(),
+        limits,
     );
     Arc::get_mut(&mut r).expect("unshared").reg =
         xone_rpc::policy::registry(&["eth".to_owned()]).expect("known namespace");
@@ -139,4 +147,82 @@ fn send_raw_transaction_refuses_a_tx_to_the_block_signers_or_randomize_contracts
             "ordinary {to:?} did not reach the pool"
         );
     }
+}
+
+/// On Ethereum rules 0x89 and 0x90 are ordinary addresses, as in go-ethereum.
+#[test]
+fn ethereum_rules_pass_a_tx_to_0x89_or_0x90_on_to_the_pool() {
+    let (r, pool) = rpc_on(
+        xone_chainspec::apothem().with_ethereum_rules(),
+        Limits::default(),
+    );
+    for (n, to) in [(1, BLOCK_SIGNERS), (2, RANDOMIZE)] {
+        let o = ask(
+            &r,
+            req(n, "eth_sendRawTransaction", json!([legacy_raw(Some(to))])),
+        );
+        assert_eq!(o["error"]["message"], "nonce too low", "to={to:#x} -> {o}");
+        assert_eq!(pool.admitted.load(Ordering::SeqCst), n, "to={to:#x}");
+    }
+}
+
+/// Type-6 transaction with a total `max_fee` in wei.
+fn frame_raw(max_fee: U256) -> String {
+    let f = xone_evm::frame::FrameTx {
+        chain_id: 51,
+        profile: xone_evm::frame::Profile::Hegota0,
+        nonce_seq: 0,
+        nonce_keys: vec![],
+        sender: Address::repeat_byte(0x11),
+        frames: vec![xone_evm::frame::Frame {
+            mode: xone_evm::frame::Mode::Default,
+            flags: 0,
+            to: Some(Address::repeat_byte(0x22)),
+            execution_gas: 50_000,
+            state_gas: 0,
+            value: U256::ZERO,
+            data: Bytes::new(),
+        }],
+        max_fee: Bytes::from(max_fee.to_be_bytes_trimmed_vec()),
+        max_priority_fee: Bytes::from(vec![1u8]),
+        blob_hashes: vec![],
+    };
+    format!("0x{}", alloy_primitives::hex::encode(f.encode()))
+}
+
+/// The fee cap and the send policy read a frame transaction's `max_fee` as the total it is.
+#[test]
+fn a_frame_transaction_is_held_to_the_fee_cap_and_counted_by_the_send_policy() {
+    let ether = U256::from(10u64).pow(U256::from(18u64));
+    let dir = std::env::temp_dir().join(format!("xone-frame-fee-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (rules, journal) = (dir.join("rules"), dir.join("journal"));
+    std::fs::write(
+        &rules,
+        format!("from {}\n", Address::repeat_byte(0x11)) + "cap 5 60\n",
+    )
+    .unwrap();
+    let policy = xone_rpc::send_policy::SendPolicy::open(&rules, &journal, true).unwrap();
+    let (r, pool) = rpc_with(Limits {
+        send_policy: Some(Arc::new(policy)),
+        ..Limits::default()
+    });
+    let send = |fee| {
+        ask(
+            &r,
+            req(1, "eth_sendRawTransaction", json!([frame_raw(fee)])),
+        )
+    };
+
+    let o = send(ether * U256::from(2u64));
+    let msg = o["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("tx fee (2.00 XDC) exceeds"), "{o}");
+    assert_eq!(pool.admitted.load(Ordering::SeqCst), 0);
+
+    let o = send(ether);
+    assert_eq!(o["error"]["message"], "nonce too low", "{o}");
+    assert_eq!(pool.admitted.load(Ordering::SeqCst), 1);
+    let spent = std::fs::read_to_string(&journal).unwrap();
+    assert!(spent.contains(&ether.to_string()), "{spent}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

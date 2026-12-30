@@ -16,6 +16,9 @@ use xone_net::eth::{CustodyBitmap, CUSTODY_BITMAP_ALL};
 
 /// geth `DefaultFetchProbability` (percent): a node fetches full blob payloads this often.
 pub const FETCH_PROBABILITY_PERCENT: u8 = 15;
+/// `--blobpool.fetchprobability`: the value in use (set once at start).
+pub static FETCH_PROBABILITY: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(FETCH_PROBABILITY_PERCENT);
 /// EIP-8070 `C_extra`: random columns a sampler asks for beside its custody set.
 pub const C_EXTRA: usize = 1;
 
@@ -37,7 +40,13 @@ pub fn set(mask: CustodyBitmap) -> bool {
 /// The `GetCells` mask for one announcement. `roll` in 0..100 picks the role (provider below
 /// [`FETCH_PROBABILITY_PERCENT`]); `extra` seeds the random extra columns.
 pub fn fetch_mask(custody: &CustodyBitmap, roll: u8, extra: u64) -> CustodyBitmap {
-    if roll < FETCH_PROBABILITY_PERCENT {
+    let p = FETCH_PROBABILITY.load(std::sync::atomic::Ordering::Relaxed);
+    fetch_mask_at(custody, roll, extra, p)
+}
+
+/// [`fetch_mask`] with the provider probability `percent` given.
+pub fn fetch_mask_at(custody: &CustodyBitmap, roll: u8, extra: u64, percent: u8) -> CustodyBitmap {
+    if roll < percent {
         return CUSTODY_BITMAP_ALL;
     }
     let mut out = *custody;
@@ -614,6 +623,17 @@ fn group<P: Copy + Ord>(ready: Vec<(B256, P, CustodyBitmap)>) -> Vec<Delta<P>> {
 
 #[cfg(test)]
 mod tests {
+    /// `--blobpool.fetchprobability`: the roll below the percent is a provider, at it a sampler.
+    #[test]
+    fn the_fetch_probability_moves_the_provider_threshold() {
+        for p in [15u8, 50, 100] {
+            assert_eq!(fetch_mask_at(&EIGHT, p - 1, 7, p), CUSTODY_BITMAP_ALL);
+        }
+        assert_ne!(fetch_mask_at(&EIGHT, 49, 7, 15), CUSTODY_BITMAP_ALL);
+        assert_eq!(fetch_mask_at(&EIGHT, 49, 7, 50), CUSTODY_BITMAP_ALL);
+        assert_ne!(fetch_mask_at(&EIGHT, 50, 7, 50), CUSTODY_BITMAP_ALL);
+    }
+
     use super::*;
 
     const EIGHT: CustodyBitmap = [0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];

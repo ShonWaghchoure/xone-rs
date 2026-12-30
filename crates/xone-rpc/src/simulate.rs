@@ -305,6 +305,7 @@ fn make_headers(
             requests_hash: prague.then_some(EMPTY_REQUESTS_HASH),
             block_access_list_hash: None,
             slot_number: prev.slot_number.map(|s| s + 1),
+            epoch_proof_hash: None,
             next_validators: Bytes::new(),
         };
         let _ = &h;

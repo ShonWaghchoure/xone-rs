@@ -28,6 +28,7 @@ pub mod reorg;
 pub mod resume;
 pub mod set_head;
 pub mod side_index;
+pub mod side_prune;
 
 pub use insert::{InsertError, Outcome};
 pub use reorg::ReorgError;
@@ -96,6 +97,8 @@ pub struct Chain<S, E, H> {
     overlap: std::sync::atomic::AtomicBool,
     /// Blocks executed over a block in flight, and those of them that ran again on the committed parent.
     pub(crate) overlapped: [std::sync::atomic::AtomicU64; 2],
+    /// Of the blocks executed over a block in flight, those on the disk state's pinned snapshot.
+    pub(crate) overlapped_pinned: std::sync::atomic::AtomicU64,
     /// executed `newPayload` records not yet in the store.
     held: Mutex<held::Held>,
     /// Mirror of `store.committed()` so live RPC (`finalized`) never blocks behind a store writer.
@@ -155,11 +158,11 @@ impl<S: Store> ChainRead for Reader<'_, S> {
     fn with_state(&self, hash: B256, f: &mut dyn FnMut(&dyn StateRead)) -> Result<(), Missing> {
         lock_rank::assert_store_before_history();
         let g = self.store.read().unwrap_or_else(PoisonError::into_inner);
-        let before = g.state_read_failures();
+        let before = g.failed_reads();
         let view = g.state_at(hash)?;
         f(&*view);
         // a disk read that failed answered "absent" or zero: report it instead of that value
-        if g.state_read_failures() != before {
+        if g.failed_reads() != before || view.read_failed() {
             return Err(Missing::ReadFailed);
         }
         Ok(())
@@ -195,14 +198,16 @@ impl<S: Store, E: BlockExecutor, H: HeaderCheck> Chain<S, E, H> {
             gate: Arc::new(Mutex::new(())),
             overlap: std::sync::atomic::AtomicBool::new(false),
             overlapped: Default::default(),
+            overlapped_pinned: Default::default(),
             held: Mutex::new(held::Held::new(held::ENGINE_HOLD_CAP)),
             committed_cache: Arc::new(Mutex::new(initial_committed)),
         }
     }
 
     /// `--sync.overlap`: a block of a run executes and its state root is computed over the head
-    /// plus the block whose commit is in flight, while that commit builds its rows. Memory state only;
-    /// a disk-state store keeps the sequential path.
+    /// plus the block whose commit is in flight, while that commit builds its rows. On the memory
+    /// state and on the disk state; on the disk state the next block reads a pinned snapshot of the
+    /// committed tables plus the diff of the block in flight.
     pub fn set_overlap(&self, on: bool) {
         self.overlap.store(on, std::sync::atomic::Ordering::Relaxed);
     }
@@ -382,6 +387,13 @@ impl<S: Store, E: BlockExecutor, H: HeaderCheck> Chain<S, E, H> {
             a.load(std::sync::atomic::Ordering::Relaxed),
             b.load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+
+    /// Blocks executed over a block in flight on the disk state's pinned snapshot (no store lock
+    /// held while the block executes).
+    pub fn overlap_pinned(&self) -> u64 {
+        self.overlapped_pinned
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether `--sync.overlap` is on.

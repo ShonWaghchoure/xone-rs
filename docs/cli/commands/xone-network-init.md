@@ -35,22 +35,8 @@ Options:
           [default: private-latest]
           [possible values: devnet, mainnet, all, private-latest]
 
-      --pq
-          With --upgrades private-latest, in a pq-devnet build only: PQ precompiles, Bogota and WP v0.5 Stage 1 from block 5400 (pqBlock), hybrid QCs and WP v0.5 Stage 2 from block 6300 (pqConsensusBlock), an ML-DSA-65 keystore per masternode and role under NET/pq and the role-key registry prefilled with their keys.
-
-      --pq-pair <pair>
-          With --pq: the hybrid consensus pair. mldsa65 (default when left out): ML-DSA-65 role keys (id 0x0002), no policy row. mldsa87: ML-DSA-87 role keys (id 0x0003) and the registry prefilled with them, and the chain PQ policy row xonePqPolicy with pair ecdsa+mldsa87, account scheme [3], minCategory 5, registration 1800, hybrid 3600.
-
-          [possible values: mldsa65, mldsa87]
-
       --keys <DIR>
           Key sets made beforehand instead of fresh ones: DIR/v<i>/validator.key (hex secp256k1 secret) for masternode i from 0; with --pq also DIR/password (mode 0600) and DIR/pq/<address>-{seal,vote,timeout}.json. A DIR/v<masternodes> set is refused.
-
-      --pq-backup [<BLOCK>]
-          With --pq: the SLH-DSA-SHA2-128s consensus backup. pqBackupSwitchBlock BLOCK (5400 when left out; a multiple of the epoch 900 after 6300) in the genesis config, an SLH-DSA-SHA2-128s keystore per masternode at NET/pq/<address>-backup.json (with --keys: DIR/pq/<address>-backup.json) and its commitment in the role-key registry. From the switch epoch votes and timeouts count only with the backup key, which the node picks up beside --mine.pq-key.
-
-      --pq-v05
-          With --pq, in a pq-devnet build only: a v0.5 network. the canonical WP v0.5 rows are kept (pqVerifyBlock and pqV05Stage1Block at 5400), the v0.5 PQRegistry 0x...009b is installed with each masternode's seal key as its candidate key, and the legacy role-key registry 0x...5051 is not installed.
 
       --faucet <ADDR[:WEI]>
           With --upgrades private-latest: one more funded genesis account, 0x or xdc address, at most 1,000,000 XDC (10^24 wei, the default when WEI is left out), carved from the treasury. A larger amount is refused before any file is written.

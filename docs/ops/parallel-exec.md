@@ -60,3 +60,28 @@ EEST `blockchain_tests/for_amsterdam` on the box (869 files, 4,750 cases;
 and with `--exec.parallel`; with the flag 813 blocks ran on the list path.
 
 Measured on box-local fixtures (loaded host), `--exec.parallel` was at or below serial on 4 of 5; the parallel-execution issue is closed. See [docs/perf/parallel-exec-2026-12-07.md](../perf/parallel-exec-2026-12-07.md).
+
+## Pre-warming beside the serial loop
+
+`--engine.prewarm-workers <n>` (node default `min(cores / 2, 4)`, `0` off)
+starts threads that run later transactions of a block against the parent
+state while the serial loop executes it. Their reads fill the state caches
+(`DiskFlat`, sharded by key) and the code cache the loop reads from. They
+write nothing, skip special transactions, and stop when the loop ends or
+fails, each after the transaction it is in. They run only where the parent
+view can be read from other threads and only for untraced, unsimulated
+execution; a block taken by `--exec.parallel` does not use them.
+
+`--engine.prewarm-reuse` (default off) lets the loop commit a worker's result
+in place of running the transaction. It does so only when every account and
+slot the worker read holds the same value in the block's state at that
+transaction's turn, the sender's nonce was the real one, and the transaction
+is the same. It does not for: special and TRC21 fee transactions, contract
+creations, deletions and wiped storage, wide balances, traces, a changed fee
+owner, type 0x50, a PQ migration stage, and Amsterdam or pre-Byzantium blocks.
+
+`--cache.prewarm-pool` (alias `--engine.txpool-prewarm`) warms the same caches
+from the best pending transactions between blocks (Ethereum rules only).
+
+Metrics: `xone_prewarm_speculated_txs_total`, `xone_prewarm_reused_txs_total`
+and `xone_prewarm_conflicts_total`.

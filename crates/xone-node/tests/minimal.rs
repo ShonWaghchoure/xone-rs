@@ -92,6 +92,7 @@ fn serve(
                             transactions: b.transactions.clone(),
                             uncles: b.uncles.clone(),
                             withdrawals: b.withdrawals.clone(),
+                            epoch_proof: None,
                         })
                         .collect(),
                 },
@@ -483,5 +484,27 @@ fn total_difficulty_is_indexed_per_block_and_never_invented() {
         core.td(AT, blocks[AT as usize].header.hash()),
         Some(tds[AT as usize])
     );
+    let _ = std::fs::remove_dir_all(&min);
+}
+
+#[test]
+fn a_minimal_node_reopens_after_an_unwind_of_its_checkpointed_head_and_an_unclean_stop() {
+    let blocks = vectors(1800);
+    let min = import(&blocks, "unwind");
+    let net = Network::Apothem;
+    let (spec, genesis) = (net.spec(), net.genesis().unwrap());
+    let dir = min.join("xone");
+    let core = Core::open_with(spec.clone(), &genesis, &dir, 100, true, false).unwrap();
+    for b in &blocks[101..=110] {
+        let (h, body) = parts(b);
+        core.import(h, body, now()).unwrap();
+    }
+    // the clean stop writes the one checkpoint, at 110; then block 110 is orphaned
+    core.checkpoint().unwrap();
+    core.unwind_to(109).unwrap();
+    // an unclean stop: no further checkpoint, no close
+    drop(core);
+    let core = Core::open_with(spec, &genesis, &dir, 100, true, false).unwrap();
+    assert_eq!(core.head(), (109, blocks[109].header.hash()));
     let _ = std::fs::remove_dir_all(&min);
 }

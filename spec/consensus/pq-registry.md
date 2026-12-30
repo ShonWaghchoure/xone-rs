@@ -1,6 +1,6 @@
 # PQ role-key registry: address, storage layout and validity rule (DRAFT)
 
-**DRAFT. Fork rows: none assigned; not active on any network.** The registry exists only as a devnet genesis predeploy. No named network has it, no precompile row executes its address, and the consensus read is behind a default-off feature (`pq-devnet`) and a chain spec flag (`pq_devnet`) that no named network sets. This page makes no performance or security claim.
+**Draft for the provisional role-key registry at `0x5051`.** The [built-in QNet genesis](../../crates/xone-chainspec/genesis/qnet.json) allocates the [standalone Option A1 registry](pq-registry-a1.md) at `0x009b`. Use that specification for QNet storage reads. The layout below applies only to devnets that predeploy the role-key registry. This page makes no performance or security claim.
 
 ## Design-doc source
 

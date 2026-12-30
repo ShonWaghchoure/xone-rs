@@ -14,22 +14,71 @@ use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use alloy_primitives::{keccak256, Address, B256, U256};
 use xone_db::{
     mdbx::{prefix_end, MdbxError, Rd, T},
-    segments::SegDir,
+    segments::{
+        history::{Archive, Retired},
+        SegDir,
+    },
 };
 use xone_state::{trie::state_root_sorted, Account, StateRead};
 
-use super::{be, codec::dec_account, StoreReader, GCMODE_KEY, R};
+use super::{be, codec::dec_account, StoreReader, GCMODE_KEY};
 use crate::store::{StateRows, StoreError};
+
+/// `Meta` row: the [`Retired`] epochs, whose changes are read from `static/history/`.
+pub(crate) const RETIRED_KEY: &[u8] = b"hist_retired";
+
+/// The retired epochs of this datadir, open; `None` before the first retirement. A row or a file
+/// that cannot be read is an error: the heads must never answer for a retired change.
+fn archive(rd: &Rd<'_>) -> Result<Option<Arc<Archive>>, String> {
+    let Some(row) = rd.get(T::Meta, RETIRED_KEY).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let store = rd.env_path().parent().ok_or("chain.mdbx has no parent")?;
+    Archive::open(store, &row)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// The first block whose changesets are still in `chain.mdbx` (0: none retired).
+pub(crate) fn retired_end(rd: &Rd<'_>) -> Result<u64, String> {
+    match rd.get(T::Meta, RETIRED_KEY).map_err(|e| e.to_string())? {
+        None => Ok(0),
+        Some(row) => Retired::decode(&row)
+            .map(|r| r.end)
+            .ok_or_else(|| "bad history retirement row".into()),
+    }
+}
+
+/// The height above which `chain.mdbx` answers for block `n`: the retired blocks are the files'
+/// even while their rows are not yet pruned.
+fn mutable_above(a: Option<&Archive>, n: u64) -> u64 {
+    a.map_or(n, |a| n.max(a.retired.end.saturating_sub(1)))
+}
+
+/// Maximum number of reverse-diff blocks a historical state read at `n` can replay: bounded by
+/// the nearest published checkpoint at or above `n` when one exists, otherwise `head - n`.
+pub fn replay_span(rd: &Rd<'_>, n: u64, head: u64) -> Result<u64, String> {
+    if let Some(manifest) = crate::mdbx::checkpoint::published(rd)? {
+        if let Some(info) = manifest.nearest_at_or_above(n) {
+            return Ok(info.block.saturating_sub(n));
+        }
+    }
+    Ok(head.saturating_sub(n))
+}
 
 /// The state after block `n`, over one read transaction. A read error or a row that does not decode
 /// is kept and reported by [`StoreReader::with_state_at`]; the read itself answers absent.
 pub struct HistState<'r, 'e> {
     rd: &'r Rd<'e>,
     above: [u8; 8],
+    archive: Result<Option<Arc<Archive>>, String>,
+    checkpoint: Result<Option<crate::mdbx::checkpoint::OpenCheckpoint>, String>,
     bad: RefCell<Option<String>>,
 }
 
@@ -38,28 +87,76 @@ impl<'r, 'e> HistState<'r, 'e> {
         Self {
             rd,
             above: be(n.saturating_add(1)),
+            archive: archive(rd),
+            checkpoint: crate::mdbx::checkpoint::nearest_checkpoint(rd, n),
             bad: RefCell::new(None),
         }
     }
 
-    /// The first history row of `key` above `n`.
-    fn older(&self, t: T, key: &[u8]) -> R<Option<Vec<u8>>> {
+    /// The first history row of `key` above `n`, bounded at `max_block` when reading against a
+    /// sparse checkpoint.
+    fn older_up_to(
+        &self,
+        t: T,
+        key: &[u8],
+        max_block: Option<u64>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let db = |e: MdbxError| e.to_string();
+        let n = super::be_u64(&self.above).unwrap_or(0).saturating_sub(1);
+        if max_block.is_some_and(|c| n >= c) {
+            return Ok(None);
+        }
         if crate::mdbx::histidx::published(self.rd) {
             let Some((idx, sets)) = crate::mdbx::histidx::idx_of(t) else {
                 return Ok(None);
             };
-            let n = super::be_u64(&self.above).unwrap_or(0).saturating_sub(1);
-            let Some(m) = crate::mdbx::histidx::first_height_above(self.rd, idx, key, n)? else {
+            let a = self.archive.as_ref().map_err(Clone::clone)?.as_deref();
+            for f in a.map_or(&[][..], |a| a.above(n)) {
+                if max_block.is_some_and(|c| f.first > c) {
+                    break;
+                }
+                if let Some(r) = f.first_above(key, n).map_err(|e| e.to_string())? {
+                    if max_block.is_some_and(|c| r.height > c) {
+                        return Ok(None);
+                    }
+                    return Ok(Some(r.value));
+                }
+                if max_block.is_some_and(|c| f.end > c) {
+                    return Ok(None);
+                }
+            }
+            let n = mutable_above(a, n);
+            if max_block.is_some_and(|c| n >= c) {
+                return Ok(None);
+            }
+            let Some(m) =
+                crate::mdbx::histidx::first_height_above(self.rd, idx, key, n).map_err(db)?
+            else {
                 return Ok(None);
             };
-            return crate::mdbx::histidx::changeset_value(self.rd, sets, key, m);
+            if max_block.is_some_and(|c| m > c) {
+                return Ok(None);
+            }
+            return crate::mdbx::histidx::changeset_value(self.rd, sets, key, m).map_err(db);
         }
         let to = prefix_end(key);
-        Ok(self
+        let row = self
             .rd
-            .range_limit(t, &[key, &self.above[..]].concat(), to.as_deref(), 1)?
-            .pop()
-            .map(|(_, v)| v))
+            .range_limit(t, &[key, &self.above[..]].concat(), to.as_deref(), 1)
+            .map_err(db)?
+            .pop();
+        match row {
+            Some((k, v)) => {
+                if let Some(c) = max_block {
+                    let m = k.get(key.len()..).and_then(super::be_u64).unwrap_or(0);
+                    if m > c {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(v))
+            }
+            None => Ok(None),
+        }
     }
 
     fn keep<V>(&self, r: Result<Option<V>, String>) -> Option<V> {
@@ -79,7 +176,7 @@ impl<'r, 'e> HistState<'r, 'e> {
 /// Sorted `(key, value after the block)` rows of the keys that changed after a block; `None` is a key that did not exist.
 type NewerIter<'r> = Box<dyn Iterator<Item = (Vec<u8>, Option<Vec<u8>>)> + 'r>;
 
-fn account_change(v: &[u8]) -> Result<Option<&[u8]>, String> {
+pub(super) fn account_change(v: &[u8]) -> Result<Option<&[u8]>, String> {
     match v {
         [0] => Ok(None),
         [1, rlp @ ..] if !rlp.is_empty() => Ok(Some(rlp)),
@@ -92,7 +189,7 @@ fn account_change(v: &[u8]) -> Result<Option<&[u8]>, String> {
 }
 
 /// A storage value is at most 32 bytes; a longer row is damaged, not truncated.
-fn storage_value(v: &[u8]) -> Result<U256, String> {
+pub(super) fn storage_value(v: &[u8]) -> Result<U256, String> {
     if v.len() > 32 {
         return Err(format!("storage row of {} bytes", v.len()));
     }
@@ -103,10 +200,9 @@ impl StateRead for HistState<'_, '_> {
     fn account(&self, address: Address) -> Option<Account> {
         let ha = keccak256(address);
         let r = (|| -> Result<Option<Account>, String> {
-            match self
-                .older(T::AccountHistory, ha.as_slice())
-                .map_err(|e| e.to_string())?
-            {
+            let ckpt = self.checkpoint.as_ref().map_err(Clone::clone)?;
+            let max_block = ckpt.as_ref().map(|(c, _)| *c);
+            match self.older_up_to(T::AccountHistory, ha.as_slice(), max_block)? {
                 // the changeset encoding: `0` absent, `1 || rlp`
                 Some(v) => match account_change(&v)? {
                     None => Ok(None),
@@ -114,15 +210,26 @@ impl StateRead for HistState<'_, '_> {
                         .map(Some)
                         .ok_or_else(|| format!("account row of {ha}")),
                 },
-                None => match self
-                    .rd
-                    .get_with(T::HashedAccounts, ha.as_slice(), dec_account)
-                    .map_err(|e| e.to_string())?
-                {
-                    None => Ok(None),
-                    Some(Some(a)) => Ok(Some(a)),
-                    Some(None) => Err(format!("account row of {ha}")),
-                },
+                None => {
+                    if let Some((_, file)) = ckpt {
+                        match file.get(0, ha.as_slice()).map_err(|e| e.to_string())? {
+                            None => Ok(None),
+                            Some(rlp) => dec_account(&rlp)
+                                .map(Some)
+                                .ok_or_else(|| format!("account row of {ha}")),
+                        }
+                    } else {
+                        match self
+                            .rd
+                            .get_with(T::HashedAccounts, ha.as_slice(), dec_account)
+                            .map_err(|e| e.to_string())?
+                        {
+                            None => Ok(None),
+                            Some(Some(a)) => Ok(Some(a)),
+                            Some(None) => Err(format!("account row of {ha}")),
+                        }
+                    }
+                }
             }
         })();
         self.keep(r)
@@ -131,20 +238,28 @@ impl StateRead for HistState<'_, '_> {
     fn storage(&self, address: Address, slot: B256) -> U256 {
         let key = [keccak256(address).as_slice(), keccak256(slot).as_slice()].concat();
         let r = (|| -> Result<Option<U256>, String> {
-            match self
-                .older(T::StorageHistory, &key)
-                .map_err(|e| e.to_string())?
-            {
+            let ckpt = self.checkpoint.as_ref().map_err(Clone::clone)?;
+            let max_block = ckpt.as_ref().map(|(c, _)| *c);
+            match self.older_up_to(T::StorageHistory, &key, max_block)? {
                 Some(v) => storage_value(&v).map(Some),
-                None => match self
-                    .rd
-                    .get_with(T::HashedStorages, &key, storage_value)
-                    .map_err(|e| e.to_string())?
-                {
-                    None => Ok(None),
-                    Some(Ok(v)) => Ok(Some(v)),
-                    Some(Err(e)) => Err(e),
-                },
+                None => {
+                    if let Some((_, file)) = ckpt {
+                        match file.get(1, &key).map_err(|e| e.to_string())? {
+                            None => Ok(None),
+                            Some(v) => storage_value(&v).map(Some),
+                        }
+                    } else {
+                        match self
+                            .rd
+                            .get_with(T::HashedStorages, &key, storage_value)
+                            .map_err(|e| e.to_string())?
+                        {
+                            None => Ok(None),
+                            Some(Ok(v)) => Ok(Some(v)),
+                            Some(Err(e)) => Err(e),
+                        }
+                    }
+                }
             }
         })();
         // a damaged row is kept (so `with_state_at` fails) and never read as a value
@@ -201,16 +316,86 @@ fn newer_than<'r, 'e>(
     rd: &'r Rd<'e>,
     hist: T,
     n: u64,
+    max_block: Option<u64>,
     key_len: usize,
     from: &'r [u8],
     page: usize,
     err: &'r RefCell<Option<StoreError>>,
     absent: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, String> + 'r,
 ) -> NewerIter<'r> {
+    if max_block.is_some_and(|c| n >= c) {
+        return Box::new(std::iter::empty());
+    }
     if crate::mdbx::histidx::published(rd) {
-        return Box::new(newer_from_idx(
-            rd, hist, n, key_len, from, page, err, absent,
-        ));
+        let a = match archive(rd) {
+            Ok(a) => a,
+            Err(e) => {
+                fail(err, StoreError::Damaged(e));
+                return Box::new(std::iter::empty());
+            }
+        };
+        let absent = std::rc::Rc::new(absent);
+        let mdbx_from = mutable_above(a.as_deref(), n);
+        let need_mdbx = max_block.is_none_or(|c| mdbx_from < c);
+        let shared = absent.clone();
+        let mdbx: NewerIter<'r> = if need_mdbx {
+            Box::new(newer_from_idx(
+                rd,
+                hist,
+                mdbx_from,
+                max_block,
+                key_len,
+                from,
+                page,
+                err,
+                move |v: &[u8]| shared(v),
+            ))
+        } else {
+            Box::new(std::iter::empty())
+        };
+        let Some(a) = a.filter(|a| !a.above(n).is_empty()) else {
+            return mdbx;
+        };
+        let section = usize::from(key_len == 64);
+        let mut sources: Vec<NewerIter<'r>> = Vec::new();
+        for f in a.above(n) {
+            if max_block.is_some_and(|c| f.first > c) {
+                break;
+            }
+            let absent = absent.clone();
+            let mut records = f.iter(section, from);
+            let mut taken: Option<Vec<u8>> = None;
+            sources.push(Box::new(std::iter::from_fn(move || loop {
+                let r = match records.next()? {
+                    Ok(r) => r,
+                    Err(e) => {
+                        fail(err, StoreError::Damaged(e.to_string()));
+                        return None;
+                    }
+                };
+                if r.height <= n
+                    || max_block.is_some_and(|c| r.height > c)
+                    || taken.as_ref() == Some(&r.key)
+                {
+                    continue;
+                }
+                taken = Some(r.key.clone());
+                return match absent(&r.value) {
+                    Ok(v) => Some((r.key, v)),
+                    Err(e) => {
+                        fail(err, StoreError::Damaged(format!("{e} at block {n}")));
+                        None
+                    }
+                };
+            })));
+        }
+        if need_mdbx {
+            sources.push(mdbx);
+        }
+        if sources.is_empty() {
+            return Box::new(std::iter::empty());
+        }
+        return Box::new(oldest_first(sources));
     }
     let mut src = Paged {
         rd,
@@ -238,13 +423,19 @@ fn newer_than<'r, 'e>(
             }
             let (key, m) = k.split_at(key_len);
             // rows of a key ascend by block: the first one above `n` is the value at `n`
-            if super::be_u64(m).is_none_or(|m| m <= n) {
+            let Some(m) = super::be_u64(m) else {
+                continue;
+            };
+            if m <= n {
                 continue;
             }
             while src
                 .next_if(|(k2, _)| k2.get(..key_len) == Some(key))
                 .is_some()
             {}
+            if max_block.is_some_and(|c| m > c) {
+                continue;
+            }
             return match absent(&v) {
                 Ok(v) => Some((key.to_vec(), v)),
                 Err(e) => {
@@ -264,6 +455,7 @@ fn newer_from_idx<'r, 'e>(
     rd: &'r Rd<'e>,
     hist: T,
     n: u64,
+    max_block: Option<u64>,
     key_len: usize,
     from: &'r [u8],
     page: usize,
@@ -309,6 +501,9 @@ fn newer_from_idx<'r, 'e>(
             .next_if(|(k2, _)| k2.get(..key_len) == Some(prefix.as_slice()))
             .is_some()
         {}
+        if max_block.is_some_and(|c| m > c) {
+            continue;
+        }
         let val = match crate::mdbx::histidx::changeset_value(rd, sets, &prefix, m) {
             Ok(Some(v)) => v,
             Ok(None) => {
@@ -335,9 +530,42 @@ fn newer_from_idx<'r, 'e>(
     })
 }
 
+/// Merges key-sorted streams given oldest first: of a key that several hold, the oldest one's row.
+fn oldest_first(mut sources: Vec<NewerIter<'_>>) -> NewerIter<'_> {
+    type Head = Reverse<(Vec<u8>, usize, Option<Vec<u8>>)>;
+    let mut heap: BinaryHeap<Head> = BinaryHeap::new();
+    for (i, s) in sources.iter_mut().enumerate() {
+        heap.extend(s.next().map(|(k, v)| Reverse((k, i, v))));
+    }
+    let mut last: Option<Vec<u8>> = None;
+    Box::new(std::iter::from_fn(move || loop {
+        let Reverse((k, i, v)) = heap.pop()?;
+        heap.extend(sources[i].next().map(|(k, v)| Reverse((k, i, v))));
+        if last.as_ref() != Some(&k) {
+            last = Some(k.clone());
+            return Some((k, v));
+        }
+    }))
+}
+
 /// The whole state after block `n` as sorted `(key, value)`: the head's rows (`now`) with the keys that
 /// changed after `n` taken from `newer`; absent keys are dropped. Both inputs are streams, so memory stays
 /// bounded by the page size. `key_len` is the hashed key length of `now`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rows_at_raw<'r, 'e>(
+    rd: &'r Rd<'e>,
+    hist: T,
+    now: T,
+    n: u64,
+    key_len: usize,
+    from: &'r [u8],
+    page: usize,
+    err: &'r RefCell<Option<StoreError>>,
+    absent: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, String> + 'r,
+) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + 'r> {
+    rows_at(rd, hist, now, n, key_len, from, page, err, absent)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rows_at<'r, 'e>(
     rd: &'r Rd<'e>,
@@ -349,9 +577,34 @@ fn rows_at<'r, 'e>(
     page: usize,
     err: &'r RefCell<Option<StoreError>>,
     absent: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, String> + 'r,
-) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + 'r {
-    let newer = newer_than(rd, hist, n, key_len, from, page, err, absent);
-    merge_rows(rd, now, newer, from, page, err)
+) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + 'r> {
+    match crate::mdbx::checkpoint::nearest_checkpoint(rd, n) {
+        Ok(Some((c, ckpt))) => {
+            let section = usize::from(key_len == 64);
+            let mut it = ckpt.iter(section, from);
+            let base: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + 'r> =
+                Box::new(std::iter::from_fn(move || match it.next()? {
+                    Ok(row) => Some(row),
+                    Err(e) => {
+                        fail(err, StoreError::Damaged(e.to_string()));
+                        None
+                    }
+                }));
+            if n == c {
+                return base;
+            }
+            let newer = newer_than(rd, hist, n, Some(c), key_len, from, page, err, absent);
+            merge_sorted(base, newer)
+        }
+        Ok(None) => {
+            let newer = newer_than(rd, hist, n, None, key_len, from, page, err, absent);
+            Box::new(merge_rows(rd, now, newer, from, page, err))
+        }
+        Err(e) => {
+            fail(err, StoreError::Damaged(e));
+            Box::new(std::iter::empty())
+        }
+    }
 }
 
 /// Rows per page of the scans behind [`root_at`].
@@ -463,8 +716,26 @@ fn changeset_newer<'r>(
     err: &'r RefCell<Option<StoreError>>,
     absent: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, String> + 'r,
 ) -> NewerIter<'r> {
-    match spill_changes(rd, sets, n, key_len, page.max(1), err, absent) {
-        Ok(it) => Box::new(it),
+    let from = n.saturating_add(1);
+    match spill_changes(
+        rd,
+        sets,
+        (from, u64::MAX),
+        key_len,
+        page.max(1),
+        err,
+        absent,
+    ) {
+        Ok(it) => {
+            // records ascend by (key, block): the first one of a key is the value at `n`
+            let mut last: Option<Vec<u8>> = None;
+            Box::new(it.filter_map(move |r| {
+                (last.as_ref() != Some(&r.key)).then(|| {
+                    last = Some(r.key.clone());
+                    (r.key, r.val)
+                })
+            }))
+        }
         Err(e) => {
             fail(err, e);
             Box::new(std::iter::empty())
@@ -472,21 +743,25 @@ fn changeset_newer<'r>(
     }
 }
 
-struct ChangeRec {
-    key: Vec<u8>,
-    block: u64,
-    val: Option<Vec<u8>>,
+pub(crate) struct ChangeRec {
+    pub(crate) key: Vec<u8>,
+    pub(crate) block: u64,
+    pub(crate) val: Option<Vec<u8>>,
 }
 
-fn spill_changes<'r>(
+/// Every changeset record of blocks `from..to` (`blocks`), ascending by `(key, block)`.
+pub(crate) fn spill_changes<'r>(
     rd: &Rd<'_>,
     sets: T,
-    n: u64,
+    blocks: (u64, u64),
     key_len: usize,
     page: usize,
     err: &'r RefCell<Option<StoreError>>,
     absent: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<MergeChanges<'r>, StoreError> {
+    static RUN: AtomicU64 = AtomicU64::new(0);
+    let (n, to) = blocks;
+    let end = (to != u64::MAX).then(|| be(to));
     let disk = |e: io::Error| {
         StoreError::Damaged(format!(
             "temporary disk for history root after block {n}: {e}"
@@ -500,11 +775,9 @@ fn spill_changes<'r>(
         }
         buf.sort_by(|a, b| a.key.cmp(&b.key).then(a.block.cmp(&b.block)));
         let path = std::env::temp_dir().join(format!(
-            "xone-hist-{}-{}-{}-{}.run",
+            "xone-hist-{}-{}.run",
             std::process::id(),
-            n,
-            sets.name(),
-            runs.len()
+            RUN.fetch_add(1, Ordering::Relaxed)
         ));
         let mut w = BufWriter::new(File::create(&path).map_err(&disk)?);
         for r in buf.drain(..) {
@@ -519,10 +792,10 @@ fn spill_changes<'r>(
             let _ = std::fs::remove_file(p);
         }
     };
-    let mut at = super::be(n.saturating_add(1)).to_vec();
+    let mut at = super::be(n).to_vec();
     loop {
         let rows = rd
-            .range_limit(sets, &at, None, page)
+            .range_limit(sets, &at, end.as_ref().map(|e| &e[..]), page)
             .map_err(|e| StoreError::Damaged(e.to_string()))?;
         for (k, v) in &rows {
             if k.len() != key_len + 8 {
@@ -605,12 +878,11 @@ fn read_rec(r: &mut impl Read) -> io::Result<Option<ChangeRec>> {
     Ok(Some(ChangeRec { key, block, val }))
 }
 
-struct MergeChanges<'a> {
+pub(crate) struct MergeChanges<'a> {
     heap: BinaryHeap<Reverse<(Vec<u8>, u64, usize)>>,
     peek: Vec<Option<ChangeRec>>,
     readers: Vec<BufReader<File>>,
     paths: Vec<PathBuf>,
-    last: Option<Vec<u8>>,
     err: &'a RefCell<Option<StoreError>>,
 }
 
@@ -637,7 +909,6 @@ impl<'a> MergeChanges<'a> {
             peek,
             readers,
             paths,
-            last: None,
             err,
         })
     }
@@ -653,32 +924,53 @@ impl Drop for MergeChanges<'_> {
 }
 
 impl Iterator for MergeChanges<'_> {
-    type Item = (Vec<u8>, Option<Vec<u8>>);
+    type Item = ChangeRec;
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let Reverse((_, _, i)) = self.heap.pop()?;
-            let rec = self.peek[i].take()?;
-            match read_rec(&mut self.readers[i]) {
-                Ok(Some(next)) => {
-                    self.heap.push(Reverse((next.key.clone(), next.block, i)));
-                    self.peek[i] = Some(next);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    fail(
-                        self.err,
-                        StoreError::Damaged(format!("temporary disk for history root: {e}")),
-                    );
-                    return None;
-                }
+        let Reverse((_, _, i)) = self.heap.pop()?;
+        let rec = self.peek[i].take()?;
+        match read_rec(&mut self.readers[i]) {
+            Ok(Some(next)) => {
+                self.heap.push(Reverse((next.key.clone(), next.block, i)));
+                self.peek[i] = Some(next);
             }
-            if self.last.as_ref() == Some(&rec.key) {
-                continue;
+            Ok(None) => {}
+            Err(e) => {
+                fail(
+                    self.err,
+                    StoreError::Damaged(format!("temporary disk for history root: {e}")),
+                );
+                return None;
             }
-            self.last = Some(rec.key.clone());
-            return Some((rec.key, rec.val));
         }
+        Some(rec)
     }
+}
+
+/// Merge sorted `base` rows with sorted `newer` override rows; a `None` in `newer` hides the key.
+fn merge_sorted<'r>(
+    base: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + 'r>,
+    newer: NewerIter<'r>,
+) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + 'r> {
+    let mut base = base.map(|(k, v)| (k, Some(v))).peekable();
+    let mut newer = newer.peekable();
+    Box::new(std::iter::from_fn(move || loop {
+        let row = match (base.peek(), newer.peek()) {
+            (None, None) => return None,
+            (Some(_), None) => base.next(),
+            (None, Some(_)) => newer.next(),
+            (Some(a), Some(b)) => match a.0.cmp(&b.0) {
+                std::cmp::Ordering::Less => base.next(),
+                std::cmp::Ordering::Greater => newer.next(),
+                std::cmp::Ordering::Equal => {
+                    base.next();
+                    newer.next()
+                }
+            },
+        };
+        if let Some((k, Some(v))) = row {
+            return Some((k, v));
+        }
+    }))
 }
 
 /// Merge the head table `now`, from key `from`, with the `newer` rows that override it. A
@@ -691,7 +983,7 @@ fn merge_rows<'r, 'e>(
     page: usize,
     err: &'r RefCell<Option<StoreError>>,
 ) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + 'r {
-    let mut now = Paged {
+    let base = Box::new(Paged {
         rd,
         t: now,
         at: from.to_vec(),
@@ -699,28 +991,8 @@ fn merge_rows<'r, 'e>(
         buf: Default::default(),
         done: false,
         err,
-    }
-    .map(|(k, v)| (k, Some(v)))
-    .peekable();
-    let mut newer = newer.peekable();
-    std::iter::from_fn(move || loop {
-        let row = match (now.peek(), newer.peek()) {
-            (None, None) => return None,
-            (Some(_), None) => now.next(),
-            (None, Some(_)) => newer.next(),
-            (Some(a), Some(b)) => match a.0.cmp(&b.0) {
-                std::cmp::Ordering::Less => now.next(),
-                std::cmp::Ordering::Greater => newer.next(),
-                std::cmp::Ordering::Equal => {
-                    now.next();
-                    newer.next()
-                }
-            },
-        };
-        if let Some((k, Some(v))) = row {
-            return Some((k, v));
-        }
-    })
+    });
+    merge_sorted(base, newer)
 }
 
 /// An archive datadir keeps the history index of every block, so a block below the head reads
@@ -967,6 +1239,35 @@ impl<D: SegDir> StoreReader<D> {
         }
     }
 
+    /// [`Self::with_state_at`] that also serves the head of any datadir, from the head's tables of
+    /// the same transaction. `Ok(false)`: `hash` is not canonical block `n`, or `n` is below the
+    /// head of a datadir that is not an archive.
+    pub fn with_committed_state(
+        &self,
+        n: u64,
+        hash: B256,
+        f: &mut dyn FnMut(&dyn StateRead),
+    ) -> Result<bool, StoreError> {
+        let db = |e: MdbxError| StoreError::Damaged(e.to_string());
+        let rd = self.env.read().map_err(db)?;
+        let canonical =
+            rd.get(T::CanonicalHeaders, &be(n)).map_err(db)?.as_deref() == Some(hash.as_slice());
+        let head = rd
+            .get(T::Meta, xone_db::MANIFEST_KEY)
+            .map_err(db)?
+            .and_then(|b| xone_db::Manifest::decode(&b).ok())
+            .map(|m| m.head_number);
+        if !canonical || !(head == Some(n) || is_archive(&rd)) {
+            return Ok(false);
+        }
+        let s = HistState::new(&rd, n);
+        f(&s);
+        match s.failed() {
+            Some(e) => Err(StoreError::Damaged(e)),
+            None => Ok(true),
+        }
+    }
+
     /// The rows of `AccountHistory` and `StorageHistory` (from the table metadata).
     pub fn history_rows(&self) -> Result<(usize, usize), StoreError> {
         let db = |e: MdbxError| StoreError::Damaged(e.to_string());
@@ -975,9 +1276,20 @@ impl<D: SegDir> StoreReader<D> {
             // Shard rows are not a stable count: an unwind that empties a trailing
             // shard, followed by a reimport, may append the same heights into the
             // previous shard. The changeset tables hold one row per change.
+            // retired rows are counted from their files; during an interrupted prune the rows
+            // still in `chain.mdbx` count twice
+            let a = archive(&rd).map_err(StoreError::Damaged)?;
+            let retired = |s: usize| -> usize {
+                let n = a
+                    .iter()
+                    .flat_map(|a| &a.retired.files)
+                    .map(|f| f.rows[s])
+                    .sum::<u64>();
+                usize::try_from(n).unwrap_or(usize::MAX)
+            };
             return Ok((
-                rd.entries(T::AccountChangeSets).map_err(db)?,
-                rd.entries(crate::mdbx::slotcs::TABLE).map_err(db)?,
+                rd.entries(T::AccountChangeSets).map_err(db)? + retired(0),
+                rd.entries(crate::mdbx::slotcs::TABLE).map_err(db)? + retired(1),
             ));
         }
         Ok((
@@ -1074,9 +1386,26 @@ fn key_changes(
         let Some((idx, sets)) = crate::mdbx::histidx::idx_of(hist) else {
             return Ok((Vec::new(), None, "history"));
         };
+        let a = archive(rd)?;
+        let mut out = Vec::new();
+        let mut at = from.saturating_sub(1);
+        for f in a.as_deref().map_or(&[][..], |a| a.above(at)) {
+            while let Some(r) = f.first_above(key, at).map_err(|e| e.to_string())? {
+                if r.height > to || out.len() > limit {
+                    return Ok((out, Some(r.value), "history"));
+                }
+                at = r.height;
+                out.push((r.height, r.value));
+            }
+        }
+        let from = a.as_deref().map_or(from, |a| from.max(a.retired.end));
+        // with the limit filled by retired changes, only the next one is left to find
+        let (to, limit) = match limit.checked_sub(out.len()) {
+            Some(left) => (to, left),
+            None => (0, 0),
+        };
         let (hs, next_h) = crate::mdbx::histidx::heights_in(rd, idx, key, from, to, limit)
             .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
         for m in hs {
             let v = crate::mdbx::histidx::changeset_value(rd, sets, key, m)
                 .map_err(|e| e.to_string())?

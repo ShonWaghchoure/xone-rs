@@ -1,6 +1,6 @@
 # Assurance checks (CI rows)
 
-The rebuild plan R3 rules as checks that fail. GitHub Actions is on a billing hold, so every command below
+The rebuild plan R3 rules as checks that fail. Every command below
 is run locally; `.github/workflows/ci.yml` runs most of the same commands. Toolchain: 1.100.1
 (`rust-toolchain.toml`; 1.94.0 until the toolchain move of 5 Dec 2026). Date of the first runs: 2026-11-11, on 1.94.0. Re-run on 1.100.1 (2026-12-05, toolchain bump): every
 fixture under `ci/fixtures/` still fails with its expected text (`ci/check-fixtures.sh`, "fixtures must fail").
@@ -65,23 +65,22 @@ Command: `ci/check-features.sh`. It runs `cargo clippy -- -D warnings` on `pkcs1
 
 ## Layering (the rebuild plan Layout)
 
-Command: `ci/check-layering.sh` (rules in `ci/layering.py`); proof: `ci/check-layering.sh --fixtures`.
+Run `ci/check-layering.sh` to check the workspace and `ci/check-layering.sh --fixtures` to test
+the rules against [small Cargo workspaces](../../ci/fixtures/layering/cases.json).
 
-- Rank: primitives 0, chainspec 1, state = evm 2, consensus 3, db 4, net = snap = sync 5, builder = rpc 6,
-  node 7, `bin/xone` 8. A crate may depend only on a strictly lower rank (normal, build and dev edges).
-- `sim/`, `labs/`, `conformance/` may depend on anything; nothing outside them may depend on them.
-  That includes `bin/xone`.
-- Allow-list: `crates/<name>` must be one of the names above, `bin/xone` is `xone`. Anything else fails.
-- Fixtures (`ci/fixtures/layering/cases.json`): wrong direction, same rank, depending on `sim`, `bin/xone` on a lab,
-  an unknown crate, and a good case (db depends on consensus).
+The [rank table](../../ci/layering.py) lists each allowed crate under `crates/` and the
+`bin/xone` executable. Normal, build and development dependencies between ranked crates
+must point to a strictly lower rank. For example, `xone-db` (5) may depend on
+`xone-consensus` (3). The reverse direction fails even with exceptions enabled.
+Only `xone-consensus` and `xone-node` may depend directly on `xone-signer` among ranked
+crates, as specified in [ADR-010](../adr/ADR-010-signer-safety.md).
+Test-only workspaces under `sim/`, `labs/`, `conformance/`, `tests/` and `fuzz/` may use
+any workspace crate. Ranked crates cannot depend on them.
 
-Decision on `xone-consensus -> xone-db`: the rebuild plan Layout puts `xone-db` after `xone-consensus`, so the allowed
-direction is **db depends on consensus**. Today `xone-consensus` uses `xone_db::{Durability, Cause}`
-(`v2/safety.rs`), so the rule has one named exception in `EXCEPTIONS` in `ci/layering.py`, printed on every run
-and only for that exact normal edge. The build is not broken. The plan's own sequence diagram has consensus
-writing the safety record to the db, so the integrator should choose: move `Durability`, `Cause` and the
-`SafetyStore` trait into `xone-consensus` (db implements it) and delete the exception line. Not done here:
-it moves types between crates, which is more than an assurance change.
+`xone-pq-profile` (0.5) depends on `xone-primitives` (0) and sits below `xone-chainspec` (1).
+The sole rank exception lets its [verify_gas benchmark](../../crates/xone-pq-profile/benches/verify_gas.rs)
+compare verifiers through a development dependency on `xone-evm`. The check prints this
+exception when used and rejects the same dependency as a normal or build dependency.
 
 ## Supply chain
 
@@ -104,10 +103,33 @@ reth git URL used by `crates/xone-net` and `conformance/snap` (pinned by revisio
 
 ## Unsafe and FFI audit
 
-Command: `ci/unsafe-audit.sh > docs/assurance/unsafe-ffi-audit-2026-11-11.md`. `cargo geiger` is not used
-(see the script). Table: [unsafe-ffi-audit-2026-11-11.md](unsafe-ffi-audit-2026-11-11.md). Owner review: pending for every row. `ci/unsafe-audit-drift.py` (CI, `assurance` job) fails when a fresh run lists other packages, versions, unsafe counts or FFI flags than this table; regenerate and keep any owner-review marks.
-First-party code: `bin/xone` carries `#![forbid(unsafe_code)]` in `src/main.rs` (it does not opt into the workspace lint set, which would add the clippy denies). The workspace default is `forbid(unsafe_code)`. One crate instead `deny`s it and appears in the table with a non-zero count: `xone-db` (six tokens in `mdbx.rs` and `segments.rs`; `libmdbx` still holds the C FFI).
-The FFI column is a text heuristic (`extern "..."`, `#[link`, a `links =` key, or a `-sys` package). Native FFI in the tree includes `rustix` / `linux-raw-sys` (via `xone-node`), `libc`, `ring`, `zstd-sys` and `blst`. Some other hits are not native libraries linked on Linux (for example a wasm-only `extern "C"` in `alloy-primitives`).
+Run `ci/unsafe-audit.sh --check` for the same comparison as CI and static analysis. All
+Cargo commands select `x86_64-unknown-linux-gnu`. To refresh, run `ci/unsafe-audit.sh`
+into a temporary file, review the diff against the [current table](unsafe-ffi-audit.md)
+and carry forward applicable review decisions before replacing it. The check compares
+package names, versions, counts, FFI flags, build-only labels, input labels, dependency paths and totals.
+The owner review column stays outside this comparison.
+
+| Snapshot | Packages | With unsafe | Unsafe tokens | With FFI |
+|---|---:|---:|---:|---:|
+| [11 Nov 2026](unsafe-ffi-audit-2026-11-11.md) | 391 | 223 | 19,516 | 37 |
+| 22 Dec 2026 | 412 | 235 | 33,302 | 42 |
+
+The November script selected the host tree, so the difference can include target selection.
+These are source counts over normal and build dependencies. Build scripts, conditional
+code and unused functions can contribute tokens even when absent from the shipped executable.
+The FFI flag covers `extern "..."`, `#[link`, a `links` key or a `-sys` name. The reason
+column shows one shortest route from `xone` in the selected Cargo tree. For normal
+dependencies it follows only normal edges and excludes procedural macros. Build-only
+rows use the combined tree. An input label can describe a different caller.
+Trace that use again before updating a version in [the input list](../../ci/unsafe-audit.py).
+
+### Memory safety of the executable
+
+The [memory safety statement](memory-safety-statement.md) describes which checks apply to
+the shipped node, which implementations it trusts, and how to interpret the audit's
+labels. It traces selected RPC, peer, block, transaction, snap, EVM and file inputs.
+The remaining input paths, owner reviews and whole-executable proof target are open.
 
 ## Packaged bytes
 
@@ -126,17 +148,21 @@ Command: `ci/check-release-tree.sh` (CI sets `RELEASE_TREE_REQUIRE_CLEAN=1`). It
 that the clean-tree assertion was not exercised. Build `-p xone`, not the whole workspace: a workspace build
 unifies `fault-injection` into `xone-db` for `sim`.
 
-## Miri (R3 rule 5, primitives)
+## Miri
 
-Command: `cargo +nightly miri test -p xone-primitives --lib` (needs `rustup component add miri rust-src --toolchain nightly`).
-CI pins `nightly-2026-08-21` (1.100.0-nightly, which the workspace `rust-version` 1.100 accepts; `nightly-2026-03-24` was 1.96 and cargo refused it). `ci/check-nightly-pins.py` (run by `ci/tests`) fails when a pinned nightly is older than `rust-version`. Local result on 2026-12-06: 40 passed, 0 failed, 8 ignored under miri, 259 s. The integration tests (`tests/vectors.rs`, `tests/wide_balance.rs`)
-were NOT run under miri: they open vector files, which miri isolation rejects (`open not available when isolation is enabled`),
-and a run with `-Zmiri-disable-isolation` was not attempted because of the time. `xone-consensus` miri is not in CI yet. The CI miri job runs nightly only, 60 min cap.
+The [CI job](../../.github/workflows/ci.yml) runs nightly and on demand with a 60-minute limit. It keeps Miri isolation enabled. For a local run, install the pinned toolchain with `rustup toolchain install nightly-2026-08-21 --profile minimal --component miri,rust-src`. The [nightly pin check](../../ci/check-nightly-pins.py) compares the compiler version with the workspace minimum.
+
+- `cargo +nightly-2026-08-21 miri test -p xone-primitives --lib` covers the primitives unit tests (R3 rule 5). On 2026-12-06, 40 passed, 8 were ignored and none failed in 259 seconds. The primitives integration tests `tests/vectors.rs` and `tests/wide_balance.rs` open files at runtime, which isolation refuses.
+- `cargo +nightly-2026-08-21 miri test --locked -p xone-snap --test vectors` runs the [snap vectors](../../crates/xone-snap/tests/vectors.rs). They embed [the fixture](../../crates/xone-snap/tests/vectors/snap.json) at compile time. They check snap/1 message encoding and decoding, noncanonical RLP rejection, wide account balances, trie nodes and range proofs against the geth-XDC oracle.
+
+The snap step targets the x86-64 Linux runner. On Apple Silicon the pinned interpreter stops in Keccak on the unsupported ARM SHA-3 intrinsic `llvm.aarch64.crypto.eor3u.v2i64`. To reproduce the Linux run there, add `--target x86_64-unknown-linux-gnu` after `miri test` and configure a Linux cross-compiler and archiver for native dependencies.
+
+This job excludes the consensus and EVM execution suites. A passing run covers only the paths taken by these tests in the interpreter. Alloy uses its Rust Keccak path under Miri, so these vectors do not exercise the assembly used in release builds.
 
 ## Not covered
 
 SBOM and build provenance are done by `ci/release.sh` (see Release build below); the reproducible-build hash on a second builder, CI on GitHub
-(billing hold), `fuzz/`, the sanitizer or `loom` runs of rule 5, rules 3 and 4 as checks.
+(gates run locally), `fuzz/`, the sanitizer or `loom` runs of rule 5, rules 3 and 4 as checks.
 `cargo auditable build` embeds the dependency list in the binary: it needs `cargo install cargo-auditable --locked`,
 the release build to go through it, and `cargo audit bin target/release/xone` in CI. An SBOM needs `cargo cyclonedx`
 or `cargo sbom`, and provenance needs a signed attestation from the CI runner, so both wait for CI.

@@ -291,3 +291,52 @@ fn proofs_at_each_window_block_match_a_chain_that_stops_there() {
     let stop = AtomicBool::new(true);
     assert!(full.proofs_at(h(3), want[3].0, &targets, &stop).is_err());
 }
+
+/// a detached root over a parent leaves the head trie and every held diff as they are: a diff held
+/// above the parent stays held, and so does a held diff when the parent is not held at all.
+#[test]
+fn a_detached_root_leaves_the_head_trie_and_its_held_diffs_as_they_are() {
+    let mut seq = StateProvider::new(MemFlat::default(), 0, h(0), 64);
+    let r1 = seq.at(h(0)).unwrap().root_with(&mixed(1)).unwrap();
+    seq.commit_block(h(1), h(0), &mixed(1)).unwrap();
+    let want3 = {
+        seq.commit_block(h(2), h(1), &mixed(2)).unwrap();
+        seq.at(h(2)).unwrap().root_with(&mixed(3)).unwrap()
+    };
+
+    // block 1 is committed; block 2's root is asked and held, then block 3's over block 2's diff,
+    // which holds block 3 above block 2
+    let mut p = StateProvider::new(MemFlat::default(), 0, h(0), 64);
+    assert_eq!(p.at(h(0)).unwrap().root_with(&mixed(1)).unwrap(), r1);
+    p.commit_block(h(1), h(0), &mixed(1)).unwrap();
+    let d2 = mixed(2);
+    let d3 = mixed(3);
+    p.at(h(1)).unwrap().root_with(&d2).unwrap();
+    p.at(h(1)).unwrap().child(&d2).root_with_side(&d3).unwrap();
+    assert!(p.pending_key_hashes(&d2).is_some());
+    assert!(
+        p.pending_key_hashes(&d3).is_some(),
+        "block 3 is held over block 2"
+    );
+
+    // the parent is the oldest held diff, and a diff is held above it
+    assert_eq!(p.root_detached_over(&d2, &d3).unwrap(), want3);
+    assert!(
+        p.pending_key_hashes(&d3).is_some(),
+        "the detached root undid the diff held above its parent"
+    );
+    assert!(p.pending_key_hashes(&d2).is_some());
+
+    // the parent is not held: block 2 is committed, and block 3 stays held
+    p.commit_block(h(2), h(1), &d2).unwrap();
+    assert!(
+        p.pending_key_hashes(&d3).is_some(),
+        "block 3 stays held after the commit of block 2"
+    );
+    let d4 = mixed(4);
+    let _ = p.root_detached_over(&d3, &d4).unwrap();
+    assert!(
+        p.pending_key_hashes(&d3).is_some(),
+        "the detached root settled the held diff"
+    );
+}

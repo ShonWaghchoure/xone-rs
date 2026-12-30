@@ -79,6 +79,8 @@ fn shallow(f: &CallFrame) -> CallFrame {
         value: f.value,
         gas: f.gas,
         gas_used: f.gas_used,
+        regular_gas_used: f.regular_gas_used,
+        state_gas_used: f.state_gas_used,
         input: f.input.clone(),
         output: f.output.clone(),
         error: f.error.clone(),

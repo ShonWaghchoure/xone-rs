@@ -32,7 +32,9 @@ use super::{
         ProfileError, ECDSA_LEN,
     },
 };
-use crate::v2::safety::{Kind as SafetyKind, SafetyRecord};
+use crate::v2::safety::{
+    Kind as SafetyKind, LeafAlertLevel, LeafAllowancePolicy, LeafAllowanceStatus, SafetyRecord,
+};
 
 /// The typed action of one signature: what the profile's message is built from. The unit checks that
 /// it is the action of the safety intent it persisted before it signs anything.
@@ -81,6 +83,22 @@ pub enum ProfileSignError {
         "no key of keyset version {0} is loaded: --mine.pq-profile-key needs that key set's file"
     )]
     NoKeyForKeyset(u32),
+    /// Post-sign self-verification (WP v0.6 section 8.3) rejected the freshly produced signature.
+    #[error(
+        "post-sign self-verification failed: refusing to broadcast invalid post-quantum signature"
+    )]
+    SelfVerifyFailed,
+    /// Remaining leaves reached the configured pre-exhaustion safety stop margin (WP v0.6 section 7.2.3).
+    #[error(
+        "remaining leaves ({remaining}) reached configured safety stop margin ({margin}): rotate validator key"
+    )]
+    LeafSafetyMarginReached { remaining: u64, margin: u64 },
+    /// A verified inbound vote or seal of this validator's own key conflicted with what
+    /// this node signed: signing is stopped.
+    #[error(
+        "signing stopped: a verified double-sign of this validator's own post-quantum key was observed"
+    )]
+    EquivocationHalt,
 }
 
 /// The first round of the earliest key set of `spec`'s profile row that starts in an epoch after the
@@ -148,26 +166,41 @@ impl PqSigningKey for DynKey {
 /// One key of the signer: the key set it belongs to, the key and its own durable leaf log.
 struct Slot {
     keyset_version: u32,
+    pair: PqPair,
+    rule: LeafRule,
     key: DynKey,
     log: LeafLog<BoxStore>,
     /// The last round the key's leaf range can sign (`LeafRule::last_round`).
     last_round: Option<u64>,
+    /// The last leaf alert level logged for this key set, so a warning is logged only when the
+    /// level changes.
+    logged_alert: Option<LeafAlertLevel>,
 }
 
 impl Slot {
+    fn total_and_used_leaves(&self) -> (u64, u64) {
+        let (lo, hi) = self.key.0.key_range();
+        let total = u64::from(hi)
+            .saturating_sub(u64::from(lo))
+            .saturating_add(1);
+        let used = u64::try_from(self.log.records()).unwrap_or(u64::MAX);
+        (total, used)
+    }
+
     /// The row of this key set on the scrape: its last round and the leaves of its range that have
     /// no record in the leaf log.
     fn metrics_row(&self) -> pq_metrics::KeySetRow {
-        let (lo, hi) = self.key.0.key_range();
-        let range = u64::from(hi)
-            .saturating_sub(u64::from(lo))
-            .saturating_add(1);
+        let (total, used) = self.total_and_used_leaves();
         pq_metrics::KeySetRow {
             keyset_version: self.keyset_version,
             last_round: self.last_round,
-            leaves_unused: range
-                .saturating_sub(u64::try_from(self.log.records()).unwrap_or(u64::MAX)),
+            leaves_unused: total.saturating_sub(used),
         }
+    }
+
+    fn allowance_status(&self, policy: &LeafAllowancePolicy) -> LeafAllowanceStatus {
+        let (total, used) = self.total_and_used_leaves();
+        policy.evaluate(total, used)
     }
 }
 
@@ -184,6 +217,7 @@ fn refusal_reason(r: &Refusal) -> &'static str {
         Refusal::KeyRange => "key_range",
         Refusal::WrongKey => "wrong_key",
         Refusal::Sign(_) => "sign",
+        Refusal::LeafImported | Refusal::Exported | Refusal::Interchange => "fenced",
     }
 }
 
@@ -198,6 +232,11 @@ pub struct ProfileSigner {
     /// Refuse to start on a leaf log that is behind the safety record ([`Self::log_behind`]).
     /// On by default. The node sets it from `--mine.pq-leaf-log-strict`.
     require_current_log: bool,
+    /// Proactive remaining-leaf exhaustion alert policy and pre-exhaustion safety margin.
+    leaf_policy: LeafAllowancePolicy,
+    /// Set by the safety unit after a verified double-sign of this validator's own key: every
+    /// signature is refused while set.
+    equivocation_halt: bool,
 }
 
 impl ProfileSigner {
@@ -214,6 +253,8 @@ impl ProfileSigner {
             slots: Vec::new(),
             head_round: None,
             require_current_log: true,
+            leaf_policy: LeafAllowancePolicy::default(),
+            equivocation_halt: false,
         };
         s.add(key, store)?;
         Ok(s)
@@ -254,13 +295,17 @@ impl ProfileSigner {
         let probe = timeout_intent(&self.spec, 0, 0, from_epoch);
         let rule = scheme(&self.spec, p, &probe).leaf_rule()?;
         let last_round = rule.last_round(key.key_range().1);
-        let log = LeafLog::open_store(BoxStore(store), &key, lib_pair(p.pair), rule)
+        let pair = lib_pair(p.pair);
+        let log = LeafLog::open_store(BoxStore(store), &key, pair, rule)
             .map_err(ProfileSignError::Leaf)?;
         self.slots.push(Slot {
             keyset_version,
+            pair,
+            rule,
             key,
             log,
             last_round,
+            logged_alert: None,
         });
         self.slots.sort_by_key(|s| s.keyset_version);
         if let Some(slot) = self
@@ -270,6 +315,7 @@ impl ProfileSigner {
         {
             pq_metrics::set_keyset(slot.metrics_row(), false);
         }
+        self.refresh_leaf_gauges();
         Ok(())
     }
 
@@ -299,6 +345,131 @@ impl ProfileSigner {
     ) -> Result<Self, ProfileSignError> {
         let store = FileStore::open(path).map_err(ProfileSignError::Leaf)?;
         Self::new(spec, key, Box::new(store))
+    }
+
+    /// Configure the proactive remaining-leaf exhaustion alert policy and safety stop margin, and
+    /// publish the remaining-leaf gauges for the new policy at once, so a node that has not signed
+    /// yet reports its real state.
+    pub fn set_leaf_allowance_policy(&mut self, policy: LeafAllowancePolicy) {
+        self.leaf_policy = policy;
+        self.refresh_leaf_gauges();
+    }
+
+    /// Publishes the worst remaining-leaf alert level and its estimated remaining seconds over the
+    /// loaded stateful key sets. Called when a key loads, when the policy changes, and after each
+    /// signature.
+    pub fn refresh_leaf_gauges(&self) {
+        let worst = self
+            .slots
+            .iter()
+            .filter(|s| s.pair.stateful())
+            .map(|s| s.allowance_status(&self.leaf_policy))
+            .max_by_key(|s| {
+                (
+                    s.alert_level,
+                    std::cmp::Reverse(s.estimated_remaining_seconds),
+                )
+            });
+        if let Some(w) = worst {
+            pq_metrics::set_leaf_alert(w.alert_level.as_u64(), Some(w.estimated_remaining_seconds));
+        }
+        let margin = self.leaf_policy.safety_stop_margin;
+        pq_metrics::set_leaf_status(
+            self.slots
+                .iter()
+                .filter(|s| s.pair.stateful())
+                .map(|s| {
+                    let st = s.allowance_status(&self.leaf_policy);
+                    pq_metrics::LeafStatusRow {
+                        keyset_version: s.keyset_version,
+                        total_leaves: st.total_leaves,
+                        remaining_leaves: st.remaining_leaves,
+                        remaining_pct_bps: st.remaining_pct_bps,
+                        estimated_remaining_seconds: st.estimated_remaining_seconds,
+                        alert_level: st.alert_level.as_u64(),
+                        safety_stop_triggered: st.safety_stop_triggered,
+                        safety_stop_margin: margin,
+                    }
+                })
+                .collect(),
+        );
+    }
+
+    /// The configured leaf allowance policy.
+    pub fn leaf_allowance_policy(&self) -> LeafAllowancePolicy {
+        self.leaf_policy
+    }
+
+    /// Stops (or, never on a running node, resumes) signing after a verified self double-sign.
+    pub fn set_equivocation_halt(&mut self, halt: bool) {
+        self.equivocation_halt = halt;
+    }
+
+    /// Whether signing is stopped after a verified self double-sign.
+    pub fn equivocation_halted(&self) -> bool {
+        self.equivocation_halt
+    }
+
+    /// Refuses with [`ProfileSignError::LeafSafetyMarginReached`] when the stateful key of
+    /// `keyset_version` is at or below the safety stop margin. The safety unit calls this before it
+    /// writes the safety record, so a refused intent is not recorded as signed.
+    pub fn check_leaf_margin(&self, keyset_version: u32) -> Result<(), ProfileSignError> {
+        let policy = self.leaf_policy;
+        let Some(slot) = self
+            .slots
+            .iter()
+            .find(|s| s.keyset_version == keyset_version)
+        else {
+            return Ok(());
+        };
+        if slot.pair.stateful() {
+            let pre = slot.allowance_status(&policy);
+            if pre.safety_stop_triggered {
+                pq_metrics::set_leaf_alert(
+                    pre.alert_level.as_u64(),
+                    Some(pre.estimated_remaining_seconds),
+                );
+                pq_metrics::record_refusal("leaf_safety_margin");
+                return Err(ProfileSignError::LeafSafetyMarginReached {
+                    remaining: pre.remaining_leaves,
+                    margin: policy.safety_stop_margin,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Reserves the leaf of `intent` in the leaf log of `keyset_version`, written and synced, before
+    /// the safety record names the intent. A crash then leaves the log ahead of the record,
+    /// never behind it: at the next open the reserved leaf has no signature and is burned, so it is
+    /// never signed again and the record check still passes.
+    pub(crate) fn reserve(
+        &mut self,
+        intent: &Intent,
+        keyset_version: u32,
+    ) -> Result<(), ProfileSignError> {
+        if self.equivocation_halt {
+            return Err(ProfileSignError::EquivocationHalt);
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|s| s.keyset_version == keyset_version)
+            .ok_or(ProfileSignError::NoKeyForKeyset(keyset_version))?;
+        slot.log
+            .reserve(intent)
+            .map(|_| ())
+            .inspect_err(|e| pq_metrics::record_refusal(refusal_reason(e)))
+            .map_err(ProfileSignError::Leaf)
+    }
+
+    /// Snapshot of remaining-leaf health for every loaded stateful key set.
+    pub fn leaf_allowance_status(&self) -> Vec<(u32, LeafAllowanceStatus)> {
+        self.slots
+            .iter()
+            .filter(|s| s.pair.stateful())
+            .map(|s| (s.keyset_version, s.allowance_status(&self.leaf_policy)))
+            .collect()
     }
 
     /// The last round the latest loaded key can sign; after it every message is refused
@@ -391,8 +562,9 @@ impl ProfileSigner {
     /// record (or restore floor plus one) is below the record's highest signed round is older than
     /// the signer's state: a copy put back behind its back. `None` for a log that keeps up, and
     /// when every log is empty (that is [`ProfileSignError::LeafLogLost`]). An empty log of one
-    /// key set the record has signed with is also lost, and is not reported here. A crash between
-    /// the record and the first leaf line of a round looks the same, so strict mode fails closed on it.
+    /// key set the record has signed with is also lost, and is not reported here. The unit reserves
+    /// the leaf line before it writes the record, so a crash never leaves the record ahead
+    /// of the log: a log behind the record is a restored copy.
     pub fn log_behind(&self, rec: &SafetyRecord) -> Option<(u64, u64)> {
         let signed_round = highest_signed(rec);
         if signed_round == 0 || self.slots.iter().all(|s| s.log.records() == 0) {
@@ -447,20 +619,106 @@ impl ProfileSigner {
         intent: &Intent,
         keyset_version: u32,
     ) -> Result<(B256, Vec<u8>), ProfileSignError> {
+        if self.equivocation_halt {
+            pq_metrics::record_refusal("equivocation_halt");
+            return Err(ProfileSignError::EquivocationHalt);
+        }
         // the key of the key set the verifier checks this epoch against
+        let policy = self.leaf_policy;
         let slot = self
             .slots
             .iter_mut()
             .find(|s| s.keyset_version == keyset_version)
             .ok_or(ProfileSignError::NoKeyForKeyset(keyset_version))
             .inspect_err(|_| pq_metrics::record_refusal("no_key_for_keyset"))?;
+
+        // Proactive pre-exhaustion safety margin check for stateful keys (WP v0.6 section 7.2.3).
+        if slot.pair.stateful() {
+            let pre = slot.allowance_status(&policy);
+            if pre.safety_stop_triggered {
+                tracing::error!(
+                    target: "pq_signer",
+                    keyset_version,
+                    remaining_leaves = pre.remaining_leaves,
+                    safety_stop_margin = policy.safety_stop_margin,
+                    "validator key reached pre-exhaustion safety stop margin; refusing to sign"
+                );
+                pq_metrics::set_leaf_alert(
+                    pre.alert_level.as_u64(),
+                    Some(pre.estimated_remaining_seconds),
+                );
+                pq_metrics::record_refusal("leaf_safety_margin");
+                return Err(ProfileSignError::LeafSafetyMarginReached {
+                    remaining: pre.remaining_leaves,
+                    margin: policy.safety_stop_margin,
+                });
+            }
+        }
+
         let sig = slot
             .log
             .sign(&slot.key, intent)
             .inspect_err(|e| pq_metrics::record_refusal(refusal_reason(e)))
             .map_err(ProfileSignError::Leaf)?;
+
+        // Post-sign self-verification before broadcast (WP v0.6 section 8.3 Table 12).
+        let msg36 = intent.msg36();
+        let pk = slot.key.public_key();
+        let verified = match slot.pair.verify(&pk, &msg36, intent.kind, &sig) {
+            Some(Some(carried_leaf)) if slot.pair.stateful() => {
+                slot.rule.leaf(intent).ok() == Some(carried_leaf)
+            }
+            Some(None) if !slot.pair.stateful() => true,
+            _ => false,
+        };
+        if !verified {
+            tracing::error!(
+                target: "pq_signer",
+                keyset_version,
+                round = intent.round,
+                kind = ?intent.kind,
+                "post-sign self-verification failed; refusing to broadcast"
+            );
+            pq_metrics::record_self_verify_failure();
+            pq_metrics::record_refusal("self_verify_failed");
+            return Err(ProfileSignError::SelfVerifyFailed);
+        }
+
         pq_metrics::set_keyset(slot.metrics_row(), true);
-        Ok((B256::from_slice(&intent.msg36()[..32]), sig))
+        if slot.pair.stateful() {
+            let post = slot.allowance_status(&policy);
+            pq_metrics::set_leaf_alert(
+                post.alert_level.as_u64(),
+                Some(post.estimated_remaining_seconds),
+            );
+            let changed = slot.logged_alert != Some(post.alert_level);
+            slot.logged_alert = Some(post.alert_level);
+            match if changed {
+                post.alert_level
+            } else {
+                LeafAlertLevel::Ok
+            } {
+                LeafAlertLevel::Ok => {}
+                LeafAlertLevel::Warning => tracing::warn!(
+                    target: "pq_signer",
+                    keyset_version,
+                    remaining_leaves = post.remaining_leaves,
+                    remaining_pct_bps = post.remaining_pct_bps,
+                    estimated_remaining_seconds = post.estimated_remaining_seconds,
+                    "validator post-quantum key leaves running low; stage a replacement key"
+                ),
+                LeafAlertLevel::Critical | LeafAlertLevel::Exhausted => tracing::error!(
+                    target: "pq_signer",
+                    keyset_version,
+                    remaining_leaves = post.remaining_leaves,
+                    remaining_pct_bps = post.remaining_pct_bps,
+                    estimated_remaining_seconds = post.estimated_remaining_seconds,
+                    "CRITICAL: validator post-quantum key near leaf exhaustion; rotate key immediately"
+                ),
+            }
+        }
+        self.refresh_leaf_gauges();
+        Ok((B256::from_slice(&msg36[..32]), sig))
     }
 
     /// Whether `t` is the action of the safety intent `(kind, digest)` whose bytes are `payload`.

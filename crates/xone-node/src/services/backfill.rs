@@ -216,10 +216,12 @@ fn note(known: &mut HashMap<PeerId, Peer>, ev: Event) {
                 },
             );
         }
-        Event::Disconnected { peer } => {
+        Event::Disconnected { peer, .. } => {
             known.remove(&peer);
         }
         Event::Message { .. } => {}
+        #[cfg(feature = "pq-devnet")]
+        Event::RetainedSidecarRequest { .. } => {}
     }
 }
 
@@ -305,6 +307,19 @@ async fn step(
         Ok(b) => b,
         Err(e) => return set_aside(known, peer, e),
     };
+    // A serving peer stops a bodies answer at its 2 MiB soft limit and returns a prefix of the
+    // hashes asked, in the order asked. Keep that prefix and ask the same peer for the missing
+    // tail until every body of the batch is held. Each answer adds at least one body, so the
+    // loop ends; an empty answer still sets the peer aside.
+    let raw_bodies = match fill_bodies(
+        peers, events, known, &peer, next_id, &hashes, raw_bodies, stop,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(FillError::Refused) => return Step::Wait,
+        Err(FillError::Aside(e)) => return set_aside(known, peer, e),
+    };
     let bodies: Vec<Body> = raw_bodies.into_iter().map(|b| to_body(b).0).collect();
     if let Err(e) = verify_bodies(&core.spec, &headers, &bodies) {
         drop_peer(peers, known, peer, &e.to_string());
@@ -318,7 +333,7 @@ async fn step(
             Message::GetReceipts {
                 id: Some(id_r),
                 first_index: 0,
-                hashes,
+                hashes: hashes.clone(),
             },
         )
         .is_err()
@@ -328,6 +343,16 @@ async fn step(
     let raw_recs = match wait_receipts(events, known, &peer, id_r, headers.len(), stop).await {
         Ok(r) => r,
         Err(e) => return set_aside(known, peer, e),
+    };
+    // Receipts answers are capped the same way: keep the prefix and ask for the missing tail.
+    let raw_recs = match fill_receipts(
+        peers, events, known, &peer, next_id, &hashes, raw_recs, stop,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(FillError::Refused) => return Step::Wait,
+        Err(FillError::Aside(e)) => return set_aside(known, peer, e),
     };
     let mut receipts = Vec::with_capacity(raw_recs.len());
     for r in &raw_recs {
@@ -438,7 +463,7 @@ pub(crate) fn switch_rows(
         .filter_map(|h| {
             let (is_switch, epoch) = epoch_switch::of_header(v2, spec.xdpos.epoch, h).ok()?;
             is_switch.then(|| {
-                let round = h.extra_fields_v2().map_or(0, |f| f.round);
+                let round = h.v2_or_v3_round().unwrap_or(0);
                 let w = Switch {
                     number: h.number,
                     hash: h.hash(),
@@ -582,6 +607,7 @@ async fn epoch_step(
     let Some(peer) = pick(known, Instant::now(), 100) else {
         return Out::Wait("no eth/100 or eth/101 peer");
     };
+    let legacy = known.get(&peer).is_some_and(|p| p.version == 100);
     let id = *next_id;
     *next_id = next_id.saturating_add(1);
     let query = GetHeaders {
@@ -603,7 +629,13 @@ async fn epoch_step(
         return Out::Wait("peer refused the request");
     }
     let got = wait_msg(events, known, &peer, id, stop, |m| match m {
-        Message::BlockHeaders { headers, .. } => Some(headers.clone()),
+        Message::BlockHeaders { headers, .. }
+            if !legacy
+                || (u64::try_from(headers.len()).is_ok_and(|len| len <= EPOCH_BATCH)
+                    && headers.first().is_none_or(|header| header.hash() == hash)) =>
+        {
+            Some(headers.clone())
+        }
         _ => None,
     })
     .await;
@@ -611,8 +643,14 @@ async fn epoch_step(
         Ok(h) => h,
         Err(e) => return into_out(set_aside(known, peer, e)),
     };
+    if headers.is_empty() {
+        return into_out(set_aside(known, peer, "no header at the anchor".into()));
+    }
     // newest first from the anchor, linked by parent hash: nothing is trusted but the anchor
     if let Err(e) = super::engine_sync::accept_reverse_headers(hash, &headers) {
+        if legacy {
+            return into_out(set_aside(known, peer, e));
+        }
         drop_peer(peers, known, peer, &e);
         return Out::Err(e);
     }
@@ -701,8 +739,8 @@ fn header_at(core: &Core, n: u64) -> Option<Header> {
 }
 
 /// a peer of at least `min_version` that is not set aside. eth/101 carries request ids the follower cannot
-/// steal; an eth/100 reply has none, so `wait_msg` takes the peer's next id-less reply of the kind (the
-/// epoch walk checks the hash chain, so a stolen or wrong reply is refused). A peer that
+/// steal; for eth/100 the epoch walk also filters id-less replies by the requested origin and limit.
+/// A peer that
 /// timed out or answered short is set aside for [`ASIDE`], so the next request goes to another peer.
 fn pick(known: &HashMap<PeerId, Peer>, now: Instant, min_version: u64) -> Option<PeerId> {
     known
@@ -726,6 +764,94 @@ fn drop_peer(peers: &Peers, known: &mut HashMap<PeerId, Peer>, peer: PeerId, why
     eprintln!("backfill: dropping peer after {why}");
     let _ = peers.ban(peer);
     known.remove(&peer);
+}
+
+/// Why filling a capped prefix stopped: the peer is set aside, or it refused the request.
+enum FillError {
+    Aside(String),
+    Refused,
+}
+
+/// Keep the bodies already delivered and ask the peer for the missing tail, again and again, until
+/// one body per hash in the request is held. A serving peer answers with a prefix of the hashes
+/// asked, in the order asked, so the tail starts at the first hash not yet delivered. Each answer
+/// holds at least one body, so the loop ends after at most one request per hash.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the fill borrows the step's own state piecewise, as the step does"
+)]
+async fn fill_bodies(
+    peers: &Peers,
+    events: &mut mpsc::Receiver<Event>,
+    known: &mut HashMap<PeerId, Peer>,
+    peer: &PeerId,
+    next_id: &mut u64,
+    hashes: &[alloy_primitives::B256],
+    mut got: Vec<xone_net::eth::BlockBody>,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Vec<xone_net::eth::BlockBody>, FillError> {
+    while got.len() < hashes.len() {
+        let held = got.len();
+        let id = *next_id;
+        *next_id = next_id.saturating_add(1);
+        if peers
+            .send(
+                peer,
+                Message::GetBlockBodies {
+                    id: Some(id),
+                    hashes: hashes[held..].to_vec(),
+                },
+            )
+            .is_err()
+        {
+            return Err(FillError::Refused);
+        }
+        match wait_bodies(events, known, peer, id, hashes.len() - held, stop).await {
+            Ok(more) => got.extend(more),
+            Err(e) => return Err(FillError::Aside(e)),
+        }
+    }
+    Ok(got)
+}
+
+/// As the bodies fill, for the receipt lists of the same hashes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the fill borrows the step's own state piecewise, as the step does"
+)]
+async fn fill_receipts(
+    peers: &Peers,
+    events: &mut mpsc::Receiver<Event>,
+    known: &mut HashMap<PeerId, Peer>,
+    peer: &PeerId,
+    next_id: &mut u64,
+    hashes: &[alloy_primitives::B256],
+    mut got: Vec<xone_net::eth::Raw>,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Vec<xone_net::eth::Raw>, FillError> {
+    while got.len() < hashes.len() {
+        let held = got.len();
+        let id = *next_id;
+        *next_id = next_id.saturating_add(1);
+        if peers
+            .send(
+                peer,
+                Message::GetReceipts {
+                    id: Some(id),
+                    first_index: 0,
+                    hashes: hashes[held..].to_vec(),
+                },
+            )
+            .is_err()
+        {
+            return Err(FillError::Refused);
+        }
+        match wait_receipts(events, known, peer, id, hashes.len() - held, stop).await {
+            Ok(more) => got.extend(more),
+            Err(e) => return Err(FillError::Aside(e)),
+        }
+    }
+    Ok(got)
 }
 
 async fn wait_headers(
@@ -765,7 +891,9 @@ async fn wait_bodies(
         _ => None,
     })
     .await?;
-    if bodies.len() != n {
+    // A short answer is a prefix of the hashes asked (the peer's soft limit), not a failure.
+    // An empty answer means the peer does not hold the first hash; more than asked is not a prefix.
+    if bodies.is_empty() || bodies.len() > n {
         return Err(format!("got {} bodies, wanted {n}", bodies.len()));
     }
     Ok(bodies)
@@ -780,11 +908,23 @@ async fn wait_receipts(
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Vec<xone_net::eth::Raw>, String> {
     let recs = wait_msg(events, known, peer, id, stop, |m| match m {
-        Message::Receipts { per_block, .. } => Some(per_block.clone()),
+        Message::Receipts {
+            per_block,
+            last_incomplete,
+            ..
+        } => {
+            let mut per_block = per_block.clone();
+            // The last list is cut by the peer's packet limit: drop it so the block is asked again.
+            if *last_incomplete {
+                per_block.pop();
+            }
+            Some(per_block)
+        }
         _ => None,
     })
     .await?;
-    if recs.len() != n {
+    // As for bodies: a short non-empty answer is a prefix, and the caller asks for the tail.
+    if recs.is_empty() || recs.len() > n {
         return Err(format!("got {} receipt lists, wanted {n}", recs.len()));
     }
     Ok(recs)
@@ -1058,5 +1198,458 @@ mod tests {
         assert!(line.contains("anchor block"), "{line}");
         assert_eq!((n, h), (sb, chain[1800].hash()));
         assert_eq!(rows(&s.core), [sb, sb + 1, sb + 900, sb + 1800]);
+    }
+
+    #[test]
+    fn epoch_walk_sets_aside_peer_with_empty_reply_for_unknown_anchor() {
+        epoch_walk_with_header_replies(EpochReply::Empty);
+    }
+
+    #[test]
+    fn epoch_walk_ignores_an_unrelated_legacy_header_reply() {
+        epoch_walk_with_header_replies(EpochReply::Unrelated);
+    }
+
+    #[test]
+    fn epoch_walk_sets_aside_legacy_peer_with_a_broken_parent_link() {
+        epoch_walk_with_header_replies(EpochReply::BrokenLink);
+    }
+
+    #[test]
+    fn epoch_walk_ignores_a_legacy_header_reply_longer_than_the_batch() {
+        epoch_walk_with_header_replies(EpochReply::TooLong);
+    }
+
+    #[derive(Clone, Copy)]
+    enum EpochReply {
+        Empty,
+        Unrelated,
+        TooLong,
+        BrokenLink,
+    }
+
+    fn epoch_walk_with_header_replies(reply: EpochReply) {
+        let legacy = !matches!(reply, EpochReply::Empty);
+        let unrelated = matches!(reply, EpochReply::Unrelated);
+        let net = Network::Apothem;
+        let dir = tempfile::tempdir().unwrap();
+        let core = std::sync::Arc::new(
+            Core::open(
+                net.spec(),
+                &net.genesis().unwrap(),
+                &dir.path().join("xone"),
+                0,
+            )
+            .unwrap(),
+        );
+        let switch = core.spec.xdpos.v2.as_ref().unwrap().switch_block;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let cfg = || {
+            let mut cfg =
+                xone_net::peers::Config::new("backfill-test", core.spec.chain_id, core.genesis);
+            if legacy {
+                cfg.versions = vec![100];
+            }
+            cfg
+        };
+        let key = |b: u8| secp256k1::SecretKey::from_secret_bytes([b; 32]).unwrap();
+        let (us, mut urx) = Peers::new(cfg(), key(0x21));
+        let (honest, mut hrx) = Peers::new(cfg(), key(0x22));
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (to_us, to_honest) = rt.block_on(async {
+            tokio::join!(honest.attach(a, None), us.attach(b, Some(honest.id())))
+        });
+        let (_to_us, to_honest) = (to_us.unwrap(), to_honest.unwrap());
+        let mut known = connected(&us);
+        if legacy {
+            assert_eq!(known.get(&to_honest).map(|p| p.version), Some(100));
+        }
+        let anchor_header = Header {
+            number: switch + 10_000,
+            ..Header::default()
+        };
+        let expected_anchor = Some((anchor_header.number, anchor_header.hash()));
+        let server = honest.clone();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked2 = asked.clone();
+        rt.spawn(async move {
+            while let Some(ev) = hrx.recv().await {
+                if let Event::Message {
+                    peer,
+                    msg: Message::GetBlockHeaders { id, query },
+                    ..
+                } = ev
+                {
+                    asked2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if matches!(reply, EpochReply::TooLong) {
+                        // starts at the anchor, one header more than a request asks for
+                        let len = usize::try_from(EPOCH_BATCH).unwrap() + 1;
+                        let headers = vec![anchor_header.clone(); len];
+                        server
+                            .send(&peer, Message::BlockHeaders { id, headers })
+                            .expect("the long reply is sent");
+                    }
+                    let headers = match query.origin {
+                        Origin::Number(number) => vec![Header {
+                            number,
+                            ..Header::default()
+                        }],
+                        Origin::Hash(_) if matches!(reply, EpochReply::BrokenLink) => vec![
+                            anchor_header.clone(),
+                            Header {
+                                number: anchor_header.number - 1,
+                                ..Header::default()
+                            },
+                        ],
+                        Origin::Hash(_) => vec![],
+                    };
+                    let _ = server.send(&peer, Message::BlockHeaders { id, headers });
+                }
+            }
+        });
+        if unrelated {
+            us.send(
+                &to_honest,
+                Message::GetBlockHeaders {
+                    id: None,
+                    query: GetHeaders {
+                        origin: Origin::Number(1),
+                        amount: 1,
+                        skip: 0,
+                        reverse: false,
+                    },
+                },
+            )
+            .unwrap();
+        }
+        let mut anchor = expected_anchor;
+        let mut next_id = ID_BASE;
+        let (_stop_tx, mut stop) = watch::channel(false);
+        let out = rt.block_on(epoch_step(
+            &core,
+            &us,
+            &mut urx,
+            &mut known,
+            &mut next_id,
+            &mut anchor,
+            &mut stop,
+        ));
+        match reply {
+            EpochReply::BrokenLink => {
+                assert!(matches!(&out, Out::Err(e) if e.contains("is not the parent of")))
+            }
+            _ => assert!(matches!(&out, Out::Err(e) if e == "no header at the anchor")),
+        }
+        let why = match out {
+            Out::Err(e) => format!("Err({e})"),
+            Out::Wait(w) => format!("Wait({w})"),
+            Out::More(m) => format!("More({m})"),
+            Out::Done => "Done".into(),
+        };
+        assert!(us.banned().is_empty(), "{why}; banned {:?}", us.banned());
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            1 + usize::from(unrelated)
+        );
+        assert!(
+            known.get(&to_honest).is_some_and(|p| p.aside.is_some()),
+            "{why}"
+        );
+        assert_eq!(anchor, expected_anchor);
+    }
+}
+
+#[cfg(test)]
+mod prefix_answer_tests {
+    use super::*;
+    use xone_net::eth::{BlockBody, Raw};
+
+    fn empty_body() -> BlockBody {
+        BlockBody {
+            transactions: vec![],
+            uncles: vec![],
+            withdrawals: None,
+            epoch_proof: None,
+        }
+    }
+
+    fn peer_state() -> (PeerId, HashMap<PeerId, Peer>) {
+        let a = PeerId::from([1u8; 64]);
+        (
+            a,
+            HashMap::from([(
+                a,
+                Peer {
+                    version: 101,
+                    aside: None,
+                },
+            )]),
+        )
+    }
+
+    async fn feed_bodies(count: usize, asked: usize) -> Result<Vec<BlockBody>, String> {
+        let (a, mut known) = peer_state();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (_stop_tx, mut stop) = watch::channel(false);
+        let bodies: Vec<BlockBody> = (0..count).map(|_| empty_body()).collect();
+        tx.send(Event::Message {
+            peer: a,
+            msg: Message::BlockBodies {
+                id: Some(7),
+                bodies,
+            },
+            held: Default::default(),
+        })
+        .await
+        .unwrap();
+        wait_bodies(&mut rx, &mut known, &a, 7, asked, &mut stop).await
+    }
+
+    async fn feed_receipts(
+        count: usize,
+        last_incomplete: bool,
+        asked: usize,
+    ) -> Result<Vec<Raw>, String> {
+        let (a, mut known) = peer_state();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (_stop_tx, mut stop) = watch::channel(false);
+        let per_block: Vec<Raw> = (0..count)
+            .map(|_| Raw(alloy_primitives::Bytes::from_static(&[0xc0])))
+            .collect();
+        tx.send(Event::Message {
+            peer: a,
+            msg: Message::Receipts {
+                id: Some(7),
+                last_incomplete,
+                per_block,
+            },
+            held: Default::default(),
+        })
+        .await
+        .unwrap();
+        wait_receipts(&mut rx, &mut known, &a, 7, asked, &mut stop).await
+    }
+
+    /// A peer that stops at its 2 MiB soft limit returns a prefix of the bodies asked. The prefix
+    /// is kept, and the caller asks only for the missing tail.
+    #[tokio::test]
+    async fn capped_body_prefix_is_accepted_not_rejected() {
+        let got = feed_bodies(90, 128).await;
+        assert_eq!(got.as_ref().map(Vec::len), Ok(90), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn control_full_body_answer_is_accepted() {
+        let got = feed_bodies(128, 128).await;
+        assert_eq!(got.as_ref().map(Vec::len), Ok(128), "{got:?}");
+    }
+
+    /// An empty answer means the peer does not hold the first hash, and a longer answer is not a
+    /// prefix of the request: both stay failures.
+    #[tokio::test]
+    async fn empty_or_overlong_body_answer_is_still_refused() {
+        assert!(feed_bodies(0, 128).await.is_err());
+        assert!(feed_bodies(129, 128).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn capped_receipt_prefix_is_accepted_not_rejected() {
+        let got = feed_receipts(40, false, 128).await;
+        assert_eq!(got.as_ref().map(Vec::len), Ok(40), "{got:?}");
+        let full = feed_receipts(128, false, 128).await;
+        assert_eq!(full.as_ref().map(Vec::len), Ok(128), "{full:?}");
+        assert!(feed_receipts(0, false, 128).await.is_err());
+        assert!(feed_receipts(129, false, 128).await.is_err());
+    }
+
+    /// The last receipt list of an answer cut by the packet limit is dropped, so that block is
+    /// asked for again instead of failing its receipts root.
+    #[tokio::test]
+    async fn incomplete_last_receipt_list_is_dropped() {
+        let got = feed_receipts(40, true, 128).await;
+        assert_eq!(got.as_ref().map(Vec::len), Ok(39), "{got:?}");
+        assert!(feed_receipts(1, true, 128).await.is_err());
+    }
+
+    /// A peer that answers bodies and receipts with at most `cap` blocks per request, as a peer
+    /// that stops at its soft limit does, and records the hashes of every request it got.
+    struct CappedPeer {
+        us: Peers,
+        peer: PeerId,
+        events: mpsc::Receiver<Event>,
+        known: HashMap<PeerId, Peer>,
+        asked: std::sync::Arc<std::sync::Mutex<Vec<Vec<alloy_primitives::B256>>>>,
+        _server: Peers,
+    }
+
+    fn body_of(h: &alloy_primitives::B256) -> xone_net::eth::BlockBody {
+        xone_net::eth::BlockBody {
+            transactions: vec![xone_net::eth::Raw(
+                alloy_rlp::encode(alloy_primitives::Bytes::copy_from_slice(&h[..4])).into(),
+            )],
+            uncles: vec![],
+            withdrawals: None,
+            epoch_proof: None,
+        }
+    }
+
+    fn receipts_of_hash(h: &alloy_primitives::B256) -> xone_net::eth::Raw {
+        let one = alloy_rlp::encode(alloy_primitives::Bytes::copy_from_slice(&h[..4]));
+        xone_net::eth::Raw(alloy_rlp::encode(vec![alloy_primitives::Bytes::from(one)]).into())
+    }
+
+    async fn capped_peer(cap: usize, answer_empty: bool) -> CappedPeer {
+        let cfg =
+            || xone_net::peers::Config::new("backfill-prefix", 51, alloy_primitives::B256::ZERO);
+        let key = |b: u8| secp256k1::SecretKey::from_secret_bytes([b; 32]).unwrap();
+        let (us, events) = Peers::new(cfg(), key(0x31));
+        let (server, mut srx) = Peers::new(cfg(), key(0x32));
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (peer, _) = tokio::join!(us.attach(a, None), server.attach(b, Some(us.id())));
+        let peer = peer.unwrap();
+        let known = connected(&us);
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked2 = asked.clone();
+        let srv = server.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = srx.recv().await {
+                let Event::Message { peer, msg, .. } = ev else {
+                    continue;
+                };
+                let reply = match msg {
+                    Message::GetBlockBodies { id, hashes } => {
+                        asked2.lock().unwrap().push(hashes.clone());
+                        let take = if answer_empty {
+                            0
+                        } else {
+                            cap.min(hashes.len())
+                        };
+                        Message::BlockBodies {
+                            id,
+                            bodies: hashes[..take].iter().map(body_of).collect(),
+                        }
+                    }
+                    Message::GetReceipts { id, hashes, .. } => {
+                        asked2.lock().unwrap().push(hashes.clone());
+                        let take = if answer_empty {
+                            0
+                        } else {
+                            cap.min(hashes.len())
+                        };
+                        Message::Receipts {
+                            id,
+                            last_incomplete: false,
+                            per_block: hashes[..take].iter().map(receipts_of_hash).collect(),
+                        }
+                    }
+                    _ => continue,
+                };
+                let _ = srv.send(&peer, reply);
+            }
+        });
+        CappedPeer {
+            us,
+            peer,
+            events,
+            known,
+            asked,
+            _server: server,
+        }
+    }
+
+    fn hash_list(n: u8) -> Vec<alloy_primitives::B256> {
+        (1..=n).map(alloy_primitives::B256::repeat_byte).collect()
+    }
+
+    /// A 2-per-answer peer serves 7 bodies as 2 + 2 + 2 + 1: the first prefix is kept and each
+    /// follow-up asks only for the hashes not yet delivered, so the batch completes in order.
+    #[tokio::test]
+    async fn capped_body_prefixes_are_completed_by_asking_only_for_the_missing_tail() {
+        let mut c = capped_peer(2, false).await;
+        let hashes = hash_list(7);
+        let (_stop_tx, mut stop) = watch::channel(false);
+        let first = vec![body_of(&hashes[0]), body_of(&hashes[1])];
+        let got = fill_bodies(
+            &c.us,
+            &mut c.events,
+            &mut c.known,
+            &c.peer,
+            &mut (1u64 << 40),
+            &hashes,
+            first,
+            &mut stop,
+        )
+        .await;
+        let got = got.unwrap_or_else(|_| panic!("fill failed"));
+        assert_eq!(got, hashes.iter().map(body_of).collect::<Vec<_>>());
+        let asked = c.asked.lock().unwrap().clone();
+        assert_eq!(
+            asked,
+            vec![
+                hashes[2..].to_vec(),
+                hashes[4..].to_vec(),
+                hashes[6..].to_vec()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_receipt_prefixes_are_completed_by_asking_only_for_the_missing_tail() {
+        let mut c = capped_peer(3, false).await;
+        let hashes = hash_list(7);
+        let (_stop_tx, mut stop) = watch::channel(false);
+        let first = vec![receipts_of_hash(&hashes[0])];
+        let got = fill_receipts(
+            &c.us,
+            &mut c.events,
+            &mut c.known,
+            &c.peer,
+            &mut (1u64 << 40),
+            &hashes,
+            first,
+            &mut stop,
+        )
+        .await;
+        let got = got.unwrap_or_else(|_| panic!("fill failed"));
+        assert_eq!(got, hashes.iter().map(receipts_of_hash).collect::<Vec<_>>());
+        let asked = c.asked.lock().unwrap().clone();
+        assert_eq!(asked, vec![hashes[1..].to_vec(), hashes[4..].to_vec()]);
+    }
+
+    /// A full first answer asks nothing more, and a peer that answers the tail empty is set aside.
+    #[tokio::test]
+    async fn a_full_answer_asks_no_tail_and_an_empty_tail_sets_the_peer_aside() {
+        let mut c = capped_peer(2, false).await;
+        let hashes = hash_list(3);
+        let (_stop_tx, mut stop) = watch::channel(false);
+        let full: Vec<_> = hashes.iter().map(body_of).collect();
+        let got = fill_bodies(
+            &c.us,
+            &mut c.events,
+            &mut c.known,
+            &c.peer,
+            &mut (1u64 << 40),
+            &hashes,
+            full.clone(),
+            &mut stop,
+        )
+        .await;
+        assert!(matches!(got, Ok(g) if g == full));
+        assert!(c.asked.lock().unwrap().is_empty());
+
+        let mut e = capped_peer(2, true).await;
+        let got = fill_bodies(
+            &e.us,
+            &mut e.events,
+            &mut e.known,
+            &e.peer,
+            &mut (1u64 << 40),
+            &hashes,
+            vec![body_of(&hashes[0])],
+            &mut stop,
+        )
+        .await;
+        assert!(matches!(got, Err(FillError::Aside(_))));
     }
 }

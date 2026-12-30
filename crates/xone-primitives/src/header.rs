@@ -63,6 +63,9 @@ pub struct Header {
     pub requests_hash: Option<B256>,
     pub block_access_list_hash: Option<B256>,
     pub slot_number: Option<u64>,
+    /// WP v0.6 optional epoch proof commitment (`Some(B256::ZERO)` when no proof is carried,
+    /// `Some(keccak256(proof_bytes))` when one proof is carried, `None` on pre-v0.6 headers).
+    pub epoch_proof_hash: Option<B256>,
 }
 
 /// An RLP list wrapping `payload`.
@@ -139,8 +142,8 @@ impl Header {
             HeaderLayout::XdcSubnet => self.subnet_payload(&self.validator, &self.next_validators),
             HeaderLayout::Xdc => self.core_payload(&self.validator),
         };
-        let slots: [Option<Vec<u8>>; 8] = if self.layout == HeaderLayout::XdcSubnet {
-            [None, None, None, None, None, None, None, None]
+        let slots: [Option<Vec<u8>>; 9] = if self.layout == HeaderLayout::XdcSubnet {
+            [None, None, None, None, None, None, None, None, None]
         } else {
             [
                 self.base_fee.as_ref().map(enc),
@@ -151,6 +154,11 @@ impl Header {
                 self.requests_hash.as_ref().map(enc),
                 self.block_access_list_hash.as_ref().map(enc),
                 self.slot_number.as_ref().map(enc),
+                if self.layout == HeaderLayout::Xdc {
+                    self.epoch_proof_hash.as_ref().map(enc)
+                } else {
+                    None
+                },
             ]
         };
         if let Some(last) = slots.iter().rposition(Option::is_some) {
@@ -166,6 +174,14 @@ impl Header {
 
     /// Decode a header with an explicit layout, including the XDC-Subnet tail.
     pub fn decode_as(buf: &mut &[u8], layout: HeaderLayout) -> Result<Self, RlpError> {
+        Self::decode_as_layout(buf, layout, false)
+    }
+
+    fn decode_as_layout(
+        buf: &mut &[u8],
+        layout: HeaderLayout,
+        v06: bool,
+    ) -> Result<Self, RlpError> {
         let whole = *buf;
         let h = alloy_rlp::Header::decode(buf)?;
         if !h.list {
@@ -177,7 +193,7 @@ impl Header {
         let (payload, rest) = buf.split_at(h.payload_length);
         *buf = rest;
         let item = &whole[..whole.len() - buf.len()];
-        let hd = decode_payload(payload, layout)?;
+        let hd = decode_payload(payload, layout, v06)?;
         if hd.rlp_bytes() != item {
             return Err(RlpError::Custom("non-canonical header encoding"));
         }
@@ -220,6 +236,58 @@ impl Header {
     /// force at this header's number.
     pub fn extra_fields_v2(&self) -> Result<crate::ExtraFieldsV2, crate::ExtraV2Error> {
         crate::ExtraFieldsV2::decode_extra_at(&self.extra_data, self.number)
+    }
+
+    /// The WP v0.6 Extra v3 fields in `extra_data`: version byte 3, then canonical RLP.
+    pub fn extra_fields_v3(&self) -> Result<crate::ExtraFieldsV3, crate::ExtraV3Error> {
+        crate::ExtraFieldsV3::decode_extra(&self.extra_data)
+    }
+
+    /// The consensus round from either Extra v2 or WP v0.6 Extra v3 `extra_data`.
+    pub fn v2_or_v3_round(&self) -> Result<u64, crate::ExtraV2Error> {
+        match self.extra_fields_v2() {
+            Ok(f) => Ok(f.round),
+            Err(e) => self.extra_fields_v3().map(|f| f.round).map_err(|_| e),
+        }
+    }
+
+    /// The `(round, proposed_block_info, gap_number)` from either Extra v2 or WP v0.6 Extra v3.
+    pub fn v2_or_v3_qc_meta(&self) -> Result<(u64, crate::BlockInfo, u64), crate::ExtraV2Error> {
+        match self.extra_fields_v2() {
+            Ok(f) => Ok((
+                f.round,
+                f.quorum_cert.proposed_block_info,
+                f.quorum_cert.gap_number,
+            )),
+            Err(e) => self
+                .extra_fields_v3()
+                .map(|f| {
+                    (
+                        f.round,
+                        f.quorum_cert.proposed_block_info,
+                        f.quorum_cert.gap_number,
+                    )
+                })
+                .map_err(|_| e),
+        }
+    }
+
+    /// Check that `header.validator` equals `keccak256(seal_sig)` (WP v0.6 section 5.2).
+    pub fn v3_validator_seal_matches(&self, seal_sig: &[u8]) -> bool {
+        !seal_sig.is_empty()
+            && self.validator.as_ref() == crate::compute_validator_seal_hash(seal_sig).as_slice()
+    }
+
+    /// Check that `header.validator` commits to both `seal_sig` and its 65-byte ECDSA counterpart
+    /// during WP v0.6 Stage P1 (Hybrid, sections 5.4 and 5.6).
+    pub fn v3_validator_seal_matches_hybrid(
+        &self,
+        seal_sig: &[u8],
+        ecdsa_seal_sig: &[u8; crate::EXTRA_SEAL],
+    ) -> bool {
+        !seal_sig.is_empty()
+            && self.validator.as_ref()
+                == crate::compute_validator_seal_hash_hybrid(seal_sig, ecdsa_seal_sig).as_slice()
     }
 
     /// keccak256 of the RLP encoding.
@@ -276,8 +344,61 @@ fn opt_int<T: Decodable>(buf: &mut &[u8]) -> Result<Option<T>, RlpError> {
     T::decode(buf).map(Some)
 }
 
-impl Decodable for Header {
-    fn decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+impl Header {
+    /// Decode one header under the WP v0.6 sidecar row.
+    ///
+    /// `pq_v06_sidecar_from` is the row's block when it is scheduled (`Some(fork)`), or `None`
+    /// when it is `never` or unscheduled. The pre-v0.6 rules ([`Decodable::decode`]) apply
+    /// unless the header's own number is at or after `fork`. Only then is trailing slot 9
+    /// (`epoch_proof_hash`) read and an Extra v3 `extraData` taken as the XDC layout when both
+    /// layouts re-encode identically. A header that uses slot 9 and whose number is below
+    /// `fork`, or on a chain where the row is never, is rejected as non-canonical.
+    pub fn decode_pq_v06(
+        buf: &mut &[u8],
+        pq_v06_sidecar_from: Option<u64>,
+    ) -> Result<Self, RlpError> {
+        let whole = *buf;
+        // The first RLP item, so `buf` advances past exactly one header.
+        let mut probe = whole;
+        let head = alloy_rlp::Header::decode(&mut probe)?;
+        if !head.list {
+            return Err(RlpError::UnexpectedString);
+        }
+        let item_len = (whole.len() - probe.len())
+            .checked_add(head.payload_length)
+            .filter(|&n| n <= whole.len())
+            .ok_or(RlpError::InputTooShort)?;
+        let item = &whole[..item_len];
+        let active = |n: u64| pq_v06_sidecar_from.is_some_and(|f| n >= f);
+        let chosen = match Self::decode_layout(&mut &*item, false) {
+            Ok(h) if !active(h.number) => h,
+            Ok(h) => match Self::decode_layout(&mut &*item, true) {
+                Ok(v) if v.number == h.number => v,
+                _ => h,
+            },
+            Err(e) => match Self::decode_layout(&mut &*item, true) {
+                Ok(v) if active(v.number) => v,
+                _ => return Err(e),
+            },
+        };
+        *buf = &whole[item_len..];
+        Ok(chosen)
+    }
+
+    /// [`Self::decode_pq_v06`] for a list of headers.
+    pub fn decode_list_pq_v06(
+        buf: &mut &[u8],
+        pq_v06_sidecar_from: Option<u64>,
+    ) -> Result<Vec<Self>, RlpError> {
+        let mut p = list_items(buf)?;
+        let mut out = Vec::new();
+        while !p.is_empty() {
+            out.push(Self::decode_pq_v06(&mut p, pq_v06_sidecar_from)?);
+        }
+        Ok(out)
+    }
+
+    fn decode_layout(buf: &mut &[u8], v06: bool) -> Result<Self, RlpError> {
         let whole = *buf;
         let h = alloy_rlp::Header::decode(buf)?;
         if !h.list {
@@ -294,13 +415,20 @@ impl Decodable for Header {
         // are `Bytes` and happen to look like Ethereum optional ints/hashes
         // (Cancun: baseFee, withdrawalsRoot, blob gas, …). If both match,
         // a short `extraData` is the Ethereum layout; a vanity+seal is XDC.
-        let xdc = decode_payload(payload, HeaderLayout::Xdc)
+        let xdc = decode_payload(payload, HeaderLayout::Xdc, v06)
             .ok()
             .filter(|hd| hd.rlp_bytes() == item);
-        let eth = decode_payload(payload, HeaderLayout::Ethereum)
+        let eth = decode_payload(payload, HeaderLayout::Ethereum, v06)
             .ok()
             .filter(|hd| hd.rlp_bytes() == item);
         match (xdc, eth) {
+            (Some(xdc), Some(_))
+                if v06
+                    && xdc.extra_data.first() == Some(&crate::EXTRA_V3_VERSION)
+                    && crate::ExtraFieldsV3::decode_extra(&xdc.extra_data).is_ok() =>
+            {
+                Ok(xdc)
+            }
             (Some(_), Some(eth)) if eth.extra_data.len() < 32 + 65 => Ok(eth),
             // a Cancun header with a vanity+signer+seal extraData (the Hive engine
             // genesis) also re-encodes as XDC. Its XDC `validator` would be the 32-byte
@@ -316,6 +444,26 @@ impl Decodable for Header {
             (None, None) => Err(RlpError::Custom("non-canonical header encoding")),
         }
     }
+}
+
+impl Decodable for Header {
+    fn decode(buf: &mut &[u8]) -> Result<Self, RlpError> {
+        Self::decode_layout(buf, false)
+    }
+}
+
+/// The payload of the RLP list at the front of `buf`; `buf` is advanced past the list.
+fn list_items<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8], RlpError> {
+    let h = alloy_rlp::Header::decode(buf)?;
+    if !h.list {
+        return Err(RlpError::UnexpectedString);
+    }
+    if buf.len() < h.payload_length {
+        return Err(RlpError::InputTooShort);
+    }
+    let (payload, rest) = buf.split_at(h.payload_length);
+    *buf = rest;
+    Ok(payload)
 }
 
 /// The RLP tail of a header. `Header::decode` only tries [`HeaderLayout::Xdc`] and
@@ -356,7 +504,7 @@ fn decode_addr_list(p: &mut &[u8]) -> Result<Bytes, RlpError> {
     Ok(Bytes::from(out))
 }
 
-fn decode_payload(payload: &[u8], layout: HeaderLayout) -> Result<Header, RlpError> {
+fn decode_payload(payload: &[u8], layout: HeaderLayout, v06: bool) -> Result<Header, RlpError> {
     let p = &mut &*payload;
     let mut hd = Header {
         parent_hash: Decodable::decode(p)?,
@@ -414,6 +562,9 @@ fn decode_payload(payload: &[u8], layout: HeaderLayout) -> Result<Header, RlpErr
     }
     if !p.is_empty() {
         hd.slot_number = opt_int(p)?;
+    }
+    if v06 && !p.is_empty() && layout == HeaderLayout::Xdc {
+        hd.epoch_proof_hash = opt_hash(p)?;
     }
     if !p.is_empty() {
         return Err(RlpError::ListLengthMismatch {
@@ -774,5 +925,249 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a.hash(), h.hash());
         assert!(!a.is_subnet_layout());
+    }
+
+    #[test]
+    fn v3_header_round_trip_validator_seal_hash_and_epoch_proof_hash() {
+        let slots: Vec<usize> = (0..73).collect();
+        let bitmap = crate::encode_signer_bitmap(&slots).unwrap();
+        let qc_sigs: Vec<Bytes> = (0..73u8).map(|i| Bytes::from(vec![i; 48])).collect();
+        let seal_sig = Bytes::from(vec![0x5a; 96]);
+        let sigs_root = crate::compute_sigs_root(&qc_sigs, &seal_sig);
+        let extra = crate::ExtraFieldsV3 {
+            round: 120,
+            quorum_cert: crate::QuorumCertV3 {
+                proposed_block_info: crate::BlockInfo {
+                    hash: B256::repeat_byte(0x22),
+                    round: 119,
+                    number: 1800,
+                },
+                gap_number: 1350,
+                signer_bitmap: bitmap,
+                sigs_root,
+            },
+        };
+        let proof_hash = B256::repeat_byte(0x77);
+        let mut h = sample();
+        h.base_fee = Some(U256::from(12_500_000_000u64));
+        h.blob_gas_used = Some(0);
+        h.excess_blob_gas = Some(0);
+        h.slot_number = Some(0);
+        h.extra_data = extra.encode_extra();
+        h.validator =
+            Bytes::copy_from_slice(crate::compute_validator_seal_hash(&seal_sig).as_slice());
+        h.epoch_proof_hash = Some(proof_hash);
+
+        let encoded = h.rlp_bytes();
+        let hash_before = h.hash();
+        // Slot 9 is read only through the gated decoder with the row active at this number.
+        assert!(Header::decode(&mut encoded.as_slice()).is_err());
+        let decoded = Header::decode_pq_v06(&mut encoded.as_slice(), Some(0)).unwrap();
+        assert_eq!(decoded, h);
+        assert_eq!(decoded.layout, HeaderLayout::Xdc);
+        assert_eq!(decoded.extra_fields_v3().unwrap(), extra);
+        assert_eq!(decoded.epoch_proof_hash, Some(proof_hash));
+        assert!(decoded.v3_validator_seal_matches(&seal_sig));
+        assert!(!decoded.v3_validator_seal_matches(&[0x00; 96]));
+        // Pruning the sidecar does not touch any header field, so the header hash is unchanged.
+        drop(qc_sigs);
+        drop(seal_sig);
+        assert_eq!(decoded.hash(), hash_before);
+
+        // Pre-v0.6 header with epoch_proof_hash = None keeps exact 18-item RLP.
+        let legacy = sample();
+        assert_eq!(legacy.epoch_proof_hash, None);
+        assert_eq!(items(&legacy).len(), 18);
+    }
+
+    #[test]
+    fn v2_or_v3_round_and_qc_meta_decode_both_versions() {
+        let info = crate::BlockInfo {
+            hash: B256::repeat_byte(0x44),
+            round: 41,
+            number: 1619,
+        };
+        let v2_extra = crate::ExtraFieldsV2 {
+            round: 42,
+            quorum_cert: crate::QuorumCert {
+                proposed_block_info: info.clone(),
+                signatures: vec![],
+                gap_number: 1575,
+            },
+        };
+        let mut h2 = sample();
+        h2.number = 1619;
+        h2.extra_data = Bytes::from(v2_extra.encode_extra());
+        assert_eq!(h2.v2_or_v3_round().unwrap(), 42);
+        assert_eq!(h2.v2_or_v3_qc_meta().unwrap(), (42, info.clone(), 1575));
+
+        let bitmap = crate::encode_signer_bitmap(&[0, 1, 2]).unwrap();
+        let v3_extra = crate::ExtraFieldsV3 {
+            round: 43,
+            quorum_cert: crate::QuorumCertV3 {
+                proposed_block_info: info.clone(),
+                gap_number: 1575,
+                signer_bitmap: bitmap,
+                sigs_root: B256::repeat_byte(0x99),
+            },
+        };
+        let mut h3 = sample();
+        h3.number = 1620;
+        h3.extra_data = v3_extra.encode_extra();
+        assert_eq!(h3.v2_or_v3_round().unwrap(), 43);
+        assert_eq!(h3.v2_or_v3_qc_meta().unwrap(), (43, info, 1575));
+
+        let mut bad = sample();
+        bad.extra_data = Bytes::from_static(&[0x09, 0xc0]);
+        assert!(bad.v2_or_v3_round().is_err());
+        assert!(bad.v2_or_v3_qc_meta().is_err());
+    }
+
+    fn v3_extra() -> Bytes {
+        let bitmap = crate::encode_signer_bitmap(&(0..73).collect::<Vec<_>>()).unwrap();
+        crate::ExtraFieldsV3 {
+            round: 9,
+            quorum_cert: crate::QuorumCertV3 {
+                proposed_block_info: crate::BlockInfo {
+                    hash: B256::repeat_byte(0x22),
+                    round: 8,
+                    number: 1,
+                },
+                gap_number: 0,
+                signer_bitmap: bitmap,
+                sigs_root: B256::repeat_byte(0x33),
+            },
+        }
+        .encode_extra()
+    }
+
+    /// A legacy XDC header (extra 0xaa.., no Extra v3) with a trailing slot 9.
+    fn legacy_with_trailing_slot(number: u64) -> Vec<u8> {
+        let mut h = sample();
+        h.number = number;
+        h.epoch_proof_hash = Some(B256::repeat_byte(0x99));
+        h.rlp_bytes()
+    }
+
+    #[test]
+    fn trailing_epoch_proof_hash_slot_is_rejected_unless_pq_v06_sidecar_is_active() {
+        const FORK: u64 = 900;
+        for number in [0, FORK - 1] {
+            let raw = legacy_with_trailing_slot(number);
+            // Never / unscheduled: rejected, as a build without WP v0.6 rejects it.
+            assert!(Header::decode(&mut raw.as_slice()).is_err(), "{number}");
+            assert!(
+                Header::decode_pq_v06(&mut raw.as_slice(), None).is_err(),
+                "{number}"
+            );
+            // Before the fork: rejected.
+            assert!(
+                Header::decode_pq_v06(&mut raw.as_slice(), Some(FORK)).is_err(),
+                "{number}"
+            );
+        }
+        // At and after the fork: accepted with the slot read.
+        for number in [FORK, FORK + 1] {
+            let raw = legacy_with_trailing_slot(number);
+            let h = Header::decode_pq_v06(&mut raw.as_slice(), Some(FORK)).unwrap();
+            assert_eq!(h.epoch_proof_hash, Some(B256::repeat_byte(0x99)));
+            assert_eq!(h.number, number);
+            assert_eq!(h.rlp_bytes(), raw);
+            assert!(Header::decode_pq_v06(&mut raw.as_slice(), Some(0)).is_ok());
+        }
+    }
+
+    #[test]
+    fn gated_decode_matches_default_decode_for_pre_fork_headers() {
+        let mut legacy = sample();
+        legacy.base_fee = Some(U256::from(7));
+        let raw = legacy.rlp_bytes();
+        for from in [None, Some(0), Some(7), Some(8)] {
+            let mut a = raw.as_slice();
+            let mut b = raw.as_slice();
+            assert_eq!(
+                Header::decode(&mut a).unwrap(),
+                Header::decode_pq_v06(&mut b, from).unwrap()
+            );
+            assert!(a.is_empty() && b.is_empty());
+        }
+        // Trailing bytes after the header stay in the buffer.
+        let mut joined = raw.clone();
+        joined.extend_from_slice(&[0xc0]);
+        let mut b = joined.as_slice();
+        Header::decode_pq_v06(&mut b, Some(0)).unwrap();
+        assert_eq!(b, &[0xc0]);
+        let list = {
+            let mut l = Vec::new();
+            alloy_rlp::Header {
+                list: true,
+                payload_length: raw.len() * 2,
+            }
+            .encode(&mut l);
+            l.extend_from_slice(&raw);
+            l.extend_from_slice(&raw);
+            l
+        };
+        assert_eq!(
+            Header::decode_list_pq_v06(&mut list.as_slice(), None).unwrap(),
+            vec![legacy.clone(), legacy]
+        );
+    }
+
+    #[test]
+    fn extra_v3_layout_disambiguation_only_from_pq_v06_sidecar_fork() {
+        const FORK: u64 = 900;
+        // An Ethereum-layout header (15 fields, short extraData) whose extraData is a valid
+        // Extra v3 stays Ethereum at every height.
+        let mut eth = sample();
+        eth.layout = HeaderLayout::Ethereum;
+        eth.extra_data = v3_extra();
+        // An ambiguous header (both layouts re-encode identically, Extra v3 extraData) is read
+        // as Ethereum before the fork and as XDC from the fork.
+        let mut amb = sample();
+        amb.validators = Bytes::new();
+        amb.penalties = Bytes::new();
+        amb.extra_data = v3_extra();
+        for (n, want) in [
+            (FORK - 1, HeaderLayout::Ethereum),
+            (FORK, HeaderLayout::Xdc),
+            (FORK + 1, HeaderLayout::Xdc),
+        ] {
+            amb.number = n;
+            let raw = amb.rlp_bytes();
+            assert_eq!(
+                Header::decode(&mut raw.as_slice()).unwrap().layout,
+                HeaderLayout::Ethereum
+            );
+            assert_eq!(
+                Header::decode_pq_v06(&mut raw.as_slice(), None)
+                    .unwrap()
+                    .layout,
+                HeaderLayout::Ethereum
+            );
+            assert_eq!(
+                Header::decode_pq_v06(&mut raw.as_slice(), Some(FORK))
+                    .unwrap()
+                    .layout,
+                want,
+                "{n}"
+            );
+        }
+        for (number, from, want) in [
+            (FORK - 1, Some(FORK), HeaderLayout::Ethereum),
+            (FORK - 1, None, HeaderLayout::Ethereum),
+            (FORK, Some(FORK), HeaderLayout::Ethereum),
+            (FORK + 1, Some(FORK), HeaderLayout::Ethereum),
+            (FORK + 1, None, HeaderLayout::Ethereum),
+        ] {
+            eth.number = number;
+            let raw = eth.rlp_bytes();
+            let d = Header::decode_pq_v06(&mut raw.as_slice(), from).unwrap();
+            assert_eq!(d.layout, want, "{number} {from:?}");
+            assert_eq!(
+                Header::decode(&mut raw.as_slice()).unwrap().layout,
+                HeaderLayout::Ethereum
+            );
+        }
     }
 }

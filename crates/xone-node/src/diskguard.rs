@@ -300,6 +300,26 @@ pub fn should_prune(
     below != 0 && !archive && free < below && since_last.is_none_or(|d| d >= cooldown)
 }
 
+/// `--pruning.full-trigger-free-mb` / `--pruning.full-trigger-size-gb`: either line starts the
+/// online state prune; `run` only starts it and returns.
+pub struct FullPruneTrigger {
+    /// Free bytes on the datadir volume (0: off).
+    pub below: u64,
+    /// Live database bytes (0: off), read by `size`.
+    pub above: u64,
+    pub size: Arc<dyn Fn() -> u64 + Send + Sync>,
+    pub cooldown: Duration,
+    pub run: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl FullPruneTrigger {
+    fn due(&self, free: u64, since_last: Option<Duration>) -> bool {
+        since_last.is_none_or(|d| d >= self.cooldown)
+            && ((self.below != 0 && free < self.below)
+                || (self.above != 0 && (self.size)() > self.above))
+    }
+}
+
 /// `--prune.trigger.free-space`: the line, the cooldown and the prune to run.
 pub struct PruneTrigger {
     pub below: u64,
@@ -309,6 +329,7 @@ pub struct PruneTrigger {
 
 pub struct DiskGuard {
     prune: Option<PruneTrigger>,
+    full: Option<FullPruneTrigger>,
     path: PathBuf,
     /// [`space`] in the node; a test gives a fixed reading, so it does not depend on the host's disk.
     read: fn(&Path) -> io::Result<(u64, u64)>,
@@ -326,6 +347,7 @@ impl DiskGuard {
     pub fn new(path: PathBuf, limits: Limits, gate: ImportGate, exit: Shutdown) -> Self {
         Self {
             prune: None,
+            full: None,
             path,
             read: space,
             limits,
@@ -343,6 +365,11 @@ impl DiskGuard {
     pub fn on_slot(mut self, n: u8, name: &str) -> Self {
         self.gate = self.gate.gate.slot(n);
         self.name = name.to_owned();
+        self
+    }
+
+    pub fn with_full_prune(mut self, t: FullPruneTrigger) -> Self {
+        self.full = Some(t);
         self
     }
 
@@ -393,6 +420,7 @@ impl Service for DiskGuard {
         );
         let every = Duration::from_secs(u64::from(self.limits.disk_sample_secs.max(1)));
         let prune = self.prune.take();
+        let full = self.full.take();
         let (tx, rx) = mpsc::channel::<()>();
         self.quit = Some(tx);
         self.worker = thread::Builder::new()
@@ -405,6 +433,7 @@ impl Service for DiskGuard {
                 let mut stale = Staleness::default();
                 let (mut wm, mut total_seen) = (wm, total);
                 let mut last_prune: Option<std::time::Instant> = None;
+                let mut last_full: Option<std::time::Instant> = None;
                 // the prune runs on its own thread, one at a time, so sampling goes on meanwhile
                 let pruning = Arc::new(AtomicBool::new(false));
                 let mut in_flight: Option<JoinHandle<()>> = None;
@@ -431,6 +460,12 @@ impl Service for DiskGuard {
                                 exited.store(true, Ordering::Relaxed);
                                 exit.request();
                                 break;
+                            }
+                            if let Some(t) = &full {
+                                if t.due(free, last_full.map(|i| i.elapsed())) {
+                                    last_full = Some(std::time::Instant::now());
+                                    (t.run)();
+                                }
                             }
                             if let Some(t) = &prune {
                                 if should_prune(free, t.below, false, last_prune.map(|i| i.elapsed()), t.cooldown)
@@ -509,6 +544,25 @@ mod tests {
         assert!(gate.stopped() && !gate.paused() && gate.guarded());
         gate.slot(0).set(false);
         assert!(!gate.stopped());
+    }
+
+    #[test]
+    fn full_prune_trigger_fires_on_either_line_after_the_cooldown() {
+        let hr = Duration::from_secs(3600);
+        let t = |below, above, size: u64| FullPruneTrigger {
+            below,
+            above,
+            size: Arc::new(move || size),
+            cooldown: hr,
+            run: Arc::new(|| {}),
+        };
+        assert!(t(100, 0, 0).due(99, None));
+        assert!(!t(100, 0, 0).due(100, None));
+        assert!(t(0, 100, 101).due(u64::MAX, None));
+        assert!(!t(0, 100, 100).due(u64::MAX, None));
+        assert!(!t(0, 0, u64::MAX).due(0, None));
+        assert!(!t(100, 100, 101).due(0, Some(hr / 2)));
+        assert!(t(100, 100, 101).due(0, Some(hr)));
     }
 
     #[test]
@@ -727,6 +781,37 @@ mod tests {
             cooldown: Duration::ZERO,
             run: Arc::new(run),
         })
+    }
+
+    /// The running guard starts the state prune from a sample, once per cooldown.
+    #[test]
+    fn the_guard_fires_the_full_prune_once_per_cooldown() {
+        let (tx, fired) = mpsc::channel::<()>();
+        let tx = Mutex::new(tx);
+        let mut guard = DiskGuard::new(
+            std::env::temp_dir(),
+            Limits {
+                disk_sample_secs: 1,
+                ..Limits::default()
+            },
+            ImportGate::default(),
+            Shutdown::default(),
+        )
+        .reading(half_free)
+        .with_full_prune(FullPruneTrigger {
+            below: u64::MAX,
+            above: 0,
+            size: Arc::new(|| 0),
+            cooldown: Duration::from_secs(3600),
+            run: Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            }),
+        });
+        guard.start().unwrap();
+        fired.recv_timeout(Duration::from_secs(10)).unwrap();
+        // two more sample periods
+        assert!(fired.recv_timeout(Duration::from_millis(2500)).is_err());
+        guard.stop();
     }
 
     /// A long triggered prune runs off the sampling thread, one at a time, and `stop()`

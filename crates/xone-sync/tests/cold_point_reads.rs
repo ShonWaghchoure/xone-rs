@@ -130,6 +130,7 @@ impl Pair {
                     receipts: vec![],
                     diff: d,
                     aux: Default::default(),
+                    codes: Default::default(),
                 },
                 None,
             )

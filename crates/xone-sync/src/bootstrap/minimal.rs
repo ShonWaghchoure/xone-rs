@@ -8,6 +8,7 @@ use xone_db::ManifestState;
 
 use super::anchor::{Anchor, AnchorError};
 use super::retention::{Class, Error, Missing, Retention};
+use crate::mdbx::prune::PruneMode;
 use crate::store::{Store, StoreError};
 
 /// The first block to keep, per segment, for a node whose head is `head`.
@@ -50,30 +51,24 @@ pub fn keep_from(spec: &ChainSpec, head: u64, committed: Option<u64>) -> Result<
     Ok(make_keep(headers_from, bodies_from, receipts_from))
 }
 
-/// Operator history windows: `0` means keep the whole chain (a full node does not
+/// Operator prune modes: [`PruneMode::Full`] keeps the whole chain (a full node does not
 /// prune that class). Floors cannot rise into the consensus window of [`keep_from`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HistoryWindows {
-    pub bodies: u64,
-    pub receipts: u64,
+    pub bodies: PruneMode,
+    pub receipts: PruneMode,
     pub logs: u64,
 }
 
-/// First block to keep of a class: `keep` recent blocks, or `0` for no extra prune.
-/// Never above `consensus_floor` (the consensus lookback) or `cap`.
-pub fn history_floor(head: u64, keep: u64, consensus_floor: u64, cap: u64) -> u64 {
-    if keep == 0 {
-        return 0;
-    }
-    head.saturating_add(1)
-        .saturating_sub(keep)
-        .min(consensus_floor)
-        .min(cap)
+/// First block to keep of a class under `mode`. Never above `consensus_floor` (the consensus
+/// lookback) or `cap`.
+pub fn history_floor(head: u64, mode: PruneMode, consensus_floor: u64, cap: u64) -> u64 {
+    mode.keep_from(head).min(consensus_floor).min(cap)
 }
 
-/// [`keep_from`], then raise body and receipt floors to the operator windows when set.
-/// `prune_to_consensus` (minimal mode) still drops everything below the consensus floor
-/// when the operator left a window at `0`.
+/// [`keep_from`], then raise body and receipt floors by the operator modes.
+/// [`PruneMode::Minimal`], and `prune_to_consensus` (minimal mode) with a class left at
+/// [`PruneMode::Full`], drop everything below the consensus and snap-serving floors.
 pub fn keep_history(
     spec: &ChainSpec,
     head: u64,
@@ -84,16 +79,14 @@ pub fn keep_history(
     let cons = keep_from(spec, head, committed)?;
     let cap = committed.unwrap_or(head).min(head);
     let serve = snap_serve_floors(spec, head);
-    let bodies_from = if windows.bodies == 0 && prune_to_consensus {
-        cons.bodies_from.min(serve.bodies_from)
-    } else {
-        history_floor(head, windows.bodies, cons.bodies_from, cap)
+    let floor = |mode: PruneMode, cons: u64, serve: u64| match mode {
+        // `minimal` also stays the safety margin under the head
+        PruneMode::Minimal => cons.min(serve).min(mode.keep_from(head)),
+        PruneMode::Full if prune_to_consensus => cons.min(serve),
+        _ => history_floor(head, mode, cons, cap),
     };
-    let receipts_from = if windows.receipts == 0 && prune_to_consensus {
-        cons.receipts_from.min(serve.receipts_from)
-    } else {
-        history_floor(head, windows.receipts, cons.receipts_from, cap)
-    };
+    let bodies_from = floor(windows.bodies, cons.bodies_from, serve.bodies_from);
+    let receipts_from = floor(windows.receipts, cons.receipts_from, serve.receipts_from);
     let headers_from = cons
         .headers_from
         .min(bodies_from.min(receipts_from))

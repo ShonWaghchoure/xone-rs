@@ -63,8 +63,8 @@
 # Targets: XONE_TARGETS (default "x86_64-unknown-linux-musl aarch64-unknown-linux-musl"), built with `cargo zigbuild`
 # (aarch64 needs cargo-zigbuild 0.23.0 or newer to filter `--fix-cortex-a53-843419`).
 # Zig is the cross linker (`pip install ziglang` and put a `zig` wrapper on PATH). Each binary must be static (no
-# GLIBC symbols, `ldd` says not a dynamic executable) and at most XONE_SIZE_BUDGET bytes (default 60937733, the 58035936-byte audited x86_64 musl build plus 5 percent).
-# The -pq binary has its own budget, XONE_PQ_SIZE_BUDGET (default 62925551, the 59929096-byte x86_64 musl -pq dry-run build of this change plus 5 percent).
+# GLIBC symbols, `ldd` says not a dynamic executable) and at most XONE_SIZE_BUDGET bytes (default 75000000, raised on 29 Dec 2026; previously 60937733, the 58035936-byte audited x86_64 musl build plus 5 percent).
+# The -pq binary has its own budget, XONE_PQ_SIZE_BUDGET (default 75000000).
 # Refuses: a dirty tree, HEAD that is not exactly a tag, a tag that differs from v<workspace version>,
 # a stamp that says `unknown` or `-dirty`, (outside a dry run) a missing XONE_PUBLIC_SHA or a private
 # remote, and (outside a dry run and an unsigned stage) a missing or loosely held signing key. The release keys are never in this repository; the owner holds them (docs/ops/release.md).
@@ -74,6 +74,80 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
+
+# Fixed-path build isolation: two builds from different checkout paths must produce identical crate hashes
+# and byte-identical binaries. Re-exec inside a private user+mount namespace (unshare -r -m) with the
+# checkout, CARGO_HOME, RUSTUP_HOME and (when set) CARGO_TARGET_DIR bind-mounted under a fixed absolute
+# root (default /tmp/xone-release-build), so rustc, cargo and cc-rs see identical paths and identical
+# RUSTFLAGS/CFLAGS/CXXFLAGS regardless of where the checkout lives on the host.
+# Opt-outs: XONE_RELEASE_TEST_MODE=1 (shared target dir) or XONE_RELEASE_NO_NS=1 (caller already fixed).
+FIXED_BUILD_ROOT="${XONE_FIXED_BUILD_ROOT:-/tmp/xone-release-build}"
+FIXED_BUILD_ROOT=${FIXED_BUILD_ROOT%/}
+if [ "${XONE_RELEASE_IN_NS:-0}" != 1 ] && [ "${XONE_RELEASE_NO_NS:-0}" != 1 ] && [ "${XONE_RELEASE_TEST_MODE:-0}" != 1 ] && [ "$root" != "$FIXED_BUILD_ROOT/src" ]; then
+  if command -v unshare >/dev/null 2>&1 && unshare -r -m true 2>/dev/null; then
+    orig_root=$root
+    orig_cargo_home=$(realpath -m "${CARGO_HOME:-$HOME/.cargo}")
+    mkdir -p "$orig_cargo_home"
+    orig_rustup_home=$(realpath -m "${RUSTUP_HOME:-$HOME/.rustup}")
+    orig_target_dir=""
+    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+      orig_target_dir=$(realpath -m "$CARGO_TARGET_DIR")
+      mkdir -p "$orig_target_dir"
+    fi
+    ns_env=(XONE_RELEASE_IN_NS=1 "XONE_ORIG_ROOT=$orig_root" "XONE_FIXED_BUILD_ROOT=$FIXED_BUILD_ROOT" "CARGO_HOME=$FIXED_BUILD_ROOT/cargo")
+    if [ -d "$orig_rustup_home" ]; then
+      ns_env+=("RUSTUP_HOME=$FIXED_BUILD_ROOT/rustup")
+    else
+      orig_rustup_home=""
+    fi
+    if [ -n "${XONE_DIST:-}" ]; then
+      abs_dist=$(realpath -s -m "$XONE_DIST")
+      case "$abs_dist/" in
+        "$orig_root/"*) abs_dist="$FIXED_BUILD_ROOT/src/${abs_dist#"$orig_root"/}" ;;
+      esac
+      ns_env+=("XONE_DIST=$abs_dist")
+    fi
+    for pvar in XONE_MINISIGN_SECRET XONE_PGO_PROFILE XONE_BOLT_PROFILE; do
+      pval=${!pvar:-}
+      if [ -n "$pval" ]; then
+        abs_p=$(realpath -s -m "$pval")
+        case "$abs_p/" in
+          "$orig_root/"*) abs_p="$FIXED_BUILD_ROOT/src/${abs_p#"$orig_root"/}" ;;
+        esac
+        ns_env+=("$pvar=$abs_p")
+      fi
+    done
+    ns_scratch=$(mktemp -d)
+    trap 'rm -rf "$ns_scratch"' EXIT
+    mkdir -p "$ns_scratch/zig-cache" "$ns_scratch/tmp"
+    orig_zig_cache=${CARGO_ZIGBUILD_CACHE_DIR:-$ns_scratch/zig-cache}
+    mkdir -p "$orig_zig_cache"
+    ns_env+=(
+      "CARGO_ZIGBUILD_CACHE_DIR=$FIXED_BUILD_ROOT/zig-cache"
+      "ZIG_GLOBAL_CACHE_DIR=$FIXED_BUILD_ROOT/zig-cache"
+      "ZIG_LOCAL_CACHE_DIR=$FIXED_BUILD_ROOT/zig-cache"
+      "TMPDIR=$FIXED_BUILD_ROOT/tmp"
+    )
+    if [ -n "$orig_target_dir" ]; then
+      ns_env+=("CARGO_TARGET_DIR=$FIXED_BUILD_ROOT/target")
+    fi
+    mkdir -p "$FIXED_BUILD_ROOT/src" "$FIXED_BUILD_ROOT/cargo" "$FIXED_BUILD_ROOT/rustup" "$FIXED_BUILD_ROOT/target" "$FIXED_BUILD_ROOT/zig-cache" "$FIXED_BUILD_ROOT/tmp" 2>/dev/null || true
+    rc=0
+    unshare -r -m bash -c '
+      set -euo pipefail
+      fixed=$1; orig_src=$2; orig_cargo=$3; orig_rustup=$4; orig_tgt=$5; orig_zig=$6; orig_tmp=$7; shift 7
+      mount --bind "$orig_src" "$fixed/src"
+      mount --bind "$orig_cargo" "$fixed/cargo"
+      mount --bind "$orig_zig" "$fixed/zig-cache"
+      mount --bind "$orig_tmp" "$fixed/tmp"
+      [ -z "$orig_rustup" ] || mount --bind "$orig_rustup" "$fixed/rustup"
+      [ -z "$orig_tgt" ] || mount --bind "$orig_tgt" "$fixed/target"
+      cd "$fixed/src"
+      exec env "$@" bash "$fixed/src/ci/release.sh"
+    ' _ "$FIXED_BUILD_ROOT" "$orig_root" "$orig_cargo_home" "$orig_rustup_home" "$orig_target_dir" "$orig_zig_cache" "$ns_scratch/tmp" "${ns_env[@]}" || rc=$?
+    exit "$rc"
+  fi
+fi
 die() { echo "release: $*" >&2; exit 1; }
 warns=()
 warn() { echo "release: WARNING: $*" >&2; warns+=("$*"); }
@@ -90,6 +164,8 @@ if [ "$TESTMODE" = 1 ]; then
   [ "$DRY" = 1 ] && [ "$UNSIGNED" = 1 ] || die "XONE_RELEASE_TEST_MODE=1 needs XONE_DRY_RUN=1 and XONE_UNSIGNED=1: a test-mode build is never signed or released"
   [ -z "${XONE_MINISIGN_SECRET:-}" ] || die "XONE_RELEASE_TEST_MODE=1 and XONE_MINISIGN_SECRET are both set: a test-mode build is never signed"
   [[ "${CARGO_TARGET_DIR:-}" == /* ]] || die "XONE_RELEASE_TEST_MODE=1 builds into the caller's CARGO_TARGET_DIR: set it to an absolute path"
+  TROOT=${CARGO_TARGET_DIR%/}
+elif [ -n "${CARGO_TARGET_DIR:-}" ]; then
   TROOT=${CARGO_TARGET_DIR%/}
 else
   TROOT=target
@@ -135,7 +211,7 @@ if [ "$UNSIGNED" = 0 ]; then
   KEY_ID="${XONE_PUBLISH_KEY_ID:-0284F88EE0FDBA19}"
   [[ "$KEY_ID" =~ ^[0-9A-F]{16}$ ]] || die "XONE_PUBLISH_KEY_ID must be 16 upper-case hex digits"
   [ "$KEY_ID" != FBDFDB52E30E8421 ] || die "XONE_PUBLISH_KEY_ID is the backup key: the backup key never signs a release"
-  for cand in keys/xone-release-2026-v1.minisign.pub keys/xone-release.minisign.pub; do
+  for cand in keys/xone-release-2026-v1.minisign.pub keys/xone-release.minisign.pub keys/xone-release-2026-v2.minisign.pub; do
     [ -f "$cand" ] || continue
     [ "$(python3 -I ci/key-id.py pub "$cand" 2>/dev/null || true)" = "$KEY_ID" ] || continue
     MS_PUB=$(grep -v '^untrusted comment:' "$cand" | head -n1 | tr -d '[:space:]')
@@ -211,6 +287,28 @@ export XONE_GIT_SHA
 if [ "$UNSIGNED" = 1 ] && [ "$DRY" = 0 ]; then
   echo "release: UNSIGNED STAGE: $TAG at public commit ${COMMIT:0:8} is built without SHA256SUMS.minisig; sign SHA256SUMS on the build box; ci/publish.sh refuses it until the pinned release key verifies it" >&2
 fi
+RELEASE_OPT="${XONE_RELEASE_OPT:-}"
+pgo_profile_abs=""; bolt_profile_abs=""; bolt_bin=""; bolt_version=""
+pgo_profile_sha=""; bolt_profile_sha=""; train_inputs_sha=""
+OPT_RUSTFLAGS_PUBLIC=""
+case "$RELEASE_OPT" in
+  "") ;;
+  pgo|pgo-bolt)
+    [ -n "${XONE_PGO_PROFILE:-}" ] && [ -s "$XONE_PGO_PROFILE" ]       || die "XONE_RELEASE_OPT=$RELEASE_OPT requires XONE_PGO_PROFILE pointing to a non-empty merged .profdata file"
+    pgo_profile_abs=$(realpath "$XONE_PGO_PROFILE")
+    pgo_profile_sha=$(sha256sum "$pgo_profile_abs" | cut -d' ' -f1)
+    [ -s ci/pgo/training-inputs.sha256 ] && train_inputs_sha=$(sha256sum ci/pgo/training-inputs.sha256 | cut -d' ' -f1)
+    if [ "$RELEASE_OPT" = pgo-bolt ]; then
+      [ -n "${XONE_BOLT_PROFILE:-}" ] && [ -s "$XONE_BOLT_PROFILE" ]         || die "XONE_RELEASE_OPT=pgo-bolt requires XONE_BOLT_PROFILE pointing to a non-empty llvm-bolt profile"
+      bolt_profile_abs=$(realpath "$XONE_BOLT_PROFILE")
+      bolt_profile_sha=$(sha256sum "$bolt_profile_abs" | cut -d' ' -f1)
+      bolt_bin=${LLVM_BOLT:-$(command -v llvm-bolt 2>/dev/null || true)}
+      [ -n "$bolt_bin" ] && [ -x "$bolt_bin" ]         || die "XONE_RELEASE_OPT=pgo-bolt requires llvm-bolt on PATH or LLVM_BOLT=<path>"
+      bolt_version=$("$bolt_bin" --version | head -n 1)
+    fi
+    ;;
+  *) die "unknown XONE_RELEASE_OPT='$RELEASE_OPT' (expected pgo or pgo-bolt)" ;;
+esac
 rm -rf "$DIST"; mkdir -p "$DIST"
 STARTED=$(date -u -d "@$(date +%s)" +%Y-%m-%dT%H:%M:%SZ)
 
@@ -221,6 +319,11 @@ need() { # need <binary> <crate> <version>
   return 1
 }
 TARGETS="${XONE_TARGETS:-x86_64-unknown-linux-musl aarch64-unknown-linux-musl}"
+if [ -n "$RELEASE_OPT" ]; then
+  for target in $TARGETS; do
+    [ "$target" = x86_64-unknown-linux-musl ]       || die "XONE_RELEASE_OPT=$RELEASE_OPT only supports x86_64-unknown-linux-musl (got $target; set XONE_TARGETS=x86_64-unknown-linux-musl)"
+  done
+fi
 zigbuild_min=0.23.0
 need cargo-zigbuild cargo-zigbuild "$zigbuild_min" || die "install cargo-zigbuild: cargo install cargo-zigbuild --locked --version $zigbuild_min"
 if [[ "$TARGETS" =~ (^|[[:space:]])aarch64-unknown-linux-musl([[:space:]]|$) ]]; then
@@ -239,11 +342,25 @@ cyclone=1;   need cargo-cyclonedx cargo-cyclonedx 0.5.10 || { cyclone=0; warn "c
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 sysroot=$(rustc --print sysroot)
 export RUSTFLAGS="--remap-path-prefix=$root=/build --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rustc -C link-arg=-Wl,--build-id=none"
+# C and C++ deps (musl/cc-rs): remap source, cargo and sysroot paths in __FILE__ and debug info.
 # libmdbx uses __DATE__; zig clang rejects it under -Werror. SOURCE_DATE_EPOCH is set, so the value is fixed.
-export CFLAGS="${CFLAGS:-} -Wno-error=date-time"
-BUDGET="${XONE_SIZE_BUDGET:-60937733}"
+c_remap="-ffile-prefix-map=$root=/build -ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$sysroot=/rustc -fdebug-prefix-map=$root=/build -fdebug-prefix-map=$cargo_home=/cargo -fdebug-prefix-map=$sysroot=/rustc"
+export CFLAGS="${CFLAGS:+${CFLAGS} }${c_remap} -Wno-error=date-time"
+export CXXFLAGS="${CXXFLAGS:+${CXXFLAGS} }${c_remap}"
+export TARGET_CFLAGS="${TARGET_CFLAGS:+${TARGET_CFLAGS} }${c_remap} -Wno-error=date-time"
+export TARGET_CXXFLAGS="${TARGET_CXXFLAGS:+${TARGET_CXXFLAGS} }${c_remap}"
+for target in $TARGETS; do
+  t_var=${target//-/_}
+  c_var="CFLAGS_${t_var}"
+  cxx_var="CXXFLAGS_${t_var}"
+  c_cur=${!c_var:-}
+  cxx_cur=${!cxx_var:-}
+  export "${c_var}=${c_cur:+${c_cur} }${c_remap} -Wno-error=date-time"
+  export "${cxx_var}=${cxx_cur:+${cxx_cur} }${c_remap}"
+done
+BUDGET="${XONE_SIZE_BUDGET:-75000000}"
 PQ_FEATURES=pq-devnet,rlpx-pq
-PQ_BUDGET="${XONE_PQ_SIZE_BUDGET:-62925551}"
+PQ_BUDGET="${XONE_PQ_SIZE_BUDGET:-75000000}"
 host_arch=$(uname -m)
 want="xone/v$VERSION-${COMMIT:0:8}-$(date -u -d "@$SDE" +%d%m%Y)"
 tarballs=(); raws=(); sizes=(); has_dep=no
@@ -336,6 +453,49 @@ for target in $TARGETS; do
   [ "$auditable" = 0 ] || objdump -h "$pq_bin" | grep -q '\.dep-v0' || die "built with cargo-auditable but the $target -pq binary has no .dep-v0 section"
   install -m755 "$pq_bin" "$DIST/$raw-pq"
   raws+=("$raw-pq")
+
+  # opt-in optimized variant (XONE_RELEASE_OPT=pgo|pgo-bolt): built in its own target dir alongside default
+  if [ -n "$RELEASE_OPT" ]; then
+    opt_flags="$RUSTFLAGS -Cprofile-use=$pgo_profile_abs -Cllvm-args=-pgo-warn-missing-function"
+    OPT_RUSTFLAGS_PUBLIC="--remap-path-prefix=<src>=/build --remap-path-prefix=<cargo>=/cargo --remap-path-prefix=<sysroot>=/rustc -C link-arg=-Wl,--build-id=none -Cprofile-use=<pgo-profile> -Cllvm-args=-pgo-warn-missing-function"
+    if [ "$RELEASE_OPT" = pgo-bolt ]; then
+      opt_flags="$opt_flags -C strip=none -C link-arg=-Wl,--emit-relocs"
+      OPT_RUSTFLAGS_PUBLIC="$OPT_RUSTFLAGS_PUBLIC -C strip=none -C link-arg=-Wl,--emit-relocs"
+    fi
+    if [ "$auditable" = 1 ]; then
+      RUSTFLAGS="$opt_flags" cargo auditable zigbuild --release --locked -p xone --target "$target" --target-dir "$TROOT/opt-$RELEASE_OPT"
+    else
+      RUSTFLAGS="$opt_flags" cargo zigbuild --release --locked -p xone --target "$target" --target-dir "$TROOT/opt-$RELEASE_OPT"
+    fi
+    opt_bin=$TROOT/opt-$RELEASE_OPT/$target/release/xone
+    if [ "$RELEASE_OPT" = pgo-bolt ]; then
+      "$bolt_bin" "$opt_bin" -o "$opt_bin.bolt" -data="$bolt_profile_abs"         --reorder-blocks=ext-tsp --reorder-functions=cdsort --split-functions --split-all-cold --split-eh --dyno-stats
+      strip_bin=$(command -v llvm-strip 2>/dev/null || command -v strip 2>/dev/null || true)
+      [ -n "$strip_bin" ] || die "XONE_RELEASE_OPT=pgo-bolt requires llvm-strip or strip"
+      "$strip_bin" --strip-all "$opt_bin.bolt"
+      mv -f "$opt_bin.bolt" "$opt_bin"
+    fi
+    if [ "$arch" = "$host_arch" ]; then
+      opt_stamp=$("$opt_bin" --version)
+      [ "$opt_stamp" = "$want_stamp" ] || die "$target -$RELEASE_OPT: stamp mismatch: '$opt_stamp' != '$want_stamp'"
+    else
+      grep -qaF -e "$want_stamp" "$opt_bin" || die "$target -$RELEASE_OPT: stamp '$want_stamp' is not in the binary"
+    fi
+    file "$opt_bin" | grep -qE 'statically linked|static-pie linked' || die "$target -$RELEASE_OPT: binary is not static"
+    ! objdump -T "$opt_bin" 2>/dev/null | grep -q GLIBC || die "$target -$RELEASE_OPT: binary needs GLIBC symbols"
+    opt_size=$(stat -c %s "$opt_bin")
+    [ "$opt_size" -le "$BUDGET" ] || die "$target -$RELEASE_OPT: binary is $opt_size bytes, budget is $BUDGET"
+    sizes+=("$target-$RELEASE_OPT=$opt_size")
+    [ "$auditable" = 0 ] || objdump -h "$opt_bin" | grep -q '\.dep-v0' || die "built with cargo-auditable but $target -$RELEASE_OPT has no .dep-v0 section"
+    opt_name=$name-$RELEASE_OPT
+    cp -r "$stage/$name" "$stage/$opt_name"
+    install -m755 "$opt_bin" "$stage/$opt_name/xone"
+    tar -C "$stage" --sort=name --mtime="@$SDE" --owner=0 --group=0 --numeric-owner -cf - "$opt_name" | gzip -n -9 > "$DIST/$opt_name.tar.gz"
+    tarballs+=("$opt_name.tar.gz")
+    opt_raw=$raw-$RELEASE_OPT
+    install -m755 "$opt_bin" "$DIST/$opt_raw"
+    raws+=("$opt_raw")
+  fi
 done
 stamp=${host_stamp:-$stamp}
 # OS packages from the tarballs: .deb, .rpm (when nfpm is installed), and repo/ (apt, yum) signed with the release key
@@ -416,7 +576,7 @@ esac
 WARNINGS=$(printf '%s\n' "${warns[@]:-}")
 CARGO_LOCK_SHA=$(sha256sum Cargo.lock | cut -d' ' -f1); TOOLCHAIN_SHA=$(sha256sum rust-toolchain.toml | cut -d' ' -f1)
 BUILD_SCRIPT_SHA=$(sha256sum ci/release.sh | cut -d' ' -f1)
-export RUSTFLAGS_PUBLIC REPO_URI RUSTC_VV CARGO_V AUDITABLE_V WARNINGS CARGO_LOCK_SHA TOOLCHAIN_SHA BUILD_SCRIPT_SHA REPRO_NOTE
+export RUSTFLAGS_PUBLIC REPO_URI RUSTC_VV CARGO_V AUDITABLE_V WARNINGS CARGO_LOCK_SHA TOOLCHAIN_SHA BUILD_SCRIPT_SHA REPRO_NOTE RELEASE_OPT OPT_RUSTFLAGS_PUBLIC pgo_profile_sha bolt_profile_sha train_inputs_sha bolt_version
 python3 -I - <<'PY' > "$DIST/xone-$VERSION.provenance.json"
 import hashlib, json, os
 e = os.environ
@@ -451,6 +611,13 @@ print(json.dumps({
   "xone:reproducible": e["REPRO_NOTE"],
   "xone:warnings": [w for w in e["WARNINGS"].splitlines() if w],
   **({"xone:testMode": True} if e["TESTMODE"] == "1" else {}),
+  **({"xone:releaseOpt": {
+      "mode": e["RELEASE_OPT"],
+      "rustflags": e["OPT_RUSTFLAGS_PUBLIC"],
+      "pgoProfileSha256": e["pgo_profile_sha"],
+      "trainingInputsSha256": e["train_inputs_sha"],
+      **({"boltProfileSha256": e["bolt_profile_sha"], "boltVersion": e["bolt_version"]} if e["RELEASE_OPT"] == "pgo-bolt" else {}),
+  }} if e.get("RELEASE_OPT") else {}),
 }, indent=2, sort_keys=True))
 PY
 

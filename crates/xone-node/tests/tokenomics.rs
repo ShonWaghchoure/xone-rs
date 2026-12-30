@@ -3,11 +3,13 @@
 //! profile and V2 switch) and `xone --dev`. The expected numbers are read here from
 //! `genesis/mainnet.json` and the mainnet row of `generated/forks.json`, not typed, so a change to
 //! mainnet's files changes what this test wants. Only the test-fund caps are policy numbers.
+//! `private-latest` adds one V2 config at round `TIERED_REWARD_ROUND` with Apothem's
+//! newest tier rewards, read from the apothem row of the same table.
 
 use alloy_primitives::{Address, U256};
 use serde_json::Value;
 use xone_node::{
-    dev::{Rewards, Supply, Upgrades},
+    dev::{Rewards, Supply, Upgrades, TIERED_REWARD_ROUND},
     netgen::{init, Plan},
 };
 
@@ -21,6 +23,9 @@ struct Mainnet {
     epoch: u64,
     /// Every V2 tier reward of every mainnet V2 config.
     tiers: Vec<f64>,
+    /// The tier rewards of Apothem's newest V2 config: what `private-latest` pays from round
+    /// [`TIERED_REWARD_ROUND`].
+    apothem_tiers: Vec<f64>,
     holder: Address,
 }
 
@@ -66,6 +71,14 @@ fn mainnet() -> Mainnet {
         .values()
         .flat_map(|c| TIERS.map(|k| c[k].as_f64().unwrap()))
         .collect();
+    let a = &t["networks"]["apothem"]["xdpos"]["v2"]["allConfigs"];
+    let newest = a
+        .as_object()
+        .unwrap()
+        .keys()
+        .max_by_key(|k| k.parse::<u64>().unwrap())
+        .unwrap();
+    let apothem_tiers = TIERS.map(|k| a[newest][k].as_f64().unwrap()).to_vec();
     let holder = g["alloc"]
         .as_object()
         .unwrap()
@@ -81,12 +94,15 @@ fn mainnet() -> Mainnet {
         reward_checkpoint: x["rewardCheckpoint"].as_u64().unwrap(),
         epoch: x["epoch"].as_u64().unwrap(),
         tiers,
+        apothem_tiers,
         holder,
     }
 }
 
 /// The tokenomics checks of the issue on one generated genesis and fork table with `n` candidates.
-fn check(m: &Mainnet, genesis: &str, table: &str, n: usize, what: &str) {
+/// `tiered`: the `private-latest` reward model, whose V2 config at round
+/// [`TIERED_REWARD_ROUND`] pays Apothem's tier rewards; every other config pays mainnet's (0).
+fn check(m: &Mainnet, genesis: &str, table: &str, n: usize, what: &str, tiered: bool) {
     let g: Value = serde_json::from_str(genesis).unwrap();
     let t: Value = serde_json::from_str(table).unwrap();
     assert_eq!(alloc_sum(&g), m.supply, "{what}: total supply");
@@ -114,10 +130,22 @@ fn check(m: &Mainnet, genesis: &str, table: &str, n: usize, what: &str) {
             "{what}: {src} rewardCheckpoint"
         );
         assert_eq!(x["epoch"].as_u64(), Some(m.epoch), "{what}: {src} epoch");
-        let configs = x["v2"]["allConfigs"]
-            .as_object()
-            .unwrap()
-            .values()
+        let all = x["v2"]["allConfigs"].as_object().unwrap();
+        let round = TIERED_REWARD_ROUND.to_string();
+        assert_eq!(
+            all.contains_key(&round),
+            tiered,
+            "{what}: {src} round {round}"
+        );
+        if tiered {
+            let c = &all[&round];
+            let got = TIERS.map(|k| c[k].as_f64().unwrap()).to_vec();
+            assert_eq!(got, m.apothem_tiers, "{what}: {src} round {round} tiers");
+        }
+        let configs = all
+            .iter()
+            .filter(|(r, _)| **r != round)
+            .map(|(_, c)| c)
             .chain(x["v2"].get("config"));
         for c in configs {
             for k in TIERS {
@@ -193,11 +221,11 @@ fn network_init_defaults_to_mainnet_tokenomics() {
         for u in [Upgrades::All, Upgrades::Mainnet, Upgrades::Devnet] {
             for sw in [None, Some(0), Some(900)] {
                 let (g, t) = generate(&plan(n, u, sw)).unwrap();
-                check(&m, &g, &t, n, &format!("{u:?} switch {sw:?} n={n}"));
+                check(&m, &g, &t, n, &format!("{u:?} switch {sw:?} n={n}"), false);
             }
         }
         let (g, t) = generate(&plan(n, Upgrades::PrivateLatest, None)).unwrap();
-        check(&m, &g, &t, n, &format!("PrivateLatest n={n}"));
+        check(&m, &g, &t, n, &format!("PrivateLatest n={n}"), true);
         let gv: Value = serde_json::from_str(&g).unwrap();
         assert_eq!(
             balance(&gv["alloc"][alloy_primitives::hex::encode(treasury())]),
@@ -236,11 +264,11 @@ fn dev_chain_defaults_to_mainnet_tokenomics() {
     };
     let (r, _) = dev(None, None);
     let (g, t) = r.unwrap();
-    check(&m, &g, &t, 1, "--dev");
+    check(&m, &g, &t, 1, "--dev", false);
     // the cap fully used: 10 accounts of 1,000,000 XDC, the supply unchanged
     let (r, _) = dev(Some("10"), Some("1000000000000000000000000"));
     let (g, t) = r.unwrap();
-    check(&m, &g, &t, 1, "--dev at the cap");
+    check(&m, &g, &t, 1, "--dev at the cap", false);
     let gv: Value = serde_json::from_str(&g).unwrap();
     let funded: U256 = xone_node::dev::Funding {
         count: 10,
@@ -289,7 +317,7 @@ fn faucet_and_treasury_are_checked_before_anything_is_written() {
     assert!(refused(&p).contains("cap"));
     p.faucet = Some(at_cap);
     let (g, t) = generate(&p).unwrap();
-    check(&m, &g, &t, 4, "--faucet at the cap");
+    check(&m, &g, &t, 4, "--faucet at the cap", true);
     let gv: Value = serde_json::from_str(&g).unwrap();
     assert_eq!(balance(&gv["alloc"]["fa".repeat(20)]), at_cap.1);
     for bad in [None, Some(Address::ZERO), Some(m.holder)] {
@@ -311,7 +339,7 @@ fn foundation_and_the_opt_in_reward_profile() {
     let mut p = plan(1, Upgrades::All, None);
     p.supply.foundation = Some(f);
     let (g, t) = generate(&p).unwrap();
-    check(&m, &g, &t, 1, "--foundation");
+    check(&m, &g, &t, 1, "--foundation", false);
     let spec = xone_chainspec::load_custom(&t).unwrap();
     assert_eq!(spec.xdpos.foundation_wallet, f);
     let gv: Value = serde_json::from_str(&g).unwrap();
@@ -345,5 +373,5 @@ fn pq_network_defaults_to_mainnet_tokenomics() {
     let mut p = plan(1, Upgrades::PrivateLatest, None);
     p.pq = true;
     let (g, t) = generate(&p).unwrap();
-    check(&m, &g, &t, 1, "--pq");
+    check(&m, &g, &t, 1, "--pq", true);
 }

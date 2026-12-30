@@ -91,6 +91,13 @@ fn watch_git_state() {
 fn main() {
     watch_git_state();
 
+    if env::var_os("CARGO_FEATURE_JEMALLOC").is_some()
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
+    {
+        println!("cargo:rustc-cfg=xone_jemalloc");
+    }
+
     // a tree without .git (cargo-mutants copies the sources to a scratch dir) takes the commit
     // GitHub Actions names, so the version stamp is not `unknown` there either
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");

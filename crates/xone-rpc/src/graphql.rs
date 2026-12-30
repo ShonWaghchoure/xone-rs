@@ -5,13 +5,16 @@ use crate::{
     api::{BlockView, CallOutput, CallRequest},
     json,
     server::{Cost, Ctx, Rpc},
-    subscriptions::LogFilter,
+    subscriptions::{LogFilter, LOG_QUERY_LIMIT, MAX_SUB_TOPICS, MAX_TOPICS},
     types::{self, RpcError},
 };
 use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rlp::Decodable;
 use serde_json::{json, Map, Value};
-use std::{collections::HashMap, sync::atomic::AtomicBool};
+use std::{
+    collections::{hash_map::Entry, BTreeMap, HashMap, HashSet},
+    sync::atomic::AtomicBool,
+};
 use xone_executor::tx;
 use xone_primitives::Header;
 use xone_sync::bootstrap::retention::Class;
@@ -39,6 +42,11 @@ pub const MAX_DEPTH: usize = 20;
 /// it stops with `MaxDepthExceeded`; above [`MAX_DEPTH`] so that check still decides
 /// for selections, low enough that no body can overflow the stack.
 const MAX_PARSE_DEPTH: usize = 64;
+const MAX_VALUES: usize = 100_000;
+const MAX_FIELDS: usize = 100_000;
+const FROM_MISSING: &str = "from block number must be specified";
+const FROM_ABOVE_TO: &str = "invalid from and to block combination: from > to";
+const ABOVE_HEAD: &str = "block range extends beyond current head block";
 
 /// `/graphql` and `/graphql/` on the HTTP listener.
 pub fn is_path(path: &str) -> bool {
@@ -82,38 +90,139 @@ impl GqlErr {
 
 type GqlRes<T> = Result<T, GqlErr>;
 
+fn max_depth_exceeded(line: usize, column: usize) -> GqlErr {
+    GqlErr {
+        rule: Some("MaxDepthExceeded"),
+        ..GqlErr::new("MaxDepthExceeded", line, column)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum GVal {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    Str(String),
+    Lit(Value),
     List(Vec<GVal>),
-    Object(Map<String, Value>), // only used as parsed input objects via Value
-    Var(String),
+    Object(BTreeMap<String, GVal>),
+    Var {
+        name: String,
+        line: usize,
+        column: usize,
+    },
+}
+
+impl PartialEq for GVal {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (GVal::Lit(a), GVal::Lit(b)) => a == b,
+            (GVal::List(a), GVal::List(b)) => a == b,
+            (GVal::Object(a), GVal::Object(b)) => a == b,
+            (GVal::Var { name: a, .. }, GVal::Var { name: b, .. }) => a == b,
+            _ => false,
+        }
+    }
 }
 
 impl GVal {
-    fn as_value(&self, vars: &Map<String, Value>) -> Value {
-        match self {
-            GVal::Null => Value::Null,
-            GVal::Bool(b) => json!(b),
-            GVal::Int(n) => json!(n),
-            GVal::Float(n) => json!(n),
-            GVal::Str(s) => json!(s),
-            GVal::List(xs) => Value::Array(xs.iter().map(|x| x.as_value(vars)).collect()),
-            GVal::Object(m) => Value::Object(m.clone()),
-            GVal::Var(n) => vars.get(n).cloned().unwrap_or(Value::Null),
+    fn into_constant(self) -> GqlRes<Value> {
+        Ok(match self {
+            GVal::Lit(v) => v,
+            GVal::List(xs) => Value::Array(
+                xs.into_iter()
+                    .map(GVal::into_constant)
+                    .collect::<GqlRes<_>>()?,
+            ),
+            GVal::Object(m) => Value::Object(
+                m.into_iter()
+                    .map(|(k, v)| Ok((k, v.into_constant()?)))
+                    .collect::<GqlRes<_>>()?,
+            ),
+            GVal::Var { line, column, .. } => {
+                return Err(GqlErr::new("variable not allowed", line, column))
+            }
+        })
+    }
+}
+
+static NULL: Value = Value::Null;
+static NOT_A_SCALAR: Value = Value::Bool(false);
+
+#[derive(Debug, Clone, Copy)]
+enum Arg<'a> {
+    Json(&'a Value),
+    List(&'a [GVal]),
+    Object(&'a BTreeMap<String, GVal>),
+}
+
+impl<'a> Arg<'a> {
+    fn of(v: &'a GVal, vars: &'a Vars<'a>) -> Self {
+        match v {
+            GVal::Lit(v) => Arg::Json(v),
+            GVal::List(xs) => Arg::List(xs),
+            GVal::Object(m) => Arg::Object(m),
+            GVal::Var { name, .. } => Arg::Json(vars.get(name.as_str()).map_or(&NULL, |v| v.value)),
         }
     }
+    fn scalar(self) -> &'a Value {
+        match self {
+            Arg::Json(Value::Array(_) | Value::Object(_)) | Arg::List(_) | Arg::Object(_) => {
+                &NOT_A_SCALAR
+            }
+            Arg::Json(v) => v,
+        }
+    }
+    fn is_object(self) -> bool {
+        matches!(self, Arg::Json(Value::Object(_)) | Arg::Object(_))
+    }
+    fn member(self, name: &str, vars: &'a Vars<'a>) -> Option<Self> {
+        match self {
+            Arg::Json(v) => v.get(name).map(Arg::Json),
+            Arg::Object(m) => m.get(name).map(|v| Arg::of(v, vars)),
+            Arg::List(_) => None,
+        }
+    }
+    fn bounded_list(self, caps: &[usize], vars: &'a Vars<'a>) -> Option<Value> {
+        let Some((cap, inner)) = caps.split_first() else {
+            return Some(self.scalar().clone());
+        };
+        let items = match self {
+            Arg::Json(Value::Array(xs)) if xs.len() <= *cap => xs
+                .iter()
+                .map(|x| Arg::Json(x).bounded_list(inner, vars))
+                .collect(),
+            Arg::List(xs) if xs.len() <= *cap => xs
+                .iter()
+                .map(|x| Arg::of(x, vars).bounded_list(inner, vars))
+                .collect(),
+            Arg::Json(Value::Array(_)) | Arg::List(_) => None,
+            Arg::Json(_) | Arg::Object(_) => return Some(self.scalar().clone()),
+        };
+        items.map(Value::Array)
+    }
+}
+
+#[derive(Debug)]
+struct VarDef {
+    name: String,
+    ty: String,
+    default: Option<Value>,
+    line: usize,
+    column: usize,
+}
+
+#[derive(Debug)]
+struct Operation {
+    root: &'static str,
+    name: String,
+    vars: Vec<VarDef>,
+    sel: Vec<Field>,
+    line: usize,
+    column: usize,
 }
 
 #[derive(Debug, Clone)]
 struct Field {
     alias: String,
     name: String,
-    args: HashMap<String, GVal>,
+    args: BTreeMap<String, GVal>,
     /// Argument names with their line and column, in query order.
     arg_locs: Vec<(String, usize, usize)>,
     sel: Vec<Field>,
@@ -122,7 +231,7 @@ struct Field {
 }
 
 /// Parsed arguments, and each argument name with its line and column.
-type Args = (HashMap<String, GVal>, Vec<(String, usize, usize)>);
+type Args = (BTreeMap<String, GVal>, Vec<(String, usize, usize)>);
 
 struct Parser<'a> {
     s: &'a str,
@@ -130,6 +239,8 @@ struct Parser<'a> {
     line: usize,
     col: usize,
     depth: usize,
+    values: usize,
+    fields: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -140,6 +251,8 @@ impl<'a> Parser<'a> {
             line: 1,
             col: 1,
             depth: 0,
+            values: 0,
+            fields: 0,
         }
     }
     fn loc(&self) -> (usize, usize) {
@@ -208,17 +321,24 @@ impl<'a> Parser<'a> {
         self.depth += 1;
         if self.depth > MAX_PARSE_DEPTH {
             let (line, column) = self.loc();
-            return Err(GqlErr {
-                message: "MaxDepthExceeded".into(),
-                line,
-                column,
-                path: Vec::new(),
-                rule: Some("MaxDepthExceeded"),
-            });
+            return Err(max_depth_exceeded(line, column));
+        }
+        Ok(())
+    }
+    fn count_value(&mut self) -> GqlRes<()> {
+        self.values += 1;
+        if self.values > MAX_VALUES {
+            let (l, c) = self.loc();
+            return Err(GqlErr::new(
+                format!("document has more than {MAX_VALUES} argument values and list elements"),
+                l,
+                c,
+            ));
         }
         Ok(())
     }
     fn value(&mut self) -> GqlRes<GVal> {
+        self.count_value()?;
         if matches!(self.peek_value(), Some('[' | '{')) {
             self.enter()?;
             let v = self.value_inner();
@@ -235,19 +355,23 @@ impl<'a> Parser<'a> {
         self.skip();
         let (l, c) = self.loc();
         if self.eat("$") {
-            return Ok(GVal::Var(self.ident()?));
+            return Ok(GVal::Var {
+                name: self.ident()?,
+                line: l,
+                column: c,
+            });
         }
         if self.eat("null") {
-            return Ok(GVal::Null);
+            return Ok(GVal::Lit(Value::Null));
         }
         if self.eat("true") {
-            return Ok(GVal::Bool(true));
+            return Ok(GVal::Lit(json!(true)));
         }
         if self.eat("false") {
-            return Ok(GVal::Bool(false));
+            return Ok(GVal::Lit(json!(false)));
         }
         if self.peek() == Some('"') {
-            return Ok(GVal::Str(self.string()?));
+            return Ok(GVal::Lit(Value::String(self.string()?)));
         }
         if self.peek() == Some('[') {
             self.bump();
@@ -271,7 +395,7 @@ impl<'a> Parser<'a> {
         }
         if self.peek() == Some('{') {
             self.bump();
-            let mut m = Map::new();
+            let mut m = BTreeMap::new();
             loop {
                 self.skip();
                 if self.eat("}") {
@@ -285,13 +409,21 @@ impl<'a> Parser<'a> {
                 if self.eat("}") {
                     break;
                 }
+                let (line, column) = self.loc();
                 let k = self.ident()?;
+                if m.contains_key(&k) {
+                    return Err(GqlErr::new(
+                        format!("There can be only one input field named \"{k}\"."),
+                        line,
+                        column,
+                    ));
+                }
                 self.skip();
                 if !self.eat(":") {
                     let (l, c) = self.loc();
                     return Err(GqlErr::new("expected :", l, c));
                 }
-                m.insert(k, self.value()?.as_value(&Map::new()));
+                m.insert(k, self.value()?);
             }
             return Ok(GVal::Object(m));
         }
@@ -315,15 +447,17 @@ impl<'a> Parser<'a> {
                 let n: f64 = self.s[start..self.i]
                     .parse()
                     .map_err(|_| GqlErr::new("invalid float", l, c))?;
-                return Ok(GVal::Float(n));
+                return serde_json::Number::from_f64(n)
+                    .map(|n| GVal::Lit(Value::Number(n)))
+                    .ok_or_else(|| GqlErr::new("invalid float", l, c));
             }
             let n: i64 = self.s[start..self.i]
                 .parse()
                 .map_err(|_| GqlErr::new("invalid int", l, c))?;
-            return Ok(GVal::Int(n));
+            return Ok(GVal::Lit(json!(n)));
         }
         // enum
-        Ok(GVal::Str(self.ident()?))
+        Ok(GVal::Lit(Value::String(self.ident()?)))
     }
     fn string(&mut self) -> GqlRes<String> {
         let (l, c) = self.loc();
@@ -362,7 +496,7 @@ impl<'a> Parser<'a> {
         }
     }
     fn args(&mut self) -> GqlRes<Args> {
-        let mut m = HashMap::new();
+        let mut m = BTreeMap::new();
         let mut locs = Vec::new();
         if !self.eat("(") {
             return Ok((m, locs));
@@ -382,6 +516,13 @@ impl<'a> Parser<'a> {
             }
             let (l, c) = self.loc();
             let n = self.ident()?;
+            if m.contains_key(&n) {
+                return Err(GqlErr::new(
+                    format!("There can be only one argument named \"{n}\"."),
+                    l,
+                    c,
+                ));
+            }
             locs.push((n.clone(), l, c));
             self.skip();
             if !self.eat(":") {
@@ -416,6 +557,14 @@ impl<'a> Parser<'a> {
                 break;
             }
             let (line, column) = self.loc();
+            self.fields += 1;
+            if self.fields > MAX_FIELDS {
+                return Err(GqlErr::new(
+                    format!("document has more than {MAX_FIELDS} fields"),
+                    line,
+                    column,
+                ));
+            }
             let n = self.ident()?;
             self.skip();
             let (alias, name) = if self.eat(":") {
@@ -442,36 +591,202 @@ impl<'a> Parser<'a> {
         }
         Ok(out)
     }
-    fn document(&mut self) -> GqlRes<Vec<Field>> {
-        self.skip();
-        if self.eat("query") || self.eat("mutation") {
-            self.skip();
-            if self
-                .peek()
-                .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-            {
-                let _ = self.ident();
+    fn type_ref(&mut self, out: &mut String) -> GqlRes<()> {
+        if self.eat("[") {
+            self.enter()?;
+            out.push('[');
+            self.type_ref(out)?;
+            if !self.eat("]") {
+                let (l, c) = self.loc();
+                return Err(GqlErr::new("expected ]", l, c));
             }
-            // ignore variable defs
-            self.skip();
-            if self.eat("(") {
-                let mut d = 1;
-                while d > 0 {
-                    match self.bump() {
-                        Some('(') => d += 1,
-                        Some(')') => d -= 1,
-                        None => break,
-                        _ => {}
+            out.push(']');
+            self.depth -= 1;
+        } else {
+            out.push_str(&self.ident()?);
+        }
+        if self.eat("!") {
+            out.push('!');
+        }
+        Ok(())
+    }
+    fn var_defs(&mut self) -> GqlRes<Vec<VarDef>> {
+        let mut out = Vec::new();
+        if !self.eat("(") {
+            return Ok(out);
+        }
+        loop {
+            while self.eat(",") {}
+            if self.eat(")") {
+                return Ok(out);
+            }
+            self.count_value()?;
+            let (line, column) = self.loc();
+            if !self.eat("$") {
+                return Err(GqlErr::new("expected $ or )", line, column));
+            }
+            let name = self.ident()?;
+            if !self.eat(":") {
+                let (l, c) = self.loc();
+                return Err(GqlErr::new("expected :", l, c));
+            }
+            let mut ty = String::new();
+            self.type_ref(&mut ty)?;
+            let default = self
+                .eat("=")
+                .then(|| self.value().and_then(GVal::into_constant))
+                .transpose()?;
+            out.push(VarDef {
+                name,
+                ty,
+                default,
+                line,
+                column,
+            });
+        }
+    }
+    fn document(&mut self) -> GqlRes<Vec<Operation>> {
+        let mut out = Vec::new();
+        loop {
+            while self.eat(",") {}
+            let Some(first) = self.peek() else {
+                return Ok(out);
+            };
+            let (line, column) = self.loc();
+            let mut root = "Query";
+            let mut name = String::new();
+            let mut vars = Vec::new();
+            if first != '{' {
+                root = match self.ident()?.as_str() {
+                    "query" => "Query",
+                    "mutation" => "Mutation",
+                    other => {
+                        return Err(GqlErr::new(
+                            format!("unexpected \"{other}\", expecting a query or a mutation"),
+                            line,
+                            column,
+                        ))
                     }
+                };
+                self.skip();
+                if self
+                    .peek()
+                    .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+                {
+                    name = self.ident()?;
                 }
+                vars = self.var_defs()?;
             }
+            let sel = self.sel()?;
+            if sel.is_empty() {
+                let (l, c) = self.loc();
+                return Err(GqlErr::new("expected a selection set", l, c));
+            }
+            out.push(Operation {
+                root,
+                name,
+                vars,
+                sel,
+                line,
+                column,
+            });
         }
-        let s = self.sel()?;
-        if s.is_empty() {
-            let (l, c) = self.loc();
-            return Err(GqlErr::new("expected a selection set", l, c));
+    }
+}
+
+fn merge_fields(sel: Vec<Field>) -> GqlRes<Vec<Field>> {
+    let mut out: Vec<Field> = Vec::with_capacity(sel.len());
+    let mut by_alias = HashMap::with_capacity(sel.len());
+    for f in sel {
+        let first: &mut Field = match by_alias.entry(f.alias.clone()) {
+            Entry::Vacant(e) => {
+                e.insert(out.len());
+                out.push(f);
+                continue;
+            }
+            Entry::Occupied(e) => &mut out[*e.get()],
+        };
+        let why = if first.name != f.name {
+            format!("{} and {} are different fields", first.name, f.name)
+        } else if first.args != f.args {
+            "they have differing arguments".to_owned()
+        } else {
+            first.sel.extend(f.sel);
+            continue;
+        };
+        return Err(GqlErr::new(
+            format!(
+                "Fields \"{}\" conflict because {why}. Use different aliases on the fields to fetch both if this was intentional.",
+                f.alias
+            ),
+            f.line,
+            f.column,
+        ));
+    }
+    drop(by_alias);
+    for f in &mut out {
+        f.sel = merge_fields(std::mem::take(&mut f.sel))?;
+    }
+    Ok(out)
+}
+
+fn select_operation(query: &str, name: &str) -> GqlRes<Operation> {
+    let ops = Parser::new(query).document()?;
+    if ops.iter().any(|op| depth_of(&op.sel) > MAX_DEPTH) {
+        return Err(max_depth_exceeded(1, 1));
+    }
+    let count = ops.len();
+    let mut names = HashSet::with_capacity(count);
+    let mut chosen = None;
+    for mut op in ops {
+        let err = |m: String| GqlErr::new(m, op.line, op.column);
+        if op.name.is_empty() {
+            if count > 1 {
+                return Err(err(
+                    "This anonymous operation must be the only defined operation.".to_owned(),
+                ));
+            }
+        } else if !names.insert(op.name.clone()) {
+            return Err(err(format!(
+                "There can be only one operation named \"{}\".",
+                op.name
+            )));
         }
-        Ok(s)
+        op.sel = merge_fields(op.sel)?;
+        if chosen.is_none() && (name.is_empty() || op.name == name) {
+            chosen = Some(op);
+        } else {
+            op.check(None, usize::MAX)?;
+        }
+    }
+    let why = if count == 0 {
+        "no operations in query document".to_owned()
+    } else if name.is_empty() && count > 1 {
+        "more than one operation in query document and no operation name given".to_owned()
+    } else {
+        match chosen {
+            Some(op) => return Ok(op),
+            None => format!("no operation with name \"{name}\""),
+        }
+    };
+    Err(GqlErr::new(why, 1, 1))
+}
+
+impl Operation {
+    fn check<'a>(
+        &'a self,
+        given: Option<&'a Map<String, Value>>,
+        limit: usize,
+    ) -> GqlRes<Vars<'a>> {
+        let vars = bind(&self.vars, given)?;
+        VarUse {
+            vars: &vars,
+            operation: &self.name,
+            limit,
+            used: 0,
+        }
+        .fields(&self.sel, self.root)?;
+        Ok(vars)
     }
 }
 
@@ -479,8 +794,362 @@ fn depth_of(sel: &[Field]) -> usize {
     sel.iter().map(|f| 1 + depth_of(&f.sel)).max().unwrap_or(0)
 }
 
-fn arg<'a>(f: &'a Field, vars: &'a Map<String, Value>, name: &str) -> Option<Value> {
-    f.args.get(name).map(|v| v.as_value(vars))
+const SCALARS: &[&str] = &[
+    "Long", "BigInt", "Bytes", "Bytes32", "Address", "Int", "Float", "String", "Boolean", "ID",
+];
+
+const INPUTS: &[(&str, ArgTypes)] = &[
+    (
+        "FilterCriteria",
+        &[
+            ("fromBlock", "Long"),
+            ("toBlock", "Long"),
+            ("addresses", "[Address!]"),
+            ("topics", "[[Bytes32!]!]"),
+        ],
+    ),
+    (
+        "BlockFilterCriteria",
+        &[("addresses", "[Address!]"), ("topics", "[[Bytes32!]!]")],
+    ),
+    (
+        "CallData",
+        &[
+            ("from", "Address"),
+            ("to", "Address"),
+            ("gas", "Long"),
+            ("gasPrice", "BigInt"),
+            ("maxFeePerGas", "BigInt"),
+            ("maxPriorityFeePerGas", "BigInt"),
+            ("value", "BigInt"),
+            ("data", "Bytes"),
+        ],
+    ),
+];
+
+type ArgTypes = &'static [(&'static str, &'static str)];
+
+fn type_of(types: ArgTypes, name: &str) -> Option<&'static str> {
+    types.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
+}
+
+fn nullable(ty: &str) -> (&str, bool) {
+    ty.strip_suffix('!').map_or((ty, true), |t| (t, false))
+}
+
+fn list_item(ty: &str) -> Option<&str> {
+    nullable(ty).0.strip_prefix('[')?.strip_suffix(']')
+}
+
+fn input_fields(ty: &str) -> Option<ArgTypes> {
+    let ty = nullable(ty).0;
+    INPUTS.iter().find(|(n, _)| *n == ty).map(|(_, f)| *f)
+}
+
+fn can_be_used_as(ty: &str, at: &str) -> bool {
+    let ((t, t_null), (a, a_null)) = (nullable(ty), nullable(at));
+    if t_null && !a_null {
+        return false;
+    }
+    t == a
+        || list_item(t)
+            .zip(list_item(a))
+            .is_some_and(|(t, a)| can_be_used_as(t, a))
+}
+
+fn check_input(name: &str, v: &Value, ty: &str) -> Result<(), String> {
+    if v.is_null() {
+        return if nullable(ty).1 {
+            Ok(())
+        } else {
+            Err(format!(
+                "Variable \"{name}\" has invalid value null.\nExpected type \"{ty}\", found null."
+            ))
+        };
+    }
+    if let Some(item) = list_item(ty) {
+        return match v {
+            Value::Array(xs) => xs.iter().try_for_each(|x| check_input(name, x, item)),
+            _ => check_input(name, v, item),
+        };
+    }
+    if let Some(fields) = input_fields(ty) {
+        let Some(o) = v.as_object() else {
+            return Err(format!(
+                "Variable \"{name}\" has an invalid value.\nExpected type \"{}\", found not an object.",
+                nullable(ty).0
+            ));
+        };
+        return fields
+            .iter()
+            .try_for_each(|(n, t)| check_input(n, o.get(*n).unwrap_or(&NULL), t));
+    }
+    Ok(())
+}
+
+fn check_literal(v: &GVal, ty: &str) -> Result<(), String> {
+    if matches!(v, GVal::Var { .. }) {
+        return Ok(());
+    }
+    if matches!(v, GVal::Lit(Value::Null)) {
+        return if nullable(ty).1 {
+            Ok(())
+        } else {
+            Err(format!("Expected \"{ty}\", found null."))
+        };
+    }
+    if let Some(item) = list_item(ty) {
+        return match v {
+            GVal::List(xs) => xs.iter().enumerate().try_for_each(|(i, x)| {
+                check_literal(x, item).map_err(|why| format!("In element #{i}: {why}"))
+            }),
+            _ => check_literal(v, item),
+        };
+    }
+    if let Some(fields) = input_fields(ty) {
+        let GVal::Object(m) = v else {
+            return Err(format!(
+                "Expected \"{}\", found not an object.",
+                nullable(ty).0
+            ));
+        };
+        return m.iter().try_for_each(|(k, x)| {
+            type_of(fields, k)
+                .ok_or_else(|| "Unknown field.".to_owned())
+                .and_then(|t| check_literal(x, t))
+                .map_err(|why| format!("In field \"{k}\": {why}"))
+        });
+    }
+    Ok(())
+}
+
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(b.len());
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_bytes(v: &Value) -> usize {
+    let mut n = ByteCount(0);
+    serde_json::to_writer(&mut n, v).map_or(usize::MAX, |()| n.0)
+}
+
+#[derive(Debug)]
+struct Bound<'a> {
+    ty: &'a str,
+    has_default: bool,
+    value: &'a Value,
+    bytes: usize,
+}
+
+type Vars<'a> = HashMap<&'a str, Bound<'a>>;
+
+fn bind<'a>(defs: &'a [VarDef], given: Option<&'a Map<String, Value>>) -> GqlRes<Vars<'a>> {
+    let mut out = Vars::new();
+    for d in defs {
+        let err = |m: String| GqlErr::new(m, d.line, d.column);
+        let named = d.ty.trim_matches(['[', ']', '!']);
+        if !SCALARS.contains(&named) && input_fields(named).is_none() {
+            return Err(err(if SCHEMA.iter().any(|(t, ..)| *t == named) {
+                format!(
+                    "Variable \"${}\" cannot be non-input type \"{}\".",
+                    d.name, d.ty
+                )
+            } else {
+                format!("Unknown type \"{named}\".")
+            }));
+        }
+        let value = given.and_then(|g| g.get(&d.name));
+        if given.is_some() {
+            check_input(&d.name, value.unwrap_or(&NULL), &d.ty).map_err(err)?;
+        }
+        if let Some(v) = &d.default {
+            let bad = |why: String| {
+                err(format!(
+                    "Variable \"${}\" of type \"{}\" has invalid default value.\n{why}",
+                    d.name, d.ty
+                ))
+            };
+            if !nullable(&d.ty).1 {
+                return Err(err(format!(
+                    "Variable \"${}\" of type \"{}\" is required and will not use the default value. Perhaps you meant to use type \"{}\".",
+                    d.name, d.ty, nullable(&d.ty).0
+                )));
+            }
+            check_input(&d.name, v, &d.ty).map_err(bad)?;
+            if let (Some(fields), Some(o)) = (input_fields(&d.ty), v.as_object()) {
+                if let Some(k) = o.keys().find(|k| type_of(fields, k).is_none()) {
+                    return Err(bad(format!("In field \"{k}\": Unknown field.")));
+                }
+            }
+        }
+        let value = if given.is_some() {
+            value.or(d.default.as_ref()).unwrap_or(&NULL)
+        } else {
+            &NOT_A_SCALAR
+        };
+        let bound = Bound {
+            ty: &d.ty,
+            has_default: d.default.is_some(),
+            value,
+            bytes: json_bytes(value),
+        };
+        if out.insert(&d.name, bound).is_some() {
+            return Err(err(format!(
+                "There can be only one variable named \"{}\".",
+                d.name
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn check_args(f: &Field, ty: &str, types: ArgTypes) -> GqlRes<()> {
+    for (name, line, column) in &f.arg_locs {
+        let Some(at) = type_of(types, name) else {
+            return Err(GqlErr::new(
+                format!(
+                    "Unknown argument \"{name}\" on field \"{}\" of type \"{ty}\".",
+                    f.name
+                ),
+                *line,
+                *column,
+            ));
+        };
+        if let Some(Err(why)) = f.args.get(name).map(|v| check_literal(v, at)) {
+            return Err(GqlErr::new(
+                format!("Argument \"{name}\" has an invalid value.\n{why}"),
+                *line,
+                *column,
+            ));
+        }
+    }
+    match types
+        .iter()
+        .find(|(name, at)| !nullable(at).1 && !f.args.contains_key(*name))
+    {
+        Some((name, at)) => Err(GqlErr::new(
+            format!(
+                "Field \"{}\" argument \"{name}\" of type \"{at}\" is required but not provided.",
+                f.name
+            ),
+            f.line,
+            f.column,
+        )),
+        None => Ok(()),
+    }
+}
+
+fn unknown_field(typ: &str, f: &Field) -> GqlErr {
+    GqlErr::new(
+        format!("Cannot query field \"{}\" on type \"{typ}\".", f.name),
+        f.line,
+        f.column,
+    )
+}
+
+struct VarUse<'a> {
+    vars: &'a Vars<'a>,
+    operation: &'a str,
+    limit: usize,
+    used: usize,
+}
+
+impl VarUse<'_> {
+    fn fields(&mut self, sel: &[Field], ty: &str) -> GqlRes<()> {
+        for f in sel {
+            let (_, _, types, ret) = SCHEMA
+                .iter()
+                .find(|(t, n, _, _)| *t == ty && *n == f.name)
+                .ok_or_else(|| unknown_field(ty, f))?;
+            check_args(f, ty, types)?;
+            for (name, v) in &f.args {
+                self.value(v, type_of(types, name))?;
+            }
+            let why = match (ret.is_empty(), f.sel.is_empty()) {
+                (false, true) => format!(
+                    "Field \"{0}\" of type \"{ret}\" must have a selection of subfields. Did you mean \"{0} {{ ... }}\"?",
+                    f.name
+                ),
+                (true, false) => format!(
+                    "Field \"{}\" must not have a selection since its type has no subfields.",
+                    f.name
+                ),
+                _ => {
+                    self.fields(&f.sel, ret)?;
+                    continue;
+                }
+            };
+            return Err(GqlErr::new(why, f.line, f.column));
+        }
+        Ok(())
+    }
+
+    fn value(&mut self, v: &GVal, ty: Option<&str>) -> GqlRes<()> {
+        let (name, line, column) = match v {
+            GVal::Lit(_) => return Ok(()),
+            GVal::List(xs) => {
+                let item = ty.and_then(list_item);
+                return xs.iter().try_for_each(|x| self.value(x, item));
+            }
+            GVal::Object(m) => {
+                let fields = ty.and_then(input_fields);
+                return m
+                    .iter()
+                    .try_for_each(|(k, x)| self.value(x, fields.and_then(|f| type_of(f, k))));
+            }
+            GVal::Var { name, line, column } => (name, *line, *column),
+        };
+        let Some(var) = self.vars.get(name.as_str()) else {
+            let by = if self.operation.is_empty() {
+                String::new()
+            } else {
+                format!(" by operation \"{}\"", self.operation)
+            };
+            return Err(GqlErr::new(
+                format!("Variable \"${name}\" is not defined{by}."),
+                line,
+                column,
+            ));
+        };
+        if let Some(at) = ty {
+            let has = if var.has_default {
+                format!("{}!", var.ty)
+            } else {
+                var.ty.to_owned()
+            };
+            if !can_be_used_as(&has, at) {
+                return Err(GqlErr::new(
+                    format!(
+                        "Variable \"${name}\" of type \"{has}\" used in position expecting type \"{at}\"."
+                    ),
+                    line,
+                    column,
+                ));
+            }
+            if var.value.is_null() && !nullable(at).1 {
+                return Err(GqlErr::new("got null for non-null", line, column));
+            }
+        }
+        self.used = self.used.saturating_add(var.bytes);
+        if self.used > self.limit {
+            return Err(GqlErr::new(
+                format!(
+                    "variables expand to more than the request limit of {} bytes",
+                    self.limit
+                ),
+                line,
+                column,
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Parse a GraphQL Long / BigInt: JSON number, decimal string, or 0x hex. Negative is `Ok(None)`
@@ -577,7 +1246,7 @@ fn parse_u256(v: &Value, line: usize, column: usize) -> GqlRes<U256> {
 
 struct Run<'a> {
     c: &'a Ctx<'a>,
-    vars: &'a Map<String, Value>,
+    vars: &'a Vars<'a>,
     /// Approximate size of the reply built so far, held to `limits.response_bytes` as it
     /// grows: nested `transactions{block{transactions{..}}}` cycles and aliased `raw`
     /// fields stop at the cap instead of after the whole answer is in memory.
@@ -596,12 +1265,24 @@ fn leaf_bytes(v: &Value) -> usize {
 }
 
 impl Run<'_> {
+    fn arg<'b>(&'b self, f: &'b Field, name: &str) -> Option<Arg<'b>> {
+        f.args.get(name).map(|v| Arg::of(v, self.vars))
+    }
+
+    fn scalar_arg<'b>(&'b self, f: &'b Field, name: &str) -> Option<&'b Value> {
+        self.arg(f, name).map(Arg::scalar)
+    }
+
     fn unknown(&self, typ: &str, f: &Field) -> GqlErr {
-        GqlErr::new(
-            format!("Cannot query field \"{}\" on type \"{typ}\".", f.name),
-            f.line,
-            f.column,
-        )
+        unknown_field(typ, f)
+    }
+
+    fn pick(&self, typ: &str, all: &Value, sel: &[Field]) -> GqlRes<Value> {
+        self.fields(typ, sel, |f| {
+            all.get(&f.name)
+                .cloned()
+                .ok_or_else(|| self.unknown(typ, f))
+        })
     }
 
     fn fields(
@@ -636,14 +1317,17 @@ impl Run<'_> {
             "logs" => self.q_logs(f),
             "gasPrice" => Ok(json::qu(self.suggested_gas_price())),
             "maxPriorityFeePerGas" => Ok(json::qu(self.suggested_gas_price())),
-            "syncing" => Ok(match self.c.be.chain.syncing() {
-                None => Value::Null,
-                Some((s, cur, h)) => json!({
-                    "startingBlock": json::q(s),
-                    "currentBlock": json::q(cur),
-                    "highestBlock": json::q(h),
-                }),
-            }),
+            "syncing" => match self.c.be.chain.syncing() {
+                None => Ok(Value::Null),
+                Some((s, cur, h)) => {
+                    let all = json!({
+                        "startingBlock": json::q(s),
+                        "currentBlock": json::q(cur),
+                        "highestBlock": json::q(h),
+                    });
+                    self.pick("SyncState", &all, &f.sel)
+                }
+            },
             "chainID" => Ok(json::q(self.c.be.chain.spec().chain_id)),
             _ => Err(self.unknown("Query", f)),
         })
@@ -652,11 +1336,12 @@ impl Run<'_> {
     fn mutation(&self, sel: &[Field]) -> GqlRes<Value> {
         self.fields("Mutation", sel, |f| match f.name.as_str() {
             "sendRawTransaction" => {
-                let data = arg(f, self.vars, "data")
+                let data = self
+                    .scalar_arg(f, "data")
                     .ok_or_else(|| GqlErr::new("data is required", f.line, f.column))?;
                 // Keep GraphQL's byte-parse errors (line/column); admission is the JSON-RPC path.
                 // Re-encode as 0x-hex: GraphQL Bytes may omit the prefix, but JSON-RPC bytes do not.
-                let raw = parse_bytes(&data, f.line, f.column)?;
+                let raw = parse_bytes(data, f.line, f.column)?;
                 let vals = [Value::String(format!(
                     "0x{}",
                     alloy_primitives::hex::encode(raw)
@@ -676,7 +1361,11 @@ impl Run<'_> {
                     Some(&fwd),
                     local,
                 ) {
-                    Ok(h) => Ok(h),
+                    Ok(h) => {
+                        // the local pool gets it only after the upstream accepted it
+                        crate::eth::admit_forwarded(self.c, fwd.get(0));
+                        Ok(h)
+                    }
                     Err(e) => Err(GqlErr::new(e.message, f.line, f.column)),
                 }
             }
@@ -685,8 +1374,8 @@ impl Run<'_> {
     }
 
     fn resolve_block_ref(&self, f: &Field) -> GqlRes<Option<BlockView>> {
-        let has_hash = arg(f, self.vars, "hash").is_some_and(|v| !v.is_null());
-        let has_number = arg(f, self.vars, "number").is_some_and(|v| !v.is_null());
+        let has_hash = self.scalar_arg(f, "hash").is_some_and(|v| !v.is_null());
+        let has_number = self.scalar_arg(f, "number").is_some_and(|v| !v.is_null());
         if has_hash && has_number {
             return Err(GqlErr {
                 message: "Invalid params".into(),
@@ -696,9 +1385,9 @@ impl Run<'_> {
                 rule: None,
             });
         }
-        if let Some(h) = arg(f, self.vars, "hash") {
+        if let Some(h) = self.scalar_arg(f, "hash") {
             if !h.is_null() {
-                let hash = gql_hex(&h, "Bytes32", types::parse_hash, f.line, f.column)?;
+                let hash = gql_hex(h, "Bytes32", types::parse_hash, f.line, f.column)?;
                 // a missing hash is HTTP 400 (Hive 15_eth_getBlock_byHashInvalid).
                 return match self.c.be.chain.block(hash) {
                     Some(b) => Ok(Some(b)),
@@ -712,11 +1401,11 @@ impl Run<'_> {
                 };
             }
         }
-        if let Some(n) = arg(f, self.vars, "number") {
+        if let Some(n) = self.scalar_arg(f, "number") {
             if !n.is_null() {
                 // a missing number is HTTP 400 too, as besu (Hive 12 and 17
                 // want status 400; geth answers null with 200 and fails both)
-                return match parse_long(&n, f.line, f.column)? {
+                return match parse_long(n, f.line, f.column)? {
                     Some(k) if k >= 0 => {
                         let n = u64::try_from(k).unwrap_or(u64::MAX);
                         match self
@@ -752,18 +1441,18 @@ impl Run<'_> {
     }
 
     fn q_blocks(&self, f: &Field) -> GqlRes<Value> {
-        let from = arg(f, self.vars, "from").ok_or_else(|| GqlErr {
-            message: "from block number must be specified".into(),
+        let from = self.scalar_arg(f, "from").ok_or_else(|| GqlErr {
+            message: FROM_MISSING.into(),
             line: f.line,
             column: f.column,
             path: vec!["blocks".into()],
             rule: None,
         })?;
-        let from = match parse_long(&from, f.line, f.column)? {
+        let from = match parse_long(from, f.line, f.column)? {
             Some(n) if n >= 0 => u64::try_from(n).unwrap_or(u64::MAX),
             _ => {
                 return Err(GqlErr {
-                    message: "from block number must be specified".into(),
+                    message: FROM_MISSING.into(),
                     line: f.line,
                     column: f.column,
                     path: vec!["blocks".into()],
@@ -772,9 +1461,9 @@ impl Run<'_> {
             }
         };
         let (head, _) = self.c.be.chain.head();
-        let to = match arg(f, self.vars, "to") {
+        let to = match self.scalar_arg(f, "to") {
             None | Some(Value::Null) => head,
-            Some(v) => match parse_long(&v, f.line, f.column)? {
+            Some(v) => match parse_long(v, f.line, f.column)? {
                 Some(n) if n >= 0 => u64::try_from(n).unwrap_or(u64::MAX),
                 _ => head,
             },
@@ -809,9 +1498,10 @@ impl Run<'_> {
     }
 
     fn q_tx(&self, f: &Field) -> GqlRes<Value> {
-        let h = arg(f, self.vars, "hash")
+        let h = self
+            .scalar_arg(f, "hash")
             .ok_or_else(|| GqlErr::new("hash is required", f.line, f.column))?;
-        let hash = gql_hex(&h, "Bytes32", types::parse_hash, f.line, f.column)?;
+        let hash = gql_hex(h, "Bytes32", types::parse_hash, f.line, f.column)?;
         match self.c.be.chain.tx_location(hash) {
             Some((bh, i)) => {
                 let b = self
@@ -891,6 +1581,7 @@ impl Run<'_> {
             "receiptsRoot" => Ok(json::h256(h.receipt_root)),
             "miner" => self.account(self.account_block(f)?, h.coinbase, &f.sel),
             "extraData" => Ok(json::hex(&h.extra_data)),
+            "epochProofHash" => Ok(h.epoch_proof_hash.map(json::h256).unwrap_or(Value::Null)),
             "gasLimit" => Ok(json::q(h.gas_limit)),
             "gasUsed" => Ok(json::q(h.gas_used)),
             "baseFeePerGas" => Ok(h.base_fee.map(json::qu).unwrap_or(Value::Null)),
@@ -947,7 +1638,13 @@ impl Run<'_> {
             }
             "raw" => Ok(json::hex(&b.raw)),
             "withdrawalsRoot" => Ok(h.withdrawals_hash.map(json::h256).unwrap_or(Value::Null)),
-            "withdrawals" => Ok(withdrawals_field(h, b.withdrawals.as_deref())),
+            "withdrawals" => match withdrawals_field(h, b.withdrawals.as_deref()) {
+                Value::Array(items) => items
+                    .iter()
+                    .map(|w| self.pick("Withdrawal", w, &f.sel))
+                    .collect(),
+                v => Ok(v),
+            },
             "blobGasUsed" => Ok(h.blob_gas_used.map(json::q).unwrap_or(Value::Null)),
             "excessBlobGas" => Ok(h.excess_blob_gas.map(json::q).unwrap_or(Value::Null)),
             "slotNumber" => Ok(h.slot_number.map(json::q).unwrap_or(Value::Null)),
@@ -960,16 +1657,17 @@ impl Run<'_> {
     }
 
     fn long_arg(&self, f: &Field, name: &str) -> GqlRes<Option<i64>> {
-        match arg(f, self.vars, name) {
+        match self.scalar_arg(f, name) {
             None => Ok(None),
-            Some(v) => parse_long(&v, f.line, f.column),
+            Some(v) => parse_long(v, f.line, f.column),
         }
     }
 
     fn account_at(&self, block: B256, f: &Field) -> GqlRes<Value> {
-        let a = arg(f, self.vars, "address")
+        let a = self
+            .scalar_arg(f, "address")
             .ok_or_else(|| GqlErr::new("address is required", f.line, f.column))?;
-        let addr = gql_hex(&a, "an Address", types::parse_address, f.line, f.column)?;
+        let addr = gql_hex(a, "an Address", types::parse_address, f.line, f.column)?;
         self.account(block, addr, &f.sel)
     }
 
@@ -1005,9 +1703,10 @@ impl Run<'_> {
                 Ok(json::hex(&code))
             }
             "storage" => {
-                let slot = arg(f, self.vars, "slot")
+                let slot = self
+                    .scalar_arg(f, "slot")
                     .ok_or_else(|| GqlErr::new("slot is required", f.line, f.column))?;
-                let slot = gql_hex(&slot, "Bytes32", types::parse_hash, f.line, f.column)?;
+                let slot = gql_hex(slot, "Bytes32", types::parse_hash, f.line, f.column)?;
                 let v = self
                     .c
                     .be
@@ -1021,9 +1720,11 @@ impl Run<'_> {
     }
 
     fn call_data(&self, f: &Field) -> GqlRes<CallRequest> {
-        let v = arg(f, self.vars, "data").unwrap_or(json!({}));
-        let o = v.as_object().cloned().or_default_value();
-        let get = |k| o.get(k);
+        let data = self.arg(f, "data");
+        if data.is_some_and(|d| !d.is_object()) {
+            return Err(GqlErr::new("expected CallData", f.line, f.column));
+        }
+        let get = |k| data.and_then(|d| d.member(k, self.vars)).map(Arg::scalar);
         Ok(CallRequest {
             pq: None,
             from: get("from")
@@ -1212,17 +1913,16 @@ impl Run<'_> {
                     return Ok(Value::Null);
                 };
                 // geth: a found transaction always has a list, empty before EIP-2930
-                let list: Vec<Value> = t
-                    .access_list
+                t.access_list
                     .iter()
                     .map(|a| {
-                        json!({
+                        let all = json!({
                             "address": json::addr(a.address),
                             "storageKeys": a.keys.iter().map(|k| json::h256(*k)).collect::<Vec<_>>(),
-                        })
+                        });
+                        self.pick("AccessTuple", &all, &f.sel)
                     })
-                    .collect();
-                Ok(Value::Array(list))
+                    .collect()
             }
             "raw" => Ok(json::hex(raw)),
             _ => Err(self.unknown("Transaction", f)),
@@ -1360,8 +2060,11 @@ impl Run<'_> {
     }
 
     fn block_logs(&self, b: &BlockView, f: &Field) -> GqlRes<Value> {
-        let filter = arg(f, self.vars, "filter").unwrap_or(json!({}));
-        self.block_logs_filtered(b, &log_filter(&filter, f)?, f)
+        let filter = match self.arg(f, "filter") {
+            Some(filter) => self.log_filter(filter, f)?,
+            None => LogFilter::default(),
+        };
+        self.block_logs_filtered(b, &filter, f)
     }
 
     /// The receipts of `b`, or the error `eth_getTransactionReceipt` gives: a pruned or missing
@@ -1400,30 +2103,37 @@ impl Run<'_> {
     }
 
     fn q_logs(&self, f: &Field) -> GqlRes<Value> {
-        let filter = arg(f, self.vars, "filter")
+        let filter = self
+            .arg(f, "filter")
             .ok_or_else(|| GqlErr::new("filter is required", f.line, f.column))?;
         let tip = self.c.be.chain.chain_view(None);
         let head = tip.head.0;
-        let from = match filter.get("fromBlock") {
+        let from = match filter.member("fromBlock", self.vars).map(Arg::scalar) {
             None | Some(Value::Null) => head,
             Some(v) => parse_long(v, f.line, f.column)?
                 .and_then(|n| u64::try_from(n).ok())
                 .unwrap_or(head),
         };
-        let to = match filter.get("toBlock") {
+        let to = match filter.member("toBlock", self.vars).map(Arg::scalar) {
             None | Some(Value::Null) => head,
             Some(v) => parse_long(v, f.line, f.column)?
                 .and_then(|n| u64::try_from(n).ok())
                 .unwrap_or(head),
         };
-        let lf = log_filter(&filter, f)?;
-        let to = to.min(head);
-        let mut out = Vec::new();
+        let lf = self.log_filter(filter, f)?;
+        let bad_range = |why| GqlErr {
+            path: vec![f.alias.clone()],
+            ..GqlErr::new(why, f.line, f.column)
+        };
         if from > to {
-            return Ok(Value::Array(out));
+            return Err(bad_range(FROM_ABOVE_TO));
         }
         // bounded like eth_getLogs: block range, result count, cancel
         self.check_range(from, to, f)?;
+        if to > head {
+            return Err(bad_range(ABOVE_HEAD));
+        }
+        let mut out = Vec::new();
         // the retention refusal of eth_getLogs; a hole in the range is an error, never a skip
         self.c
             .be
@@ -1473,6 +2183,34 @@ impl Run<'_> {
             }
         }
         Ok(Value::Array(out))
+    }
+
+    /// A GraphQL `FilterCriteria` checked as `eth_getLogs` checks its filter: a malformed address
+    /// or topic is an error, never dropped into a wildcard. Only an empty topic position matches all.
+    fn log_filter(&self, filter: Arg, f: &Field) -> GqlRes<LogFilter> {
+        let err = |m: &str| GqlErr::new(m, f.line, f.column);
+        if !filter.is_object() {
+            return Err(err("invalid filter"));
+        }
+        let mut m = Map::new();
+        if let Some(v) = filter.member("addresses", self.vars) {
+            let v = v
+                .bounded_list(&[LOG_QUERY_LIMIT], self.vars)
+                .ok_or_else(|| err("exceed max addresses or topics per search position"))?;
+            m.insert("address".to_owned(), v);
+        }
+        if let Some(v) = filter.member("topics", self.vars) {
+            let v = v
+                .bounded_list(&[MAX_TOPICS, MAX_SUB_TOPICS], self.vars)
+                .ok_or_else(|| err("exceed max topics"))?;
+            let v = if v.is_string() {
+                Value::Array(vec![v])
+            } else {
+                v
+            };
+            m.insert("topics".to_owned(), v);
+        }
+        LogFilter::parse(&m).map_err(|e| err(&e.message))
     }
 
     /// `--rpc.logs-blocks` applies to a GraphQL block range as to eth_getLogs.
@@ -1555,21 +2293,6 @@ impl Run<'_> {
         }
         Ok(Value::Array(out))
     }
-}
-
-/// A GraphQL `FilterCriteria` checked as `eth_getLogs` checks its filter: a malformed address
-/// or topic is an error, never dropped into a wildcard. Only an explicit `null` topic matches all.
-fn log_filter(filter: &Value, f: &Field) -> GqlRes<LogFilter> {
-    let o = filter
-        .as_object()
-        .ok_or_else(|| GqlErr::new("invalid filter", f.line, f.column))?;
-    let mut m = Map::new();
-    for (from, to) in [("addresses", "address"), ("topics", "topics")] {
-        if let Some(v) = o.get(from) {
-            m.insert(to.to_owned(), v.clone());
-        }
-    }
-    LogFilter::parse(&m).map_err(|e| GqlErr::new(e.message, f.line, f.column))
 }
 
 fn withdrawals_field(h: &Header, items: Option<&[Bytes]>) -> Value {
@@ -1668,18 +2391,16 @@ fn cost_of(sel: &[Field]) -> (Cost, u64, usize) {
     (c, units.max(Cost::C1.units()), n)
 }
 
-/// Execute a GraphQL document against `c`. `mutation` is true when the document starts with
-/// `mutation`. Returns the GraphQL envelope (`data` / `errors`).
 /// Field arguments and object return types of `execution-apis/schema.graphqls` (type, field,
 /// arguments, object type or "" for a scalar), for geth's `KnownArgumentNames` check.
-const SCHEMA: &[(&str, &str, &[&str], &str)] = &[
+const SCHEMA: &[(&str, &str, ArgTypes, &str)] = &[
     ("AccessTuple", "address", &[], ""),
     ("AccessTuple", "storageKeys", &[], ""),
     ("Account", "address", &[], ""),
     ("Account", "balance", &[], ""),
     ("Account", "transactionCount", &[], ""),
     ("Account", "code", &[], ""),
-    ("Account", "storage", &["slot"], ""),
+    ("Account", "storage", &[("slot", "Bytes32!")], ""),
     ("Block", "number", &[], ""),
     ("Block", "hash", &[], ""),
     ("Block", "parent", &[], "Block"),
@@ -1688,8 +2409,9 @@ const SCHEMA: &[(&str, &str, &[&str], &str)] = &[
     ("Block", "transactionCount", &[], ""),
     ("Block", "stateRoot", &[], ""),
     ("Block", "receiptsRoot", &[], ""),
-    ("Block", "miner", &["block"], "Account"),
+    ("Block", "miner", &[("block", "Long")], "Account"),
     ("Block", "extraData", &[], ""),
+    ("Block", "epochProofHash", &[], ""),
     ("Block", "gasLimit", &[], ""),
     ("Block", "gasUsed", &[], ""),
     ("Block", "baseFeePerGas", &[], ""),
@@ -1698,41 +2420,69 @@ const SCHEMA: &[(&str, &str, &[&str], &str)] = &[
     ("Block", "logsBloom", &[], ""),
     ("Block", "mixHash", &[], ""),
     ("Block", "difficulty", &[], ""),
+    ("Block", "totalDifficulty", &[], ""),
     ("Block", "ommerCount", &[], ""),
     ("Block", "ommers", &[], "Block"),
-    ("Block", "ommerAt", &["index"], "Block"),
+    ("Block", "ommerAt", &[("index", "Long!")], "Block"),
     ("Block", "ommerHash", &[], ""),
     ("Block", "transactions", &[], "Transaction"),
-    ("Block", "transactionAt", &["index"], "Transaction"),
-    ("Block", "logs", &["filter"], "Log"),
-    ("Block", "account", &["address"], "Account"),
-    ("Block", "call", &["data"], "CallResult"),
-    ("Block", "estimateGas", &["data"], ""),
+    (
+        "Block",
+        "transactionAt",
+        &[("index", "Long!")],
+        "Transaction",
+    ),
+    (
+        "Block",
+        "logs",
+        &[("filter", "BlockFilterCriteria!")],
+        "Log",
+    ),
+    ("Block", "account", &[("address", "Address!")], "Account"),
+    ("Block", "call", &[("data", "CallData!")], "CallResult"),
+    ("Block", "estimateGas", &[("data", "CallData!")], ""),
     ("Block", "rawHeader", &[], ""),
     ("Block", "raw", &[], ""),
     ("Block", "withdrawalsRoot", &[], ""),
     ("Block", "withdrawals", &[], "Withdrawal"),
     ("Block", "blobGasUsed", &[], ""),
     ("Block", "excessBlobGas", &[], ""),
+    ("Block", "slotNumber", &[], ""),
+    ("Block", "blockAccessListHash", &[], ""),
     ("CallResult", "data", &[], ""),
     ("CallResult", "gasUsed", &[], ""),
     ("CallResult", "status", &[], ""),
     ("Log", "index", &[], ""),
-    ("Log", "account", &["block"], "Account"),
+    ("Log", "account", &[("block", "Long")], "Account"),
     ("Log", "topics", &[], ""),
     ("Log", "data", &[], ""),
     ("Log", "transaction", &[], "Transaction"),
-    ("Mutation", "sendRawTransaction", &["data"], ""),
+    ("Mutation", "sendRawTransaction", &[("data", "Bytes!")], ""),
     ("Pending", "transactionCount", &[], ""),
     ("Pending", "transactions", &[], "Transaction"),
-    ("Pending", "account", &["address"], "Account"),
-    ("Pending", "call", &["data"], "CallResult"),
-    ("Pending", "estimateGas", &["data"], ""),
-    ("Query", "block", &["number", "hash"], "Block"),
-    ("Query", "blocks", &["from", "to"], "Block"),
+    ("Pending", "account", &[("address", "Address!")], "Account"),
+    ("Pending", "call", &[("data", "CallData!")], "CallResult"),
+    ("Pending", "estimateGas", &[("data", "CallData!")], ""),
+    (
+        "Query",
+        "block",
+        &[("number", "Long"), ("hash", "Bytes32")],
+        "Block",
+    ),
+    (
+        "Query",
+        "blocks",
+        &[("from", "Long"), ("to", "Long")],
+        "Block",
+    ),
     ("Query", "pending", &[], "Pending"),
-    ("Query", "transaction", &["hash"], "Transaction"),
-    ("Query", "logs", &["filter"], "Log"),
+    (
+        "Query",
+        "transaction",
+        &[("hash", "Bytes32!")],
+        "Transaction",
+    ),
+    ("Query", "logs", &[("filter", "FilterCriteria!")], "Log"),
     ("Query", "gasPrice", &[], ""),
     ("Query", "maxPriorityFeePerGas", &[], ""),
     ("Query", "syncing", &[], "SyncState"),
@@ -1743,8 +2493,8 @@ const SCHEMA: &[(&str, &str, &[&str], &str)] = &[
     ("Transaction", "hash", &[], ""),
     ("Transaction", "nonce", &[], ""),
     ("Transaction", "index", &[], ""),
-    ("Transaction", "from", &["block"], "Account"),
-    ("Transaction", "to", &["block"], "Account"),
+    ("Transaction", "from", &[("block", "Long")], "Account"),
+    ("Transaction", "to", &[("block", "Long")], "Account"),
     ("Transaction", "value", &[], ""),
     ("Transaction", "gasPrice", &[], ""),
     ("Transaction", "maxFeePerGas", &[], ""),
@@ -1760,7 +2510,12 @@ const SCHEMA: &[(&str, &str, &[&str], &str)] = &[
     ("Transaction", "effectiveGasPrice", &[], ""),
     ("Transaction", "blobGasUsed", &[], ""),
     ("Transaction", "blobGasPrice", &[], ""),
-    ("Transaction", "createdContract", &["block"], "Account"),
+    (
+        "Transaction",
+        "createdContract",
+        &[("block", "Long")],
+        "Account",
+    ),
     ("Transaction", "logs", &[], "Log"),
     ("Transaction", "r", &[], ""),
     ("Transaction", "s", &[], ""),
@@ -1777,76 +2532,114 @@ const SCHEMA: &[(&str, &str, &[&str], &str)] = &[
     ("Withdrawal", "amount", &[], ""),
 ];
 
-/// geth (graph-gophers `KnownArgumentNames`): the first argument the schema does not list for its
-/// field, `Unknown argument "x" on field "f" of type "T".` at the argument. Fields the schema does
-/// not know are left to the resolvers, which name them.
-fn unknown_argument(sel: &[Field], ty: &str) -> Option<GqlErr> {
-    for f in sel {
-        let Some((_, _, args, ret)) = SCHEMA.iter().find(|(t, n, _, _)| *t == ty && *n == f.name)
-        else {
-            continue;
-        };
-        if let Some((a, line, column)) = f
-            .arg_locs
+/// The JSON-RPC methods that return what a field returns, for `--rpc.method-filter`. A field that is
+/// not here only repeats data of its parent object.
+const FIELD_METHODS: &[(&str, &str, &[&str])] = &[
+    ("Account", "balance", &["eth_getBalance"]),
+    ("Account", "transactionCount", &["eth_getTransactionCount"]),
+    ("Account", "code", &["eth_getCode"]),
+    ("Account", "storage", &["eth_getStorageAt"]),
+    ("Block", "parent", &["eth_getBlockByHash"]),
+    ("Block", "ommers", &["eth_getUncleByBlockHashAndIndex"]),
+    ("Block", "ommerAt", &["eth_getUncleByBlockHashAndIndex"]),
+    ("Block", "logs", &["eth_getLogs"]),
+    ("Block", "call", &["eth_call"]),
+    ("Block", "estimateGas", &["eth_estimateGas"]),
+    ("Block", "rawHeader", &["debug_getRawHeader"]),
+    ("Block", "raw", &["debug_getRawBlock"]),
+    ("Log", "transaction", &["eth_getTransactionByHash"]),
+    (
+        "Mutation",
+        "sendRawTransaction",
+        &["eth_sendRawTransaction"],
+    ),
+    ("Pending", "transactionCount", &["txpool_status"]),
+    ("Pending", "transactions", &["txpool_content"]),
+    ("Pending", "call", &["eth_call"]),
+    ("Pending", "estimateGas", &["eth_estimateGas"]),
+    (
+        "Query",
+        "block",
+        &["eth_getBlockByNumber", "eth_getBlockByHash"],
+    ),
+    ("Query", "blocks", &["eth_getBlockByNumber"]),
+    ("Query", "transaction", &["eth_getTransactionByHash"]),
+    ("Query", "logs", &["eth_getLogs"]),
+    ("Query", "gasPrice", &["eth_gasPrice"]),
+    (
+        "Query",
+        "maxPriorityFeePerGas",
+        &["eth_maxPriorityFeePerGas"],
+    ),
+    ("Query", "syncing", &["eth_syncing"]),
+    ("Query", "chainID", &["eth_chainId"]),
+    ("Transaction", "block", &["eth_getBlockByHash"]),
+    ("Transaction", "status", &["eth_getTransactionReceipt"]),
+    ("Transaction", "gasUsed", &["eth_getTransactionReceipt"]),
+    (
+        "Transaction",
+        "cumulativeGasUsed",
+        &["eth_getTransactionReceipt"],
+    ),
+    (
+        "Transaction",
+        "effectiveGasPrice",
+        &["eth_getTransactionReceipt"],
+    ),
+    (
+        "Transaction",
+        "createdContract",
+        &["eth_getTransactionReceipt"],
+    ),
+    (
+        "Transaction",
+        "logs",
+        &["eth_getLogs", "eth_getTransactionReceipt"],
+    ),
+    ("Transaction", "raw", &["eth_getRawTransactionByHash"]),
+    ("Transaction", "rawReceipt", &["debug_getRawReceipts"]),
+];
+
+fn filtered_method(
+    filter: &crate::policy::MethodFilter,
+    sel: &[Field],
+    ty: &str,
+) -> Option<&'static str> {
+    sel.iter().find_map(|f| {
+        let own = FIELD_METHODS
             .iter()
-            .find(|(a, _, _)| !args.contains(&a.as_str()))
-        {
-            return Some(GqlErr {
-                message: format!(
-                    "Unknown argument \"{a}\" on field \"{}\" of type \"{ty}\".",
-                    f.name
-                ),
-                line: *line,
-                column: *column,
-                path: Vec::new(),
-                rule: None,
-            });
-        }
-        if !ret.is_empty() {
-            if let Some(e) = unknown_argument(&f.sel, ret) {
-                return Some(e);
-            }
-        }
-    }
-    None
+            .filter(|(t, n, _)| *t == ty && *n == f.name)
+            .flat_map(|(_, _, methods)| methods.iter().copied())
+            .find(|m| !filter.allows(m));
+        own.or_else(|| {
+            let (_, _, _, ret) = SCHEMA
+                .iter()
+                .find(|(t, n, _, _)| *t == ty && *n == f.name)?;
+            filtered_method(filter, &f.sel, ret)
+        })
+    })
 }
 
-pub fn execute_doc(c: &Ctx, query: &str, vars: &Map<String, Value>, mutation: bool) -> Value {
-    let mut p = Parser::new(query);
-    let sel = match p.document() {
-        Ok(s) => s,
-        Err(e) => {
-            return json!({"errors": [e.to_json()]});
-        }
+fn execute(c: &Ctx, op: &Operation, given: &Map<String, Value>) -> Value {
+    let vars = match op.check(Some(given), c.limits.body_bytes) {
+        Ok(v) => v,
+        Err(e) => return json!({"errors": [e.to_json()]}),
     };
-    if depth_of(&sel) > MAX_DEPTH {
-        let e = GqlErr {
-            message: "MaxDepthExceeded".into(),
-            line: 1,
-            column: 1,
-            path: Vec::new(),
-            rule: Some("MaxDepthExceeded"),
-        };
-        return json!({"errors": [e.to_json()]});
-    }
-    if let Some(e) = unknown_argument(&sel, if mutation { "Mutation" } else { "Query" }) {
-        return json!({"errors": [e.to_json()]});
-    }
     let run = Run {
         c,
-        vars,
+        vars: &vars,
         bytes: std::cell::Cell::new(0),
     };
-    match if mutation {
-        run.mutation(&sel)
+    match if op.root == "Mutation" {
+        run.mutation(&op.sel)
     } else {
-        run.query(&sel)
+        run.query(&op.sel)
     } {
         Ok(data) => json!({"data": data}),
         Err(e) => {
             let has_data = e.path.is_empty() && !e.message.starts_with("Cannot query field");
             // geth: unknown field has no data key; "from block" has data: null
-            if e.message == "from block number must be specified" {
+            if [FROM_MISSING, FROM_ABOVE_TO, ABOVE_HEAD].contains(&e.message.as_str()) {
                 json!({"errors": [e.to_json()], "data": Value::Null})
             } else if !has_data || e.message.starts_with("Cannot query field") {
                 json!({"errors": [e.to_json()]})
@@ -1860,28 +2653,25 @@ pub fn execute_doc(c: &Ctx, query: &str, vars: &Map<String, Value>, mutation: bo
 }
 
 /// Parse a GraphQL HTTP body (`{"query", "variables", "operationName"}`) or a raw query string.
-pub fn parse_body(body: &[u8]) -> Result<(String, Map<String, Value>, bool), String> {
-    if let Ok(v) = serde_json::from_slice::<Value>(body) {
-        let q = v
-            .get("query")
-            .and_then(Value::as_str)
-            .ok_or("missing query")?
-            .to_owned();
-        let vars = v
-            .get("variables")
-            .and_then(Value::as_object)
-            .cloned()
-            .or_default_value();
-        let mut p = Parser::new(&q);
-        p.skip();
-        let mutation = p.eat("mutation");
-        return Ok((q, vars, mutation));
+fn parse_body(body: &[u8]) -> Result<(String, Map<String, Value>, String), String> {
+    if let Ok(mut v) = serde_json::from_slice::<Value>(body) {
+        let Some(Value::String(q)) = v.get_mut("query").map(Value::take) else {
+            return Err("missing query".into());
+        };
+        let vars = match v.get_mut("variables").map(Value::take) {
+            Some(Value::Object(m)) => m,
+            None | Some(Value::Null) => Map::new(),
+            Some(_) => return Err("variables must be an object".into()),
+        };
+        let operation = match v.get_mut("operationName").map(Value::take) {
+            Some(Value::String(name)) => name,
+            None | Some(Value::Null) => String::new(),
+            Some(_) => return Err("operationName must be a string".into()),
+        };
+        return Ok((q, vars, operation));
     }
     let q = String::from_utf8(body.to_vec()).map_err(|_| "invalid utf-8")?;
-    let mut p = Parser::new(&q);
-    p.skip();
-    let mutation = p.eat("mutation");
-    Ok((q, Map::new(), mutation))
+    Ok((q, Map::new(), String::new()))
 }
 
 /// Run a GraphQL request through the same connection and transport quota buckets as JSON-RPC.
@@ -1921,7 +2711,7 @@ pub fn serve_classed(
             after: Default::default(),
         };
     }
-    let (query, vars, mutation) = match parse_body(&body) {
+    let (query, vars, operation) = match parse_body(&body) {
         Ok(v) => v,
         Err(e) => {
             return Reply {
@@ -1931,11 +2721,10 @@ pub fn serve_classed(
             };
         }
     };
-    let mut p = Parser::new(&query);
-    let sel = p.document().ok();
-    let (cost, units, fields) = sel
-        .as_deref()
-        .map_or((Cost::C1, Cost::C1.units(), 0), cost_of);
+    let op = select_operation(&query, &operation);
+    let (cost, units, fields) = op
+        .as_ref()
+        .map_or((Cost::C1, Cost::C1.units(), 0), |op| cost_of(&op.sel));
     on_class(cost);
     if fields > rpc.limits.batch_items {
         return Reply {
@@ -1988,14 +2777,25 @@ pub fn serve_classed(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    let sends_raw = sel
-        .as_deref()
-        .is_some_and(|fields| fields.iter().any(|f| f.name == "sendRawTransaction"));
+    let sends_raw = op
+        .as_ref()
+        .is_ok_and(|op| op.sel.iter().any(|f| f.name == "sendRawTransaction"));
     let allowed = rpc.policy.allows("graphql", who.as_ref())
         && (!sends_raw || rpc.policy.allows("eth_sendRawTransaction", who.as_ref()));
     if !allowed {
         return Reply {
             body: serde_json::to_vec(&json!({"errors":[{"message":"method not allowed"}]})).ok(),
+            retry_after: None,
+            after: Default::default(),
+        };
+    }
+    let filtered = rpc.policy.filter.as_deref().zip(op.as_ref().ok());
+    if let Some(m) = filtered.and_then(|(f, op)| filtered_method(f, &op.sel, op.root)) {
+        return Reply {
+            body: serde_json::to_vec(
+                &json!({"errors":[{"message": format!("method {m} is not allowed")}]}),
+            )
+            .ok(),
             retry_after: None,
             after: Default::default(),
         };
@@ -2012,7 +2812,10 @@ pub fn serve_classed(
             };
         }
     };
-    let env = execute_doc(&ctx, &query, &vars, mutation);
+    let env = match &op {
+        Ok(op) => execute(&ctx, op, &vars),
+        Err(e) => json!({"errors": [e.to_json()]}),
+    };
     let body = serde_json::to_vec(&env)
         .ok()
         .filter(|b| b.len() <= rpc.limits.response_bytes)
@@ -2167,7 +2970,104 @@ mod cost_tests {
     use super::*;
 
     fn cost(q: &str) -> (Cost, u64, usize) {
-        cost_of(&Parser::new(q).document().expect("test query parses"))
+        cost_of(&select_operation(q, "").expect("test query parses").sel)
+    }
+
+    #[test]
+    fn every_schema_field_is_filtered_or_repeats_its_parent() {
+        const REPEATS_PARENT: &[(&str, &[&str])] = &[
+            ("AccessTuple", &["address", "storageKeys"]),
+            ("Account", &["address"]),
+            (
+                "Block",
+                &[
+                    "number",
+                    "hash",
+                    "nonce",
+                    "transactionsRoot",
+                    "transactionCount",
+                    "stateRoot",
+                    "receiptsRoot",
+                    "miner",
+                    "extraData",
+                    "epochProofHash",
+                    "gasLimit",
+                    "gasUsed",
+                    "baseFeePerGas",
+                    "nextBaseFeePerGas",
+                    "timestamp",
+                    "logsBloom",
+                    "mixHash",
+                    "difficulty",
+                    "totalDifficulty",
+                    "ommerCount",
+                    "ommerHash",
+                    "transactions",
+                    "transactionAt",
+                    "account",
+                    "withdrawalsRoot",
+                    "withdrawals",
+                    "blobGasUsed",
+                    "excessBlobGas",
+                    "slotNumber",
+                    "blockAccessListHash",
+                ],
+            ),
+            ("CallResult", &["data", "gasUsed", "status"]),
+            ("Log", &["index", "account", "topics", "data"]),
+            ("Pending", &["account"]),
+            ("Query", &["pending"]),
+            (
+                "SyncState",
+                &["startingBlock", "currentBlock", "highestBlock"],
+            ),
+            (
+                "Transaction",
+                &[
+                    "hash",
+                    "nonce",
+                    "index",
+                    "from",
+                    "to",
+                    "value",
+                    "gasPrice",
+                    "maxFeePerGas",
+                    "maxPriorityFeePerGas",
+                    "maxFeePerBlobGas",
+                    "effectiveTip",
+                    "gas",
+                    "inputData",
+                    "blobGasUsed",
+                    "blobGasPrice",
+                    "r",
+                    "s",
+                    "v",
+                    "yParity",
+                    "type",
+                    "accessList",
+                    "blobVersionedHashes",
+                ],
+            ),
+            ("Withdrawal", &["index", "validator", "address", "amount"]),
+        ];
+        for (ty, name, _, _) in SCHEMA {
+            let filtered = FIELD_METHODS.iter().any(|(t, n, _)| t == ty && n == name);
+            let repeats = REPEATS_PARENT
+                .iter()
+                .any(|(t, names)| t == ty && names.contains(name));
+            assert!(filtered != repeats, "{ty}.{name}: filter it or list it");
+        }
+        let all: Vec<String> = crate::policy::NAMESPACES
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect();
+        let reg = crate::policy::registry(&all).unwrap();
+        for (ty, name, methods) in FIELD_METHODS {
+            assert!(SCHEMA.iter().any(|(t, n, _, _)| t == ty && n == name));
+            for m in *methods {
+                assert!(reg.get(m).is_some(), "{ty}.{name}: no method {m}");
+            }
+        }
     }
 
     #[test]
@@ -2257,5 +3157,97 @@ mod fee_tests {
             effective_tip(U256::from(9u64), Some(U256::from(3u64)), b),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod variable_tests {
+    #![allow(clippy::expect_used)]
+    use super::*;
+
+    fn literal(doc: &str) -> GVal {
+        Parser::new(doc).value().expect("test value parses")
+    }
+
+    fn bound(value: &Value) -> Vars<'_> {
+        Vars::from([(
+            "a",
+            Bound {
+                ty: "Bytes32!",
+                has_default: false,
+                value,
+                bytes: json_bytes(value),
+            },
+        )])
+    }
+
+    #[test]
+    fn a_list_of_variable_references_is_refused_or_read_without_cloning() {
+        let big = Value::String("x".repeat(10_000));
+        let vars = bound(&big);
+        let list = literal(&format!("[{}]", ["$a"; 2000].join(",")));
+        let mut uses = VarUse {
+            vars: &vars,
+            operation: "",
+            limit: 5 * 1024 * 1024,
+            used: 0,
+        };
+        let e = uses.value(&list, None).expect_err("20 MB of references");
+        assert!(e.message.contains("expand to more than"), "{}", e.message);
+        assert!(uses.used <= uses.limit + json_bytes(&big));
+
+        assert!(std::ptr::eq(
+            Arg::of(&list, &vars).scalar(),
+            &raw const NOT_A_SCALAR
+        ));
+        assert!(std::ptr::eq(
+            Arg::of(&literal("$a"), &vars).scalar(),
+            &raw const big
+        ));
+        let object = literal("{x: $a}");
+        let x = Arg::of(&object, &vars).member("x", &vars);
+        assert!(x.is_some_and(|x| std::ptr::eq(x.scalar(), &raw const big)));
+    }
+
+    #[test]
+    fn a_long_list_is_refused_before_its_elements_are_copied() {
+        let big = Value::String("x".repeat(1000));
+        let vars = bound(&big);
+        let refs = |n: usize| literal(&format!("[{}]", vec!["$a"; n].join(",")));
+        let copy = |v: &GVal, caps: &[usize]| Arg::of(v, &vars).bounded_list(caps, &vars);
+        assert_eq!(copy(&refs(3), &[3]), Some(json!([big, big, big])));
+        assert_eq!(copy(&refs(4), &[3]), None);
+        let nested = GVal::List(vec![refs(2), refs(4)]);
+        assert_eq!(copy(&nested, &[2, 3]), None);
+        assert_eq!(copy(&nested, &[2]), Some(json!([false, false])));
+        let json_list = json!([[big, big], [1, 2, 3, 4]]);
+        assert_eq!(Arg::Json(&json_list).bounded_list(&[2, 3], &vars), None);
+        assert_eq!(
+            Arg::Json(&json_list).bounded_list(&[2, 4], &vars),
+            Some(json_list.clone())
+        );
+    }
+
+    #[test]
+    fn json_bytes_is_the_encoded_length() {
+        let v = json!({"a": ["\n\"é", 1, null, true, {"b": [1.5]}], "c": "x"});
+        assert_eq!(json_bytes(&v), v.to_string().len());
+    }
+
+    #[test]
+    fn a_variable_type_fits_a_position_as_in_graphql_go() {
+        for (ty, at, fits) in [
+            ("Long", "Long", true),
+            ("Long!", "Long", true),
+            ("Long", "Long!", false),
+            ("Int", "Long", false),
+            ("[Address!]!", "[Address!]", true),
+            ("[Address]", "[Address!]", false),
+            ("Address!", "[Address!]", false),
+            ("[[Bytes32!]!]!", "[[Bytes32!]!]", true),
+            ("[[Bytes32!]]", "[[Bytes32!]!]", false),
+        ] {
+            assert_eq!(can_be_used_as(ty, at), fits, "{ty} at {at}");
+        }
     }
 }

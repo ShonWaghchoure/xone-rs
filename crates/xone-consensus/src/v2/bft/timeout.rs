@@ -1,7 +1,7 @@
 //! Timeouts: geth `TimeoutHandler` and `timeoutHandler` (`engine_v2/timeout.go:93-146`),
 //! `onTimeoutPoolThresholdReached` (`:151`), `sendTimeout` (`:225`) and `OnCountdownTimeout` (`:300`).
 
-use std::slice::from_ref;
+use std::{collections::BTreeSet, slice::from_ref};
 
 use xone_primitives::{pq_registry::Role, Timeout, TimeoutCert};
 
@@ -12,8 +12,9 @@ use crate::v2::{
     syncinfo,
 };
 
-/// A timeout of the current round or a later one. Only the current round counts (`timeout.go:101`); an
-/// older round is dropped before any signature work.
+/// A timeout of the current round or a later one. Only the current round counts (`timeout.go:101`); one of the
+/// next round is kept until that round starts (geth `bufferFutureTimeout`); an older round is dropped before
+/// any signature work.
 pub(super) fn on_timeout<S: Scheme, C: Chain>(
     m: &mut Bft<S>,
     c: &C,
@@ -28,7 +29,7 @@ pub(super) fn on_timeout<S: Scheme, C: Chain>(
     )
     .entered();
     // geth `VerifyTimeoutMessage` refuses only an older round (`engine.go:795`): a future-round timeout is
-    // verified and relayed to the peers that are ahead, though only the current round is pooled
+    // verified and relayed to the peers that are ahead, though only the current and the next round are pooled
     if t.round < m.round {
         return;
     }
@@ -76,15 +77,43 @@ pub(super) fn on_timeout<S: Scheme, C: Chain>(
         Err(e) => return super::score(from, &e, fx),
     };
     m.verified = true;
-    if t.round != m.round {
+    let (round, gap) = (t.round, t.gap_number);
+    m.relayable = from.is_none()
+        || m.timeouts_relayed
+            .admit(m.round, round, signer, gap, &alloy_rlp::encode(&t));
+    if round > m.round.saturating_add(1) {
         return;
     }
-    let (round, gap) = (t.round, t.gap_number);
     if !m.timeouts.add_by(round, signer, t, |held, new| {
         held.gap_number == new.gap_number
     }) {
         return;
     }
+    if round == m.round {
+        form_tc(m, c, gap, fx);
+    }
+}
+
+/// The timeouts kept for the round that just started may already make its TC (geth `checkReplayedTimeouts`).
+pub(super) fn on_round_start<S: Scheme, C: Chain>(m: &mut Bft<S>, c: &C, fx: &mut Vec<Effect>) {
+    let round = m.round;
+    let gaps: BTreeSet<u64> = m
+        .timeouts
+        .entries(round)
+        .map(|(_, t)| t.gap_number)
+        .collect();
+    for gap in gaps {
+        if m.round != round {
+            return;
+        }
+        form_tc(m, c, gap, fx);
+    }
+}
+
+/// geth `checkTimeoutThreshold` and `onTimeoutPoolThresholdReached`: the TC of the current round and `gap` when
+/// enough distinct masternodes signed it.
+fn form_tc<S: Scheme, C: Chain>(m: &mut Bft<S>, c: &C, gap: u64, fx: &mut Vec<Effect>) {
+    let round = m.round;
     // first gate: the masternodes of the head's epoch (`timeout.go:114-124`)
     let Some(head) = c.head() else {
         return;
@@ -168,6 +197,9 @@ fn send_timeout<S: Scheme, C: Chain>(m: &mut Bft<S>, c: &C, fx: &mut Vec<Effect>
     let Ok(gap) = c.timeout_gap(m.round) else {
         return false;
     };
+    if !m.pq_sign_ready(c, Role::Timeout, gap) {
+        return false;
+    }
     let intent = Intent::new(Kind::Timeout, m.round, timeout_digest(m.round, gap));
     m.authorize(
         intent,

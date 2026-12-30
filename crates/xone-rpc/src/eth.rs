@@ -183,7 +183,7 @@ pub fn register(r: &mut Registry) {
     );
     crate::eth_compat::register(r);
     crate::filters::register(r);
-    r.add("eth_sendRawTransaction", Cost::C1, send_raw);
+    r.add("eth_sendRawTransaction", Cost::C1, send_raw_entry);
     // C0: the wait holds no class permit (a 60 s wait would starve C1); `Hub::sync_slot` bounds it
     r.add("eth_sendRawTransactionSync", Cost::C0, send_raw_sync);
 }
@@ -849,13 +849,18 @@ pub(crate) fn receipt_of(c: &Ctx, hash: B256) -> R {
         c.be.chain
             .block(bh)
             .ok_or_else(|| RpcError::server("block not found"))?;
-    c.be.chain.history(Class::Receipt, b.header.number)?;
-    let rc = c.receipts_of(bh, || RpcError::server("receipts not found"))?;
     let i = usize::try_from(i).unwrap_or(usize::MAX);
     let tx = b
         .txs
         .get(i)
         .ok_or_else(|| RpcError::server("transaction not found"))?;
+    if let Err(pruned) = c.be.chain.history(Class::Receipt, b.header.number) {
+        return match kept_receipt(c, &b, bh, tx, i)? {
+            Some(v) => Ok(v),
+            None => Err(pruned.into()),
+        };
+    }
+    let rc = c.receipts_of(bh, || RpcError::server("receipts not found"))?;
     receipt_json(
         tx,
         &rc,
@@ -863,6 +868,47 @@ pub(crate) fn receipt_of(c: &Ctx, hash: B256) -> R {
         &loc(c.be.chain.spec(), &b, i),
         c.be.chain.spec(),
     )
+}
+
+/// The receipt `--history.retain-logs` kept for transaction `i` of pruned block `b`, when the
+/// body is still held.
+fn kept_receipt(
+    c: &Ctx,
+    b: &BlockView,
+    bh: B256,
+    tx: &[u8],
+    i: usize,
+) -> Result<Option<Value>, RpcError> {
+    use xone_consensus::verify::Receipt;
+    let Some(row) = c.be.chain.selective_receipts(bh).and_then(|rows| {
+        rows.into_iter()
+            .find(|r| r.block == bh && usize::try_from(r.tx_index) == Ok(i))
+    }) else {
+        return Ok(None);
+    };
+    let Some((prev_gas, gas_sum)) = row.gas_before else {
+        return Ok(None);
+    };
+    let rc = Receipt::decode(&row.receipt).map_err(|e| RpcError::internal(e.to_string()))?;
+    // `receipt_json_at` reads only the receipt and the stored gas of the one before it
+    let mut receipts = Vec::with_capacity(2);
+    if i > 0 {
+        let mut prev = rc.clone();
+        prev.cumulative_gas_used = prev_gas;
+        receipts.push(prev);
+    }
+    receipts.push(rc);
+    let first_log = usize::try_from(row.log_offset).unwrap_or(usize::MAX);
+    receipt_json_at(
+        tx,
+        &receipts,
+        receipts.len() - 1,
+        first_log,
+        gas_sum,
+        &loc(c.be.chain.spec(), b, i),
+        c.be.chain.spec(),
+    )
+    .map(Some)
 }
 
 fn balance(c: &Ctx, p: &Params) -> R {
@@ -895,10 +941,11 @@ fn code(c: &Ctx, p: &Params) -> R {
     if acct.code_hash == keccak256([]) {
         return Ok(hex(&[]));
     }
-    c.be.state
-        .code(acct.code_hash)
-        .map(|b| hex(&b))
-        .ok_or_else(|| RpcError::server("code not found"))
+    match c.be.state.code_checked(acct.code_hash) {
+        Ok(Some(b)) => Ok(hex(&b)),
+        Ok(None) => Err(RpcError::server("code not found")),
+        Err(e) => Err(RpcError::server(e)),
+    }
 }
 
 fn storage(c: &Ctx, p: &Params) -> R {
@@ -1259,15 +1306,16 @@ pub(crate) fn send_raw(c: &Ctx, p: &Params) -> R {
     if let Ok(t) =
         xone_executor::tx::decode_stored(&raw, c.be.chain.spec().chain_id, Some(Address::ZERO))
     {
-        if xone_evm::route::is_special_tx(t.to) {
+        if !c.be.chain.spec().ethereum_rules && xone_evm::route::is_special_tx(t.to) {
             return Err(RpcError::server(
                 "don't allow transaction sent to BlockSigners & RandomizeSMC smart contract via API",
             ));
         }
         let spec = c.be.chain.spec();
+        let (price, gas) = fee_terms(&t);
         check_tx_fee(
-            t.gas_price,
-            t.gas,
+            price,
+            gas,
             fee_cap_for(t.to, spec.pq_devnet(), c.limits.tx_fee_cap),
             if spec.ethereum_rules { "ether" } else { "XDC" },
         )?;
@@ -1284,21 +1332,23 @@ pub(crate) fn send_raw(c: &Ctx, p: &Params) -> R {
             .zip(&t.authorizations)
             .map(|(a, auth)| (*a, auth.address))
             .collect();
+        let (price, gas) = fee_terms(&t);
         // warn-only logs the broken rule and returns Ok; a hard refusal is Err
         sp.check(
             &t.from,
             t.to.as_ref(),
             t.value,
-            t.gas,
-            t.gas_price,
+            gas,
+            price,
             &t.data,
             &auths,
             xone_executor::tx::tx_hash(&raw),
         )
         .map_err(RpcError::server)?;
     }
-    if forward_only(c) {
-        // every admission check, then the server forwards it; nothing is kept here
+    if c.limits.txforward.enabled() {
+        // every admission check, without adding: the upstream is asked first, and the
+        // transaction is added (and gossiped) only after the upstream accepts it
         return c
             .be
             .pool
@@ -1307,6 +1357,48 @@ pub(crate) fn send_raw(c: &Ctx, p: &Params) -> R {
             .map_err(RpcError::server);
     }
     c.be.pool.add_raw(&raw).map(h256).map_err(RpcError::server)
+}
+
+/// Whether `--rpc.txforward` keeps forwarded transactions in the local pool
+/// (`--rpc.txforward.local`, true by default).
+pub(crate) fn keeps_local(c: &Ctx) -> bool {
+    c.limits.txforward.enabled() && c.limits.txforward_local
+}
+
+/// Adds a transaction the upstream accepted to the local pool, which then gossips it. A local
+/// refusal after the upstream accepted (for example "already known") does not change the
+/// upstream answer the client gets.
+pub(crate) fn admit_forwarded(c: &Ctx, first: Option<&Value>) {
+    if !keeps_local(c) {
+        return;
+    }
+    let Some(raw) = first
+        .and_then(Value::as_str)
+        .and_then(|s| alloy_primitives::hex::decode(s).ok())
+    else {
+        return;
+    };
+    if let Err(e) = c.be.pool.add_raw(&raw) {
+        tracing::debug!(target: "xone_rpc", "forwarded transaction not added to the local pool: {e}");
+    }
+}
+
+/// `eth_sendRawTransaction` with `--rpc.txforward`: the local checks of [`send_raw`] without
+/// adding, then the upstream, then the local pool only if the upstream accepted.
+fn send_raw_entry(c: &Ctx, p: &Params) -> R {
+    let local = send_raw(c, p);
+    if !c.limits.txforward.enabled() {
+        return local;
+    }
+    let params = Value::Array(p.v.to_vec());
+    let r = c
+        .limits
+        .txforward
+        .after_local("eth_sendRawTransaction", Some(&params), local);
+    if r.is_ok() {
+        admit_forwarded(c, p.opt(0));
+    }
+    r
 }
 
 /// `--rpc.txforward.local=false` with `--rpc.txforward` set.
@@ -1347,6 +1439,15 @@ fn send_raw_sync(c: &Ctx, p: &Params) -> R {
     // taken before the submit: a block published in between still wakes the first wait
     let mut seen = c.hub.ticks();
     let hash_hex = send_raw(c, p)?;
+    if c.limits.txforward.enabled() {
+        // forward before the receipt wait, as `eth_sendRawTransaction`: the upstream is asked
+        // with the raw transaction only, and the local pool gets it only on upstream `Ok`
+        let params = Value::Array(p.opt(0).cloned().into_iter().collect());
+        if let Some(up) = c.limits.txforward.forward(Some(&params)) {
+            up?;
+            admit_forwarded(c, p.opt(0));
+        }
+    }
     let hash: B256 = hash_hex
         .as_str()
         .and_then(|h| h.parse().ok())
@@ -1439,6 +1540,15 @@ pub(crate) fn fee_cap_for(to: Option<Address>, pq_devnet: bool, cap: f64) -> f64
         0.0
     } else {
         cap
+    }
+}
+
+/// The two factors of the most a transaction can pay in fees: its gas price (or fee cap) and gas
+/// limit. An EIP-8141 frame transaction's `max_fee` is already the total in wei.
+fn fee_terms(t: &xone_executor::tx::Tx) -> (U256, u64) {
+    match &t.frame {
+        Some(f) => (f.max_fee(), 1),
+        None => (t.gas_price, t.gas),
     }
 }
 
@@ -2036,7 +2146,7 @@ fn tx_effective_price(t: &xone_executor::tx::Tx, base: U256, blob_price: U256) -
 /// Effective per-gas tip paid by a decoded transaction in a block with `base` and `blob_price`.
 /// For an EIP-8141 frame transaction, derives the per-gas tip from `FrameTx::fees` so a high
 /// nominal `max_priority_fee` with `max_fee == max_gas * base` samples as a zero tip.
-fn tx_effective_tip(t: &xone_executor::tx::Tx, base: Option<U256>, blob_price: U256) -> U256 {
+pub fn tx_effective_tip(t: &xone_executor::tx::Tx, base: Option<U256>, blob_price: U256) -> U256 {
     if let Some(f) = &t.frame {
         let b = base.unwrap_or(U256::ZERO);
         return f
@@ -2142,11 +2252,10 @@ fn effective_tip(cap: U256, tip: U256, base: Option<U256>) -> U256 {
 
 /// geth `processBlock` reward row (`eth/gasprice/feehistory.go:116-150`): `(tip, gas used)` per
 /// transaction, sorted stably by tip, walked against `gasUsed * p / 100` of the block.
-fn reward_row(block_gas_used: u64, mut txs: Vec<(U256, u64)>, pct: &[f64]) -> Vec<Value> {
+fn reward_row(block_gas_used: u64, txs: &[(U256, u64)], pct: &[f64]) -> Vec<Value> {
     if txs.is_empty() {
         return pct.iter().map(|_| q(0)).collect();
     }
-    txs.sort_by_key(|a| a.0);
     let mut idx = 0usize;
     let mut sum = txs.first().map_or(0, |t| t.1);
     pct.iter()
@@ -2165,11 +2274,7 @@ fn reward_row(block_gas_used: u64, mut txs: Vec<(U256, u64)>, pct: &[f64]) -> Ve
 /// The effective tip and gas used of each transaction of block `b`: from the cache by
 /// block hash, else from its receipts and transactions, then cached. A block whose receipts are
 /// pruned or missing is an error, not a guess.
-fn fee_rows(
-    c: &Ctx,
-    b: &BlockView,
-    base: Option<U256>,
-) -> Result<crate::fee_cache::Rows, RpcError> {
+fn fee_rows(c: &Ctx, b: &BlockView) -> Result<crate::fee_cache::Rows, RpcError> {
     let n = b.header.number;
     let lock = || {
         c.fee_cache
@@ -2177,10 +2282,9 @@ fn fee_rows(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     if b.txs.is_empty() {
-        return Ok(std::sync::Arc::new(Vec::new()));
-    }
-    if let Some(r) = lock().get(&b.hash) {
-        return Ok(r);
+        let empty = crate::fee_cache::empty_rows();
+        lock().put(b.hash, empty.clone());
+        return Ok(empty);
     }
     let spec = c.be.chain.spec();
     // the percentiles need every receipt: an unavailable one is an error, not a guess
@@ -2188,30 +2292,7 @@ fn fee_rows(
     let rc = c.receipts_of(b.hash, || {
         RpcError::server(format!("receipts of block {n} not found"))
     })?;
-    if rc.len() != b.txs.len() {
-        return Err(RpcError::server(format!(
-            "receipts of block {n} do not match its transactions"
-        )));
-    }
-    let blob_price = U256::from(
-        crate::json::loc_blob_fee(spec, b.header.timestamp, b.header.excess_blob_gas).unwrap_or(0),
-    );
-    let mut txs: Vec<(U256, u64)> = Vec::with_capacity(b.txs.len());
-    let mut prev = 0u64;
-    for (t, r) in b.txs.iter().zip(rc.iter()) {
-        let tx = xone_executor::tx::decode_stored(t, spec.chain_id, None)
-            .map_err(|e| RpcError::internal(e.to_string()))?;
-        let used = crate::json::tx_gas_of_receipt(
-            spec,
-            n,
-            b.header.timestamp,
-            r.cumulative_gas_used,
-            prev,
-        )?;
-        prev = r.cumulative_gas_used;
-        txs.push((tx_effective_tip(&tx, base, blob_price), used));
-    }
-    let rows = std::sync::Arc::new(txs);
+    let rows = crate::fee_cache::compute_fee_rows(spec, &b.header, &b.txs, &rc)?;
     lock().put(b.hash, rows.clone());
     Ok(rows)
 }
@@ -2288,12 +2369,29 @@ fn fee_history(c: &Ctx, p: &Params) -> R {
         if c.be.chain.hash_by_number(n) != Some(*h) {
             return Err(chain_changed());
         }
-        let b = block_of(c, BlockRef::Hash(*h))?.ok_or_else(no_header)?;
-        let base = b.header.base_fee;
+        let cached_rows = if pct.is_empty() {
+            None
+        } else {
+            c.fee_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lookup(h)
+        };
+        let (header, full_block) = if pct.is_empty() || cached_rows.is_some() {
+            let header = header_of(c, BlockRef::Hash(*h))?.ok_or_else(no_header)?;
+            if !c.be.chain.has_body(*h) {
+                return Err(no_header());
+            }
+            (header, None)
+        } else {
+            let b = block_of(c, BlockRef::Hash(*h))?.ok_or_else(no_header)?;
+            (b.header.clone(), Some(b))
+        };
+        let base = header.base_fee;
         fees.push(qu(base.unwrap_or(U256::ZERO)));
-        // geth: `CalcBaseFee` of the child when London is active there; on XDC the tier of n + 1
+        // Next block base fee: EIP-1559 child fee on Ethereum rules, tier of n + 1 on XDC.
         next_fee = if spec.ethereum_rules {
-            let (fee, blob, used) = eth_fee_columns(spec, &b.header);
+            let (fee, blob, used) = eth_fee_columns(spec, &header);
             blob_fees.push(q(blob.0));
             blob_ratio.push(json!(used));
             blob_fees_next = q(blob.1);
@@ -2303,20 +2401,26 @@ fn fee_history(c: &Ctx, p: &Params) -> R {
         } else {
             q(0)
         };
-        ratio.push(json!(if b.header.gas_limit == 0 {
+        ratio.push(json!(if header.gas_limit == 0 {
             0.0
         } else {
-            f64_of(b.header.gas_used) / f64_of(b.header.gas_limit)
+            f64_of(header.gas_used) / f64_of(header.gas_limit)
         }));
         if pct.is_empty() {
             continue;
         }
-        let txs = fee_rows(c, &b, base)?;
-        rewards.push(Value::Array(reward_row(
-            b.header.gas_used,
-            txs.to_vec(),
-            &pct,
-        )));
+        let txs = if let Some(rows) = cached_rows {
+            if !rows.is_empty() {
+                c.be.chain.history(Class::Receipt, n)?;
+            }
+            rows
+        } else {
+            let Some(b) = full_block else {
+                continue;
+            };
+            fee_rows(c, &b)?
+        };
+        rewards.push(Value::Array(reward_row(header.gas_used, &txs, &pct)));
     }
     fees.push(next_fee);
     // No blob transactions on XDC (geth skips blob fees `!config.IsXDC()`): zeros, the fee
@@ -2450,14 +2554,15 @@ mod fee_history_tests {
         let g = |x: u64| U256::from(x);
         // gas values above u32: the threshold uses the whole number
         let big = 6_000_000_000u64;
-        let txs = vec![(g(30), big), (g(10), big), (g(20), big)];
-        let row = reward_row(3 * big, txs, &[0.0, 33.3, 33.4, 66.7, 100.0]);
+        let mut txs = vec![(g(30), big), (g(10), big), (g(20), big)];
+        txs.sort_by_key(|a| a.0);
+        let row = reward_row(3 * big, &txs, &[0.0, 33.3, 33.4, 66.7, 100.0]);
         let want = [q(10), q(10), q(20), q(30), q(30)];
         assert_eq!(row, want);
         // an empty block: zeros
-        assert_eq!(reward_row(0, vec![], &[10.0, 90.5]), [q(0), q(0)]);
-        // geth's walk stops at the first tx whose running sum reaches the threshold
-        let row = reward_row(100, vec![(g(1), 50), (g(2), 50)], &[49.9, 50.0, 50.9, 51.0]);
+        assert_eq!(reward_row(0, &[], &[10.0, 90.5]), [q(0), q(0)]);
+        // walk stops at the first tx whose running sum reaches the threshold
+        let row = reward_row(100, &[(g(1), 50), (g(2), 50)], &[49.9, 50.0, 50.9, 51.0]);
         // 50.9% of 100 truncates to 50, as geth's uint64(float64)
         assert_eq!(row, [q(1), q(1), q(1), q(2)]);
     }

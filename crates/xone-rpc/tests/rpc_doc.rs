@@ -41,6 +41,10 @@ const NAMESPACES: &[(&str, &str)] = &[
         "Erigon and Nethermind `overlay_*`: past blocks re-run with replaced contract code, never stored (never enabled by default)",
     ),
     (
+        "logindex",
+        "`logIndex_*` diagnostics: what the log index covers and the blocks it names for a filter (never enabled by default)",
+    ),
+    (
         "erigon",
         "Erigon extension methods explorers call: headers, blocks by timestamp, logs, receipts, balance changes, forks, node info (never enabled by default)",
     ),
@@ -318,12 +322,19 @@ Common errors: -32700 parse; -32600 invalid request; -32601 method not found or 
             s += "- Result: hex of the EIP-8025 `StatelessInput` as schema-prefixed SSZ (schema id `0x1501`, Amsterdam revision 1; spec section \"SSZ encoding\" of EIP-8025). Ethereum rules and Amsterdam blocks only; the witness is the one `debug_executionWitness` serves. The `executionWitnesses` stream is not served yet.\n";
         } else if n == "flashbots_validateBuilderSubmissionV6" {
             s += "- Result: `null` when the block is valid and pays the proposer, as V5. V6 is the Gloas (EIP-7732) submission: the payload also carries `block_access_list` (EIP-7928; its keccak is the header commitment) and `slot_number` (EIP-7843), and `execution_requests` may carry the EIP-8282 `builder_deposits` (type 0x03) and `builder_exits` (type 0x04). Names as in ethereum/consensus-specs `4285d8aeeb2da9b19fa0eb2c80240671601be2ba`, `specs/gloas/beacon-chain.md`: lines 1002-1032 (`ExecutionPayload`), 466-475 (`BlockAccessList`), 1034-1048 (`ExecutionRequests`), 752-768 (`BuilderDepositRequest`, `BuilderExitRequest`), 2159-2178 (`get_execution_requests_list`).\n";
+        } else if n == "admin_beaconLightStatus" {
+            s += "- Result: `{\"enabled\":false}` without the in-process beacon light client. Otherwise `enabled` is true. `checkpointRoot` identifies the saved or configured checkpoint used at bootstrap. `finalizedSlot`, `finalizedRoot`, `finalizedExecutionBlock` and `syncCommitteePeriod` describe the verified beacon state, even if execution sync is behind. These fields are null until bootstrap succeeds. `optimisticSlot` and `optimisticRoot` are null unless `--beacon.light.head` has verified a newer head. Roots are 0x-prefixed 32-byte hex strings. Numbers are JSON integers. `lastUpdateUnix` is the local time in seconds of the last verified bootstrap or update, or null before verification.\n";
         } else if n == "admin_quit" {
             s += "- Result: `\"stopping\"`; once that reply (the whole batch reply in a batch) has been written and flushed, the node runs the clean stop of SIGTERM (every service in order, database flushed, unclean-stop record removed, exit 0). Served over IPC or to a JWT-authenticated HTTP/WS caller only (else `-32601`). `arg0` is an optional `force` bool: without it a validator inside its signing window (`xone_restartWindow` `idleSeconds` under 30) is refused with `-32000`. A repeated call answers the same. See [restart.md](../ops/restart.md).\n";
         } else {
             s += "- Result: JSON-RPC result for this method (shape is method-specific)\n";
         }
-        s += "- Errors: the common set above; `-32000` when the block or state is outside the retained window\n\nExample:\n\n```sh\n";
+        if n == "admin_beaconLightStatus" {
+            s += "- Errors: `-32601` without the admin namespace, `-32602` for extra arguments. Bootstrap or poll failures appear in `lastError` alongside the last verified values. A successful bootstrap or clean poll clears the error.\n";
+        } else {
+            s += "- Errors: the common set above; `-32000` when the block or state is outside the retained window\n";
+        }
+        s += "\nExample:\n\n```sh\n";
         s += &curl_example(n);
         s += "```\n";
     }

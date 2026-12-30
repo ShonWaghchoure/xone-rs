@@ -15,6 +15,19 @@ Consequences:
 - TD is computed and stored (`writeBlockWithState`, XDPoSChain #1645) for the eth handshake. It is never read by the choice. Storing TD belongs to the handshake item, not to this page.
 - A known block (state present) goes through the same rule (`writeKnownBlock`), without executing it again. A known canonical block at or below the head is ignored.
 
+## Side blocks kept
+
+Every rule here is ours: geth keeps side blocks on disk for good. Ethereum chains are not covered, they drop side blocks below the finalized block (`Chain::prune_side`).
+
+1. **Settled height.** The committed V2 block, or the lowest block the store can unwind to when that is higher or when nothing is committed (V1, before the switch, right after an anchor), and never above the head. No reorg can go below it (`reorg-and-set-head.md`), so no side block at or below it can become canonical.
+2. **Age.** A side block goes once it is 64 or more below the settled height (`SIDE_SERVE_DEPTH`), lowest first. The margin is for peers that ask for a block by hash: they ask about siblings of their own head, and geth's fetcher drops an announcement more than 7 below its head.
+3. **Limits.** The committed block of a halted chain does not move, so above the age limit a node keeps at most 128 executed V2 side blocks per height (`SIDES_PER_HEIGHT`, more than the 108 masternodes) and 512 in total (`SIDES_KEPT`). The total takes blocks at or below the settled height first.
+4. **What the limits take.** The leader (verified seal signer) with the most side blocks loses its block of the lowest round, and so on until the limit holds. So a leader that floods valid siblings pushes out its own blocks first. Rounds of different leaders are not compared, because a leader can seal a block for any later round it leads.
+5. **What the limits never take.** Above the settled height: the block of the latest verified vote of each masternode, the block of the highest QC, the block just stored, the siblings waiting for this node's own vote, and the block with the highest round of each leader. If only such blocks are left, they stay and the limit is exceeded. The limits do not apply before the BFT machine has a QC, because the votes are not known then.
+6. **Steps.** One transaction deletes at most 64 blocks from memory and the table. After an import it runs only if no other import or store user is waiting for the lock. A block replayed at start is an import and takes one step; after the replay come at most 64 steps or 2 s, and later imports take the rest. A crash between steps leaves whole steps.
+
+A pruned block is not refused: it can be fetched and stored again, for example when a vote names it.
+
 ## Source
 
 - `core/blockchain.go:2414-2424` `keepsV2Head`; `:2426-2465` `writeBlockAndSetHead` (`:2433` the side test, `:2438-2443` reorg, `:2445` head); `:2234-2248` `writeKnownBlock`.
@@ -28,7 +41,7 @@ Apothem (51), mainnet (50), devnet (5551), devnet551 (551), net2040. V2 applies 
 
 ## Rust
 
-`xone_sync::chain::fork_choice::{decide, Facts, Choice}`: a pure function, no state. `Chain::insert` (`chain/insert.rs`, `settle`) calls it once per executed block. `Chain::is_v2` is `number > spec.xdpos.v2.switch_block`.
+`xone_sync::chain::fork_choice::{decide, Facts, Choice}`: a pure function, no state. `Chain::insert` (`chain/insert.rs`, `settle`) calls it once per executed block. `Chain::is_v2` is `number > spec.xdpos.v2.switch_block`. The side blocks kept: `xone_sync::chain::side_prune`, called by the node in `services/side_prune.rs`.
 
 ## Vectors
 
@@ -40,6 +53,7 @@ Apothem (51), mainnet (50), devnet (5551), devnet551 (551), net2040. V2 applies 
 - `tests/fork_choice.rs` builds each tree with synthetic blocks (real state roots from a model) and requires the same head, the same canonical hashes and the same refusals at every event, then compares the flat state root with the head's `state_root`.
 - `tests/shapes.rs` runs the 8 shape scenarios, in both modes, on real blocks from the archives: net2040 619,712/619,713 and Apothem 85,209,326/85,209,327 and 85,214,323/85,214,324 (headers, transactions, receipts and, where the state test crate has them, state diffs). The archive serves no non-canonical sibling: `S` is the canonical block with another timestamp (same transactions, same recorded execution), `T` an empty child of `S`. The real bodies and receipts go through `BodyVerifier`.
 - Mutants of the rule (adopt an equal-height sibling; never keep a side block; keep a lower V1 block) disagree with the oracle vectors; a store that executes a side block on the head's state is refused by the real vectors (xOneGo `5c7be429`, `e8c845bd`).
+- Side blocks kept: the unit and property tests of `side_prune.rs`, the node tests in `services/side_prune/tests.rs`, and `tests/fault/tests/side_prune.rs` (a crash at each step).
 
 ## Not covered
 

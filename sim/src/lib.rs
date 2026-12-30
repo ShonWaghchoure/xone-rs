@@ -209,7 +209,7 @@ impl Sim {
                     Refusal::Lock { .. } => self.stats.lock += 1,
                     Refusal::BelowBound { .. } => self.stats.below += 1,
                     Refusal::Degraded(_) => self.stats.degraded += 1,
-                    Refusal::RoundZero => {}
+                    Refusal::RoundZero | Refusal::LeafUsed { .. } | Refusal::LeafKeysFull => {}
                 }
                 return Ok(());
             }

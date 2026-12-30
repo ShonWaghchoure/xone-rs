@@ -71,7 +71,7 @@ impl Evidence {
     /// A verified V2 header: a second header of the same round sealed by the same author is a
     /// double proposal and is written with the first. Returns the file written.
     pub fn observe_header(&self, h: &Header) -> Option<PathBuf> {
-        let round = h.extra_fields_v2().ok()?.round;
+        let round = h.v2_or_v3_round().ok()?;
         // The author is the coinbase: header verification recovers a V2 seal over
         // v2_sig_hash (or with the hybrid scheme on a pq-devnet chain) and refuses a header
         // whose coinbase is not that signer, so the coinbase is the verified author of every

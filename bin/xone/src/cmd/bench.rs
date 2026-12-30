@@ -157,13 +157,18 @@ fn sync(m: &ArgMatches, cfg: &xone_node::Config) -> Result<String, String> {
         Opts {
             group_commit: true,
             batch_blocks: cfg.sync.batch_blocks,
+            buffer: Some(xone_sync::mdbx::BufferLimits {
+                threshold: cfg.sync.persistence_threshold,
+                target: cfg.sync.memory_block_buffer_target,
+                max_blocks: cfg.sync.max_buffered_blocks,
+            }),
             disk_state: cfg.state_disk(),
             cache_mb: cfg.sync.cache_mb,
             trie_cache_mb: cfg.sync.trie_cache_mb,
             archive: cfg.sync.gcmode == "archive",
             defer_index: true,
-            retention: cfg.sync.state_history.unwrap_or(RETENTION),
-            history_state: cfg.sync.state_history,
+            retention: cfg.state_window().unwrap_or(RETENTION),
+            history_state: cfg.state_window(),
             ..Opts::default()
         },
     )

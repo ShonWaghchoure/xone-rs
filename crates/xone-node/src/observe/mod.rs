@@ -7,10 +7,12 @@
 //! items); one node per process is assumed.
 
 pub mod ethstats;
+pub mod health_webhook;
 pub mod logs;
 pub mod metrics;
 pub mod otlp;
 pub mod otlp_logs;
+pub mod otlp_metrics;
 #[cfg(feature = "profiling")]
 pub mod pprof;
 pub mod process;

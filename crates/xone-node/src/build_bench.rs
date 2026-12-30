@@ -402,6 +402,7 @@ pub fn run(core: &Core, o: &Opts) -> Result<Report, String> {
                 soft_gas_cap: 0,
                 base_fee,
                 max_sign_txs: 256,
+                ethereum_rules: spec.ethereum_rules,
                 fifo: false,
                 priority: Default::default(),
             };
@@ -431,6 +432,7 @@ pub fn run(core: &Core, o: &Opts) -> Result<Report, String> {
                         .collect(),
                     uncles: vec![],
                     withdrawals: spec.amsterdam.is_active(header.number).then(Vec::new),
+                    epoch_proof: None,
                 };
                 // a new fee recipient each time: the head trie keeps the root of a diff it was
                 // asked for, so the same diff again would cost no state-root work

@@ -55,6 +55,7 @@ pub struct Params {
     pub base_fee: Option<u128>,
     /// `2 * maxMasternodesV2` (`miner/worker.go:123-128`).
     pub max_sign_txs: usize,
+    pub ethereum_rules: bool,
     /// `--dev.order fifo`: account heads in arrival order (`Cand::seen`, then address)
     /// instead of by tip. Nonce order within an account and every admission check are unchanged.
     /// `false` on every public network.
@@ -118,15 +119,16 @@ struct Heap {
     rest: BTreeMap<Address, VecDeque<Cand>>,
     heads: BinaryHeap<Head>,
     fifo: bool,
+    xdc: bool,
 }
 
-fn tip(c: &Cand, base_fee: Option<u128>) -> Option<u128> {
+fn tip(c: &Cand, base_fee: Option<u128>, xdc: bool) -> Option<u128> {
     let Some(b) = base_fee else {
         return Some(c.tx.min_tip_value(None));
     };
     match c.tx.effective_tip(b) {
         // a special transaction at price 0 yields no tip (`ordering.go:42-52`); any other is refused
-        None => c.tx.is_special().then_some(0),
+        None => (xdc && c.tx.is_special()).then_some(0),
         Some(tip) => Some(tip),
     }
 }
@@ -143,13 +145,14 @@ fn head(addr: Address, cand: Cand, tip: u128) -> Head {
 }
 
 impl Heap {
-    fn new(pending: BTreeMap<Address, Vec<Cand>>, base_fee: Option<u128>, fifo: bool) -> Self {
+    fn new(pending: BTreeMap<Address, Vec<Cand>>, base_fee: Option<u128>, p: &Params) -> Self {
+        let (fifo, xdc) = (p.fifo, !p.ethereum_rules);
         let mut rest = BTreeMap::new();
         let mut heads = Vec::new();
         for (a, txs) in pending {
             let mut q: VecDeque<Cand> = txs.into();
             if let Some(first) = q.pop_front() {
-                if let Some(t) = tip(&first, base_fee) {
+                if let Some(t) = tip(&first, base_fee, xdc) {
                     heads.push(head(a, first, if fifo { 0 } else { t }));
                     rest.insert(a, q);
                 }
@@ -159,6 +162,7 @@ impl Heap {
             rest,
             heads: BinaryHeap::from(heads),
             fifo,
+            xdc,
         }
     }
 
@@ -181,7 +185,7 @@ impl Heap {
         };
         let a = h.key.addr;
         if let Some(next) = self.rest.get_mut(&a).and_then(VecDeque::pop_front) {
-            if let Some(t) = tip(&next, base_fee) {
+            if let Some(t) = tip(&next, base_fee, self.xdc) {
                 let t = if self.fifo { 0 } else { t };
                 self.heads.push(head(a, next, t));
                 return;
@@ -195,11 +199,12 @@ impl Heap {
 /// uninterrupted special run at the front moves; a special transaction behind a paid nonce stays.
 fn split_special(
     pending: BTreeMap<Address, Vec<Cand>>,
+    xdc: bool,
 ) -> (BTreeMap<Address, Vec<Cand>>, BTreeMap<Address, Vec<Cand>>) {
     let (mut special, mut normal) = (BTreeMap::new(), BTreeMap::new());
     for (a, txs) in pending {
         let (s, n): (Vec<Cand>, Vec<Cand>) = {
-            let k = txs.iter().take_while(|c| c.tx.is_special()).count();
+            let k = txs.iter().take_while(|c| xdc && c.tx.is_special()).count();
             let mut v = txs;
             let n = v.split_off(k);
             (v, n)
@@ -246,7 +251,7 @@ impl Skipped {
 impl<F: FnMut(&PoolTx) -> Commit> Fill<'_, F> {
     /// geth `commitTransactions`.
     fn run(&mut self, pending: BTreeMap<Address, Vec<Cand>>, fee: Option<u128>) {
-        let mut heap = Heap::new(pending, fee, self.p.fifo);
+        let mut heap = Heap::new(pending, fee, self.p);
         loop {
             if self.gas_left < TX_GAS {
                 return;
@@ -261,7 +266,7 @@ impl<F: FnMut(&PoolTx) -> Commit> Fill<'_, F> {
                 heap.pop();
                 continue;
             }
-            if t.tx.to == Some(xone_evm::route::BLOCK_SIGNERS) {
+            if !self.p.ethereum_rules && t.tx.to == Some(xone_evm::route::BLOCK_SIGNERS) {
                 let d = t.tx.data.as_ref();
                 let signed = d
                     .get(4..36)
@@ -314,7 +319,7 @@ pub fn select_counted<F: FnMut(&PoolTx) -> Commit>(
     p: &Params,
     commit: F,
 ) -> (Vec<Arc<PoolTx>>, Skipped) {
-    let (special, normal) = split_special(pending);
+    let (special, normal) = split_special(pending, !p.ethereum_rules);
     let mut f = Fill {
         p,
         commit,

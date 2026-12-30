@@ -363,3 +363,50 @@ The per-word charge of the `0x50` verify stays 6 gas per 32 bytes. The fixed lay
 - **Networks.** No network sets the row in this change, so every network keeps its gas: QNet (5051) has no `pqTxBlock` and runs only `0x0113` and `0x0115`; 5052 and 5053 are profile chains. The devnets 5052 to 5059 that set `pqTxBlock` are protected the same way, each once it passes `pqTxBlock` (5056 and 5059 have: `pqTxBlock` 1802). A devnet takes the measured gas and the addresses by naming a block after its head in its genesis and upgrading every node first; 5057 has no `0x0026` yet, so it needs the row to get it.
 - **ML-DSA-65 stays at 16,000** (it measures 18,000 to 19,000 here again): `0x0113` runs on QNet, so a new figure needs a fork row (owner).
 - The two figures sit above the EIP-8051 draft's own estimate for ML-DSA-87 (27,000) and the BEP-736 fixed 10,000 for ML-DSA-44. A producer-class run (Gate Q-7) can only raise or confirm them.
+
+## 11. WP v0.5 precompile gas schedule & per-row `gasIsPlaceholder` (21 Dec 2026)
+
+| Field | Value |
+|---|---|
+| Date | 2026-12-21 IST (UTC+5:30) |
+| Host | 8-vCPU Intel Xeon VM with AVX-512 and SHA-NI (Linux x86_64), load average 0.40 during runs |
+| Commit | public main of 21 Dec 2026 (`rust-toolchain.toml`), workspace release profile |
+| Command | `cargo test --release --locked --features pq-devnet -p xone-evm --test pq_verify_gas_bench -- --ignored --nocapture` (three fresh release runs, 1,000 paired rounds of 1 verify vs 8 ECRECOVER calls) |
+| Raw output | Reproduced directly via `crates/xone-evm/tests/pq_verify_gas_bench.rs` (deterministic seeds); non-SHA-NI ceiling rows from sections 9 and 10 (`labs/pq/results/2026-12-13/`) |
+
+| Scheme | ID | Paired runs 1 / 2 / 3 (gas at ECRECOVER rate) | Spread | Non-SHA-NI Xeon (sec 9/10) | WP v0.5 measured base gas |
+|---|---|---:|---:|---:|---:|
+| ML-DSA-44 (`0x0114`) | `0x0008` | 9,421 / 9,419 / 9,414 | 0.07 % | 12,224 -> 13,000 | **13,000** |
+| ML-DSA-65 (`0x0113`) | `0x0002` | 14,384 / 14,382 / 14,378 | 0.04 % | 19,126 -> 20,000 | **20,000** |
+| ML-DSA-87 (`0x0026`) | `0x0003` | 22,553 / 22,550 / 22,672 | 0.54 % | 29,259 -> 30,000 | **30,000** |
+| SLH-DSA-SHA2-128s (`0x0115`) | `0x0004` | 21,262 / 21,257 / 21,231 | 0.15 % | 104,552 -> 105,000 | **105,000** |
+| leanXMSS-2L16 (`0x0101`) | `0x0006` | 1,167 / 1,166 / 1,169 | 0.26 % | — | **5,000** (floored at `PQ_VERIFY_REJECT_GAS`) |
+
+- Conservative worst-host rounding (up to 1,000) protects non-SHA-NI validators from underpriced SLH-DSA-SHA2-128s and ML-DSA-65 verifies.
+- `pqFixedVerifyBlock` (5,400 on QNet 5051) keeps its existing behavior (`0x0026` at 30,000 and `0x0114` at 13,000, both `gasIsPlaceholder: false`), leaving already-final blocks bit-exact.
+- A dedicated fork row `pqMeasuredGasBlock` (set to `12,600` in the [QNet 5051 genesis](../../crates/xone-chainspec/genesis/qnet.json), and equal to `pqFixedVerifyBlock` = `5,400` on newly generated default networks) activates the measured WP v0.5 schedule on `0x0113` (16,000 -> 20,000), `0x0115` (60,000 -> 105,000), and `0x0101` (`0x0002` 16,000 -> 20,000, `0x0004` 60,000 -> 105,000, `0x0006` leanXMSS 25,000 -> 5,000) on both `revm` and `evm2`.
+- From `pqMeasuredGasBlock`, `0x0113` and `0x0115` report `gasIsPlaceholder: false`. Generic `0x0101` reports `gasIsPlaceholder: false` when only the 5 measured core schemes are enabled, and keeps `gasIsPlaceholder: true` while `pqVerifyExtendedBlock` also exposes placeholder-priced Falcon-512/1024 and unmeasured FIPS 205 extended sets.
+
+## 12. Extended SLH-DSA gas schedule from `pqExtendedMeasuredGasBlock` (21 Dec 2026)
+
+| Field | Value |
+|---|---|
+| Date | 2026-12-21 IST (UTC+5:30) |
+| Host | the section 9 server: Intel Xeon E-2236 at 3.40 GHz, 12 logical CPUs, avx2 present, sha_ni absent |
+| Harness | the section 9 `pcbench` harness (2,000 paired rounds of 1 verify against ECRECOVER per scheme), extended with the seven sets below; three release runs, 12:34:49 to 12:54:54 UTC (18:04 to 18:24 IST) |
+| Rule | highest of the three paired runs (median per-round ratio times 3,000), rounded up to 1,000 |
+
+| Scheme | ID | Placeholder base gas | Paired runs 1 / 2 / 3 (gas at ECRECOVER rate) | Highest | Measured base gas |
+|---|---|---:|---|---:|---:|
+| SLH-DSA-SHA2-128f | `0x000b` | 170,000 | 269,041 / 299,027 / 298,743 | 299,027 | **300,000** |
+| SLH-DSA-SHA2-192s | `0x000c` | 85,000 | 153,649 / 147,190 / 153,720 | 153,720 | **154,000** |
+| SLH-DSA-SHA2-192f | `0x000d` | 250,000 | 437,992 / 437,312 / 438,918 | 438,918 | **439,000** |
+| SLH-DSA-SHA2-256s | `0x000e` | 125,000 | 212,277 / 204,789 / 206,262 | 212,277 | **213,000** |
+| SLH-DSA-SHA2-256f | `0x000f` | 255,000 | 437,872 / 439,144 / 437,196 | 439,144 | **440,000** |
+| SLH-DSA-SHAKE-128f | `0x0011` | 170,000 | 447,857 / 444,475 / 446,506 | 447,857 | **448,000** |
+| SLH-DSA-SHAKE-192f | `0x0013` | 250,000 | 644,470 / 643,162 / 640,268 | 644,470 | **645,000** |
+
+- A dedicated fork row `pqExtendedMeasuredGasBlock` activates these seven prices on `0x0101` and on the PQ transaction verify. It is set to `14,400` on QNet 5051 (the 900-block epoch boundary `16 * 900`) and at `pqFixedVerifyBlock` = `5,400` on newly generated default networks. A genesis that omits the key keeps the placeholders.
+- Blocks before the row keep their earlier price, so replay stays bit-exact.
+- Falcon-512 (`0x0009`, 16,000) and Falcon-1024 (`0x000a`, 64,000) are not repriced and stay placeholders, so `0x0101` keeps `gasIsPlaceholder: true` while `pqVerifyExtendedBlock` is active.
+- Loss: the runs shared the host with other jobs (load average 10 to 15), and run 1 of SLH-DSA-SHA2-128f read about 10 % below runs 2 and 3; the highest-of-three rule takes the slower figure.

@@ -72,6 +72,7 @@ fn wide_balance_transactions_fall_back_to_revm_and_the_block_equals_revm() {
         ],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     let author = Address::repeat_byte(0x55);
 

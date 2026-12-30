@@ -62,6 +62,79 @@ impl RowSnap {
         })
     }
 
+    /// xpre/3: accounts and their slots in key order from `start` (and slot `from_slot` of it),
+    /// through account `end`, up to about `budget` uncompressed bytes. `None` when this view is
+    /// not the state at `root`.
+    pub fn state_chunk(
+        &self,
+        root: B256,
+        start: B256,
+        from_slot: Option<B256>,
+        end: B256,
+        budget: usize,
+    ) -> Option<xone_snap::chunks::ChunkBody> {
+        use std::ops::Bound;
+        use xone_snap::chunks::{ChunkAccount, ChunkBody};
+        if root != self.root {
+            return None;
+        }
+        let end_inc = end;
+        let mut body = ChunkBody::default();
+        let mut used = 0usize;
+        let mut first = true;
+        let mut cut = None;
+        let mut iter = self.view.accounts().range(start..=end_inc).peekable();
+        while let Some((h, acc)) = iter.next() {
+            let resume = if first && *h == start {
+                from_slot
+            } else {
+                None
+            };
+            first = false;
+            let mut row = ChunkAccount {
+                hash: *h,
+                account: acc.clone(),
+                slots_done: true,
+                slots: Vec::new(),
+            };
+            used += 48 + acc.slim_rlp().len();
+            if let Some(slots) = self.view.slots(h) {
+                let lo = resume.map_or(Bound::Unbounded, Bound::Included);
+                for (k, v) in slots.range((lo, Bound::Unbounded)) {
+                    if used > budget && !row.slots.is_empty() {
+                        row.slots_done = false;
+                        cut = Some((*h, Some(*k)));
+                        break;
+                    }
+                    used += 72;
+                    row.slots.push((*k, *v));
+                }
+            }
+            let unfinished = !row.slots_done;
+            body.accounts.push(row);
+            if unfinished {
+                break;
+            }
+            if used > budget {
+                if let Some((n, _)) = iter.peek() {
+                    cut = Some((**n, None));
+                }
+                break;
+            }
+        }
+        match cut {
+            Some((a, sl)) => {
+                body.next_account = a;
+                body.next_slot = sl;
+            }
+            None => {
+                body.done = true;
+                body.next_account = end;
+            }
+        }
+        Some(body)
+    }
+
     /// The account trie, built once per shared view.
     fn account_trie(&self) -> Arc<mpt::Trie> {
         let mut slot = self.acc_trie.lock().unwrap_or_else(PoisonError::into_inner);

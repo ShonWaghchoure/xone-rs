@@ -131,6 +131,7 @@ mod tests {
             transactions: vec![],
             uncles: vec![],
             withdrawals: Some(vec![]),
+            epoch_proof: None,
         };
         let raw = encode_block(&header, &body);
         let (back_h, back_b) = decode_block(&raw).expect("decode");
@@ -159,6 +160,7 @@ mod tests {
             transactions: vec![],
             uncles: vec![],
             withdrawals: Some(vec![item.clone()]),
+            epoch_proof: None,
         };
         let (back_h, back_b) = decode_block(&encode_block(&header, &body)).expect("decode");
         assert!(!back_h.is_ethereum_layout());

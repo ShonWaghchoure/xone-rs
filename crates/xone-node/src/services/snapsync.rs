@@ -36,7 +36,7 @@ use std::{
 
 use super::{
     gaprpc,
-    snapflight::{Cand, Sched},
+    snapflight::{Cand, Sched, StorageWindowTracker},
 };
 use alloy_primitives::{b256, keccak256, Address, Bytes, B256, U256};
 use alloy_rlp::Decodable;
@@ -56,18 +56,22 @@ use xone_net::{
 };
 use xone_primitives::Header;
 use xone_snap::{
+    chunks,
     client::{self, Backend, Fault, PeerError, PeerSource, StateStore, SyncError},
     codec::Message as Snap,
     preimage::{self, GetPreimages},
 };
 use xone_state::{system_contracts::validator_0x88, Account, StateRead};
+#[cfg(any(not(feature = "pq-devnet"), test))]
+use xone_sync::bootstrap::verify_anchor;
+#[cfg(feature = "pq-devnet")]
+use xone_sync::bootstrap::{verify_anchor_pq, AnchorSidecar, PqAnchorContext};
 use xone_sync::{
     bootstrap::{
         header_pool,
         manifest::{build_anchor, parse_pins, Side, SignRow},
         minimal::SNAP_SERVE_DEPTH,
-        plan_at, verify_anchor, walk_pins, Anchor, AnchorError, Class, Context, PinSource, PinWalk,
-        Walked,
+        plan_at, walk_pins, Anchor, AnchorError, Class, Context, PinSource, PinWalk, Walked,
     },
     store::{Block, Install, Record, StateRows, Store},
 };
@@ -86,10 +90,42 @@ use crate::{
 
 /// geth `fsMinFullBlocks` (`eth/downloader/downloader.go`): the pivot stands this far below the head.
 pub const PIVOT_DEPTH: u64 = 64;
+/// Fresher pivot depth on 3-chain-finalized XDC V2 chains (32 s behind head at 2 s/block,
+/// more than 5x past 3-chain finality), preserving extra state-retention runway per pivot.
+pub const PIVOT_DEPTH_V2: u64 = 16;
+
+/// How far below `top` the first pivot candidate stands for `spec`.
+pub(crate) fn pivot_depth(spec: &ChainSpec, top: u64) -> u64 {
+    if !spec.ethereum_rules
+        && spec
+            .xdpos
+            .v2
+            .as_ref()
+            .is_some_and(|v| top >= v.switch_block.saturating_add(PIVOT_DEPTH))
+    {
+        PIVOT_DEPTH_V2
+    } else {
+        PIVOT_DEPTH
+    }
+}
 /// Blocks below the first candidate searched for a pivot whose anchor verifies.
 const PIVOT_SEARCH: u64 = 64;
 /// How long to wait for peers before giving up.
 const PEER_WAIT: Duration = Duration::from_secs(120);
+
+/// Number of snap/1 peers `wait_peers` briefly settles for after the first snap/1 peer connects,
+/// so `pivot_pick` sees higher-rank peers instead of taking the first peer that finishes handshake.
+const PIVOT_SETTLE_PEERS: usize = 3;
+#[cfg(not(test))]
+const PIVOT_SETTLE_WAIT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const PIVOT_SETTLE_WAIT: Duration = Duration::from_millis(80);
+/// Bounded window during which a pivot wait prefers peers at or above the newest pin before
+/// falling back to an acceptable older pinned switch when every connected peer is behind.
+#[cfg(not(test))]
+const FRESH_PIN_WAIT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const FRESH_PIN_WAIT: Duration = Duration::from_millis(60);
 const ETH_TIMEOUT: Duration = Duration::from_secs(15);
 /// A server builds its snapshot of a root on the first request for it.
 const SNAP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -110,9 +146,10 @@ pub enum SnapSyncError {
     /// on mainnet the pin must name the pivot's switch; a walk from an older one is not offered.
     #[error("--snap.pin-chain is not allowed on XDC mainnet: pin the most recent epoch-switch block in --snap.pins")]
     PinChainMainnet,
-    /// QNet certifies its blocks with hybrid QCs from `pqConsensusBlock`, which the anchor check
-    /// cannot verify yet.
-    #[error("--syncmode snap is refused on QNet (chain 5051): snap cannot anchor on hybrid QCs yet. Use --syncmode full (the default there)")]
+    /// QNet certifies its blocks with hybrid QCs from `pqConsensusBlock`, which requires a build
+    /// with the `pq-devnet` feature to verify.
+    #[cfg(not(feature = "pq-devnet"))]
+    #[error("--syncmode snap is refused on QNet (chain 5051): verifying hybrid QCs requires a build with the pq-devnet feature")]
     HybridAnchor,
     /// `--snap.builtin-root` on a release that carries no root for the chain.
     #[error("--snap.builtin-root: this release carries no built-in epoch-switch root for chain {0}; pass --snap.pins <file>")]
@@ -132,7 +169,8 @@ pub enum SnapSyncError {
     /// The pivot is past the newest pinned epoch and the pins file was not refreshed: the sync stops
     /// instead of going on unverified. The text tells the operator what to do. `past_pins`: the
     /// pivot's epoch-switch block is above every pin, so the same file stops again on a restart
-    /// ([`STALE_PINS_EXIT_CODE`]); otherwise (a pin of the same number with another hash) another
+    /// ([`STALE_PINS_EXIT_CODE`], given only once no other snap/1 peer is left that could show a
+    /// pinned pivot); otherwise (a pin of the same number with another hash) another
     /// start may pass, and the exit status is 1. A pivot from a peer behind the newest pin is
     /// [`Self::BehindPins`], not this.
     #[error("{text}")]
@@ -212,6 +250,15 @@ pub enum SnapSyncError {
     /// It stays out of the pivot choice for [`NO_STATE_COOLDOWN`], across re-pivots.
     #[error("peer {}: {why}", short(.peer))]
     PivotState { peer: PeerId, why: String },
+    /// A re-pivot whose pivot block is not above the pivot already in use: the source peer's head
+    /// lags, or the chain did not advance. Not a fault of the peer: it does not cool down, and the
+    /// next try asks another snap/1 peer, or waits for a newer block.
+    #[error("peer {} offers pivot {pivot}, not above the pivot {floor} already in use; waiting for a newer pivot", short(.peer))]
+    PivotNotNewer {
+        peer: PeerId,
+        pivot: u64,
+        floor: u64,
+    },
     #[error("state: {0}")]
     State(#[from] SyncError),
     #[error("the account with key {0} holds more than 2^256 and no xOne peer (xpre/1) told its address; the executor needs the address of such an account, so this sync cannot continue")]
@@ -249,7 +296,9 @@ impl SnapSyncError {
         match self {
             Self::Stopped => 0,
             Self::NoUsableSource(_) => NO_SOURCE_EXIT_CODE,
-            Self::NoPivotPeer(_) | Self::FallbackFull(_) => NO_PEER_EXIT_CODE,
+            Self::NoPivotPeer(_) | Self::FallbackFull(_) | Self::PivotNotNewer { .. } => {
+                NO_PEER_EXIT_CODE
+            }
             Self::PinsStale {
                 past_pins: true, ..
             } => STALE_PINS_EXIT_CODE,
@@ -301,13 +350,51 @@ struct Counts {
     snap_bytes: u64,
 }
 
+const CHUNK_REFUSAL_WAIT: Duration = Duration::from_millis(250);
+const CHUNK_REFUSAL_MAX_WAIT: Duration = Duration::from_secs(2);
+const CHUNK_MAX_REFUSALS: u32 = 4;
+
+/// Records a transient empty xpre/3 chunk answer from `peer`: cools it with exponential backoff
+/// up to [`CHUNK_MAX_REFUSALS`] consecutive refusals, then blacklists it in `bad`.
+fn chunk_record_empty(
+    cool: &mut HashMap<PeerId, (u32, Instant)>,
+    bad: &mut std::collections::BTreeSet<PeerId>,
+    peer: PeerId,
+    now: Instant,
+) -> Option<Duration> {
+    // A wave of in-flight requests can all return empty while the peer is already cooling
+    // from the first refusal. Count that wave once, so one rate-limit burst cannot blacklist
+    // the peer.
+    if let Some(&(_, until)) = cool.get(&peer) {
+        if now < until {
+            return Some(until.saturating_duration_since(now));
+        }
+    }
+    let n = cool.get(&peer).map_or(0, |&(c, _)| c) + 1;
+    if n <= CHUNK_MAX_REFUSALS {
+        let wait = CHUNK_REFUSAL_WAIT
+            .saturating_mul(1 << (n - 1).min(4))
+            .min(CHUNK_REFUSAL_MAX_WAIT);
+        cool.insert(peer, (n, now + wait));
+        Some(wait)
+    } else {
+        cool.remove(&peer);
+        bad.insert(peer);
+        None
+    }
+}
+
 struct Drv<'a> {
     h: Handle,
     view: super::snapview::Handle,
     peers: Peers,
     events: Receiver<Event>,
+    /// Peer messages returned by `on_event` during `wait_peers` settle, replayed first by `next`.
+    pending: VecDeque<(PeerId, Eth)>,
     known: BTreeMap<PeerId, Peer>,
     next_id: u64,
+    /// Last request id issued for state downloads, retained across pivot moves.
+    request_id: u64,
     stop: &'a Shutdown,
     /// Faults per peer: the source is the snap/1 peer with the fewest.
     faults: Faults,
@@ -318,6 +405,8 @@ struct Drv<'a> {
     shard_ids: Vec<u64>,
     /// Who gets which snap request: the queue, the deadlines, the peers' measured speeds.
     sched: Sched,
+    /// Per-window storage-phase idle and peer-supply logger.
+    storage_window: StorageWindowTracker,
     /// The root of the last request: peers without data for it do not count as workers.
     root: Option<B256>,
     /// The last requests with their answers, shown with a proof fault.
@@ -328,12 +417,31 @@ struct Drv<'a> {
     dump: std::path::PathBuf,
     /// Set while the sync waits for its first snap/1 peer: discovery then looks for one harder.
     want_snap: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The node's net handle, used to retry a snap server that dropped us with `TooManyPeers`.
+    /// Absent in driver tests that do not start networking.
+    net: Option<super::net::NetHandle>,
     /// The pools of gap blocks already proven, by block and state root: a pivot that moves has the
     /// same gap blocks in its window again and its setup does not ask for them again.
     gap_pools: HashMap<(u64, B256), Vec<Address>>,
+    /// Proven post-quantum role-key maps by gap block and state root, reused across candidate pivots.
+    #[cfg(feature = "pq-devnet")]
+    pq_gaps: HashMap<(u64, B256), super::hist::PqGap>,
     /// epoch switches a `--snap.pin-chain` walk authenticated, each with the epoch switches walked
     /// to it from the operator or built-in pin: a re-pivot walks on from them.
     chained: BTreeMap<(u64, B256), u64>,
+    /// xpre/3 chunk peers whose chunk failed a check, timed out, disconnected or exceeded the
+    /// consecutive empty-answer bound in this download attempt. Cleared when the next attempt starts.
+    chunk_bad: std::collections::BTreeSet<PeerId>,
+    /// Per-peer backoff state for transient empty xpre/3 chunk answers: (consecutive_empty, ready_at).
+    chunk_cool: HashMap<PeerId, (u32, Instant)>,
+    /// The chunk peer that answered the last chunk request.
+    chunk_last: Option<PeerId>,
+    chunk_queue: VecDeque<xone_snap::chunks::GetStateChunks>,
+    chunk_flight: HashMap<u64, (PeerId, xone_snap::chunks::GetStateChunks, Instant)>,
+    chunk_answered_by: HashMap<u64, PeerId>,
+    chunk_inbox: VecDeque<(PeerId, u64, Bytes)>,
+    /// The next chunk peer to ask (round robin).
+    chunk_turn: usize,
     /// the bodies, receipts and sign rows of the last pivot window by block hash, each
     /// already checked against its header: a pivot that moves asks only for the blocks it adds.
     window_kept: HashMap<B256, (Body, Vec<Bytes>, Vec<SignRow>)>,
@@ -346,12 +454,198 @@ struct Drv<'a> {
     root_until: Option<(B256, u64)>,
     /// The root [`Self::root_until`] last moved away from.
     root_moved: Option<B256>,
+    /// `--snap.shard-build`: move the pivot forward before [`root_deadline`].
+    shard_build: bool,
+    /// `--snap.xpre3 on`: download with xpre/3 chunks when a peer shares that capability.
+    xpre3: bool,
+    /// The root and the unix second from which the pivot moves forward early
+    /// ([`root_refresh_at`]), while snap peers without xpre still serve it.
+    root_refresh: Option<(B256, u64)>,
+    /// The current pivot's `(state_root, block_number, block_hash)` for head-distance checks.
+    root_pivot: Option<(B256, u64, B256)>,
+    /// Next unix second at which to re-probe peer heads after keeping a pivot past the clock.
+    root_recheck: Option<u64>,
+    /// Number of bounded clock extensions granted to the current pivot.
+    root_extensions: u32,
+    /// Newest verified head observed for the current pivot.
+    root_last_head: Option<(u64, B256)>,
+    /// Reason recorded when the clock/distance check moves away from the current pivot.
+    last_move_reason: Option<PivotMoveReason>,
+    /// Bounded copy of the last verified header run for incremental reuse across pivot moves.
+    header_cache: BTreeMap<u64, Header>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootClock {
+    Keep,
+    XpreOnly,
+    Move,
+}
+
+/// Legacy snap peers may drop a pivot root after [`root_deadline`]. If an xpre peer is
+/// connected, that root stays: snap peers without xpre still get its requests until one
+/// answers empty, and then it is not asked for that root again. The pivot moves
+/// only when no xpre peer can serve it.
+fn root_clock_decision(moved: bool, deadline_passed: bool, legacy: bool, xpre: bool) -> RootClock {
+    if moved {
+        return RootClock::Move;
+    }
+    if !deadline_passed || !legacy {
+        return RootClock::Keep;
+    }
+    if xpre {
+        RootClock::XpreOnly
+    } else {
+        RootClock::Move
+    }
 }
 
 /// Blocks before geth drops a pivot root at which the pivot moves: geth keeps
 /// [`SNAP_SERVE_DEPTH`] layers, and a root whose block is older than that is answered empty, or
 /// not at all by a peer still busy with an earlier request.
 const ROOT_MARGIN: u64 = 8;
+
+/// Blocks before [`root_deadline`] at which `--snap.shard-build` moves the pivot forward, so the
+/// ranges still to download are asked for at the new root and the heal pass stays small.
+const ROOT_REFRESH_LEAD: u64 = 16;
+
+/// Verified block distance above the pivot at which early refresh moves the pivot forward.
+const ROOT_REFRESH_DISTANCE: u64 = SNAP_SERVE_DEPTH.saturating_sub(ROOT_MARGIN + ROOT_REFRESH_LEAD);
+
+/// Verified block distance above the pivot at which the retention deadline moves the pivot.
+const ROOT_DEADLINE_DISTANCE: u64 = SNAP_SERVE_DEPTH.saturating_sub(ROOT_MARGIN);
+
+/// Maximum wall time spent probing snap peers for their current heads during a distance check.
+const HEAD_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Interval in seconds before re-probing peer heads after keeping a pivot by block distance.
+const HEAD_RECHECK_SECS: u64 = 10;
+
+/// Maximum block spread allowed between agreeing peer heads before falling back to the clock.
+const HEAD_DISAGREE_SPAN: u64 = 32;
+
+/// Maximum number of clock extensions per pivot so a false low head cannot hold a pivot forever.
+const MAX_CLOCK_EXTENSIONS: u32 = 60;
+
+/// Maximum number of verified headers retained in memory for reuse across pivot moves.
+const MAX_CACHED_HEADERS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PivotMoveReason {
+    BlockDistance {
+        head: u64,
+        pivot: u64,
+        threshold: u64,
+    },
+    ClockFallback(&'static str),
+    Unavailable,
+}
+
+impl std::fmt::Display for PivotMoveReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::BlockDistance {
+                head,
+                pivot,
+                threshold,
+            } => write!(
+                f,
+                "block_distance (head {head} - pivot {pivot} = {} >= {threshold})",
+                head.saturating_sub(pivot)
+            ),
+            Self::ClockFallback(why) => write!(f, "clock_fallback ({why})"),
+            Self::Unavailable => write!(f, "unavailable (peers dropped state)"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DistanceDecision {
+    Keep { head: u64, distance: u64 },
+    Move(PivotMoveReason),
+}
+
+/// Pure block-distance decision used once a wall-clock retention threshold is reached.
+/// Keeps the pivot while verified peer heads agree and remain below `threshold` blocks above
+/// `pivot`, subject to `MAX_CLOCK_EXTENSIONS`. Falls back conservatively to moving when no
+/// verified head is available, peers disagree, or the extension bound is reached.
+fn evaluate_pivot_distance(
+    pivot: u64,
+    threshold: u64,
+    heads: &[(u64, B256)],
+    branch_conflict: bool,
+    extensions: u32,
+) -> DistanceDecision {
+    if branch_conflict {
+        return DistanceDecision::Move(PivotMoveReason::ClockFallback(
+            "peer heads disagree on branch",
+        ));
+    }
+    let (Some(min_head), Some(max_head)) = (
+        heads.iter().map(|h| h.0).min(),
+        heads.iter().map(|h| h.0).max(),
+    ) else {
+        return DistanceDecision::Move(PivotMoveReason::ClockFallback("no verified peer head"));
+    };
+    let distance = max_head.saturating_sub(pivot);
+    if distance >= threshold {
+        return DistanceDecision::Move(PivotMoveReason::BlockDistance {
+            head: max_head,
+            pivot,
+            threshold,
+        });
+    }
+    if max_head.saturating_sub(min_head) > HEAD_DISAGREE_SPAN {
+        return DistanceDecision::Move(PivotMoveReason::ClockFallback("peer heads disagree"));
+    }
+    if extensions >= MAX_CLOCK_EXTENSIONS {
+        return DistanceDecision::Move(PivotMoveReason::ClockFallback("extension bound reached"));
+    }
+    DistanceDecision::Keep {
+        head: max_head,
+        distance,
+    }
+}
+
+/// Returns the highest overlapping block number `overlap` when `cache` holds a contiguous
+/// verified run covering `lo..=overlap`, or `None` when a full download is required.
+fn reuse_header_range(cache: &BTreeMap<u64, Header>, lo: u64, top: u64) -> Option<u64> {
+    let (&cache_lo, _) = cache.first_key_value()?;
+    let (&cache_hi, _) = cache.last_key_value()?;
+    if cache_lo > lo || cache_hi < lo {
+        return None;
+    }
+    let overlap = cache_hi.min(top);
+    let expected = usize::try_from(overlap - lo + 1).ok()?;
+    if cache.range(lo..=overlap).count() != expected {
+        return None;
+    }
+    Some(overlap)
+}
+
+/// Updates `cache` with at most the newest `cap` headers from `headers`.
+fn update_header_cache(
+    cache: &mut BTreeMap<u64, Header>,
+    headers: &BTreeMap<u64, Header>,
+    cap: usize,
+) {
+    cache.clear();
+    if cap == 0 || headers.is_empty() {
+        return;
+    }
+    let skip = headers.len().saturating_sub(cap);
+    for (&n, h) in headers.iter().skip(skip) {
+        cache.insert(n, h.clone());
+    }
+}
+
+/// The unix second from which a pivot with block time `ts` moves forward early: [`ROOT_REFRESH_LEAD`]
+/// blocks before [`root_deadline`]. `None` where [`root_deadline`] is `None`.
+fn root_refresh_at(spec: &ChainSpec, ts: u64) -> Option<u64> {
+    let period = spec.xdpos.period;
+    (!spec.ethereum_rules && period > 0)
+        .then(|| ts + SNAP_SERVE_DEPTH.saturating_sub(ROOT_MARGIN + ROOT_REFRESH_LEAD) * period)
+}
 
 /// The unix second from which a pivot with block time `ts` is past what geth peers keep, less
 /// [`ROOT_MARGIN`] blocks. XDPoS networks only (a fixed block period); `None` on Ethereum rules,
@@ -451,6 +745,14 @@ fn bad(peer: &PeerId, why: impl std::fmt::Display) -> SnapSyncError {
 }
 
 impl Drv<'_> {
+    /// Records a snap server that dropped us with `TooManyPeers` so discovery retries it with
+    /// backoff, using the listen address saved at the last handshake.
+    fn note_snap_too_many(&self, peer: PeerId) {
+        if let Some(net) = &self.net {
+            net.note_snap_too_many(peer);
+        }
+    }
+
     fn on_event(&mut self, ev: Event) -> Option<(PeerId, Eth)> {
         match ev {
             Event::Connected {
@@ -489,10 +791,26 @@ impl Drv<'_> {
                         since: Instant::now(),
                     },
                 );
+                if self.has(&peer, Sub::Snap) {
+                    let n = self.known.keys().filter(|p| self.has(p, Sub::Snap)).count();
+                    eprintln!("snap: peers: connected={n}");
+                }
                 None
             }
-            Event::Disconnected { peer } => {
+            Event::Disconnected { peer, reason } => {
+                let was_snap = self.has(&peer, Sub::Snap);
                 self.known.remove(&peer);
+                if was_snap {
+                    let n = self.known.keys().filter(|p| self.has(p, Sub::Snap)).count();
+                    eprintln!(
+                        "snap: peer {} lost: {} (connected={n})",
+                        short(&peer),
+                        xone_net::peers::meter::reason_label(reason)
+                    );
+                    if reason == xone_net::rlpx::DisconnectReason::TooManyPeers {
+                        self.note_snap_too_many(peer);
+                    }
+                }
                 None
             }
             // geth-XDC asks every new peer for its required block (Apothem 83665617) and drops one
@@ -507,11 +825,16 @@ impl Drv<'_> {
                 None
             }
             Event::Message { peer, msg, .. } => Some((peer, msg)),
+            #[cfg(feature = "pq-devnet")]
+            Event::RetainedSidecarRequest { .. } => None,
         }
     }
 
     /// The next message of a peer before `until`; `None` at the deadline.
     fn next(&mut self, until: Instant) -> R<Option<(PeerId, Eth)>> {
+        if let Some(m) = self.pending.pop_front() {
+            return Ok(Some(m));
+        }
         loop {
             if self.stop.is_requested() {
                 return Err(SnapSyncError::Stopped);
@@ -581,6 +904,32 @@ impl Drv<'_> {
             std::sync::atomic::Ordering::Relaxed,
         );
         waited?;
+        if self.source().is_some() {
+            let settle_until = (Instant::now() + PIVOT_SETTLE_WAIT).min(until);
+            while self.known.keys().filter(|p| self.has(p, Sub::Snap)).count() < PIVOT_SETTLE_PEERS
+            {
+                if self.stop.is_requested() {
+                    return Err(SnapSyncError::Stopped);
+                }
+                let left = settle_until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let step = left.min(Duration::from_millis(50));
+                match self
+                    .h
+                    .block_on(async { timeout(step, self.events.recv()).await })
+                {
+                    Err(_) => {}
+                    Ok(None) => return Err(SnapSyncError::Io("the net service stopped".into())),
+                    Ok(Some(ev)) => {
+                        if let Some(m) = self.on_event(ev) {
+                            self.pending.push_back(m);
+                        }
+                    }
+                }
+            }
+        }
         if hunting && self.source().is_some() {
             let first = first.unwrap_or_else(|| began.elapsed()).as_secs();
             let total = began.elapsed().as_secs();
@@ -637,9 +986,163 @@ impl Drv<'_> {
         }
     }
 
-    /// whether `root` is the pivot root and past [`root_deadline`] while a geth peer (a snap
-    /// peer that is not xOne, which keeps only [`SNAP_SERVE_DEPTH`] layers) serves the download.
-    /// Logs the first time.
+    /// Probes connected snap peers for their current verified heads with a small header request
+    /// starting at the pivot (or last verified head), preserving any unrelated messages in
+    /// `self.pending`, and decides whether to keep or move the pivot.
+    fn check_pivot_distance(&mut self, root: B256, threshold: u64) -> DistanceDecision {
+        let Some((r, pivot_num, pivot_hash)) = self.root_pivot else {
+            return DistanceDecision::Move(PivotMoveReason::ClockFallback(
+                "no pivot block recorded",
+            ));
+        };
+        if r != root {
+            return DistanceDecision::Move(PivotMoveReason::ClockFallback("pivot block mismatch"));
+        }
+        let (start_num, start_hash) = self.root_last_head.unwrap_or((pivot_num, pivot_hash));
+        // Without request ids a late answer to an earlier request cannot be told from the
+        // probe's own answer, so only peers whose eth version carries request ids are asked.
+        let peers: Vec<PeerId> = self
+            .known
+            .keys()
+            .filter(|p| self.has(p, Sub::Snap) && self.framed(p))
+            .copied()
+            .take(4)
+            .collect();
+        if peers.is_empty() {
+            return DistanceDecision::Move(PivotMoveReason::ClockFallback(
+                "no snap peers with request ids",
+            ));
+        }
+        let mut inflight: Vec<(PeerId, u64)> = Vec::new();
+        for peer in peers {
+            let sent = self.eth_send(peer, |id| Eth::GetBlockHeaders {
+                id,
+                query: GetHeaders {
+                    origin: Origin::Number(start_num),
+                    amount: HEADERS,
+                    skip: 0,
+                    reverse: false,
+                },
+            });
+            if let Ok(Some(id)) = sent {
+                inflight.push((peer, id));
+            }
+        }
+        let mut verified: Vec<(u64, B256)> = Vec::new();
+        let mut seen_hashes: HashMap<u64, B256> = HashMap::new();
+        let mut branch_conflict = false;
+        let until = Instant::now() + HEAD_PROBE_TIMEOUT;
+        while !inflight.is_empty() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.stop.is_requested() {
+                break;
+            }
+            let step = left.min(Duration::from_millis(200));
+            let ev = self
+                .h
+                .block_on(async { timeout(step, self.events.recv()).await });
+            let Ok(Some(ev)) = ev else {
+                continue;
+            };
+            let Some((from, msg)) = self.on_event(ev) else {
+                continue;
+            };
+            let matched = match &msg {
+                Eth::BlockHeaders { id, .. } => inflight
+                    .iter()
+                    .position(|(p, req_id)| *p == from && *id == Some(*req_id)),
+                _ => None,
+            };
+            let Some(idx) = matched else {
+                self.pending.push_back((from, msg));
+                continue;
+            };
+            inflight.swap_remove(idx);
+            let Eth::BlockHeaders { headers, .. } = msg else {
+                continue;
+            };
+            if headers.is_empty() {
+                continue;
+            }
+            let first = &headers[0];
+            if first.number != start_num || first.hash() != start_hash {
+                continue;
+            }
+            let mut linked = true;
+            let mut prev_num = first.number;
+            let mut prev_hash = first.hash();
+            for h in headers.iter().skip(1) {
+                if h.number != prev_num + 1 || h.parent_hash != prev_hash {
+                    linked = false;
+                    break;
+                }
+                prev_num = h.number;
+                prev_hash = h.hash();
+            }
+            if !linked {
+                continue;
+            }
+            for h in &headers {
+                let hh = h.hash();
+                if let Some(&old) = seen_hashes.get(&h.number) {
+                    if old != hh {
+                        branch_conflict = true;
+                    }
+                } else {
+                    seen_hashes.insert(h.number, hh);
+                }
+            }
+            verified.push((prev_num, prev_hash));
+        }
+        let decision = evaluate_pivot_distance(
+            pivot_num,
+            threshold,
+            &verified,
+            branch_conflict,
+            self.root_extensions,
+        );
+        if let DistanceDecision::Keep { head, .. } = decision {
+            if let Some(&(_, hh)) = verified.iter().find(|(n, _)| *n == head) {
+                self.root_last_head = Some((head, hh));
+            }
+            self.root_extensions = self.root_extensions.saturating_add(1);
+            self.root_recheck = Some(now() + HEAD_RECHECK_SECS);
+        }
+        decision
+    }
+
+    /// What to do with a request for `root` under the retention clock of snap peers without xpre.
+    fn root_clock(&mut self, root: B256) -> RootClock {
+        if self.root_moved == Some(root) {
+            return RootClock::Move;
+        }
+        let Some((r, until)) = self.root_until else {
+            return RootClock::Keep;
+        };
+        if r != root || now() < until {
+            return RootClock::Keep;
+        }
+        let cands = self.cands();
+        let legacy = cands.iter().any(|c| (c.snap1 || c.snap2) && !c.xpre);
+        let xpre = cands.iter().any(|c| (c.snap1 || c.snap2) && c.xpre);
+        let base = root_clock_decision(false, true, legacy, xpre);
+        if base != RootClock::Move {
+            return base;
+        }
+        if self.root_recheck.is_some_and(|t| now() < t) {
+            return RootClock::Keep;
+        }
+        match self.check_pivot_distance(root, ROOT_DEADLINE_DISTANCE) {
+            DistanceDecision::Keep { .. } => RootClock::Keep,
+            DistanceDecision::Move(reason) => {
+                self.last_move_reason = Some(reason);
+                RootClock::Move
+            }
+        }
+    }
+
+    /// Whether `root` is the pivot root and past retention while a legacy snap peer serves the
+    /// download. Logs the first time with the move reason.
     fn root_expired(&mut self, root: B256) -> bool {
         if self.root_moved == Some(root) {
             return true;
@@ -653,12 +1156,60 @@ impl Drv<'_> {
         if !self.cands().iter().any(|c| (c.snap1 || c.snap2) && !c.xpre) {
             return false;
         }
+        let reason = self
+            .last_move_reason
+            .unwrap_or(PivotMoveReason::ClockFallback("deadline reached"));
         eprintln!(
-            "snap: root {root} is past what geth peers keep by the clock ({} s); moving the pivot before they drop it",
+            "snap: root {root} moving pivot ({reason}; {} s past clock deadline)",
             now().saturating_sub(until)
         );
+        self.last_move_reason = Some(reason);
         self.root_until = None;
+        self.root_recheck = None;
         self.root_moved = Some(root);
+        true
+    }
+
+    /// `--snap.shard-build`: before the pivot root reaches [`root_deadline`], checks actual block
+    /// distance when the clock threshold passes and moves the pivot forward when peers without
+    /// xpre are near dropping it. Requests queued or in flight for the old root finish as
+    /// unavailable, so the download ends with `SyncError::Unavailable` and the re-pivot loop takes
+    /// a newer pivot (forward only) over the rows it holds.
+    fn refresh_root_early(&mut self, root: B256) -> bool {
+        if !self.shard_build || self.root_moved == Some(root) {
+            return false;
+        }
+        let Some((r, at)) = self.root_refresh else {
+            return false;
+        };
+        if r != root || now() < at {
+            return false;
+        }
+        if let Some((u, until)) = self.root_until {
+            if u == root && now() >= until {
+                return false;
+            }
+        }
+        let cands = self.cands();
+        let legacy = cands.iter().any(|c| (c.snap1 || c.snap2) && !c.xpre);
+        let xpre = cands.iter().any(|c| (c.snap1 || c.snap2) && c.xpre);
+        if root_clock_decision(false, true, legacy, xpre) != RootClock::Move {
+            return false;
+        }
+        if self.root_recheck.is_some_and(|t| now() < t) {
+            return false;
+        }
+        let reason = match self.check_pivot_distance(root, ROOT_REFRESH_DISTANCE) {
+            DistanceDecision::Keep { .. } => return false,
+            DistanceDecision::Move(reason) => reason,
+        };
+        eprintln!("snap: root {root} moving pivot early ({reason})");
+        self.last_move_reason = Some(reason);
+        self.root_refresh = None;
+        self.root_until = None;
+        self.root_recheck = None;
+        self.root_moved = Some(root);
+        self.sched.fail_all(PeerError::Unavailable);
         true
     }
 
@@ -666,25 +1217,75 @@ impl Drv<'_> {
         self.source().ok_or(SnapSyncError::NoSnap(Duration::ZERO))
     }
 
-    /// The peer whose head a pivot is taken from: a snap peer that is not cooling down,
-    /// the best head by Status rank first (see [`pivot_pick`]).
+    /// The peer whose head a pivot is taken from: a snap peer that is not cooling down, among
+    /// those that offered a pivot not above the floor the fewest times since the last accepted
+    /// pivot, the best head by Status rank first (see [`pivot_pick`]).
     fn pivot_src(&self) -> Option<PeerId> {
         let now = Instant::now();
-        pivot_pick(
-            self.known
+        let pick = |skip: &HashSet<PeerId>| {
+            let behind = |id: &PeerId| self.pivot.behind.get(id).copied().unwrap_or(0);
+            let peers: Vec<(PeerId, u64, bool)> = self
+                .known
                 .iter()
-                .filter(|(id, _)| self.has(id, Sub::Snap))
-                .map(|(id, p)| {
-                    let cooling = self.pivot.cooling(id, now);
-                    (*id, p.rank, cooling)
-                }),
-        )
+                .filter(|(id, _)| self.has(id, Sub::Snap) && !skip.contains(*id))
+                .map(|(id, p)| (*id, p.rank, self.pivot.cooling(id, now)))
+                .collect();
+            // a peer that offered a pivot that did not advance is asked again only after the
+            // snap/1 peers that did so fewer times
+            let fewest = peers.iter().filter(|p| !p.2).map(|p| behind(&p.0)).min()?;
+            pivot_pick(
+                peers
+                    .iter()
+                    .filter(|p| p.2 || behind(&p.0) == fewest)
+                    .copied(),
+            )
+        };
+        if self.pivot.past.by.is_empty() {
+            return pick(&HashSet::new());
+        }
+        let same_group = self
+            .peers
+            .snapshot()
+            .iter()
+            .filter(|p| self.pivot.past.has_group(&network_group(p)))
+            .map(|p| p.id)
+            .collect();
+        pick(&same_group).or_else(|| pick(&HashSet::new()))
+    }
+
+    fn past_pins_stop(&self, wait_over: bool) -> Option<SnapSyncError> {
+        let now = Instant::now();
+        let snap: Vec<(PeerId, bool)> = self
+            .known
+            .keys()
+            .filter(|p| self.has(p, Sub::Snap))
+            .map(|p| (*p, self.pivot.cooling(p, now)))
+            .collect();
+        self.pivot.past_pins_stop(&snap, wait_over)
+    }
+
+    fn after_pivot_fault(&mut self, pause: Duration) -> R<()> {
+        let none = self.pivot_src().is_none();
+        self.want_snap
+            .store(none, std::sync::atomic::Ordering::Relaxed);
+        self.idle(pause)?;
+        self.past_pins_stop(false).map_or(Ok(()), Err)
     }
 
     /// Takes the events of the net service for `dur`: peers that connect meanwhile become known.
     fn idle(&mut self, dur: Duration) -> R<()> {
         let until = Instant::now() + dur;
-        while self.next(until)?.is_some() {}
+        while let Some((from, m)) = self.next(until)? {
+            if let Eth::Sub { sub, code, body } = m {
+                if !sub.is_request(code) && matches!(sub, Sub::Snap | Sub::Snap2) {
+                    self.on_snap(from, sub, code, &body);
+                    self.pump();
+                } else if sub.is_xpre() && !sub.is_request(code) && code >= chunks::GET_STATE_CHUNKS
+                {
+                    self.chunk_inbox.push_back((from, code, body));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -842,6 +1443,9 @@ impl Drv<'_> {
                 eprintln!("snap: send to {} failed: {e}", short(&peer));
                 PeerError::Disconnected
             })?;
+        if !matches!(sub, Sub::Snap | Sub::Snap2) {
+            self.pump();
+        }
         let until = Instant::now() + SNAP_TIMEOUT;
         loop {
             let next = self.next(until).map_err(|_| PeerError::Disconnected)?;
@@ -860,12 +1464,21 @@ impl Drv<'_> {
             else {
                 continue;
             };
-            if from != peer || s != sub || s.is_request(c) {
+            let same = s == sub || (s.is_xpre() && sub.is_xpre());
+            if !same && !s.is_request(c) && matches!(s, Sub::Snap | Sub::Snap2) {
+                self.on_snap(from, s, c, &body);
+                self.pump();
+                continue;
+            }
+            if from != peer || !same || s.is_request(c) {
                 continue;
             }
             let got = match sub {
                 Sub::Snap | Sub::Snap2 => Snap::decode(c, &body).map(|m| m.id()).ok(),
-                Sub::Xpre => preimage::Message::decode(c, &body).map(|m| m.id()).ok(),
+                Sub::Xpre | Sub::Xpre3 if c >= chunks::GET_STATE_CHUNKS => {
+                    chunks::Message::decode(c, &body).map(|m| m.id()).ok()
+                }
+                Sub::Xpre | Sub::Xpre3 => preimage::Message::decode(c, &body).map(|m| m.id()).ok(),
             };
             if got == Some(id) {
                 self.n.snap_bytes += u64::try_from(body.len()).unwrap_or(0);
@@ -875,7 +1488,198 @@ impl Drv<'_> {
     }
 }
 
+/// Maximum concurrent xpre/3 chunk requests kept in flight per eligible peer.
+/// Stays below server `Limits::chunks().per_peer` (4) so concurrent bytecode requests keep headroom.
+const CHUNK_PEER_INFLIGHT: usize = 3;
+
 impl Drv<'_> {
+    fn dispatch_chunks(&mut self) {
+        while self.chunk_queue.front().is_some() {
+            let now = Instant::now();
+            let mut counts: HashMap<PeerId, usize> = HashMap::new();
+            for (p, _, _) in self.chunk_flight.values() {
+                *counts.entry(*p).or_insert(0) += 1;
+            }
+            let mut candidates: Vec<(usize, PeerId)> = self
+                .known
+                .keys()
+                .copied()
+                .filter(|p| self.chunk_peer_ok(p))
+                .filter(|p| {
+                    self.chunk_cool
+                        .get(p)
+                        .is_none_or(|&(_, until)| now >= until)
+                })
+                .filter_map(|p| {
+                    let c = counts.get(&p).copied().unwrap_or(0);
+                    (c < CHUNK_PEER_INFLIGHT).then_some((c, p))
+                })
+                .collect();
+            candidates.sort();
+            let Some((_, peer)) = candidates.first().copied() else {
+                break;
+            };
+            let Some(req) = self.chunk_queue.pop_front() else {
+                break;
+            };
+            let m = xone_snap::chunks::Message::Get(req.clone());
+            let encoded = m.encode();
+            self.n.snap_bytes += u64::try_from(encoded.len()).unwrap_or(0);
+            let sent = self.peers.send(
+                &peer,
+                Eth::Sub {
+                    sub: Sub::Xpre3,
+                    code: m.code(),
+                    body: encoded.into(),
+                },
+            );
+            if sent.is_err() {
+                self.chunk_cool.remove(&peer);
+                self.chunk_bad.insert(peer);
+                self.chunk_queue.push_front(req);
+                continue;
+            }
+            let req_id = req.id;
+            self.chunk_flight
+                .insert(req_id, (peer, req, Instant::now() + SNAP_TIMEOUT));
+        }
+    }
+
+    fn handle_chunk_reply(
+        &mut self,
+        from: PeerId,
+        code: u64,
+        body: &Bytes,
+    ) -> Option<(u64, Result<xone_snap::chunks::StateChunks, PeerError>)> {
+        let Ok(xone_snap::chunks::Message::Answer(a)) =
+            xone_snap::chunks::Message::decode(code, body)
+        else {
+            return None;
+        };
+        let req_id = a.id;
+        let (peer, req, _) = self.chunk_flight.remove(&req_id)?;
+        if peer != from {
+            self.chunk_flight
+                .insert(req_id, (peer, req, Instant::now() + SNAP_TIMEOUT));
+            return None;
+        }
+        self.n.snap_bytes += u64::try_from(body.len()).unwrap_or(0);
+        if a.is_empty() {
+            chunk_record_empty(
+                &mut self.chunk_cool,
+                &mut self.chunk_bad,
+                peer,
+                Instant::now(),
+            );
+            if self.known.keys().any(|id| self.chunk_peer_ok(id)) {
+                self.chunk_queue.push_front(req);
+                self.dispatch_chunks();
+                return None;
+            }
+            return Some((req_id, Ok(a)));
+        }
+        self.chunk_cool.remove(&peer);
+        self.chunk_answered_by.insert(req_id, peer);
+        self.dispatch_chunks();
+        Some((req_id, Ok(a)))
+    }
+
+    fn poll_chunks(&mut self) -> Option<(u64, Result<xone_snap::chunks::StateChunks, PeerError>)> {
+        loop {
+            self.dispatch_chunks();
+            while let Some((from, code, body)) = self.chunk_inbox.pop_front() {
+                if let Some(res) = self.handle_chunk_reply(from, code, &body) {
+                    return Some(res);
+                }
+            }
+            let now = Instant::now();
+            let lost_id = self.chunk_flight.iter().find_map(|(&id, (p, _, dl))| {
+                if !self.known.contains_key(p) {
+                    Some((id, PeerError::Disconnected))
+                } else if now >= *dl {
+                    Some((id, PeerError::Timeout))
+                } else {
+                    None
+                }
+            });
+            if let Some((id, err)) = lost_id {
+                if let Some((p, req, _)) = self.chunk_flight.remove(&id) {
+                    self.chunk_cool.remove(&p);
+                    self.chunk_bad.insert(p);
+                    if self.known.keys().any(|k| self.chunk_peer_ok(k)) {
+                        self.chunk_queue.push_front(req);
+                        continue;
+                    }
+                    return Some((id, Err(err)));
+                }
+            }
+            if self.chunk_flight.is_empty() {
+                let req = self.chunk_queue.front()?;
+                let next_ready = self
+                    .known
+                    .keys()
+                    .copied()
+                    .filter(|p| self.chunk_peer_ok(p))
+                    .filter_map(|p| self.chunk_cool.get(&p).map(|&(_, until)| until))
+                    .min();
+                let Some(until) = next_ready else {
+                    let id = req.id;
+                    self.chunk_queue.pop_front();
+                    return Some((id, Err(PeerError::Unavailable)));
+                };
+                let wait = until
+                    .saturating_duration_since(now)
+                    .min(CHUNK_REFUSAL_MAX_WAIT);
+                if !wait.is_zero() && self.idle(wait).is_err() {
+                    let id = self.chunk_queue.pop_front().map_or(0, |r| r.id);
+                    return Some((id, Err(PeerError::Disconnected)));
+                }
+                continue;
+            }
+            let earliest = self
+                .chunk_flight
+                .values()
+                .map(|(_, _, dl)| *dl)
+                .min()
+                .unwrap_or_else(|| now + SNAP_TIMEOUT);
+            let next = match self.next(earliest) {
+                Ok(n) => n,
+                Err(_) => {
+                    let id = self.chunk_flight.keys().next().copied().unwrap_or(0);
+                    self.chunk_flight.remove(&id);
+                    return Some((id, Err(PeerError::Disconnected)));
+                }
+            };
+            let Some((from, m)) = next else {
+                continue;
+            };
+            let Eth::Sub { sub, code, body } = m else {
+                continue;
+            };
+            if matches!(sub, Sub::Snap | Sub::Snap2) && !sub.is_request(code) {
+                self.on_snap(from, sub, code, &body);
+                continue;
+            }
+            if sub.is_xpre() && !sub.is_request(code) && code >= xone_snap::chunks::GET_STATE_CHUNKS
+            {
+                if let Some(res) = self.handle_chunk_reply(from, code, &body) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+}
+
+impl Drv<'_> {
+    /// A connected peer that shares xpre/3 and gave no bad or empty chunk in this run.
+    fn chunk_peer_ok(&self, p: &PeerId) -> bool {
+        !self.chunk_bad.contains(p)
+            && self
+                .known
+                .get(p)
+                .is_some_and(|k| k.subs.iter().any(|s| s.is_xpre3()))
+    }
+
     /// The connected peers as the scheduler sees them.
     fn cands(&self) -> Vec<Cand> {
         self.known
@@ -890,10 +1694,31 @@ impl Drv<'_> {
             .collect()
     }
 
+    /// Tells the scheduler whether the current root goes to xpre peers only, before it assigns
+    /// or hedges. A root that changed clears the restriction of the root before it.
+    fn sync_xpre_only(&mut self) {
+        let Some(root) = self.root else {
+            self.sched.set_xpre_only(None);
+            return;
+        };
+        match self.root_clock(root) {
+            RootClock::XpreOnly => self.sched.set_xpre_only(Some(root)),
+            // the pivot moves away from this root on the next submit; until then its requests
+            // still go to xpre peers only, and end unavailable once none is left
+            RootClock::Move => {}
+            RootClock::Keep => self.sched.set_xpre_only(None),
+        }
+    }
+
     /// Sends what the scheduler gives to idle peers.
     fn pump(&mut self) {
+        self.sync_xpre_only();
         let cands = self.cands();
-        for (peer, req) in self.sched.assign(Instant::now(), &cands) {
+        let mut sends = self.sched.assign(Instant::now(), &cands);
+        // nothing queued and a peer idle: a storage request that a slow peer has held for
+        // `HEDGE_AFTER` goes to an idle peer as well, and the first answer finishes it
+        sends.extend(self.sched.hedge(Instant::now(), &cands));
+        for (peer, req) in sends {
             let c = &mut self.n;
             match req {
                 Snap::GetAccountRange(_) => c.account_ranges += 1,
@@ -944,7 +1769,7 @@ impl Drv<'_> {
                 return;
             }
         };
-        let req = self.sched.request_of(&from).cloned();
+        let req = self.sched.request_by_id(&from, msg.id()).cloned();
         let cands = self.cands();
         if self
             .sched
@@ -975,8 +1800,57 @@ impl Drv<'_> {
     /// The next finished snap request: an answer, or why there is none. Requests go out to every idle
     /// peer meanwhile; one past its deadline goes to another peer. `None` when nothing is queued or
     /// in flight.
+    fn maybe_log_storage_window(&mut self) {
+        const STORAGE_PHASE: u64 = 3;
+        let now = Instant::now();
+        let writer = xone_sync::mdbx::snapstate::writer_idle_counters();
+        if xone_snap::gauge::snapshot().phase != STORAGE_PHASE {
+            self.storage_window.leave_storage(&self.sched, writer, now);
+            return;
+        }
+        let peers: Vec<PeerId> = self
+            .known
+            .keys()
+            .copied()
+            .filter(|p| self.has(p, Sub::Snap))
+            .collect();
+        if let Some(line) = self
+            .storage_window
+            .poll_storage(&self.sched, &peers, writer, now)
+        {
+            eprintln!("{line}");
+        }
+    }
+
+    fn flight_try_poll(&mut self) -> Option<(u64, Result<Snap, PeerError>)> {
+        if let Err(e) = self.drain_ready() {
+            eprintln!("snap: poll: next failed: {e}");
+            self.sched.fail_all(PeerError::Disconnected);
+        }
+        self.pump();
+        for p in self.sched.expire(Instant::now()) {
+            eprintln!("snap: shard peer {}: timeout", short(&p));
+            self.timed_out(&p);
+        }
+        for p in self.sched.flying_peers() {
+            if !self.known.contains_key(&p) {
+                eprintln!("snap: peer {} left with a request in flight", short(&p));
+                self.sched.lost(&p);
+            }
+        }
+        self.sched.pop_done()
+    }
+
     fn flight_poll(&mut self) -> Option<(u64, Result<Snap, PeerError>)> {
         loop {
+            self.maybe_log_storage_window();
+            // Answers that arrived while the sync thread was busy (proving an answer, waiting
+            // for the slot writer's budget) are already queued. Take them before assigning or
+            // hedging, so a request whose answer is here is not copied to another peer.
+            if let Err(e) = self.drain_ready() {
+                eprintln!("snap: poll: next failed: {e}");
+                self.sched.fail_all(PeerError::Disconnected);
+            }
             self.pump();
             if let Some(done) = self.sched.pop_done() {
                 return Some(done);
@@ -991,7 +1865,8 @@ impl Drv<'_> {
                 continue;
             }
             // a peer that refused while busy is asked again when its wait ends
-            let until = [self.sched.next_deadline(), wake]
+            let hedge = self.sched.next_hedge(Instant::now());
+            let until = [self.sched.next_deadline(), wake, hedge]
                 .into_iter()
                 .flatten()
                 .min()
@@ -1006,6 +1881,12 @@ impl Drv<'_> {
                 }
                 Ok(_) => {}
             }
+            // Answers queued while `next` waited or returned are taken before expiring, so a
+            // request whose answer is here does not time out and go to another peer.
+            if let Err(e) = self.drain_ready() {
+                eprintln!("snap: poll: next failed: {e}");
+                self.sched.fail_all(PeerError::Disconnected);
+            }
             for p in self.sched.expire(Instant::now()) {
                 eprintln!("snap: shard peer {}: timeout", short(&p));
                 self.timed_out(&p);
@@ -1018,6 +1899,32 @@ impl Drv<'_> {
             }
         }
     }
+
+    /// Takes every event the net service has already queued, without waiting. `next` returns at
+    /// once when its deadline has passed, and does not look at the queue then, so an answer that
+    /// arrived while the sync thread was busy would otherwise sit unread while its request expires.
+    fn drain_ready(&mut self) -> R<()> {
+        loop {
+            match self.events.try_recv() {
+                Ok(ev) => {
+                    if let Some((from, Eth::Sub { sub, code, body })) = self.on_event(ev) {
+                        if sub.is_xpre()
+                            && !sub.is_request(code)
+                            && code >= chunks::GET_STATE_CHUNKS
+                        {
+                            self.chunk_inbox.push_back((from, code, body));
+                        } else {
+                            self.on_snap(from, sub, code, &body);
+                        }
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(()),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    return Err(SnapSyncError::Io("the net service stopped".into()));
+                }
+            }
+        }
+    }
 }
 
 /// The snap/1 source of `xone_snap::client`: every request goes through the scheduler, which gives it to
@@ -1025,6 +1932,14 @@ impl Drv<'_> {
 struct Src<'a, 'b>(&'a mut Drv<'b>, bool);
 
 impl PeerSource for Src<'_, '_> {
+    fn last_request_id(&self) -> u64 {
+        self.0.request_id
+    }
+
+    fn save_last_request_id(&mut self, id: u64) {
+        self.0.request_id = self.0.request_id.max(id);
+    }
+
     fn exchange(&mut self, req: Snap) -> Result<Snap, PeerError> {
         let id = req.id();
         self.submit(req);
@@ -1047,23 +1962,41 @@ impl PeerSource for Src<'_, '_> {
         if !self.1 {
             xone_snap::gauge::peers(usable);
         }
-        // twice the peers: each is given its next request the moment it answers
-        (2 * d.sched.usable(&cands, d.root).min(usable)).clamp(1, 32)
+        // align client pipeline depth with per-peer concurrency so a small peer set saturates the link
+        (8 * d.sched.usable(&cands, d.root).min(usable)).clamp(1, 64)
     }
 
     fn submit(&mut self, req: Snap) {
+        let xone = self.1;
         if let Some(r) = req.root() {
             self.0.root = Some(r);
-            if !self.1 && self.0.root_expired(r) {
-                self.0.sched.refuse(req.id(), PeerError::Unavailable);
-                return;
+            if !self.1 {
+                self.0.refresh_root_early(r);
+                match self.0.root_clock(r) {
+                    RootClock::Move => {
+                        let _ = self.0.root_expired(r);
+                        self.0.sched.refuse(req.id(), PeerError::Unavailable);
+                        return;
+                    }
+                    RootClock::XpreOnly => self.0.sched.set_xpre_only(Some(r)),
+                    RootClock::Keep => self.0.sched.set_xpre_only(None),
+                }
             }
         }
-        self.0.sched.submit(req, self.1);
+        self.0.sched.submit(req, xone);
     }
 
     fn poll(&mut self) -> Option<(u64, Result<Snap, PeerError>)> {
+        if !self.1 {
+            if let Some(r) = self.0.root {
+                self.0.refresh_root_early(r);
+            }
+        }
         self.0.flight_poll()
+    }
+
+    fn try_poll(&mut self) -> Option<(u64, Result<Snap, PeerError>)> {
+        self.0.flight_try_poll()
     }
 
     fn cancel(&mut self) {
@@ -1088,6 +2021,163 @@ impl PeerSource for Src<'_, '_> {
         ids.iter()
             .map(|i| got.remove(i).unwrap_or(Err(PeerError::Disconnected)))
             .collect()
+    }
+
+    fn has_state_chunks(&self) -> bool {
+        let d = &*self.0;
+        d.xpre3 && !self.1 && d.known.keys().any(|id| d.chunk_peer_ok(id))
+    }
+
+    fn chunk_depth(&self) -> usize {
+        if self.1 || !self.0.xpre3 {
+            return 0;
+        }
+        let d = &*self.0;
+        let peers = d.known.keys().filter(|id| d.chunk_peer_ok(id)).count();
+        peers.saturating_mul(CHUNK_PEER_INFLIGHT).min(32)
+    }
+
+    fn submit_state_chunks(&mut self, req: xone_snap::chunks::GetStateChunks) {
+        let d = &mut *self.0;
+        if !d.xpre3 {
+            return;
+        }
+        d.chunk_queue.push_back(req);
+        d.dispatch_chunks();
+    }
+
+    fn poll_state_chunks(
+        &mut self,
+    ) -> Option<(u64, Result<xone_snap::chunks::StateChunks, PeerError>)> {
+        self.0.poll_chunks()
+    }
+
+    fn cancel_state_chunks(&mut self) {
+        let d = &mut *self.0;
+        d.chunk_queue.clear();
+        d.chunk_flight.clear();
+        d.chunk_inbox.clear();
+    }
+
+    fn chunk_failed_request(&mut self, id: u64, why: &str) {
+        let d = &mut *self.0;
+        if let Some(p) = d.chunk_answered_by.remove(&id) {
+            eprintln!("snap: bad chunk from {}: {why}", short(&p));
+            d.chunk_cool.remove(&p);
+            d.chunk_bad.insert(p);
+        } else {
+            self.chunk_failed(why);
+        }
+    }
+
+    fn state_chunks(
+        &mut self,
+        req: &xone_snap::chunks::GetStateChunks,
+    ) -> Result<xone_snap::chunks::StateChunks, PeerError> {
+        let d = &mut *self.0;
+        if !d.xpre3 {
+            return Err(PeerError::Unavailable);
+        }
+        let m = xone_snap::chunks::Message::Get(req.clone());
+        let encoded = m.encode();
+        let msg_code = m.code();
+        loop {
+            let mut peers: Vec<PeerId> = d
+                .known
+                .keys()
+                .copied()
+                .filter(|p| d.chunk_peer_ok(p))
+                .collect();
+            if peers.is_empty() {
+                d.chunk_last = None;
+                return Err(PeerError::Unavailable);
+            }
+            peers.sort();
+            let now = Instant::now();
+            let ready: Vec<PeerId> = peers
+                .iter()
+                .copied()
+                .filter(|p| d.chunk_cool.get(p).is_none_or(|&(_, until)| now >= until))
+                .collect();
+            let peer = if !ready.is_empty() {
+                let p = ready[d.chunk_turn % ready.len()];
+                d.chunk_turn = d.chunk_turn.wrapping_add(1);
+                p
+            } else {
+                let next_ready = peers
+                    .iter()
+                    .filter_map(|p| d.chunk_cool.get(p).map(|&(_, until)| (*p, until)))
+                    .min_by_key(|&(_, until)| until);
+                let Some((p, until)) = next_ready else {
+                    return Err(PeerError::Unavailable);
+                };
+                let wait = until.saturating_duration_since(now);
+                if !wait.is_zero() {
+                    if d.idle(wait.min(CHUNK_REFUSAL_MAX_WAIT)).is_err() {
+                        d.chunk_last = None;
+                        return Err(PeerError::Disconnected);
+                    }
+                    continue;
+                }
+                p
+            };
+            d.chunk_last = Some(peer);
+            let (code, body) = match d.sub(peer, Sub::Xpre3, msg_code, encoded.clone(), req.id) {
+                Ok(r) => r,
+                Err(e) => {
+                    d.chunk_cool.remove(&peer);
+                    d.chunk_bad.insert(peer);
+                    return Err(e);
+                }
+            };
+            match xone_snap::chunks::Message::decode(code, &body) {
+                Ok(xone_snap::chunks::Message::Answer(a)) => {
+                    if a.id != req.id {
+                        d.chunk_cool.remove(&peer);
+                        d.chunk_bad.insert(peer);
+                        return Ok(a);
+                    }
+                    if a.is_empty() {
+                        chunk_record_empty(
+                            &mut d.chunk_cool,
+                            &mut d.chunk_bad,
+                            peer,
+                            Instant::now(),
+                        );
+                        continue;
+                    }
+                    d.chunk_cool.remove(&peer);
+                    return Ok(a);
+                }
+                _ => {
+                    d.chunk_cool.remove(&peer);
+                    d.chunk_bad.insert(peer);
+                    return Err(PeerError::Unavailable);
+                }
+            }
+        }
+    }
+
+    fn chunk_attempt(&mut self) {
+        let d = &mut *self.0;
+        d.chunk_bad.clear();
+        d.chunk_cool.clear();
+        d.chunk_last = None;
+        d.chunk_queue.clear();
+        d.chunk_flight.clear();
+        d.chunk_answered_by.clear();
+        d.chunk_inbox.clear();
+    }
+
+    fn chunk_failed(&mut self, why: &str) {
+        let d = &mut *self.0;
+        if let Some(p) = d.chunk_last {
+            eprintln!(
+                "snap: peer {}: state chunk refused: {why}; snap/1 from it",
+                short(&p)
+            );
+            d.chunk_bad.insert(p);
+        }
     }
 
     /// Strike the peer the failed shard went to, not the current pick.
@@ -1142,6 +2232,246 @@ impl StateRead for One {
             .copied()
             .unwrap_or(U256::ZERO)
     }
+}
+
+/// Multi-account proven state at a gap block's state root, used to read post-quantum role keys
+/// (both `0x...0088` validator owners and `PQRegistry` / legacy role registry storage).
+#[cfg(feature = "pq-devnet")]
+struct MultiAccountState {
+    accounts: BTreeMap<Address, (Account, BTreeMap<B256, U256>)>,
+}
+
+#[cfg(feature = "pq-devnet")]
+impl StateRead for MultiAccountState {
+    fn account(&self, a: Address) -> Option<Account> {
+        self.accounts.get(&a).map(|(acc, _)| acc.clone())
+    }
+    fn storage(&self, a: Address, slot: B256) -> U256 {
+        self.accounts
+            .get(&a)
+            .and_then(|(_, slots)| slots.get(&keccak256(slot)).copied())
+            .unwrap_or(U256::ZERO)
+    }
+}
+
+/// Prove the post-quantum role keys of gap block `gap` against its header's `state_root` over
+/// snap/1. Returns `None` if the epoch is classical or the state is not served by any peer.
+#[cfg(feature = "pq-devnet")]
+#[allow(clippy::too_many_arguments)]
+fn fetch_pq_gap_keys(
+    d: &mut Drv<'_>,
+    cfg: &Config,
+    scfg: &client::Config,
+    spec: &ChainSpec,
+    gap: u64,
+    gap_hash: B256,
+    gap_root: B256,
+    candidates: &[Address],
+) -> Option<super::hist::PqGap> {
+    use xone_consensus::v2::pq_registry_a1::{v05_registry_scheduled, PQ_REGISTRY_A1_ADDRESS};
+    use xone_primitives::pq_registry::PQ_ROLE_REGISTRY_ADDRESS;
+
+    if !xone_consensus::v2::hybrid::keys_required(spec, gap) {
+        return None;
+    }
+    if let Some(cached) = d.pq_gaps.get(&(gap, gap_root)) {
+        return Some(cached.clone());
+    }
+    let xcfg = client::Config {
+        max_failures: 1,
+        ..*scfg
+    };
+    let mut accounts = BTreeMap::new();
+    // snap/1 first, from an xOne peer that still holds the state of the gap block
+    let served = d.pick(true).is_some();
+    let mut unserved = None;
+    let addrs: &[Address] = if v05_registry_scheduled(spec) {
+        &[validator_0x88::ADDRESS, PQ_REGISTRY_A1_ADDRESS]
+    } else {
+        &[PQ_ROLE_REGISTRY_ADDRESS]
+    };
+    for &addr in addrs.iter().filter(|_| served) {
+        match client::account_at(&mut Src(d, true), &xcfg, gap_root, keccak256(addr)) {
+            Ok(Some((account, slots))) => {
+                accounts.insert(addr, (account, slots));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                unserved = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    if !served {
+        unserved = Some("no xOne peer".into());
+    } else if unserved.is_none() && accounts.is_empty() {
+        // a root outside the peer's snap/1 window is answered empty, not with an error
+        unserved = Some("no xOne peer served the registry accounts".into());
+    }
+    let keys = if let Some(why) = unserved {
+        // the gap block is below the snap/1 window of the peers (a --gcmode full xOne peer keeps
+        // a few hundred blocks): the archive RPC of --snap.gap-rpc, every slot proven against
+        // the header's state root, as for the 0x88 pool
+        match pq_gap_keys_from_gap_rpc(cfg, spec, gap, gap_hash, gap_root, candidates) {
+            Some(keys) => keys,
+            None => {
+                eprintln!(
+                    "snap: gap block {gap}: PQ registry state at {gap_root} not served: {why}"
+                );
+                return None;
+            }
+        }
+    } else {
+        if accounts.is_empty() {
+            return None;
+        }
+        let state = MultiAccountState { accounts };
+        super::hist::HistInner::pq_read(spec, &state, gap, gap_hash, candidates)?
+    };
+    d.pq_gaps.insert((gap, gap_root), keys.clone());
+    Some(keys)
+}
+
+/// The post-quantum role keys of gap block `gap` from `--snap.gap-rpc`, each slot proven with
+/// `eth_getProof` against the gap header's `state_root`. `None` when no source is configured or
+/// none serves and proves the state.
+#[cfg(feature = "pq-devnet")]
+fn pq_gap_keys_from_gap_rpc(
+    cfg: &Config,
+    spec: &ChainSpec,
+    gap: u64,
+    gap_hash: B256,
+    gap_root: B256,
+    candidates: &[Address],
+) -> Option<super::hist::PqGap> {
+    let urls = cfg.sync.snap_gap_rpc.as_deref().map(gaprpc::urls)?;
+    for url in urls {
+        let host = gaprpc::host_of(url);
+        let read = gaprpc::Rpc::new(url, gap).and_then(|mut rpc| {
+            gaprpc::proven_reads(
+                gap_root,
+                |addr, slots| rpc.proof_of(addr, slots),
+                |state| super::hist::HistInner::pq_read(spec, state, gap, gap_hash, candidates),
+            )
+        });
+        match read {
+            Ok(Some(keys)) => {
+                eprintln!(
+                    "snap: gap block {gap} root {gap_root}: PQ registry state from --snap.gap-rpc {host}, every proof verified against the header's state root"
+                );
+                return Some(keys);
+            }
+            Ok(None) => return None,
+            Err(e) => eprintln!(
+                "snap: gap block {gap}: --snap.gap-rpc {host} did not serve the PQ registry state ({e})"
+            ),
+        }
+    }
+    None
+}
+
+#[cfg(feature = "pq-devnet")]
+fn anchor_sidecar_from_payload(p: &xone_net::pq_sidecar::ConsensusSidecarPayload) -> AnchorSidecar {
+    AnchorSidecar {
+        qc_sigs: p.qc_sigs.clone(),
+        seal_sig: p.seal_sig.clone(),
+        ecdsa_qc_sigs: p.ecdsa.as_ref().map(|e| e.qc_sigs.clone()),
+        ecdsa_seal_sig: p.ecdsa.as_ref().map(|e| e.seal_sig),
+    }
+}
+
+#[cfg(feature = "pq-devnet")]
+fn anchor_sidecar_wants(spec: &ChainSpec, headers: &[&Header]) -> Vec<(u64, B256)> {
+    let epoch_len = spec.xdpos.epoch.max(1);
+    headers
+        .iter()
+        .filter(|h| spec.pq_v06_sidecar_block.is_active(h.number) && h.extra_fields_v3().is_ok())
+        .map(|h| (h.number / epoch_len, h.hash()))
+        .collect()
+}
+
+/// The eth versions the snap phase offers. As `services::build_with`, a `pq_devnet` chain offers
+/// the PQ eth versions: only those sessions carry the consensus sidecars the anchor of a pivot is
+/// verified from, so a joiner on `eth/101` alone never gets one.
+fn snap_versions(spec: &ChainSpec, versions: Vec<u64>) -> Vec<u64> {
+    #[cfg(feature = "pq-devnet")]
+    if spec.pq_devnet() && !spec.ethereum_rules {
+        return xone_net::eth::with_pq_wire(versions);
+    }
+    let _ = spec;
+    versions
+}
+
+#[cfg(feature = "pq-devnet")]
+fn fetch_anchor_sidecars(
+    d: &mut Drv<'_>,
+    spec: &ChainSpec,
+    headers: &[&Header],
+) -> R<BTreeMap<B256, AnchorSidecar>> {
+    use xone_net::pq_sidecar::{ConsensusSidecarPayload, SidecarChunk, SidecarStore, SIDECAR_CODE};
+    use xone_net::pq_sidecar_avail::{SidecarRequest, GET_SIDECAR_CODE};
+
+    let want = anchor_sidecar_wants(spec, headers);
+    if want.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let peers: Vec<PeerId> = d
+        .known
+        .iter()
+        .filter(|(_, p)| xone_net::eth::carries_pq_af_wire(p.version))
+        .map(|(id, _)| *id)
+        .take(3)
+        .collect();
+    if peers.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut store = SidecarStore::new(xone_net::pq_sidecar::DEFAULT_SIDECAR_RETENTION_EPOCHS, 16);
+    let mut out = BTreeMap::new();
+    for &(epoch, hash) in &want {
+        let req = SidecarRequest {
+            epoch,
+            block_hash: hash,
+        };
+        let body = Bytes::from(req.encode());
+        for peer in &peers {
+            let _ = d.peers.send(
+                peer,
+                Eth::Opaque {
+                    code: GET_SIDECAR_CODE,
+                    item: Raw(body.clone()),
+                },
+            );
+        }
+    }
+    let deadline = Instant::now() + ETH_TIMEOUT;
+    while out.len() < want.len() {
+        let Some((_, msg)) = d.next(deadline)? else {
+            break;
+        };
+        let Eth::Opaque { code, item } = msg else {
+            continue;
+        };
+        if code != SIDECAR_CODE {
+            continue;
+        }
+        let Ok(chunk) = SidecarChunk::decode(&item.0) else {
+            continue;
+        };
+        if !want.contains(&(chunk.epoch, chunk.block_hash)) {
+            continue;
+        }
+        let (epoch, hash, scheme_id) = (chunk.epoch, chunk.block_hash, chunk.scheme_id);
+        if store.insert(chunk).is_ok() && store.is_complete(epoch, hash) {
+            if let Some(raw) = store.get(epoch, hash) {
+                if let Ok(payload) = ConsensusSidecarPayload::decode(&raw) {
+                    d.peers
+                        .cache_pq_sidecar(epoch, hash, scheme_id, raw.clone());
+                    out.insert(hash, anchor_sidecar_from_payload(&payload));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The receipt lists of an answer without the last one when the peer says it is cut short.
@@ -1250,11 +2580,42 @@ fn signs_of(chain_id: u64, number: u64, body: &Body, receipts: &[Bytes]) -> R<Ve
 /// The datadir holds nothing yet: snap sync applies. A datadir that holds a chain continues it.
 pub fn is_fresh(datadir: &Path) -> Result<bool, String> {
     let dir = datadir.join("xone");
-    if !dir.join("head.json").exists() && !dir.exists() {
-        return Ok(true);
+    if !dir.join("head.json").exists() && !dir.join("chain.mdbx").join("mdbx.dat").exists() {
+        // A store path that is not a directory cannot be opened, so it is not fresh.
+        if dir.exists() && !dir.is_dir() {
+            return Ok(false);
+        }
+        // An interrupted compaction still holds the previous chain. Leave it for the normal
+        // start to repair, and do not create a database here.
+        let interrupted = dir.join("chain.mdbx.old").exists()
+            || (dir.join("compact-swap").exists() && dir.join("chain.mdbx.compact").exists());
+        return Ok(!interrupted);
     }
     let s = store::open(&dir, RETENTION, None, false).map_err(|e| e.to_string())?;
     Ok(store::load(&s).map_err(|e| e.to_string())?.is_none())
+}
+
+/// Validates the configured geometry and its compatibility with an existing database before
+/// snap sync creates files, opens listeners, or dials peers.
+pub(crate) fn snap_geometry(cfg: &Config) -> R<xone_db::mdbx::Geometry> {
+    let geometry = cfg.db_geometry().map_err(SnapSyncError::Io)?;
+    geometry
+        .check_existing(&cfg.datadir.join("xone").join("chain.mdbx"))
+        .map_err(SnapSyncError::Io)?;
+    Ok(geometry)
+}
+
+/// Both disk-state and memory-state snap sync create the database with the configured geometry.
+fn open_snap_store(cfg: &Config, disk: bool) -> R<store::NodeStore> {
+    let geometry = snap_geometry(cfg)?;
+    store::open_with_geometry(
+        &cfg.datadir.join("xone"),
+        RETENTION,
+        disk.then_some(SNAP_UNSYNCED),
+        disk,
+        geometry,
+    )
+    .map_err(|e| SnapSyncError::Io(e.to_string()))
 }
 
 /// XDC mainnet.
@@ -1271,6 +2632,7 @@ pub(crate) fn pin_policy(
     ethereum_rules: bool,
     pins: Option<usize>,
 ) -> R<Option<&'static str>> {
+    #[cfg(not(feature = "pq-devnet"))]
     if chain_id == xone_chainspec::QNET_CHAIN_ID {
         return Err(SnapSyncError::HybridAnchor);
     }
@@ -1453,12 +2815,33 @@ fn not_pinned(
     }
 }
 
+fn refresh_past_pins(cool: &mut PivotCool, cfg: &Config, held: &mut Vec<(u64, B256)>) {
+    if cool.past.by.is_empty() {
+        return;
+    }
+    let changed = read_pins(cfg)
+        .ok()
+        .flatten()
+        .is_some_and(|now| !now.is_empty() && merge_pins(&now, held) != *held);
+    if changed {
+        *held = reread_pins(cfg, held);
+        cool.past = PastPins::default();
+    }
+}
+
 /// `--snap.pin-chain` is refused on XDC mainnet, where the pin must name the pivot's switch.
 fn pin_chain_policy(chain_id: u64, pin_chain: bool, builtin_root: bool) -> R<()> {
     if pin_chain && chain_id == XDC_MAINNET && !builtin_root {
         return Err(SnapSyncError::PinChainMainnet);
     }
     Ok(())
+}
+
+/// Whether `pivot_once` may verify later epoch-switch headers by walking from the held trust root:
+/// enabled explicitly by `--snap.pin-chain` (including `--snap.builtin-root`), or on a re-pivot
+/// after the initial pivot has already anchored to the starting trust root.
+fn can_walk_pins(cfg: &Config, repivot: bool) -> bool {
+    cfg.sync.snap_pin_chain || repivot
 }
 
 /// Pins from a freshly read file, plus any held pin whose block number the file does not list.
@@ -1482,6 +2865,7 @@ pub fn run(
     stop: &Shutdown,
     view: &super::snapview::Handle,
 ) -> R<()> {
+    snap_geometry(cfg)?;
     let io = |e: String| SnapSyncError::Io(e);
     // on XDC chains the runtime and sessions go on to the follower, with the node's own
     // runtime size and peer settings
@@ -1518,7 +2902,12 @@ pub fn run(
     if hand_over {
         // as `services::build_with` sets them for the follower
         pc.subnet = spec.xdpos.subnet;
+        pc.pq_v06_sidecar_from = match spec.pq_v06_sidecar_block {
+            xone_chainspec::ForkBlock::At(fork) => Some(fork),
+            _ => None,
+        };
     }
+    pc.versions = snap_versions(spec, std::mem::take(&mut pc.versions));
     let (peers, events) = Peers::new(pc.clone(), key);
     peers.set_head_view(g.number, g.timestamp);
     view.set_peers(&peers);
@@ -1540,25 +2929,67 @@ pub fn run(
         events,
         known: BTreeMap::new(),
         next_id: 0,
+        request_id: 0,
         stop,
         faults: Faults::default(),
         pivot: PivotCool::default(),
         n: Counts::default(),
         shard_ids: Vec::new(),
+        chunk_bad: std::collections::BTreeSet::new(),
+        chunk_cool: HashMap::new(),
+        chunk_last: None,
+        chunk_queue: VecDeque::new(),
+        chunk_flight: HashMap::new(),
+        chunk_answered_by: HashMap::new(),
+        chunk_inbox: VecDeque::new(),
+        chunk_turn: 0,
         sched: Sched::default(),
+        storage_window: StorageWindowTracker::default(),
         root: None,
         root_until: None,
         root_moved: None,
+        shard_build: cfg.sync.snap_shard_build,
+        xpre3: cfg.sync.snap_xpre3 == "on",
+        root_refresh: None,
+        root_pivot: None,
+        root_recheck: None,
+        root_extensions: 0,
+        root_last_head: None,
+        last_move_reason: None,
+        header_cache: BTreeMap::new(),
         recent: VecDeque::new(),
         served: BTreeMap::new(),
         dump: cfg.datadir.join("snap-fault.txt"),
         want_snap: net.handle().want_snap.clone(),
+        net: Some(net.handle()),
         gap_pools: HashMap::new(),
+        #[cfg(feature = "pq-devnet")]
+        pq_gaps: HashMap::new(),
         chained: BTreeMap::new(),
         window_kept: HashMap::new(),
         witnessed: HashMap::new(),
+        pending: VecDeque::new(),
     };
+    net.handle()
+        .snap_syncing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let r = sync(&mut d, cfg, spec, genesis);
+    net.handle()
+        .snap_syncing
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    if let Some(summary) = d.sched.format_peer_supply_summary() {
+        eprintln!("snap: peer supply: {summary}");
+    }
+    {
+        let list = d.peers.snapshot();
+        let inbound = list.iter().filter(|p| p.inbound).count();
+        let outbound = list.len().saturating_sub(inbound);
+        eprintln!(
+            "snap: peers {} (inbound {inbound}, outbound {outbound}); {}",
+            list.len(),
+            d.peers.dial_meter().snapshot().summary()
+        );
+    }
     let Drv {
         peers,
         events,
@@ -1688,12 +3119,36 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
             }
             _ => None,
         };
+        d.root_refresh = match p.win.last() {
+            Some(h) if d.shard_build && d.root_until.is_some() => {
+                root_refresh_at(spec, h.timestamp).map(|u| (root, u))
+            }
+            _ => None,
+        };
         if d.root_moved == Some(root) {
             eprintln!(
                 "snap: the chain did not move past root {root}: it is kept until the peers drop it"
             );
             d.root_moved = None;
         }
+        if d.pivot.floor.is_some() {
+            let reason = d
+                .last_move_reason
+                .take()
+                .unwrap_or(PivotMoveReason::Unavailable);
+            eprintln!(
+                "snap: pivot move reason: {reason}; new pivot {} (root {root})",
+                p.anchor.number
+            );
+        } else {
+            d.last_move_reason = None;
+        }
+        d.root_pivot = Some((root, p.anchor.number, p.anchor.hash));
+        d.root_recheck = None;
+        d.root_extensions = 0;
+        d.root_last_head = None;
+        d.pivot.floor = Some(p.anchor.number);
+        d.pivot.behind.clear();
         let (first, ..) = span.get();
         span.set((
             first.or(Some(p.anchor.number)),
@@ -1715,15 +3170,16 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
         // no fsync per commit while the state downloads: a crash of the process loses
         // nothing, a crash of the system rolls back to a steady commit whose rows and cursors agree;
         // the install below makes it steady and durable first
-        let mut store = store::open(&dir, RETENTION, Some(SNAP_UNSYNCED), true)
-            .map_err(|e| SnapSyncError::Io(e.to_string()))?;
+        let mut store = open_snap_store(cfg, true)?;
         let (pivoted, st) = match repivot_with(
             d,
             &mut pivot_fn,
             |root| {
-                store
+                let mut st = store
                     .snap_state(root)
-                    .map_err(|e| SnapSyncError::Io(e.to_string()))
+                    .map_err(|e| SnapSyncError::Io(e.to_string()))?;
+                st.set_shard_build(cfg.sync.snap_shard_build);
+                Ok(st)
             },
             |st, d| sync_snap2(st, d, cfg, spec, span.get(), &scfg),
             Patience::DISK,
@@ -1757,9 +3213,21 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
             d.sched.stats.no_data,
             d.sched.stats.refused,
         );
-        let wide = st.wide_accounts().map_err(io)?;
+        let st_stats = &d.sched.stats;
+        let answered = st_stats.storage_answers.max(1);
+        eprintln!(
+            "snap: storage answers: {} with slots, mean {} KB (mean byte budget {} KB); ended at the byte budget {}, ended because the accounts ended {}, empty {}; {} peers carried storage",
+            st_stats.storage_answers,
+            st_stats.storage_bytes / answered / 1000,
+            st_stats.storage_budget / answered / 1000,
+            st_stats.storage_end_budget,
+            st_stats.storage_end_accounts,
+            st_stats.storage_end_empty,
+            d.sched.storage_peers(),
+        );
         // the codes are in the store's tables already (`put_codes` of the
         // download): none is read back into memory or written again at the install
+        let wide = st.wide_accounts().map_err(io)?;
         let codes = BTreeMap::new();
         (pivoted, StateRows::default(), true, wide, codes, store, got)
     } else {
@@ -1777,6 +3245,18 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
             c.storage_ranges,
             c.byte_codes,
             c.trie_nodes,
+        );
+        let st_stats = &d.sched.stats;
+        let answered = st_stats.storage_answers.max(1);
+        eprintln!(
+            "snap: storage answers: {} with slots, mean {} KB (mean byte budget {} KB); ended at the byte budget {}, ended because the accounts ended {}, empty {}; {} peers carried storage",
+            st_stats.storage_answers,
+            st_stats.storage_bytes / answered / 1000,
+            st_stats.storage_budget / answered / 1000,
+            st_stats.storage_end_budget,
+            st_stats.storage_end_accounts,
+            st_stats.storage_end_empty,
+            d.sched.storage_peers(),
         );
         // ---- the rows, by hashed key as snap/1 gives them. The state root is checked from the hashed
         // rows by the streaming builder (`hashed_root`, no copy of the state), then the rows are moved
@@ -1797,8 +3277,7 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
             .filter(|(_, x)| x.balance.is_wide())
             .map(|(h, _)| *h)
             .collect();
-        let store = store::open(&dir, RETENTION, None, false)
-            .map_err(|e| SnapSyncError::Io(e.to_string()))?;
+        let store = open_snap_store(cfg, false)?;
         let codes = st.codes.clone();
         (pivoted, rows, false, wide, codes, store, got)
     };
@@ -1810,6 +3289,8 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
         catchup,
         records,
         mut side,
+        #[cfg(feature = "pq-devnet")]
+        pq_gaps,
         now,
     } = pivoted;
     let pivot = anchor.number;
@@ -1901,6 +3382,18 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
     );
     crate::snapshot::install(&dir, &mut store, pivot, anchor.hash, td, &side, install)
         .map_err(|e| SnapSyncError::Io(e.to_string()))?;
+    #[cfg(feature = "pq-devnet")]
+    if !pq_gaps.is_empty() {
+        let mut pq_store = super::hist::PqStore {
+            dir: Some(dir.join("pq-keys")),
+            ..Default::default()
+        };
+        for (gap, keys) in pq_gaps {
+            pq_store
+                .put(gap, keys)
+                .map_err(|e| SnapSyncError::Io(format!("pq-keys gap {gap}: {e}")))?;
+        }
+    }
     let record = format!(
         "pivot {pivot} {}\nstate_root {}\nswitch {} {}\npin {pin_source}\nsynced_at {now}\n",
         anchor.hash, anchor.state_root, pv.switch_number, pv.switch_hash
@@ -1926,8 +3419,13 @@ fn sync(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, genesis: &Genesis) -> R
             "snap: BAL catch-up advanced the state by {n} block(s) to {}; ordinary execution continues from there",
             parent_header.number + n
         ),
-        Err(e) => eprintln!("snap: BAL catch-up stopped ({e}); ordinary execution continues from the head"),
+        Err(e) => {
+            note_bal_catchup(true);
+            tracing::warn!("snap: BAL catch-up stopped ({e}); ordinary execution continues from the head");
+        }
     }
+    // `slot-filter.bin` is built by [`super::snap_sync`] after the post-sync compaction, which
+    // gives `chain.mdbx` a new transaction id and would make a file built here stale
     Ok(())
 }
 
@@ -2383,6 +3881,8 @@ struct Pivoted {
     catchup: Vec<Header>,
     records: Vec<Record>,
     side: Side,
+    #[cfg(feature = "pq-devnet")]
+    pq_gaps: BTreeMap<u64, super::hist::PqGap>,
     now: u64,
 }
 
@@ -2402,23 +3902,28 @@ fn pivot_window(
     // a pivot that fails only because no snap/1 peer is left waits for one, as the first wait
     // does; any other fault ends after PIVOT_WAIT
     let began = Instant::now();
+    let mut pins = pins.to_vec();
     let r = until_snap_peer_ending(
         d,
         |d| {
-            pivot_tries(
+            let r = pivot_tries(
                 d,
                 |d| &mut d.pivot,
                 |d, p| d.fault(p),
-                |d| pivot_once(d, cfg, spec, pins),
+                |d| {
+                    refresh_past_pins(&mut d.pivot, cfg, &mut pins);
+                    pivot_once(d, cfg, spec, &pins)
+                },
                 |d| {
                     // while no peer can give a pivot, discovery and the redial of boot nodes look for one
                     //
-                    let none = d.pivot_src().is_none();
-                    d.want_snap
-                        .store(none, std::sync::atomic::Ordering::Relaxed);
-                    d.idle(PIVOT_RETRY)
+                    d.after_pivot_fault(PIVOT_RETRY)
                 },
-            )
+            );
+            match r {
+                Err(e @ SnapSyncError::NoPivotPeer(_)) => Err(d.past_pins_stop(true).unwrap_or(e)),
+                r => r,
+            }
         },
         |d, e| {
             eprintln!(
@@ -2431,6 +3936,12 @@ fn pivot_window(
     );
     d.want_snap
         .store(false, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "pq-devnet")]
+    if let Ok(ref p) = r {
+        let _ = pq_historical::collect_snap_window_proofs(spec, &p.win, &p.records)
+            .map_err(|e| SnapSyncError::Io(e.to_string()))?;
+    }
+
     r
 }
 
@@ -2500,6 +4011,39 @@ struct PivotCool {
     told: Told,
     /// the reconnects of each peer in this sync run, by full id ([`Self::joined`])
     joins: HashMap<PeerId, u64>,
+    past: PastPins,
+    /// the highest pivot block whose state download started: a re-pivot takes a pivot above it
+    /// only ([`pivot_advances`]), so the pivot never moves back to an older root.
+    floor: Option<u64>,
+    /// how often each peer offered a pivot that is not above [`Self::floor`] since the last
+    /// accepted pivot; the pivot source is a snap/1 peer with the fewest such offers, so a peer
+    /// that was never behind is asked first and, once every peer was behind, the peers take turns.
+    behind: HashMap<PeerId, u32>,
+    /// Until this instant, `pivot_once` rejects heads below the newest pin so fresher peers are
+    /// tried first; after it, an older pinned switch is accepted as a fallback.
+    fresh_until: Option<Instant>,
+}
+
+#[derive(Default)]
+struct PastPins {
+    by: HashMap<PeerId, (String, bool)>,
+    text: Option<String>,
+    pinned: bool,
+}
+
+impl PastPins {
+    fn has_group(&self, group: &str) -> bool {
+        self.by.values().any(|(g, _)| g == group)
+    }
+
+    fn independent(&self) -> usize {
+        self.by
+            .values()
+            .filter(|(_, votes)| *votes)
+            .map(|(g, _)| g)
+            .collect::<HashSet<_>>()
+            .len()
+    }
 }
 
 /// The lines already said, each with when it was last said and how often it came again since. On
@@ -2557,6 +4101,11 @@ impl PivotCool {
     fn fault(&mut self, e: &SnapSyncError, now: Instant) -> Option<PeerId> {
         let asked = self.asked.take();
         let p = match e {
+            // a pivot that does not advance is no fault of the peer that offered it
+            SnapSyncError::PivotNotNewer { peer, .. } => {
+                *self.behind.entry(*peer).or_insert(0) += 1;
+                return None;
+            }
             SnapSyncError::Peer { peer, .. } => Some(*peer),
             SnapSyncError::PivotState { peer, why } => {
                 eprintln!(
@@ -2620,6 +4169,33 @@ impl PivotCool {
     /// A pivot wait starts: the peers that failed in an earlier wait do not count.
     fn new_window(&mut self) {
         self.window.clear();
+        self.past = PastPins::default();
+        self.fresh_until = Some(Instant::now() + FRESH_PIN_WAIT);
+    }
+
+    fn prefer_newest_pin(&self, now: Instant) -> bool {
+        self.fresh_until.is_none_or(|until| now < until)
+    }
+
+    fn past_pins(&mut self, src: PeerId, seen: Option<&PeerSnapshot>, text: String) {
+        let vote = seen.map_or_else(|| (short(&src), false), |p| (network_group(p), may_vote(p)));
+        self.past.by.insert(src, vote);
+        self.past.text = Some(text);
+    }
+
+    fn past_pins_stop(&self, snap: &[(PeerId, bool)], wait_over: bool) -> Option<SnapSyncError> {
+        let past = &self.past;
+        let text = past.text.clone().filter(|_| !past.pinned)?;
+        let stop = if wait_over {
+            snap.iter()
+                .all(|(p, cooling)| *cooling || self.window.contains_key(p))
+        } else {
+            past.independent() >= 2 && snap.iter().all(|(p, _)| past.by.contains_key(p))
+        };
+        stop.then_some(SnapSyncError::PinsStale {
+            text,
+            past_pins: true,
+        })
     }
 
     /// Every peer that failed a pivot try in this wait cannot serve the pivot state: the give-up
@@ -2632,6 +4208,16 @@ impl PivotCool {
     fn any_failed(&self) -> bool {
         !self.window.is_empty()
     }
+}
+
+/// Whether a pivot at block `pivot` may replace the pivot in use, whose block is `floor`. The
+/// pivot only moves forward: a source whose head lags, or a chain that did not advance, offers the
+/// same or an older pivot, and moving back to it ping-pongs between two roots. The older root is
+/// also the one the clock already moved away from, so its state requests are refused here, the
+/// gap walk back fails, and the source is excluded for [`NO_STATE_COOLDOWN`] until no snap/1 peer
+/// is left to give a pivot.
+fn pivot_advances(floor: Option<u64>, pivot: u64) -> bool {
+    floor.is_none_or(|f| pivot > f)
 }
 
 /// Peers within this share (1/100) of the best Status rank are candidates for the pivot.
@@ -2672,6 +4258,7 @@ fn is_peer_fault(e: &SnapSyncError) -> bool {
             | SnapSyncError::V1(_)
             | SnapSyncError::NoSnap(_)
             | SnapSyncError::NoPeers(_)
+            | SnapSyncError::PivotNotNewer { .. }
             | SnapSyncError::RequiredMissing { .. }
     )
 }
@@ -3054,8 +4641,11 @@ fn pivot_eth(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec) -> R<Pivoted> {
             receipts,
             diff: Default::default(),
             aux: Bytes::new(),
+            codes: Default::default(),
         }],
         side: Side::default(),
+        #[cfg(feature = "pq-devnet")]
+        pq_gaps: BTreeMap::new(),
         now,
     })
 }
@@ -3168,10 +4758,31 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
     })?;
     d.view.set_head(&head);
     let top = head.number;
-    let first_try = top.checked_sub(PIVOT_DEPTH).ok_or(SnapSyncError::NoPivot {
-        from: top,
-        last: "the chain is shorter than the pivot depth".into(),
-    })?;
+    let first_try = top
+        .checked_sub(pivot_depth(spec, top))
+        .ok_or(SnapSyncError::NoPivot {
+            from: top,
+            last: "the chain is shorter than the pivot depth".into(),
+        })?;
+    // Reject a non-newer pivot before downloading the full header run while waiting.
+    if !pivot_advances(d.pivot.floor, first_try) {
+        return Err(SnapSyncError::PivotNotNewer {
+            peer: src,
+            pivot: first_try,
+            floor: d.pivot.floor.unwrap_or(first_try),
+        });
+    }
+    if d.pivot.prefer_newest_pin(Instant::now()) {
+        if let Some(newest) = pins.iter().map(|p| p.0).max().filter(|&n| top < n) {
+            let ep = spec.xdpos.epoch.max(1);
+            let switch = first_try - (first_try % ep);
+            return Err(SnapSyncError::BehindPins {
+                pivot: first_try,
+                switch,
+                newest,
+            });
+        }
+    }
     // the window of the lowest pivot tried, plus the gap pools, which reach further than the
     // headers on no network but are checked anyway
     let lowest = first_try.saturating_sub(PIVOT_SEARCH);
@@ -3183,30 +4794,7 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
         .min()
         .unwrap_or(lowest)
         .max(1);
-    let mut headers: BTreeMap<u64, Header> = BTreeMap::new();
-    let mut n = lo;
-    while n <= top {
-        let amount = HEADERS.min(top - n + 1);
-        let batch = d.headers_from(src, Origin::Number(n), amount)?;
-        if batch.is_empty() {
-            return Err(bad(&src, format!("no headers from {n}")));
-        }
-        for x in batch {
-            if x.number != n {
-                return Err(bad(
-                    &src,
-                    format!("header {} where {n} was asked", x.number),
-                ));
-            }
-            if let Some(p) = headers.get(&(n - 1)) {
-                if x.parent_hash != p.hash() {
-                    return Err(bad(&src, format!("header {n} does not link")));
-                }
-            }
-            headers.insert(n, x);
-            n += 1;
-        }
-    }
+    let headers = fetch_headers_reusing(d, src, lo, top, head_hash)?;
     if headers.get(&top).map(Header::hash) != Some(head_hash) {
         return Err(bad(&src, "the header run does not end at its head"));
     }
@@ -3235,6 +4823,7 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
             None => required_from_others(d, src, src_peer.as_ref(), n, lo, lo_hash),
         }
     })?;
+    update_header_cache(&mut d.header_cache, &headers, MAX_CACHED_HEADERS);
     eprintln!(
         "snap: head {top} {head_hash} from peer {}; headers {lo}..={top} downloaded and linked ({} headers)",
         short(&src),
@@ -3263,19 +4852,16 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
             (pins.to_vec(), pins_label.clone())
         };
         let switch = (pv.switch_number, pv.switch_hash);
+        let walk_allowed = can_walk_pins(cfg, d.pivot.floor.is_some());
         let mut covered = pins_now.contains(&switch) || pins_now.contains(&(a.number, a.hash));
         // a switch an earlier walk of this run reached: a re-pivot in its epoch, or the next
         // candidate after a verify_anchor miss, does not walk again from the old pin
-        if let Some(&epochs) = d
-            .chained
-            .get(&switch)
-            .filter(|_| cfg.sync.snap_pin_chain && !covered)
-        {
+        if let Some(&epochs) = d.chained.get(&switch).filter(|_| walk_allowed && !covered) {
             pins_now.push(switch);
             source = chained_source(switch, epochs);
             covered = true;
         }
-        if cfg.sync.snap_pin_chain && !pins.is_empty() && !covered {
+        if walk_allowed && !pins.is_empty() && !covered {
             if let Some(w) = pin_chain(d, cfg, src, spec, pins, switch, top)? {
                 pins_now.push(switch);
                 source = walked_source(&w, &pins_label);
@@ -3286,21 +4872,79 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
             pins: &pins_now,
             max_age_cap: u64::MAX,
         };
-        match verify_anchor(spec, &a, &ctx) {
+        #[cfg(feature = "pq-devnet")]
+        let verified = {
+            let scfg = client::Config::default();
+            let gap = xone_consensus::v2::gap_snapshot::gap_number(
+                pv.switch_number,
+                spec.xdpos.epoch,
+                spec.xdpos.gap,
+            )
+            .ok();
+            let pq_gap = gap.and_then(|g| {
+                headers.get(&g).and_then(|gh| {
+                    fetch_pq_gap_keys(
+                        d,
+                        cfg,
+                        &scfg,
+                        spec,
+                        g,
+                        gh.hash(),
+                        gh.state_root,
+                        &pv.validators,
+                    )
+                })
+            });
+            let chain_refs: Vec<&Header> =
+                a.headers.iter().filter(|h| h.number > a.number).collect();
+            let sidecars = fetch_anchor_sidecars(d, spec, &chain_refs)?;
+            verify_anchor_pq(
+                spec,
+                &a,
+                &ctx,
+                PqAnchorContext {
+                    vote_keys: pq_gap.as_ref().map(|k| &k.vote),
+                    sidecars: (!sidecars.is_empty()).then_some(&sidecars),
+                },
+            )
+        };
+        #[cfg(not(feature = "pq-devnet"))]
+        let verified = verify_anchor(spec, &a, &ctx);
+        match verified {
             Ok(()) => {
+                d.pivot.past.pinned = true;
                 chosen = Some((a, source));
                 break;
             }
             Err(AnchorError::NotPinned) => {
-                return Err(not_pinned(
+                let e = not_pinned(
                     p,
                     pv.switch_number,
                     !pins.is_empty(),
                     &pins_now,
                     cfg.state_disk(),
-                ));
+                );
+                return Err(match e {
+                    SnapSyncError::PinsStale {
+                        text,
+                        past_pins: true,
+                    } if !walk_allowed => {
+                        d.pivot.past_pins(src, src_peer.as_ref(), text);
+                        bad(
+                            &src,
+                            format!(
+                                "its pivot {p} has the epoch-switch block {}, above every pin of the --snap.pins file: the file is old or this peer is wrong, so other snap/1 peers are asked before the sync stops. To go on without a stop, compare that block with a node or explorer you trust and add its line to the file, which is read again during this wait",
+                                pv.switch_number
+                            ),
+                        )
+                    }
+                    e => e,
+                });
             }
-            Err(e) => last = e.to_string(),
+            Err(e) => {
+                d.pivot.past.pinned = true;
+                last = e.to_string();
+            }
         }
     }
     let Some((anchor, pin_source)) = chosen else {
@@ -3310,6 +4954,15 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
         });
     };
     let pivot = anchor.number;
+    // a re-pivot on XDPoS rules moves the pivot forward only (see [`pivot_advances`]); checked
+    // before the window bodies and the gap pools, which read state at the pivot root
+    if !pivot_advances(d.pivot.floor, pivot) {
+        return Err(SnapSyncError::PivotNotNewer {
+            peer: src,
+            pivot,
+            floor: d.pivot.floor.unwrap_or(pivot),
+        });
+    }
     let td = installed_td(
         spec,
         &headers,
@@ -3369,57 +5022,22 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
     // the blocks the last window already holds are not asked for again
     let (mut got_of, mut todo) = split_kept(&d.window_kept, wanted);
     let reused = got_of.len();
-    let mut chunk_faults = WindowBodyFaults::default();
     let pivot_src = src;
-    let mut src = src;
-    while !todo.is_empty() {
-        let chunk: Vec<&Header> = todo.iter().take(BODIES).copied().collect();
-        let hashes: Vec<B256> = chunk.iter().map(|h| h.hash()).collect();
-        let bodies = match d.eth(src, |id| Eth::GetBlockBodies {
-            id,
-            hashes: hashes.clone(),
-        })? {
-            Eth::BlockBodies { bodies, .. } => bodies,
-            _ => vec![],
-        };
-        let receipts = d.receipts(src, hashes.clone())?;
-        let got = bodies.len().min(receipts.len());
-        if got == 0 {
-            d.fault(&src);
-            return Err(bad(&src, "no bodies or receipts for the window"));
+    let mut window_stats = WindowStats::default();
+    if !todo.is_empty() {
+        let (fetched, stats) = fetch_window_parallel(
+            d,
+            &verifier,
+            spec.chain_id,
+            &todo,
+            src,
+            "no bodies or receipts for the window",
+        )?;
+        window_stats = stats;
+        for (n, c) in fetched {
+            got_of.insert(n, c);
         }
-        // A peer may skip a block it does not have, which shifts every later body and receipt in
-        // the answer against the hashes asked for. A body or receipt list that does not match its
-        // header is that peer's fault, not the chain's: the chunk is dropped, the peer is charged
-        // and the next pick (fewest faults) serves it again.
-        let checked = check_chunk(&verifier, spec.chain_id, &chunk, bodies, receipts, got);
-        let ok = match checked {
-            Ok(ok) => ok,
-            Err(e) => {
-                d.fault(&src);
-                let faults = chunk_faults.record(src);
-                if faults >= MAX_PEER_FAILURES {
-                    eprintln!(
-                        "snap: excluding peer {} from this window after {faults} body or receipt mismatches ({e})",
-                        short(&src)
-                    );
-                } else {
-                    eprintln!(
-                        "snap: peer {} served a body or receipts that do not match the header ({e}); retrying the chunk (peer fault {faults} of {MAX_PEER_FAILURES})",
-                        short(&src)
-                    );
-                }
-                src = d
-                    .pick_where(false, |peer| chunk_faults.eligible(peer))
-                    .ok_or(e)?;
-                continue;
-            }
-        };
-        let got = ok.len();
-        for (header, body, receipts, signs) in ok {
-            got_of.insert(header.number, (header, body, receipts, signs));
-        }
-        todo.drain(..got);
+        todo.clear();
     }
     let mut kept = HashMap::with_capacity(got_of.len());
     for (_, (header, body, receipts, signs)) in got_of {
@@ -3435,19 +5053,26 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
             receipts,
             diff: Default::default(),
             aux: Bytes::new(),
+            codes: Default::default(),
         });
     }
     d.window_kept = kept;
     eprintln!(
-        "snap: window: headers {headers_first}..={pivot}, bodies and receipts {records_first}..={pivot} ({} blocks, {} with sign transactions, {reused} of them kept from the last window), each checked against its header",
+        "snap: window: headers {headers_first}..={pivot}, bodies and receipts {records_first}..={pivot} ({} blocks, {} with sign transactions, {reused} of them kept from the last window), each checked against its header, peers {}, max in flight {}, timeouts {}, mismatches {}",
         records.len(),
-        side.signs.len()
+        side.signs.len(),
+        window_stats.peers.len(),
+        window_stats.max_inflight,
+        window_stats.timeouts,
+        window_stats.mismatches
     );
 
     // ---- the gap pools
     let scfg = client::Config::default();
     let k88 = keccak256(validator_0x88::ADDRESS);
     let mut replay = Replay::default();
+    #[cfg(feature = "pq-devnet")]
+    let mut pq_gaps: BTreeMap<u64, super::hist::PqGap> = BTreeMap::new();
     for need in plan.of(Class::GapSnapshot) {
         let g = need.first;
         let gerr = |why: String| SnapSyncError::Gap { number: g, why };
@@ -3509,6 +5134,14 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
             }
             Err(e) => return Err(e),
         };
+        #[cfg(feature = "pq-devnet")]
+        if let Some(gh) = headers.get(&g) {
+            if let Some(keys) =
+                fetch_pq_gap_keys(d, cfg, &scfg, spec, g, gh.hash(), gh.state_root, &pool)
+            {
+                pq_gaps.insert(g, keys);
+            }
+        }
         side.gaps.insert(g, pool);
     }
     let catchup: Vec<Header> = ((pivot + 1)..=top)
@@ -3528,8 +5161,784 @@ fn pivot_once(d: &mut Drv<'_>, cfg: &Config, spec: &ChainSpec, pins: &[(u64, B25
         catchup,
         records,
         side,
+        #[cfg(feature = "pq-devnet")]
+        pq_gaps,
         now,
     })
+}
+
+/// The kind of eth answer a window request waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EthKind {
+    Headers,
+    Bodies,
+    Receipts,
+}
+
+/// One eth request sent and not yet answered.
+struct EthFlight {
+    peer: PeerId,
+    id: Option<u64>,
+    kind: EthKind,
+    origin: Option<Origin>,
+    sent: Instant,
+    /// The job (header batch or window chunk) the request belongs to.
+    tag: usize,
+}
+
+impl EthFlight {
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.sent) >= ETH_TIMEOUT
+    }
+}
+
+/// Whether `m` from `from` answers `f`. A bare (eth/100) answer has no id: it is the answer of
+/// the one request of its kind to that peer, and a bare header answer must start where asked.
+fn flight_matches(f: &EthFlight, from: &PeerId, m: &Eth) -> bool {
+    if &f.peer != from {
+        return false;
+    }
+    match (f.kind, m) {
+        (EthKind::Headers, Eth::BlockHeaders { id, headers }) => {
+            if f.id.is_some() {
+                *id == f.id
+            } else {
+                headers.first().is_none_or(|h| starts(h, f.origin))
+            }
+        }
+        (EthKind::Bodies, Eth::BlockBodies { id, .. }) => f.id.is_none() || *id == f.id,
+        (EthKind::Receipts, Eth::Receipts { id, .. }) => f.id.is_none() || *id == f.id,
+        _ => false,
+    }
+}
+
+/// Bytes of a body answer, for the bound on answers held.
+fn bodies_bytes(bodies: &[BlockBody]) -> usize {
+    bodies
+        .iter()
+        .map(|b| {
+            b.transactions.iter().map(|t| t.0.len()).sum::<usize>()
+                + b.uncles.len() * 512
+                + b.withdrawals
+                    .as_ref()
+                    .map_or(0, |w| w.iter().map(|x| x.0.len()).sum::<usize>())
+                + b.epoch_proof.as_ref().map_or(0, |x| x.0.len())
+        })
+        .sum()
+}
+
+fn receipts_bytes(receipts: &[Raw]) -> usize {
+    receipts.iter().map(|r| r.0.len()).sum()
+}
+
+impl Drv<'_> {
+    /// Whether answers of `peer` carry a request id (eth/101 and public eth/66+).
+    fn framed(&self, peer: &PeerId) -> bool {
+        self.known
+            .get(peer)
+            .is_some_and(|p| xone_net::eth::framing(p.version) == xone_net::eth::Framing::RequestId)
+    }
+
+    /// Sends one eth request to `peer` without waiting for its answer; the request id when the
+    /// peer frames ids.
+    fn eth_send(&mut self, peer: PeerId, mk: impl FnOnce(Option<u64>) -> Eth) -> R<Option<u64>> {
+        self.next_id += 1;
+        let id = self.framed(&peer).then_some(self.next_id);
+        self.peers
+            .send(&peer, mk(id))
+            .map_err(|e| bad(&peer, format!("send: {e}")))?;
+        Ok(id)
+    }
+
+    /// The next answer to one of `flights`, with its index, or `None` when the earliest deadline
+    /// of the flights still out passes or no flight is out. Answers to nothing out are dropped.
+    fn eth_answer(&mut self, flights: &[EthFlight]) -> R<Option<(usize, Eth)>> {
+        let Some(until) = flights
+            .iter()
+            .map(|f| f.sent + ETH_TIMEOUT)
+            .filter(|t| *t > Instant::now())
+            .min()
+        else {
+            return Ok(None);
+        };
+        loop {
+            let Some((from, m)) = self.next(until)? else {
+                return Ok(None);
+            };
+            if let Some(i) = flights.iter().position(|f| flight_matches(f, &from, &m)) {
+                return Ok(Some((i, m)));
+            }
+        }
+    }
+
+    /// The snap peers that may serve window requests, best first ([snapwindow::order_peers]),
+    /// without the peers `skip` refuses. `busy` counts the requests of this kind each holds.
+    fn window_peers(
+        &self,
+        busy: &HashMap<PeerId, usize>,
+        rtt: &HashMap<PeerId, Duration>,
+        skip: &dyn Fn(&PeerId) -> bool,
+    ) -> Vec<PeerId> {
+        let scores = self
+            .known
+            .keys()
+            .filter(|p| !skip(p) && self.has(p, Sub::Snap))
+            .map(|p| super::snapwindow::PeerScore {
+                id: *p,
+                busy: busy.get(p).copied().unwrap_or(0),
+                rtt: rtt.get(p).copied(),
+                faults: self.faults.get(p),
+                framed: self.framed(p),
+            })
+            .collect();
+        super::snapwindow::order_peers(scores)
+    }
+}
+
+/// One header batch still to download: headers `next..=end`.
+struct HeaderJob {
+    next: u64,
+    end: u64,
+    out: bool,
+    /// The peer that last answered this batch empty, short or badly: it is asked again only when
+    /// no other eligible peer is left, so a peer whose chain ends inside the run is not asked
+    /// for the same headers again and again while the source is busy.
+    avoid: Option<PeerId>,
+}
+
+/// The headers `lo..=top` from `src` and the other snap peers, several batches in flight at the
+/// same time, each checked to continue its request. A batch whose peer times out, disconnects,
+/// answers nothing or answers headers that do not continue it goes to another peer; the source
+/// keeps the serial rules when it is the one that fails and no other peer is left. Once every
+/// header is there, the links across batches and the end at `head_hash` are checked in block
+/// order; a run that fails them is downloaded again from `src` one batch at a time, as before.
+/// Fetches verified headers `lo..=top` ending at `head_hash`, reusing `d.header_cache` when it
+/// covers `lo..=overlap` and the newly fetched `overlap..=top` run links to the cached overlap
+/// header. On a reorg at the boundary, discards the cache and downloads the full run.
+fn fetch_headers_reusing(
+    d: &mut Drv<'_>,
+    src: PeerId,
+    lo: u64,
+    top: u64,
+    head_hash: B256,
+) -> R<BTreeMap<u64, Header>> {
+    if let Some(overlap) = reuse_header_range(&d.header_cache, lo, top) {
+        if overlap == top {
+            if d.header_cache.get(&top).map(Header::hash) == Some(head_hash) {
+                let reused: BTreeMap<u64, Header> = d
+                    .header_cache
+                    .range(lo..=top)
+                    .map(|(&n, h)| (n, h.clone()))
+                    .collect();
+                if super::snapwindow::link_run(&reused, lo, top, head_hash).is_ok() {
+                    eprintln!(
+                        "snap: reused {} cached headers ({lo}..={top}); 0 headers downloaded",
+                        reused.len()
+                    );
+                    return Ok(reused);
+                }
+            }
+            eprintln!(
+                "snap: cached header at {top} does not match new head {head_hash}; discarding cache and downloading {lo}..={top}"
+            );
+            d.header_cache.clear();
+        } else {
+            let newer = download_header_run(d, src, overlap, top, head_hash)?;
+            let cached_hash = d.header_cache.get(&overlap).map(Header::hash);
+            let fetched_hash = newer.get(&overlap).map(Header::hash);
+            if cached_hash.is_some() && cached_hash == fetched_hash {
+                let mut merged: BTreeMap<u64, Header> = d
+                    .header_cache
+                    .range(lo..overlap)
+                    .map(|(&n, h)| (n, h.clone()))
+                    .collect();
+                let reused_count = merged.len();
+                let downloaded_count = newer.len();
+                merged.extend(newer);
+                if super::snapwindow::link_run(&merged, lo, top, head_hash).is_ok() {
+                    eprintln!(
+                        "snap: reused {reused_count} cached headers ({lo}..{overlap}), downloaded {downloaded_count} newer headers ({overlap}..={top})"
+                    );
+                    return Ok(merged);
+                }
+            }
+            eprintln!(
+                "snap: cached header at {overlap} does not link to new head {top} (reorg); discarding cache and downloading {lo}..={top}"
+            );
+            d.header_cache.clear();
+        }
+    }
+    download_header_run(d, src, lo, top, head_hash)
+}
+
+fn download_header_run(
+    d: &mut Drv<'_>,
+    src: PeerId,
+    lo: u64,
+    top: u64,
+    head_hash: B256,
+) -> R<BTreeMap<u64, Header>> {
+    use super::snapwindow as sw;
+    let mut jobs: Vec<HeaderJob> = sw::header_batches(lo, top, HEADERS)
+        .into_iter()
+        .map(|(start, amount)| HeaderJob {
+            next: start,
+            end: start + amount - 1,
+            out: false,
+            avoid: None,
+        })
+        .collect();
+    let mut headers: BTreeMap<u64, Header> = BTreeMap::new();
+    let mut flights: Vec<EthFlight> = Vec::new();
+    let mut busy: HashMap<PeerId, usize> = HashMap::new();
+    let mut rtt: HashMap<PeerId, Duration> = HashMap::new();
+    let mut failed: HashMap<PeerId, u32> = HashMap::new();
+    let mut used: HashSet<PeerId> = HashSet::new();
+    let mut max_inflight = 0usize;
+    let eligible = |p: &PeerId, failed: &HashMap<PeerId, u32>| {
+        failed.get(p).copied().unwrap_or(0) < MAX_PEER_FAILURES
+    };
+    // every eligible snap peer, also one that holds all its slots now
+    let eligible_peers = |d: &Drv<'_>, failed: &HashMap<PeerId, u32>| -> Vec<PeerId> {
+        d.known
+            .keys()
+            .filter(|p| eligible(p, failed) && d.has(p, Sub::Snap))
+            .copied()
+            .collect()
+    };
+    loop {
+        // hand out requests
+        loop {
+            let held: usize = headers.len() * 512;
+            let open: Vec<usize> = jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| !j.out && j.next <= j.end)
+                .map(|(i, _)| i)
+                .collect();
+            if open.is_empty()
+                || !sw::can_issue(flights.len(), held, sw::WINDOW_INFLIGHT, sw::WINDOW_BYTES)
+            {
+                break;
+            }
+            let mut sent = false;
+            for i in open {
+                if !sw::can_issue(flights.len(), held, sw::WINDOW_INFLIGHT, sw::WINDOW_BYTES) {
+                    break;
+                }
+                let mut peers = d.window_peers(&busy, &rtt, &|p| !eligible(p, &failed));
+                // the source first while nothing is known about answer times
+                if rtt.is_empty() {
+                    if let Some(k) = peers.iter().position(|p| *p == src) {
+                        let p = peers.remove(k);
+                        peers.insert(0, p);
+                    }
+                }
+                if let Some(a) = jobs[i].avoid {
+                    if eligible_peers(d, &failed).iter().any(|p| *p != a) {
+                        peers.retain(|p| *p != a);
+                    }
+                }
+                let Some(peer) = peers.first().copied() else {
+                    continue;
+                };
+                let start = jobs[i].next;
+                let amount = jobs[i].end - start + 1;
+                let id = match d.eth_send(peer, |id| Eth::GetBlockHeaders {
+                    id,
+                    query: GetHeaders {
+                        origin: Origin::Number(start),
+                        amount,
+                        skip: 0,
+                        reverse: false,
+                    },
+                }) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        if peer == src && d.window_peers(&busy, &rtt, &|_| true).len() <= 1 {
+                            return Err(e);
+                        }
+                        *failed.entry(peer).or_default() += 1;
+                        continue;
+                    }
+                };
+                jobs[i].out = true;
+                *busy.entry(peer).or_default() += 1;
+                used.insert(peer);
+                flights.push(EthFlight {
+                    peer,
+                    id,
+                    kind: EthKind::Headers,
+                    origin: Some(Origin::Number(start)),
+                    sent: Instant::now(),
+                    tag: i,
+                });
+                max_inflight = max_inflight.max(flights.len());
+                sent = true;
+            }
+            if !sent {
+                break;
+            }
+        }
+        let left = jobs.iter().any(|j| j.next <= j.end);
+        if !left {
+            break;
+        }
+        if flights.is_empty() {
+            // nothing out and nothing can be sent: no eligible peer is left
+            let next = jobs.iter().find(|j| j.next <= j.end).map_or(lo, |j| j.next);
+            return Err(bad(&src, format!("no headers from {next}")));
+        }
+        let mut retry: Vec<(usize, PeerId, bool)> = Vec::new();
+        match d.eth_answer(&flights)? {
+            Some((k, m)) => {
+                let f = flights.swap_remove(k);
+                let b = busy.entry(f.peer).or_default();
+                *b = b.saturating_sub(1);
+                rtt.insert(f.peer, f.sent.elapsed());
+                jobs[f.tag].out = false;
+                let batch = match m {
+                    Eth::BlockHeaders { headers, .. } => headers,
+                    _ => vec![],
+                };
+                let job = &mut jobs[f.tag];
+                let amount = job.end - job.next + 1;
+                match sw::header_prefix(job.next, amount, &batch) {
+                    Ok(0) => retry.push((f.tag, f.peer, false)),
+                    Ok(n) => {
+                        if n < usize::try_from(amount).unwrap_or(usize::MAX) {
+                            job.avoid = Some(f.peer);
+                        }
+                        for h in batch.into_iter().take(n) {
+                            job.next = h.number + 1;
+                            headers.insert(h.number, h);
+                        }
+                    }
+                    Err(why) => {
+                        eprintln!(
+                            "snap: peer {} served headers that do not continue the request ({why}); asking another peer",
+                            short(&f.peer)
+                        );
+                        retry.push((f.tag, f.peer, true));
+                    }
+                }
+            }
+            None => {
+                let now = Instant::now();
+                let mut k = 0;
+                while k < flights.len() {
+                    let gone = !d.known.contains_key(&flights[k].peer);
+                    if flights[k].expired(now) || gone {
+                        let f = flights.swap_remove(k);
+                        let b = busy.entry(f.peer).or_default();
+                        *b = b.saturating_sub(1);
+                        jobs[f.tag].out = false;
+                        if !gone {
+                            d.timed_out(&f.peer);
+                        }
+                        retry.push((f.tag, f.peer, true));
+                    } else {
+                        k += 1;
+                    }
+                }
+            }
+        }
+        for (tag, peer, charge) in retry {
+            jobs[tag].avoid = Some(peer);
+            let n = failed.entry(peer).or_default();
+            *n += 1;
+            if charge {
+                d.fault(&peer);
+            }
+            let job = &jobs[tag];
+            if job.next > job.end {
+                continue;
+            }
+            let eligible_now = eligible_peers(d, &failed);
+            let others = eligible_now.iter().any(|p| *p != peer);
+            if !others && peer == src {
+                // the serial rules: an empty answer or a bad batch from the source ends the try
+                if !charge {
+                    return Err(bad(&src, format!("no headers from {}", job.next)));
+                }
+                return Err(bad(&src, format!("header {} does not continue", job.next)));
+            }
+            if !others && !eligible(&peer, &failed) && eligible_now.is_empty() {
+                return Err(bad(&peer, format!("no headers from {}", job.next)));
+            }
+        }
+    }
+    if let Err((_, why)) = sw::link_run(&headers, lo, top, head_hash) {
+        eprintln!(
+            "snap: headers {lo}..={top} from {} peers do not link ({why}); downloading them again from peer {}",
+            used.len(),
+            short(&src)
+        );
+        return serial_header_run(d, src, lo, top);
+    }
+    eprintln!(
+        "snap: headers {lo}..={top}: {} batches, peers {}, max in flight {max_inflight}",
+        jobs.len(),
+        used.len()
+    );
+    Ok(headers)
+}
+
+/// The header run `lo..=top` from `src`, one batch after the other, as before.
+fn serial_header_run(d: &mut Drv<'_>, src: PeerId, lo: u64, top: u64) -> R<BTreeMap<u64, Header>> {
+    let mut headers: BTreeMap<u64, Header> = BTreeMap::new();
+    let mut n = lo;
+    while n <= top {
+        let amount = HEADERS.min(top - n + 1);
+        let batch = d.headers_from(src, Origin::Number(n), amount)?;
+        if batch.is_empty() {
+            return Err(bad(&src, format!("no headers from {n}")));
+        }
+        for x in batch {
+            if x.number != n {
+                return Err(bad(
+                    &src,
+                    format!("header {} where {n} was asked", x.number),
+                ));
+            }
+            if let Some(p) = headers.get(&(n - 1)) {
+                if x.parent_hash != p.hash() {
+                    return Err(bad(&src, format!("header {n} does not link")));
+                }
+            }
+            headers.insert(n, x);
+            n += 1;
+        }
+    }
+    Ok(headers)
+}
+
+/// One chunk of the window: items start..end of the list to fetch, of which start..filled
+/// are checked and kept.
+struct ChunkJob<'a> {
+    chunk: Vec<&'a Header>,
+    filled: usize,
+    peer: Option<PeerId>,
+    bodies: Option<Vec<BlockBody>>,
+    receipts: Option<Vec<Raw>>,
+    body_out: bool,
+    rcpt_out: bool,
+    bytes: usize,
+}
+
+impl ChunkJob<'_> {
+    fn done(&self) -> bool {
+        self.filled >= self.chunk.len()
+    }
+    fn out(&self) -> bool {
+        self.body_out || self.rcpt_out
+    }
+    fn held_answer(&self) -> bool {
+        self.out() || self.bodies.is_some() || self.receipts.is_some()
+    }
+    fn rest(&self) -> Vec<B256> {
+        self.chunk[self.filled..].iter().map(|h| h.hash()).collect()
+    }
+}
+
+/// What the window chunk download counted.
+#[derive(Default)]
+struct WindowStats {
+    peers: HashSet<PeerId>,
+    max_inflight: usize,
+    timeouts: u32,
+    mismatches: u32,
+}
+
+/// Bodies and receipts of todo, each checked against its header, several chunks in flight on
+/// several peers and the bodies and receipts of one chunk asked at the same time. A chunk is
+/// checked as soon as both answers are there; the result is keyed by block number, so the order
+/// of answers does not matter. A prefix answer keeps its prefix and the rest of the chunk is
+/// asked again. A peer that times out, disconnects, answers nothing or serves a body or receipt
+/// list that does not match its header is charged, and the chunk goes to another eligible peer;
+/// a peer with MAX_PEER_FAILURES mismatches in this fetch is not eligible. The bytes of
+/// answers held and the chunks in flight stay under the snapwindow bounds.
+fn fetch_window_parallel<'a>(
+    d: &mut Drv<'_>,
+    verifier: &BodyVerifier,
+    chain_id: u64,
+    todo: &[&'a Header],
+    first: PeerId,
+    empty_why: &str,
+) -> R<(BTreeMap<u64, Checked<'a>>, WindowStats)> {
+    use super::snapwindow as sw;
+    let mut jobs: Vec<ChunkJob<'a>> = sw::chunk_ranges(todo.len(), BODIES)
+        .into_iter()
+        .map(|(s, e)| ChunkJob {
+            chunk: todo[s..e].to_vec(),
+            filled: 0,
+            peer: None,
+            bodies: None,
+            receipts: None,
+            body_out: false,
+            rcpt_out: false,
+            bytes: 0,
+        })
+        .collect();
+    let mut out: BTreeMap<u64, Checked<'a>> = BTreeMap::new();
+    let mut flights: Vec<EthFlight> = Vec::new();
+    let mut busy: HashMap<PeerId, usize> = HashMap::new();
+    let mut rtt: HashMap<PeerId, Duration> = HashMap::new();
+    let mut faults = WindowBodyFaults::default();
+    let mut stats = WindowStats::default();
+    let mut held = 0usize;
+    let mut last_err: Option<SnapSyncError> = None;
+    // the first pick is the caller's peer, as before
+    let mut first_pick = Some(first);
+
+    loop {
+        if jobs.iter().all(ChunkJob::done) {
+            break;
+        }
+        // hand out chunks
+        loop {
+            let chunks_out = jobs.iter().filter(|j| j.held_answer()).count();
+            let Some(i) = jobs.iter().position(|j| !j.done() && !j.held_answer()) else {
+                break;
+            };
+            if !sw::can_issue(chunks_out, held, sw::WINDOW_INFLIGHT, sw::WINDOW_BYTES) {
+                break;
+            }
+            let peer = match first_pick.take() {
+                Some(p) if d.known.contains_key(&p) && faults.eligible(&p) => p,
+                _ => {
+                    let peers = d.window_peers(&busy, &rtt, &|p| !faults.eligible(p));
+                    match peers.first().copied() {
+                        Some(p) => p,
+                        None => {
+                            if chunks_out == 0 {
+                                return Err(last_err
+                                    .take()
+                                    .unwrap_or(SnapSyncError::NoSnap(Duration::ZERO)));
+                            }
+                            break;
+                        }
+                    }
+                }
+            };
+            let hashes = jobs[i].rest();
+            let h2 = hashes.clone();
+            let b = d.eth_send(peer, |id| Eth::GetBlockBodies { id, hashes });
+            let r = match &b {
+                Ok(_) => Some(d.eth_send(peer, |id| Eth::GetReceipts {
+                    id,
+                    first_index: 0,
+                    hashes: h2,
+                })),
+                Err(_) => None,
+            };
+            let (Ok(bid), Some(Ok(rid))) = (b, r) else {
+                d.fault(&peer);
+                faults.record(peer);
+                last_err = Some(bad(&peer, "send failed"));
+                if !faults.eligible(&peer)
+                    && d.window_peers(&busy, &rtt, &|p| !faults.eligible(p))
+                        .is_empty()
+                    && chunks_out == 0
+                {
+                    return Err(last_err
+                        .take()
+                        .unwrap_or(SnapSyncError::NoSnap(Duration::ZERO)));
+                }
+                continue;
+            };
+            let now = Instant::now();
+            flights.push(EthFlight {
+                peer,
+                id: bid,
+                kind: EthKind::Bodies,
+                origin: None,
+                sent: now,
+                tag: i,
+            });
+            flights.push(EthFlight {
+                peer,
+                id: rid,
+                kind: EthKind::Receipts,
+                origin: None,
+                sent: now,
+                tag: i,
+            });
+            *busy.entry(peer).or_default() += 1;
+            let j = &mut jobs[i];
+            j.peer = Some(peer);
+            j.body_out = true;
+            j.rcpt_out = true;
+            stats.peers.insert(peer);
+            stats.max_inflight = stats
+                .max_inflight
+                .max(jobs.iter().filter(|j| j.out()).count());
+        }
+
+        // take answers
+        let mut ready: Vec<usize> = Vec::new();
+        let mut failed: Vec<(usize, PeerId, bool, String)> = Vec::new();
+        if !flights.is_empty() {
+            match d.eth_answer(&flights)? {
+                Some((k, m)) => {
+                    let f = flights.swap_remove(k);
+                    rtt.insert(f.peer, f.sent.elapsed());
+                    let j = &mut jobs[f.tag];
+                    match (f.kind, m) {
+                        (EthKind::Bodies, Eth::BlockBodies { bodies, .. }) => {
+                            j.body_out = false;
+                            let n = bodies_bytes(&bodies);
+                            j.bytes += n;
+                            held += n;
+                            j.bodies = Some(bodies);
+                        }
+                        (
+                            EthKind::Receipts,
+                            Eth::Receipts {
+                                per_block,
+                                last_incomplete,
+                                ..
+                            },
+                        ) => {
+                            j.rcpt_out = false;
+                            let r = whole_receipts(per_block, last_incomplete);
+                            let n = receipts_bytes(&r);
+                            j.bytes += n;
+                            held += n;
+                            j.receipts = Some(r);
+                        }
+                        _ => {}
+                    }
+                    if !j.out() {
+                        if let Some(p) = j.peer {
+                            let b = busy.entry(p).or_default();
+                            *b = b.saturating_sub(1);
+                        }
+                        ready.push(f.tag);
+                    }
+                }
+                None => {
+                    let now = Instant::now();
+                    let mut lost: Vec<(usize, PeerId)> = Vec::new();
+                    let mut k = 0;
+                    while k < flights.len() {
+                        let gone = !d.known.contains_key(&flights[k].peer);
+                        if flights[k].expired(now) || gone {
+                            let f = flights.swap_remove(k);
+                            if !gone {
+                                d.timed_out(&f.peer);
+                            }
+                            if !lost.iter().any(|(t, _)| *t == f.tag) {
+                                lost.push((f.tag, f.peer));
+                            }
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    // drop the other request of a lost chunk; its late answer is ignored
+                    for (tag, peer) in lost {
+                        let mut k = 0;
+                        while k < flights.len() {
+                            if flights[k].tag == tag {
+                                flights.swap_remove(k);
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        let j = &mut jobs[tag];
+                        if j.out() {
+                            if let Some(p) = j.peer {
+                                let b = busy.entry(p).or_default();
+                                *b = b.saturating_sub(1);
+                            }
+                        }
+                        stats.timeouts += 1;
+                        failed.push((tag, peer, false, "eth request timed out".into()));
+                    }
+                }
+            }
+        } else if jobs.iter().any(|j| !j.done() && !j.held_answer()) {
+            // nothing in flight and nothing handed out
+            let waiting_answers = jobs.iter().any(|j| j.held_answer());
+            if !waiting_answers {
+                return Err(last_err
+                    .take()
+                    .unwrap_or(SnapSyncError::NoSnap(Duration::ZERO)));
+            }
+        }
+
+        for i in ready {
+            let j = &mut jobs[i];
+            let peer = j.peer.unwrap_or(first);
+            let bodies = j.bodies.take().unwrap_or_default();
+            let receipts = j.receipts.take().unwrap_or_default();
+            held = held.saturating_sub(j.bytes);
+            j.bytes = 0;
+            let got = bodies.len().min(receipts.len());
+            if got == 0 {
+                failed.push((i, peer, false, empty_why.to_string()));
+                continue;
+            }
+            let chunk: Vec<&Header> = j.chunk[j.filled..].to_vec();
+            match check_chunk(verifier, chain_id, &chunk, bodies, receipts, got) {
+                Ok(ok) if !ok.is_empty() => {
+                    j.filled += ok.len();
+                    for (header, body, receipts, signs) in ok {
+                        out.insert(header.number, (header, body, receipts, signs));
+                    }
+                }
+                Ok(_) => failed.push((i, peer, false, empty_why.to_string())),
+                Err(e) => {
+                    stats.mismatches += 1;
+                    failed.push((i, peer, true, e.to_string()));
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        for (i, peer, mismatch, why) in failed {
+            let j = &mut jobs[i];
+            held = held.saturating_sub(j.bytes);
+            j.bytes = 0;
+            j.bodies = None;
+            j.receipts = None;
+            j.body_out = false;
+            j.rcpt_out = false;
+            j.peer = None;
+            if j.done() {
+                continue;
+            }
+            d.fault(&peer);
+            let n = faults.record(peer);
+            if mismatch {
+                if n >= MAX_PEER_FAILURES {
+                    eprintln!(
+                        "snap: excluding peer {} from this window after {n} body or receipt mismatches ({why})",
+                        short(&peer)
+                    );
+                } else {
+                    eprintln!(
+                        "snap: peer {} served a body or receipts that do not match the header ({why}); retrying the chunk (peer fault {n} of {MAX_PEER_FAILURES})",
+                        short(&peer)
+                    );
+                }
+                if last_err.is_none() {
+                    last_err = Some(bad(&peer, why.clone()));
+                }
+            } else {
+                last_err = Some(bad(&peer, why));
+            }
+            let any = !d
+                .window_peers(&busy, &rtt, &|p| !faults.eligible(p))
+                .is_empty();
+            if !any && !jobs.iter().any(|j| j.out()) {
+                return Err(last_err
+                    .take()
+                    .unwrap_or(SnapSyncError::NoSnap(Duration::ZERO)));
+            }
+        }
+    }
+    Ok((out, stats))
 }
 
 /// What one window block holds once its body and receipts match its header.
@@ -3702,36 +6111,15 @@ fn receipts_below(
     todo: &[&Header],
     first: PeerId,
 ) -> R<BTreeMap<u64, Vec<Bytes>>> {
-    let got = fetch_checked(
-        d,
-        todo,
-        first,
-        |d, src, chunk| {
-            let hashes: Vec<B256> = chunk.iter().map(|h| h.hash()).collect();
-            let bodies = match d.eth(src, |id| Eth::GetBlockBodies {
-                id,
-                hashes: hashes.clone(),
-            })? {
-                Eth::BlockBodies { bodies, .. } => bodies,
-                _ => vec![],
-            };
-            let receipts = d.receipts(src, hashes)?;
-            Ok((bodies, receipts))
-        },
-        |src, chunk, (bodies, receipts)| {
-            let got = bodies.len().min(receipts.len());
-            if got == 0 {
-                return Err(bad(&src, "no bodies or receipts"));
-            }
-            let ok = check_chunk(verifier, chain_id, chunk, bodies, receipts, got)?;
-            Ok(ok.into_iter().map(|(h, _, r, _)| (h.number, r)).collect())
-        },
-        |d, src| d.fault(src),
-        |d, eligible| d.pick_where(false, eligible),
-    )?;
-    Ok(got.into_iter().collect())
+    let (got, _) =
+        fetch_window_parallel(d, verifier, chain_id, todo, first, "no bodies or receipts")?;
+    Ok(got
+        .into_iter()
+        .map(|(n, (_, _, receipts, _))| (n, receipts))
+        .collect())
 }
 
+#[cfg(test)]
 /// Fetches `todo` chunk by chunk, from `first` until a chunk fails: `ask` sends one chunk's request
 /// (its error ends the fetch) and `check` matches the answer against the headers. A mismatch is
 /// charged to the peer with `fault`; from the first one on, each chunk goes to the snap peer `pick`
@@ -4546,20 +6934,22 @@ fn votes_into(
             let Some(p) = peers.iter().find(|p| p.id == *id) else {
                 return false;
             };
-            let chosen = p.trusted || p.r#static;
-            if p.inbound && !chosen {
-                return false;
-            }
-            let group = p
-                .asn
-                .map(xone_net::asmap::Group::Asn)
-                .or_else(|| xone_net::asmap::group(None, p.remote?.ip()))
-                .filter(|_| !chosen)
-                .map_or_else(|| short(id), |g| format!("{g:?}"));
-            groups.insert((group, *x))
+            may_vote(p) && groups.insert((network_group(p), *x))
         })
         .map(|(p, x)| (short(&p), x))
         .collect()
+}
+
+fn may_vote(p: &PeerSnapshot) -> bool {
+    !p.inbound || p.trusted || p.r#static
+}
+
+fn network_group(p: &PeerSnapshot) -> String {
+    p.asn
+        .map(xone_net::asmap::Group::Asn)
+        .or_else(|| xone_net::asmap::group(None, p.remote?.ip()))
+        .filter(|_| !(p.trusted || p.r#static))
+        .map_or_else(|| short(&p.id), |g| format!("{g:?}"))
 }
 
 /// The peers of `votes` (peer, hash served) that serve `hash`, if they are at least two and outnumber
@@ -4593,6 +6983,15 @@ fn tally(number: u64, hash: B256, votes: &[(String, B256)]) -> R<Vec<String>> {
         });
     }
     Ok(agree)
+}
+
+/// Counts a snap install whose BAL catch-up stopped with an error
+/// (`xone_snap_bal_catchup_failures_total`).
+fn note_bal_catchup(failed: bool) {
+    if failed {
+        crate::observe::metrics::SNAP_BAL_CATCHUP_FAILURES
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Optional post-pivot catch-up: apply verified BAL deltas when a source
@@ -4692,6 +7091,7 @@ fn apply_bal_catchup(
             receipts: rec.receipts,
             diff,
             aux: Bytes::new(),
+            codes: Default::default(),
         };
         let committed = store.committed();
         store
@@ -4741,11 +7141,421 @@ fn window_records(d: &mut Drv<'_>, spec: &ChainSpec, headers: &[Header]) -> R<Ve
                 receipts,
                 diff: Default::default(),
                 aux: Bytes::new(),
+                codes: Default::default(),
             });
         }
         todo.drain(..got);
     }
     Ok(records)
+}
+
+/// Historical and snap sync verification of WP v0.6 block-body epoch proofs and trailing raw
+/// consensus sidecars (sections 5.2, 5.8, and 8.3 Table 12).
+///
+/// One clean boundary:
+/// - Historical epochs (`epoch < head_epoch.saturating_sub(K)`, default `K = 10`) verify via a
+///   block-body `EpochProof(E)` checked against the synced header-hash chain and `PQKeysRoot`,
+///   allowing raw sidecars for those epochs to be skipped / pruned.
+/// - Trailing `K = 10` epochs (`epoch >= head_epoch.saturating_sub(K)`) and any historical epoch
+///   without a verified `EpochProof(E)` always require complete raw sidecars.
+#[cfg(feature = "pq-devnet")]
+pub mod pq_historical {
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::B256;
+    use xone_chainspec::{ChainSpec, ForkBlock};
+    use xone_consensus::v2::pq_epoch_prover::{compute_headers_root, OptionBEpochProofVerifier};
+    use xone_net::pq_epoch_proof::{EpochProof, CIRCUIT_VERSION_V05, CIRCUIT_VERSION_V06};
+    use xone_net::pq_sidecar::{
+        BlockEpochProof, BlockEpochProofError, SidecarStore, DEFAULT_SIDECAR_RETENTION_EPOCHS,
+    };
+    use xone_primitives::Header;
+
+    /// Verification policy selected for one synced epoch at `head_epoch`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum EpochSyncPolicy {
+        /// Epoch is older than `head_epoch - K` and covered by a cryptographically verified
+        /// block-body `EpochProof(E)`; raw sidecar verification may be skipped.
+        SkipRawSidecars,
+        /// Epoch is within the trailing `K` epochs; raw sidecars are always required.
+        RequireRawSidecarsTrailing,
+        /// Epoch is older than `head_epoch - K` but has no verified `EpochProof(E)`; raw
+        /// sidecars are required (never skip verification for an unproven epoch).
+        RequireRawSidecarsUnproven,
+    }
+
+    /// Errors produced while validating or verifying block-body epoch proofs during historical or
+    /// snap sync.
+    #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+    pub enum HistoricalSyncError {
+        #[error("block {number} header/body epoch proof mismatch: {source}")]
+        BodyProofCommitment {
+            number: u64,
+            #[source]
+            source: BlockEpochProofError,
+        },
+        #[error("conflicting block-body epoch proofs collected for epoch {epoch}")]
+        ConflictingEpochProof { epoch: u64 },
+        #[error("missing block-body epoch proof for epoch {epoch}")]
+        MissingEpochProof { epoch: u64 },
+        #[error("invalid epoch inputs for epoch {epoch}: {why}")]
+        InvalidEpochInputs { epoch: u64, why: &'static str },
+        #[error("block-body epoch proof for epoch {epoch} failed cryptographic verification")]
+        InvalidEpochProof { epoch: u64 },
+        #[error("missing complete raw sidecar for block {block_hash} in epoch {epoch}")]
+        MissingSidecar { epoch: u64, block_hash: B256 },
+    }
+
+    /// Validate that every post-`pqV06SidecarBlock` header in a snap-sync window carries the
+    /// canonical `epoch_proof_hash` field (at least `Some(B256::ZERO)` when no proof is present).
+    pub fn validate_pq_v06_window_headers(
+        spec: &ChainSpec,
+        headers: &[Header],
+    ) -> Result<(), HistoricalSyncError> {
+        if !spec.pq_devnet() {
+            return Ok(());
+        }
+        let ForkBlock::At(fork) = spec.pq_v06_sidecar_block else {
+            return Ok(());
+        };
+        for h in headers {
+            if h.number < fork && h.epoch_proof_hash.is_some() {
+                return Err(HistoricalSyncError::BodyProofCommitment {
+                    number: h.number,
+                    source: BlockEpochProofError::BeforeFork,
+                });
+            }
+            if h.number >= fork && h.epoch_proof_hash.is_none() {
+                return Err(HistoricalSyncError::BodyProofCommitment {
+                    number: h.number,
+                    source: BlockEpochProofError::NonCanonicalAbsent,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the `epoch_proof_hash` commitments of synced full-sync headers against the WP v0.6
+    /// fork row: pre-fork headers carry none, post-fork headers carry `Some(..)`. Returns the
+    /// numbers of post-fork headers that commit to a block-body epoch proof (non-zero hash).
+    pub fn check_pq_v06_synced_header_commitments(
+        spec: &ChainSpec,
+        headers: &[Header],
+    ) -> Result<Vec<u64>, HistoricalSyncError> {
+        validate_pq_v06_window_headers(spec, headers)?;
+        if !spec.pq_devnet() {
+            return Ok(Vec::new());
+        }
+        let ForkBlock::At(fork) = spec.pq_v06_sidecar_block else {
+            return Ok(Vec::new());
+        };
+        Ok(headers
+            .iter()
+            .filter(|h| h.number >= fork && h.epoch_proof_hash.is_some_and(|c| !c.is_zero()))
+            .map(|h| h.number)
+            .collect())
+    }
+
+    /// Check the header-only window's fork commitments and report which blocks await a body proof.
+    pub fn check_snap_window(
+        spec: &ChainSpec,
+        headers: &[Header],
+    ) -> Result<SnapWindowCommitments, HistoricalSyncError> {
+        Ok(SnapWindowCommitments {
+            awaiting_body_proof: check_pq_v06_synced_header_commitments(spec, headers)?,
+        })
+    }
+
+    /// Result of [`check_snap_window`].
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct SnapWindowCommitments {
+        /// Window blocks whose header commits to a block-body epoch proof.
+        pub awaiting_body_proof: Vec<u64>,
+    }
+
+    /// Check the pivot's header commitments and collect proofs from its downloaded bodies.
+    /// The caller supplies only records that have passed the body and receipt checks.
+    pub(super) fn collect_snap_window_proofs(
+        spec: &ChainSpec,
+        headers: &[Header],
+        records: &[xone_sync::store::Record],
+    ) -> Result<Option<HistoricalEpochSync>, HistoricalSyncError> {
+        validate_pq_v06_window_headers(spec, headers)?;
+        let fork = match spec.pq_v06_sidecar_block {
+            ForkBlock::At(fork) if spec.pq_devnet() => fork,
+            _ => return Ok(None),
+        };
+        let mut sync = HistoricalEpochSync::with_default_retention(fork);
+        for record in records {
+            let Some(raw) = record.block.body.epoch_proof.as_deref() else {
+                continue;
+            };
+            let header = &record.block.header;
+            let proof = BlockEpochProof::decode_body_item(raw).map_err(|source| {
+                HistoricalSyncError::BodyProofCommitment {
+                    number: header.number,
+                    source,
+                }
+            })?;
+            sync.collect_block_proof(header, std::slice::from_ref(&proof))?;
+        }
+        Ok(Some(sync))
+    }
+
+    /// Stateful collector and verifier for block-body `EpochProof(E)` objects encountered during
+    /// historical, full, or snap sync.
+    #[derive(Clone, Debug)]
+    pub struct HistoricalEpochSync {
+        v06_fork_block: u64,
+        retention_epochs: u64,
+        circuit_version: u16,
+        collected: BTreeMap<u64, BlockEpochProof>,
+        verified: BTreeMap<u64, EpochProof>,
+    }
+
+    impl HistoricalEpochSync {
+        pub fn new(v06_fork_block: u64, retention_epochs: u64, circuit_version: u16) -> Self {
+            Self {
+                v06_fork_block,
+                retention_epochs,
+                circuit_version,
+                collected: BTreeMap::new(),
+                verified: BTreeMap::new(),
+            }
+        }
+
+        /// Construct with the WP v0.6 default retention window (`K = 10` epochs) and v0.6 circuit
+        /// version.
+        pub fn with_default_retention(v06_fork_block: u64) -> Self {
+            Self::new(
+                v06_fork_block,
+                DEFAULT_SIDECAR_RETENTION_EPOCHS,
+                CIRCUIT_VERSION_V06,
+            )
+        }
+
+        pub fn retention_epochs(&self) -> u64 {
+            self.retention_epochs
+        }
+
+        /// Validate a synced block's optional body epoch proof(s) against `header.epoch_proof_hash`
+        /// and collect any carried `BlockEpochProof` for verification.
+        pub fn collect_block_proof(
+            &mut self,
+            header: &Header,
+            body_proofs: &[BlockEpochProof],
+        ) -> Result<Option<u64>, HistoricalSyncError> {
+            let v06_active = header.number >= self.v06_fork_block;
+            BlockEpochProof::validate_for_header_at(header, body_proofs, v06_active).map_err(
+                |source| HistoricalSyncError::BodyProofCommitment {
+                    number: header.number,
+                    source,
+                },
+            )?;
+            let Some(proof) = body_proofs.first() else {
+                return Ok(None);
+            };
+            if let Some(existing) = self.collected.get(&proof.epoch) {
+                if existing.proof_hash() != proof.proof_hash() {
+                    return Err(HistoricalSyncError::ConflictingEpochProof { epoch: proof.epoch });
+                }
+                return Ok(Some(proof.epoch));
+            }
+            let epoch = proof.epoch;
+            self.collected.insert(epoch, proof.clone());
+            Ok(Some(epoch))
+        }
+
+        /// Cryptographically verify the collected block-body `EpochProof(epoch)` against the
+        /// synced epoch's header-hash chain and `pq_keys_root`.
+        pub fn verify_epoch_proof(
+            &mut self,
+            epoch: u64,
+            epoch_hashes: &[B256],
+            pq_keys_root: B256,
+            min_quorum: u16,
+            v06_public_inputs_hash: Option<B256>,
+        ) -> Result<EpochProof, HistoricalSyncError> {
+            let Some(&last_block_hash) = epoch_hashes.last() else {
+                return Err(HistoricalSyncError::InvalidEpochInputs {
+                    epoch,
+                    why: "empty epoch header hash chain",
+                });
+            };
+            if last_block_hash.is_zero() || pq_keys_root.is_zero() || min_quorum == 0 {
+                return Err(HistoricalSyncError::InvalidEpochInputs {
+                    epoch,
+                    why: "zero root or zero quorum",
+                });
+            }
+            let Some(body_proof) = self.collected.get(&epoch) else {
+                return Err(HistoricalSyncError::MissingEpochProof { epoch });
+            };
+            let headers_root = compute_headers_root(epoch_hashes);
+            // A v1 STARK epoch proof (circuit version 3), through the registered C ABI library; it
+            // decodes only with its own magic, so an Option B proof falls through at once.
+            let stark = v06_public_inputs_hash
+                .filter(|h| !h.is_zero())
+                .is_some_and(|h| {
+                    crate::services::pq_stark_lib::verify_stark_payload(
+                        &xone_consensus::v2::pq_epoch_stark::StarkExpected {
+                            epoch,
+                            last_block_hash,
+                            headers_root,
+                            pq_keys_root,
+                            min_quorum,
+                            public_inputs_hash: h,
+                        },
+                        body_proof.proof_bytes.as_ref(),
+                    )
+                });
+            let (ok, verified_v06) = match v06_public_inputs_hash {
+                _ if stark => (true, true),
+                Some(v06_hash) if !v06_hash.is_zero() => {
+                    if OptionBEpochProofVerifier.verify_wire_proof_v06(
+                        epoch,
+                        last_block_hash,
+                        headers_root,
+                        pq_keys_root,
+                        min_quorum,
+                        body_proof.proof_bytes.as_ref(),
+                        v06_hash,
+                    ) {
+                        (true, true)
+                    } else {
+                        // Fall back to legacy v0.5 Option B verification against the same
+                        // committed epoch roots so blocks sealed during a rolling upgrade remain
+                        // verifiable during historical and snap sync.
+                        (
+                            OptionBEpochProofVerifier.verify_wire_proof(
+                                epoch,
+                                last_block_hash,
+                                headers_root,
+                                pq_keys_root,
+                                min_quorum,
+                                body_proof.proof_bytes.as_ref(),
+                            ),
+                            false,
+                        )
+                    }
+                }
+                _ => (
+                    OptionBEpochProofVerifier.verify_wire_proof(
+                        epoch,
+                        last_block_hash,
+                        headers_root,
+                        pq_keys_root,
+                        min_quorum,
+                        body_proof.proof_bytes.as_ref(),
+                    ),
+                    false,
+                ),
+            };
+            if !ok {
+                return Err(HistoricalSyncError::InvalidEpochProof { epoch });
+            }
+            // Only stamp v0.6 circuit version and public_inputs_hash when the proof verified
+            // against the v0.6 public-inputs digest; a v0.5 fallback proof carries circuit_version
+            // v0.5 and no public_inputs_hash.
+            let circuit_version = if stark {
+                xone_net::pq_epoch_proof::CIRCUIT_VERSION_STARK
+            } else if verified_v06 {
+                self.circuit_version
+            } else {
+                CIRCUIT_VERSION_V05
+            };
+            let public_inputs_hash = if verified_v06 {
+                v06_public_inputs_hash.filter(|h| !h.is_zero())
+            } else {
+                None
+            };
+            let wire = EpochProof {
+                epoch,
+                circuit_version,
+                last_block_hash,
+                headers_root,
+                pq_keys_root,
+                public_inputs_hash,
+                proof: body_proof.proof_bytes.clone(),
+            };
+            self.verified.insert(epoch, wire.clone());
+            Ok(wire)
+        }
+
+        /// Whether a block-body proof for `epoch` has been collected and not yet verified.
+        pub fn has_collected(&self, epoch: u64) -> bool {
+            self.collected.contains_key(&epoch) && !self.verified.contains_key(&epoch)
+        }
+
+        /// Epochs with a collected but not yet verified block-body proof.
+        pub fn collected_epochs(&self) -> Vec<u64> {
+            self.collected
+                .keys()
+                .copied()
+                .filter(|e| !self.verified.contains_key(e))
+                .collect()
+        }
+
+        /// Collected block-body proof for `epoch`, if any.
+        pub fn collected_proof(&self, epoch: u64) -> Option<&BlockEpochProof> {
+            self.collected.get(&epoch)
+        }
+
+        /// Drop collected and verified state for epochs below `floor` (bounded memory).
+        pub fn forget_below(&mut self, floor: u64) {
+            self.collected = self.collected.split_off(&floor);
+            self.verified = self.verified.split_off(&floor);
+        }
+
+        /// Verified wire `EpochProof` for `epoch`, if already verified.
+        pub fn verified_proof(&self, epoch: u64) -> Option<&EpochProof> {
+            self.verified.get(&epoch)
+        }
+
+        /// All epochs whose block-body `EpochProof` has been cryptographically verified.
+        pub fn verified_epochs(&self) -> Vec<u64> {
+            self.verified.keys().copied().collect()
+        }
+
+        /// Determine whether `epoch` can skip raw sidecar verification at `head_epoch` or must
+        /// verify raw sidecars.
+        pub fn epoch_sync_policy(&self, epoch: u64, head_epoch: u64) -> EpochSyncPolicy {
+            let trailing_floor = head_epoch.saturating_sub(self.retention_epochs);
+            if epoch < trailing_floor {
+                if self.verified.contains_key(&epoch) {
+                    EpochSyncPolicy::SkipRawSidecars
+                } else {
+                    EpochSyncPolicy::RequireRawSidecarsUnproven
+                }
+            } else {
+                EpochSyncPolicy::RequireRawSidecarsTrailing
+            }
+        }
+
+        /// Enforce the WP v0.6 historical/trailing sync verification boundary for `epoch`:
+        /// - Historical proved epochs (`epoch < head_epoch - K` with verified `EpochProof(E)`)
+        ///   skip raw sidecars.
+        /// - Trailing `K = 10` epochs and any unproven historical epoch require a complete raw
+        ///   sidecar in `sidecars` for every block in `pq_block_hashes`.
+        pub fn verify_epoch_coverage(
+            &self,
+            epoch: u64,
+            head_epoch: u64,
+            pq_block_hashes: &[B256],
+            sidecars: &SidecarStore,
+        ) -> Result<EpochSyncPolicy, HistoricalSyncError> {
+            let policy = self.epoch_sync_policy(epoch, head_epoch);
+            if policy == EpochSyncPolicy::SkipRawSidecars {
+                return Ok(policy);
+            }
+            for &block_hash in pq_block_hashes {
+                if !sidecars.is_complete(epoch, block_hash) {
+                    return Err(HistoricalSyncError::MissingSidecar { epoch, block_hash });
+                }
+            }
+            Ok(policy)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4955,6 +7765,361 @@ mod tests {
         assert_eq!(asks, 3);
     }
 
+    #[test]
+    fn a_pivot_root_past_the_legacy_window_stays_while_an_xpre_peer_serves_it() {
+        assert_eq!(
+            root_clock_decision(false, true, true, true),
+            RootClock::XpreOnly
+        );
+        assert_eq!(
+            root_clock_decision(false, true, true, false),
+            RootClock::Move
+        );
+        assert_eq!(
+            root_clock_decision(false, true, false, true),
+            RootClock::Keep
+        );
+        assert_eq!(
+            root_clock_decision(false, false, true, false),
+            RootClock::Keep
+        );
+        assert_eq!(
+            root_clock_decision(true, false, false, true),
+            RootClock::Move
+        );
+    }
+
+    /// A driver with no sessions, and peers 1 and 2 legacy snap/1, peer 3 snap/1 with xpre.
+    fn clock_driver<'a>(rt: &'a tokio::runtime::Runtime, stop: &'a Shutdown) -> Drv<'a> {
+        let key = secp256k1::SecretKey::from_secret_bytes([3; 32]).unwrap();
+        let (peers, events) = Peers::new(xone_net::peers::Config::new("t", 1, B256::ZERO), key);
+        let mut d = Drv {
+            h: rt.handle().clone(),
+            view: super::super::snapview::Handle::default(),
+            peers,
+            events,
+            known: BTreeMap::new(),
+            next_id: 0,
+            request_id: 0,
+            stop,
+            faults: Faults::default(),
+            pivot: PivotCool::default(),
+            n: Counts::default(),
+            shard_ids: Vec::new(),
+            chunk_bad: std::collections::BTreeSet::new(),
+            chunk_cool: HashMap::new(),
+            chunk_last: None,
+            chunk_queue: VecDeque::new(),
+            chunk_flight: HashMap::new(),
+            chunk_answered_by: HashMap::new(),
+            chunk_inbox: VecDeque::new(),
+            chunk_turn: 0,
+            sched: Sched::with_per_peer(1),
+            storage_window: StorageWindowTracker::default(),
+            root: None,
+            root_until: None,
+            root_moved: None,
+            shard_build: false,
+            xpre3: true,
+            root_refresh: None,
+            root_pivot: None,
+            root_recheck: None,
+            root_extensions: 0,
+            root_last_head: None,
+            last_move_reason: None,
+            header_cache: BTreeMap::new(),
+            recent: VecDeque::new(),
+            served: BTreeMap::new(),
+            dump: std::env::temp_dir().join("xone-7016-snap-fault.txt"),
+            want_snap: std::sync::Arc::default(),
+            net: None,
+            gap_pools: HashMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_gaps: HashMap::new(),
+            chained: BTreeMap::new(),
+            window_kept: HashMap::new(),
+            witnessed: HashMap::new(),
+            pending: VecDeque::new(),
+        };
+        for (n, xpre) in [(1u8, false), (2, false), (3, true)] {
+            let mut subs = vec![Sub::Snap];
+            if xpre {
+                subs.push(Sub::Xpre);
+            }
+            d.known.insert(
+                PeerId::repeat_byte(n),
+                Peer {
+                    version: 0,
+                    head: B256::ZERO,
+                    rank: 0,
+                    subs,
+                    inbound: false,
+                    since: Instant::now(),
+                },
+            );
+        }
+        d
+    }
+
+    fn chunk_request(id: u64) -> xone_snap::chunks::GetStateChunks {
+        xone_snap::chunks::GetStateChunks {
+            id,
+            root: B256::repeat_byte(0x11),
+            start: Bytes::copy_from_slice(B256::ZERO.as_slice()),
+            end: B256::repeat_byte(0xff),
+            bytes: 1024,
+            codecs: vec![],
+        }
+    }
+
+    /// A chunk request to a peer that is not connected is lost at once: that peer is set aside
+    /// for chunk requests of this download attempt.
+    #[test]
+    fn a_lost_chunk_request_sets_that_peer_aside() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let stop = Shutdown::default();
+        let mut d = clock_driver(&rt, &stop);
+        let peer = PeerId::repeat_byte(3);
+        d.known.get_mut(&peer).unwrap().subs.push(Sub::Xpre3);
+        assert!(Src(&mut d, false).has_state_chunks());
+        let r = Src(&mut d, false).state_chunks(&chunk_request(1));
+        assert!(r.is_err(), "the peer is not connected");
+        assert!(d.chunk_bad.contains(&peer));
+        assert!(!Src(&mut d, false).has_state_chunks());
+    }
+
+    /// A chunk peer set aside in one download attempt is asked again in the next attempt.
+    #[test]
+    fn a_new_download_attempt_forgets_chunk_peers_set_aside_before() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let stop = Shutdown::default();
+        let mut d = clock_driver(&rt, &stop);
+        let peer = PeerId::repeat_byte(3);
+        d.known.get_mut(&peer).unwrap().subs.push(Sub::Xpre3);
+        d.chunk_bad.insert(peer);
+        d.chunk_last = Some(peer);
+        assert!(!Src(&mut d, false).has_state_chunks());
+        Src(&mut d, false).chunk_attempt();
+        assert!(d.chunk_bad.is_empty());
+        assert_eq!(d.chunk_last, None);
+        assert!(Src(&mut d, false).has_state_chunks());
+    }
+
+    /// `--snap.xpre3 off` keeps the download on snap/1 even when a peer shares xpre/3.
+    #[test]
+    fn snap_xpre3_off_does_not_use_chunk_peers() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let stop = Shutdown::default();
+        let mut d = clock_driver(&rt, &stop);
+        let peer = PeerId::repeat_byte(3);
+        d.known.get_mut(&peer).unwrap().subs.push(Sub::Xpre3);
+        assert!(Src(&mut d, false).has_state_chunks());
+        d.xpre3 = false;
+        assert!(!Src(&mut d, false).has_state_chunks());
+        assert_eq!(Src(&mut d, false).chunk_depth(), 0);
+    }
+
+    /// An answer that arrived while the sync thread was busy is queued. `next` does not read it
+    /// once the deadline has passed, so `drain_ready` takes it before the request can expire.
+    #[test]
+    fn a_queued_answer_is_taken_after_the_deadline_passed_before_the_request_expires() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stop = Shutdown::default();
+        let mut d = clock_driver(&rt, &stop);
+        let peer = PeerId::repeat_byte(1);
+        let root = B256::repeat_byte(7);
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        d.events = rx;
+        d.sched.submit(clock_storage(11, root), false);
+        let cands = d.cands();
+        let sent = d.sched.assign(Instant::now(), &cands);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, peer);
+        let answer = Snap::StorageRanges(xone_snap::codec::StorageRanges {
+            id: 11,
+            slots: vec![vec![xone_snap::codec::StorageData {
+                hash: B256::ZERO,
+                body: vec![1].into(),
+            }]],
+            proof: vec![],
+        });
+        tx.try_send(xone_net::peers::Event::Message {
+            peer,
+            msg: Eth::Sub {
+                sub: Sub::Snap,
+                code: answer.code(),
+                body: answer.encode().into(),
+            },
+            held: xone_net::peers::Held::default(),
+        })
+        .unwrap();
+        // the deadline has passed: `next` returns without looking at the queued answer
+        let past = Instant::now() - Duration::from_secs(1);
+        assert!(d.next(past).unwrap().is_none());
+        assert!(d.sched.pop_done().is_none(), "the answer is still queued");
+        d.drain_ready().unwrap();
+        let done = d.sched.pop_done();
+        assert!(
+            matches!(done, Some((11, Ok(_)))),
+            "the queued answer finishes the request: {done:?}"
+        );
+        assert_eq!(d.sched.stats.timeouts, 0);
+        assert!(d
+            .sched
+            .expire(Instant::now() + Duration::from_secs(60))
+            .is_empty());
+        assert_eq!(d.sched.stats.timeouts, 0, "nothing is left to expire");
+    }
+
+    fn clock_storage(n: u64, root: B256) -> Snap {
+        Snap::GetStorageRanges(xone_snap::codec::GetStorageRanges {
+            id: n,
+            root,
+            accounts: vec![B256::repeat_byte(n as u8)],
+            origin: Default::default(),
+            limit: Default::default(),
+            bytes: 512 * 1024,
+        })
+    }
+
+    /// Past the legacy deadline, while an xpre peer serves the pivot root, the driver keeps
+    /// rooted requests on every snap peer, legacy ones included: ones queued before the
+    /// deadline, ones in flight on a legacy peer that time out, and new ones. Once no xpre
+    /// peer is left, a rooted request is unavailable and the pivot moves.
+    #[test]
+    fn past_the_legacy_deadline_rooted_requests_still_go_to_legacy_peers() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stop = Shutdown::default();
+        let root = B256::repeat_byte(7);
+        let legacy = PeerId::repeat_byte(1);
+        let xpre = PeerId::repeat_byte(3);
+
+        // queued before the deadline, assigned by a poll after it, with no new submit
+        let mut d = clock_driver(&rt, &stop);
+        d.root_until = Some((root, now() + 3600));
+        Src(&mut d, false).submit(clock_storage(1, root));
+        Src(&mut d, false).submit(clock_storage(2, root));
+        let cands = d.cands();
+        let only_legacy: Vec<Cand> = cands.iter().copied().filter(|c| c.id == legacy).collect();
+        let sent = d.sched.assign(Instant::now(), &only_legacy);
+        assert_eq!(
+            sent.len(),
+            1,
+            "legacy peer 1 holds request 1, request 2 waits"
+        );
+        d.root_until = Some((root, now().saturating_sub(1)));
+        d.sync_xpre_only();
+        assert!(d
+            .sched
+            .reply(legacy, Instant::now(), clock_answer(1), 1000, &cands));
+        assert_eq!(d.sched.pop_done().map(|(i, _)| i), Some(1));
+        let sent = d.sched.assign(Instant::now(), &cands);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].0, sent[0].1.id()),
+            (legacy, 2),
+            "the queued request still goes to a legacy peer"
+        );
+
+        // in flight on a legacy peer at the deadline, then timed out
+        let mut d = clock_driver(&rt, &stop);
+        d.root_until = Some((root, now() + 3600));
+        Src(&mut d, false).submit(clock_storage(1, root));
+        let cands = d.cands();
+        let only_legacy: Vec<Cand> = cands.iter().copied().filter(|c| c.id == legacy).collect();
+        let sent = d.sched.assign(Instant::now(), &only_legacy);
+        assert_eq!(sent[0].0, legacy);
+        d.root_until = Some((root, now().saturating_sub(1)));
+        d.sync_xpre_only();
+        let late = Instant::now() + Duration::from_secs(120);
+        assert_eq!(d.sched.expire(late), vec![legacy]);
+        let sent = d.sched.assign(late + Duration::from_secs(60), &cands);
+        assert_eq!(sent.len(), 1);
+        assert_ne!(
+            sent[0].0, legacy,
+            "the retry avoids the peer that timed out"
+        );
+        assert!(sent[0].0 == PeerId::repeat_byte(2) || sent[0].0 == xpre);
+
+        // submitted after the deadline
+        let mut d = clock_driver(&rt, &stop);
+        d.root_until = Some((root, now().saturating_sub(1)));
+        Src(&mut d, false).submit(clock_storage(1, root));
+        Src(&mut d, false).submit(clock_storage(2, root));
+        let cands = d.cands();
+        let sent = d.sched.assign(Instant::now(), &cands);
+        assert_eq!(
+            sent.len(),
+            2,
+            "each idle snap peer takes one rooted request"
+        );
+        assert!(
+            sent.iter().any(|(p, _)| *p != xpre),
+            "a legacy peer takes one"
+        );
+
+        // no xpre peer left: the rooted requests are unavailable, so the pivot moves
+        let legacy_only: Vec<Cand> = cands.iter().copied().filter(|c| c.id != xpre).collect();
+        let mut d = clock_driver(&rt, &stop);
+        d.root_until = Some((root, now().saturating_sub(1)));
+        Src(&mut d, false).submit(clock_storage(4, root));
+        assert!(d.sched.assign(Instant::now(), &legacy_only).is_empty());
+        assert_eq!(d.sched.pop_done(), Some((4, Err(PeerError::Unavailable))));
+
+        // a new pivot root is not restricted
+        let new_root = B256::repeat_byte(8);
+        Src(&mut d, false).submit(clock_storage(3, new_root));
+        d.sync_xpre_only();
+        assert_eq!(d.sched.usable(&cands, Some(new_root)), 3);
+    }
+
+    fn clock_answer(n: u64) -> Snap {
+        Snap::StorageRanges(xone_snap::codec::StorageRanges {
+            id: n,
+            slots: vec![vec![xone_snap::codec::StorageData {
+                hash: B256::ZERO,
+                body: vec![1].into(),
+            }]],
+            proof: vec![],
+        })
+    }
+
+    /// Pivot-move churn: before its root deadline the pivot root stays, whatever peers are
+    /// connected, so a heal is not restarted by a move the peers did not force. At the deadline
+    /// it stays while an xpre peer serves it, and moves only when no xpre peer is left.
+    #[test]
+    fn the_pivot_root_stays_before_its_deadline_and_moves_only_when_no_xpre_peer_serves_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stop = Shutdown::default();
+        let root = B256::repeat_byte(7);
+        let xpre = PeerId::repeat_byte(3);
+
+        // before the deadline: kept with every peer, and with legacy peers only
+        let mut d = clock_driver(&rt, &stop);
+        d.root_until = Some((root, now() + 3600));
+        assert_eq!(d.root_clock(root), RootClock::Keep);
+        d.known.remove(&xpre);
+        assert_eq!(d.root_clock(root), RootClock::Keep);
+
+        // at the deadline while an xpre peer serves it: kept, on xpre peers
+        let mut d = clock_driver(&rt, &stop);
+        d.root_until = Some((root, now().saturating_sub(1)));
+        assert_eq!(d.root_clock(root), RootClock::XpreOnly);
+
+        // at the deadline with no xpre peer left: the pivot moves
+        d.known.remove(&xpre);
+        assert_eq!(d.root_clock(root), RootClock::Move);
+    }
+
     /// the gap blocks of a mainnet sync (heads and switch blocks of two fresh runs) are asked
     /// of xOne peers only inside their snap/1 window; the older ones go to `--snap.gap-rpc` at once.
     #[test]
@@ -5144,6 +8309,47 @@ mod tests {
             } else {
                 let (tip, hash) = r.unwrap();
                 proptest::prop_assert_eq!((tip.number, hash), (len, tip.hash()));
+            }
+        }
+    }
+
+    proptest::proptest! {
+        /// Re-pivots only move forward: over any sequence of offered pivots the accepted ones
+        /// strictly increase, a lagging or equal offer is never accepted, and a lone peer whose
+        /// head lags never replaces the pivot in use (storage regression suite 1).
+        #[test]
+        fn accepted_repivots_strictly_increase_for_any_offers(
+            offers in proptest::collection::vec(0u64..1_000, 0..64),
+        ) {
+            let mut floor: Option<u64> = None;
+            let mut accepted = Vec::new();
+            for o in offers {
+                let ok = pivot_advances(floor, o);
+                proptest::prop_assert_eq!(ok, floor.is_none_or(|f| o > f));
+                if ok {
+                    floor = Some(o);
+                    accepted.push(o);
+                }
+            }
+            proptest::prop_assert!(accepted.windows(2).all(|w| w[0] < w[1]));
+        }
+
+        /// The pivot source is never a cooling peer, is none exactly when every peer cools, and
+        /// is a peer within 1/NEAR_BEST_DIV of the best rank among the others.
+        #[test]
+        fn the_pivot_pick_skips_cooling_peers_and_takes_a_near_best_rank(
+            peers in proptest::collection::vec((0u8..8, 1u64..1_000_000, proptest::prelude::any::<bool>()), 0..12),
+        ) {
+            let list: Vec<_> = peers.iter().map(|(i, r, c)| (PeerId::repeat_byte(*i), *r, *c)).collect();
+            let got = pivot_pick(list.clone().into_iter());
+            let live: Vec<_> = list.iter().filter(|p| !p.2).collect();
+            match got {
+                None => proptest::prop_assert!(live.is_empty()),
+                Some(g) => {
+                    let best = live.iter().map(|p| p.1).max().unwrap();
+                    let floor = best - best / NEAR_BEST_DIV;
+                    proptest::prop_assert!(live.iter().any(|p| p.0 == g && p.1 >= floor));
+                }
             }
         }
     }
@@ -5354,6 +8560,7 @@ mod tests {
             transactions: vec![],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         // a body of another block (here: one that holds an uncle) answers the position of an empty one
         let other = BlockBody {
@@ -8063,6 +11270,193 @@ mod tests {
             "the rows of the failed runs stay"
         );
     }
+
+    #[test]
+    fn a_stopped_bal_catch_up_is_counted() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let c = &crate::observe::metrics::SNAP_BAL_CATCHUP_FAILURES;
+        let before = c.load(Relaxed);
+        note_bal_catchup(false);
+        assert_eq!(c.load(Relaxed), before);
+        note_bal_catchup(true);
+        assert!(c.load(Relaxed) > before);
+        let out = crate::observe::metrics::encode(&crate::observe::metrics::Snapshot::default());
+        assert!(
+            out.contains("\nxone_snap_bal_catchup_failures_total "),
+            "{out}"
+        );
+    }
+
+    /// With `--snap.shard-build`, the pivot root moves forward before its deadline once the
+    /// refresh time has passed and only snap peers without xpre serve it: requests queued or in
+    /// flight for it finish as unavailable, so the download re-pivots, and a late answer for the
+    /// old root is not matched. Before the refresh time, with the flag off, or while an xpre peer
+    /// serves the root, the root stays.
+    #[test]
+    fn wait_peers_settles_for_higher_rank_snap_peer_and_rejects_head_behind_newest_pin() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let stop = Shutdown::default();
+        let mut d = clock_driver(&rt, &stop);
+        d.known.clear();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        d.events = rx;
+
+        let stale = PeerId::repeat_byte(0x11);
+        let live = PeerId::repeat_byte(0x22);
+        let live2 = PeerId::repeat_byte(0x33);
+        d.known.insert(
+            stale,
+            Peer {
+                version: 101,
+                head: B256::repeat_byte(0xaa),
+                rank: 7_454_456_017,
+                subs: vec![Sub::Snap],
+                inbound: false,
+                since: Instant::now(),
+            },
+        );
+        tx.try_send(Event::Connected {
+            peer: live,
+            version: 101,
+            rank: 7_454_458_654,
+            head: B256::repeat_byte(0xbb),
+            subs: vec![Sub::Snap],
+            inbound: false,
+        })
+        .unwrap();
+        tx.try_send(Event::Message {
+            peer: live,
+            msg: Eth::BlockHeaders {
+                id: Some(77),
+                headers: Vec::new(),
+            },
+            held: xone_net::peers::Held::default(),
+        })
+        .unwrap();
+        tx.try_send(Event::Connected {
+            peer: live2,
+            version: 101,
+            rank: 7_454_457_000,
+            head: B256::repeat_byte(0xcc),
+            subs: vec![Sub::Snap],
+            inbound: false,
+        })
+        .unwrap();
+
+        d.wait_peers(0).expect("wait_peers succeeds");
+        assert_eq!(
+            d.pivot_src(),
+            Some(live),
+            "wait_peers must settle briefly so higher-rank snap peers beat an early stale peer"
+        );
+        let buffered = d
+            .next(Instant::now() + Duration::from_millis(10))
+            .expect("next succeeds");
+        assert!(
+            matches!(
+                buffered,
+                Some((
+                    p,
+                    Eth::BlockHeaders { id: Some(77), .. }
+                )) if p == live
+            ),
+            "messages received during wait_peers settle must be buffered for next()"
+        );
+    }
+
+    #[test]
+    fn shard_build_moves_the_pivot_forward_before_its_root_deadline() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stop = Shutdown::default();
+        let root = B256::repeat_byte(7);
+        let xpre = PeerId::repeat_byte(3);
+
+        // refresh time passed, deadline ahead, legacy peers only: the pivot moves early
+        let mut d = clock_driver(&rt, &stop);
+        d.shard_build = true;
+        d.known.remove(&xpre);
+        d.root_until = Some((root, now() + 3600));
+        d.root_refresh = Some((root, now() + 1800));
+        Src(&mut d, false).submit(clock_storage(1, root));
+        let cands = d.cands();
+        assert_eq!(
+            d.sched.assign(Instant::now(), &cands).len(),
+            1,
+            "request 1 is in flight"
+        );
+        Src(&mut d, false).submit(clock_storage(2, root));
+        // the refresh time passes while request 1 is in flight and request 2 is queued
+        d.root_refresh = Some((root, now().saturating_sub(1)));
+        // the poll path checks the refresh time before it waits for an answer
+        assert!(
+            d.refresh_root_early(root),
+            "the refresh moves the root before its deadline"
+        );
+        assert_eq!(
+            d.root_moved,
+            Some(root),
+            "the root is marked moved before its deadline"
+        );
+        let mut done = Vec::new();
+        while let Some(x) = d.sched.pop_done() {
+            done.push(x);
+        }
+        done.sort_by_key(|(i, _)| *i);
+        assert_eq!(
+            done,
+            vec![
+                (1, Err(PeerError::Unavailable)),
+                (2, Err(PeerError::Unavailable))
+            ],
+            "queued and in-flight requests of the old root finish as unavailable"
+        );
+        assert!(
+            !d.sched.has_flying(),
+            "peers with old-root requests are free again"
+        );
+        assert!(
+            !d.sched.reply(
+                PeerId::repeat_byte(1),
+                Instant::now(),
+                clock_answer(1),
+                1000,
+                &cands
+            ),
+            "a late answer for the cancelled root is not matched"
+        );
+
+        // before the refresh time: kept
+        let mut d = clock_driver(&rt, &stop);
+        d.shard_build = true;
+        d.known.remove(&xpre);
+        d.root_until = Some((root, now() + 3600));
+        d.root_refresh = Some((root, now() + 1800));
+        assert!(!d.refresh_root_early(root));
+        assert_eq!(d.root_moved, None);
+
+        // flag off: kept
+        let mut d = clock_driver(&rt, &stop);
+        d.known.remove(&xpre);
+        d.root_until = Some((root, now() + 3600));
+        d.root_refresh = Some((root, now().saturating_sub(1)));
+        assert!(!d.refresh_root_early(root));
+        assert_eq!(d.root_moved, None);
+
+        // an xpre peer still serves the root: kept
+        let mut d = clock_driver(&rt, &stop);
+        d.shard_build = true;
+        d.root_until = Some((root, now() + 3600));
+        d.root_refresh = Some((root, now().saturating_sub(1)));
+        assert!(!d.refresh_root_early(root));
+        assert_eq!(d.root_moved, None);
+    }
 }
 
 /// A busy server answers a refused request empty (`xone_snap::server::Admission`). Over the
@@ -8243,23 +11637,46 @@ mod beacon_pivot_tests {
             events,
             known: BTreeMap::new(),
             next_id: 0,
+            request_id: 0,
             stop,
             faults: Faults::default(),
             pivot: PivotCool::default(),
             n: Counts::default(),
             shard_ids: Vec::new(),
+            chunk_bad: std::collections::BTreeSet::new(),
+            chunk_cool: HashMap::new(),
+            chunk_last: None,
+            chunk_queue: VecDeque::new(),
+            chunk_flight: HashMap::new(),
+            chunk_answered_by: HashMap::new(),
+            chunk_inbox: VecDeque::new(),
+            chunk_turn: 0,
             sched: Sched::default(),
+            storage_window: StorageWindowTracker::default(),
             root: None,
             root_until: None,
             root_moved: None,
+            shard_build: false,
+            xpre3: true,
+            root_refresh: None,
+            root_pivot: None,
+            root_recheck: None,
+            root_extensions: 0,
+            root_last_head: None,
+            last_move_reason: None,
+            header_cache: BTreeMap::new(),
             recent: VecDeque::new(),
             served: BTreeMap::new(),
             dump: std::env::temp_dir().join("xone-5754-snap-fault.txt"),
             want_snap: std::sync::Arc::default(),
+            net: None,
             gap_pools: HashMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_gaps: HashMap::new(),
             chained: BTreeMap::new(),
             window_kept: HashMap::new(),
             witnessed: HashMap::new(),
+            pending: VecDeque::new(),
         };
         let mut cfg = Config::default();
         cfg.sync.snap_beacon = Some(url);
@@ -8306,5 +11723,2466 @@ mod beacon_pivot_tests {
         );
         t.join().unwrap();
         assert!(stop.is_requested());
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    mod pq_historical_sync_tests {
+        #![allow(clippy::unwrap_used, clippy::expect_used)]
+        use super::super::{check_chunk, Block, BlockBody, BodyVerifier, Raw, Record};
+        use super::pq_historical::{
+            check_snap_window, collect_snap_window_proofs, validate_pq_v06_window_headers,
+            EpochSyncPolicy, HistoricalEpochSync, HistoricalSyncError, SnapWindowCommitments,
+        };
+        use alloy_primitives::{Address, Bytes, B256};
+        use fips204::ml_dsa_65;
+        use fips204::traits::{KeyGen, SerDes, Signer};
+        use xone_chainspec::{ForkBlock, Network};
+        use xone_consensus::v2::hybrid::ML_DSA_65;
+        use xone_consensus::v2::pq_epoch_prover::{
+            compute_epoch_sidecar_commitment, compute_headers_root, supermajority_quorum,
+            EpochProofInput, EpochProverBackend, EpochQuorumAttestation, OptionBEpochProver,
+            V06EpochPublicInputs, V06_SIGNER_BITMAP_BYTES,
+        };
+        use xone_consensus::v2::pq_keys_root::{pq_keys_root, prove_inclusion, ActiveKeyLeaf};
+        use xone_net::pq_epoch_proof::{CIRCUIT_VERSION_V05, CIRCUIT_VERSION_V06};
+        use xone_net::pq_sidecar::{
+            BlockEpochProof, BlockEpochProofError, SidecarChunk, SidecarStore,
+            DEFAULT_SIDECAR_RETENTION_EPOCHS,
+        };
+        use xone_primitives::Header;
+
+        #[test]
+        fn anchor_sidecar_wants_uses_block_number_epoch_not_round_epoch() {
+            let mut spec = xone_chainspec::mainnet();
+            spec.xdpos.epoch = 90;
+            spec.pq_v06_sidecar_block = xone_chainspec::ForkBlock::At(1);
+            // Block 2073 has block-number epoch 2073 / 90 = 23, even when timeout rounds push
+            // round / 90 into epoch 24+.
+            let extra = xone_primitives::ExtraFieldsV3 {
+                round: 2200,
+                quorum_cert: xone_primitives::QuorumCertV3 {
+                    proposed_block_info: xone_primitives::BlockInfo {
+                        hash: B256::repeat_byte(0x11),
+                        round: 2199,
+                        number: 2072,
+                    },
+                    gap_number: 2025,
+                    signer_bitmap: [0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    sigs_root: B256::repeat_byte(0x22),
+                },
+            };
+            let header = Header {
+                number: 2073,
+                extra_data: extra.encode_extra(),
+                ..Header::default()
+            };
+            let want = crate::services::snapsync::anchor_sidecar_wants(&spec, &[&header]);
+            assert_eq!(want, vec![(23, header.hash())]);
+        }
+
+        fn header_at(number: u64, epoch_proof_hash: Option<B256>) -> Header {
+            Header {
+                number,
+                epoch_proof_hash,
+                ..Header::default()
+            }
+        }
+
+        fn build_epoch_fixture(
+            epoch: u64,
+            with_v06: bool,
+        ) -> (Vec<B256>, B256, u16, Option<B256>, BlockEpochProof) {
+            let epoch_hashes = vec![
+                B256::from_slice(&[u8::try_from((epoch * 2 + 1) % 251 + 1).unwrap(); 32]),
+                B256::from_slice(&[u8::try_from((epoch * 2 + 2) % 251 + 1).unwrap(); 32]),
+            ];
+            let last_block_hash = *epoch_hashes.last().unwrap();
+            let headers_root = compute_headers_root(&epoch_hashes);
+            let sidecar_commitment =
+                compute_epoch_sidecar_commitment(epoch, last_block_hash, headers_root);
+            let mut pairs = Vec::new();
+            for i in 0u8..4 {
+                let mut seed = [0u8; 32];
+                seed[0] = i + 1;
+                seed[1] = u8::try_from(epoch % 251).unwrap();
+                seed[31] = 0x77;
+                let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+                let mut addr = [0u8; 20];
+                addr[19] = i + 1;
+                pairs.push((
+                    ActiveKeyLeaf {
+                        candidate: Address::from(addr),
+                        scheme_id: ML_DSA_65,
+                        active_pk: pk.into_bytes().to_vec(),
+                    },
+                    sk,
+                ));
+            }
+            let leaves: Vec<ActiveKeyLeaf> = pairs.iter().map(|(l, _)| l.clone()).collect();
+            let keys_root = pq_keys_root(&leaves).unwrap();
+            let min_quorum = supermajority_quorum(4);
+            let v06_public_inputs = with_v06.then(|| V06EpochPublicInputs {
+                epoch,
+                last_block_hash,
+                headers_root,
+                pq_keys_root: keys_root,
+                block_signer_bitmaps: vec![[0u8; V06_SIGNER_BITMAP_BYTES]; 2],
+                next_pq_keys_root: None,
+                key_switch_index: None,
+            });
+            let v06_hash = v06_public_inputs
+                .as_ref()
+                .map(V06EpochPublicInputs::public_inputs_hash);
+            let mut input = EpochProofInput {
+                epoch,
+                last_block_hash,
+                headers_root,
+                pq_keys_root: keys_root,
+                prev_epoch_proof_hash: B256::ZERO,
+                sidecar_commitment,
+                quorum_cert_count: 2,
+                quorum_threshold: min_quorum,
+                attestations: Vec::new(),
+                v06_public_inputs,
+            };
+            let digest = input.attestation_digest();
+            for (leaf, sk) in pairs.iter().take(usize::from(min_quorum)) {
+                let (_, key_proof) = prove_inclusion(&leaves, leaf.candidate).unwrap();
+                let sig = sk
+                    .try_sign_with_seed(&[0u8; 32], digest.as_slice(), &[])
+                    .unwrap()
+                    .to_vec();
+                input.attestations.push(EpochQuorumAttestation {
+                    leaf: leaf.clone(),
+                    key_proof,
+                    signature: sig,
+                });
+            }
+            let env = OptionBEpochProver.prove(&input).unwrap();
+            let body_proof = BlockEpochProof {
+                epoch,
+                proof_bytes: Bytes::from(env.proof_bytes),
+            };
+            (epoch_hashes, keys_root, min_quorum, v06_hash, body_proof)
+        }
+
+        fn insert_sidecars(store: &mut SidecarStore, epoch: u64, hashes: &[B256]) {
+            for &bh in hashes {
+                let chunk = SidecarChunk {
+                    epoch,
+                    block_hash: bh,
+                    scheme_id: 1,
+                    chunk_index: 0,
+                    chunk_count: 1,
+                    payload: Bytes::from_static(b"raw-consensus-sidecar"),
+                };
+                store.insert(chunk).unwrap();
+            }
+        }
+
+        #[test]
+        fn historical_sync_over_more_than_ten_epochs_uses_proofs_for_old_and_sidecars_for_trailing()
+        {
+            let head_epoch = 14u64;
+            let k = DEFAULT_SIDECAR_RETENTION_EPOCHS; // 10
+            let trailing_floor = head_epoch - k; // 4
+            let mut sync = HistoricalEpochSync::with_default_retention(0);
+            let mut full_sidecars = SidecarStore::default();
+            let mut archive_sidecars = SidecarStore::default().with_archive(true);
+
+            let mut all_hashes = Vec::new();
+            for epoch in 0..=head_epoch {
+                let (hashes, keys_root, min_quorum, v06_hash, body_proof) =
+                    build_epoch_fixture(epoch, false);
+                // Commit EpochProof(epoch) inside a block body of the next epoch.
+                let commit_header = header_at((epoch + 1) * 10, Some(body_proof.proof_hash()));
+                assert_eq!(
+                    sync.collect_block_proof(&commit_header, &[body_proof]),
+                    Ok(Some(epoch))
+                );
+                // Verify proofs for historical epochs (0..4) and also one trailing epoch (5) to
+                // prove trailing epochs STILL require raw sidecars even when proved.
+                if epoch < trailing_floor || epoch == 5 {
+                    let wire = sync
+                        .verify_epoch_proof(epoch, &hashes, keys_root, min_quorum, v06_hash)
+                        .unwrap();
+                    assert_eq!(wire.epoch, epoch);
+                }
+                insert_sidecars(&mut full_sidecars, epoch, &hashes);
+                insert_sidecars(&mut archive_sidecars, epoch, &hashes);
+                all_hashes.push(hashes);
+            }
+
+            // Simulate peer/local pruning at head_epoch = 14: epochs 0..4 are pruned from full
+            // node store, while archive node keeps every single epoch.
+            // Proof-gated pruning: epochs 0..4 have their proofs committed on chain early enough
+            // for the K-epoch countdown to finish by head_epoch.
+            for epoch in 0..trailing_floor {
+                full_sidecars.record_proof_commit(epoch, epoch + 1);
+            }
+            assert!(full_sidecars.prune(head_epoch) > 0);
+            assert_eq!(archive_sidecars.prune(head_epoch), 0);
+
+            // Historical epochs 0..4 verify via EpochProof(E) with pruned raw sidecars.
+            for (epoch, hashes) in all_hashes
+                .iter()
+                .enumerate()
+                .take(usize::try_from(trailing_floor).unwrap())
+            {
+                let e = u64::try_from(epoch).unwrap();
+                assert_eq!(
+                    sync.verify_epoch_coverage(e, head_epoch, hashes, &full_sidecars),
+                    Ok(EpochSyncPolicy::SkipRawSidecars)
+                );
+                // Archive node still retains the raw sidecars too.
+                for &bh in hashes {
+                    assert!(archive_sidecars.is_complete(e, bh));
+                }
+            }
+
+            // Trailing K = 10 epochs (4..=14) require raw sidecars, including proved epoch 5.
+            for (epoch, hashes) in all_hashes
+                .iter()
+                .enumerate()
+                .skip(usize::try_from(trailing_floor).unwrap())
+            {
+                let e = u64::try_from(epoch).unwrap();
+                assert_eq!(
+                    sync.verify_epoch_coverage(e, head_epoch, hashes, &full_sidecars),
+                    Ok(EpochSyncPolicy::RequireRawSidecarsTrailing)
+                );
+            }
+
+            // Missing raw sidecar in a trailing epoch (even proved epoch 5) MUST fail.
+            let empty_store = SidecarStore::default();
+            assert_eq!(
+                sync.verify_epoch_coverage(5, head_epoch, &all_hashes[5], &empty_store),
+                Err(HistoricalSyncError::MissingSidecar {
+                    epoch: 5,
+                    block_hash: all_hashes[5][0],
+                })
+            );
+        }
+
+        #[test]
+        fn unproven_historical_epoch_never_skips_sidecar_verification() {
+            let sync = HistoricalEpochSync::with_default_retention(0);
+            let head_epoch = 15u64;
+            let hashes = vec![B256::repeat_byte(0xa1), B256::repeat_byte(0xa2)];
+            let empty = SidecarStore::default();
+
+            // Epoch 1 < 15 - 10, but has no verified EpochProof(1): MUST fail without sidecars.
+            assert_eq!(
+                sync.epoch_sync_policy(1, head_epoch),
+                EpochSyncPolicy::RequireRawSidecarsUnproven
+            );
+            assert_eq!(
+                sync.verify_epoch_coverage(1, head_epoch, &hashes, &empty),
+                Err(HistoricalSyncError::MissingSidecar {
+                    epoch: 1,
+                    block_hash: hashes[0],
+                })
+            );
+
+            // Once raw sidecars are present, unproven historical epoch passes.
+            let mut present = SidecarStore::default().with_archive(true);
+            insert_sidecars(&mut present, 1, &hashes);
+            assert_eq!(
+                sync.verify_epoch_coverage(1, head_epoch, &hashes, &present),
+                Ok(EpochSyncPolicy::RequireRawSidecarsUnproven)
+            );
+        }
+
+        #[test]
+        fn historical_sync_rejects_bad_commitments_tampered_proofs_and_wrong_roots() {
+            let mut sync = HistoricalEpochSync::with_default_retention(100);
+            let (hashes, keys_root, min_quorum, _, body_proof) = build_epoch_fixture(2, false);
+
+            // Pre-fork block carrying a proof is rejected.
+            let pre_fork = header_at(99, Some(body_proof.proof_hash()));
+            assert!(matches!(
+                sync.collect_block_proof(&pre_fork, std::slice::from_ref(&body_proof)),
+                Err(HistoricalSyncError::BodyProofCommitment {
+                    number: 99,
+                    source: BlockEpochProofError::BeforeFork,
+                })
+            ));
+
+            // Header commitment mismatch is rejected.
+            let wrong_hash_hdr = header_at(120, Some(B256::repeat_byte(0xee)));
+            assert!(matches!(
+                sync.collect_block_proof(&wrong_hash_hdr, std::slice::from_ref(&body_proof)),
+                Err(HistoricalSyncError::BodyProofCommitment {
+                    number: 120,
+                    source: BlockEpochProofError::HashMismatch,
+                })
+            ));
+
+            // Collect valid proof, then reject conflicting duplicate for the same epoch.
+            let good_hdr = header_at(120, Some(body_proof.proof_hash()));
+            assert_eq!(
+                sync.collect_block_proof(&good_hdr, std::slice::from_ref(&body_proof)),
+                Ok(Some(2))
+            );
+            let mut tampered = body_proof.clone();
+            let mut bad_bytes = tampered.proof_bytes.to_vec();
+            bad_bytes[0] ^= 0xff;
+            tampered.proof_bytes = Bytes::from(bad_bytes);
+            let conflict_hdr = header_at(121, Some(tampered.proof_hash()));
+            assert_eq!(
+                sync.collect_block_proof(&conflict_hdr, std::slice::from_ref(&tampered)),
+                Err(HistoricalSyncError::ConflictingEpochProof { epoch: 2 })
+            );
+
+            // Wrong header-hash chain fails cryptographic verification.
+            let mut bad_hashes = hashes.clone();
+            bad_hashes[0] = B256::repeat_byte(0x99);
+            assert_eq!(
+                sync.verify_epoch_proof(2, &bad_hashes, keys_root, min_quorum, None),
+                Err(HistoricalSyncError::InvalidEpochProof { epoch: 2 })
+            );
+
+            // Wrong PQKeysRoot fails cryptographic verification.
+            assert_eq!(
+                sync.verify_epoch_proof(2, &hashes, B256::repeat_byte(0x77), min_quorum, None),
+                Err(HistoricalSyncError::InvalidEpochProof { epoch: 2 })
+            );
+
+            // Tampered proof bytes fail cryptographic verification.
+            let mut sync_tampered = HistoricalEpochSync::with_default_retention(100);
+            sync_tampered
+                .collect_block_proof(&conflict_hdr, &[tampered])
+                .unwrap();
+            assert_eq!(
+                sync_tampered.verify_epoch_proof(2, &hashes, keys_root, min_quorum, None),
+                Err(HistoricalSyncError::InvalidEpochProof { epoch: 2 })
+            );
+
+            // Valid v0.6 public-inputs-bound proof verifies only against its matching hash.
+            let (v06_hashes, v06_keys, v06_q, v06_hash, v06_proof) = build_epoch_fixture(3, true);
+            let v06_hdr = header_at(130, Some(v06_proof.proof_hash()));
+            sync.collect_block_proof(&v06_hdr, &[v06_proof]).unwrap();
+            assert_eq!(
+                sync.verify_epoch_proof(
+                    3,
+                    &v06_hashes,
+                    v06_keys,
+                    v06_q,
+                    Some(B256::repeat_byte(0x5b)),
+                ),
+                Err(HistoricalSyncError::InvalidEpochProof { epoch: 3 })
+            );
+            assert!(sync
+                .verify_epoch_proof(3, &v06_hashes, v06_keys, v06_q, v06_hash)
+                .is_ok());
+        }
+
+        #[test]
+        fn pq_v06_snap_window_headers_require_canonical_epoch_proof_hash() {
+            let mut spec = Network::Apothem.spec();
+            spec.pq_consensus_block = ForkBlock::At(0);
+            spec.pq_v06_sidecar_block = ForkBlock::At(10);
+
+            let ok_headers = vec![
+                header_at(9, None),
+                header_at(10, Some(B256::ZERO)),
+                header_at(11, Some(B256::repeat_byte(0xab))),
+            ];
+            assert_eq!(validate_pq_v06_window_headers(&spec, &ok_headers), Ok(()));
+
+            let bad_headers = vec![header_at(10, None)];
+            assert_eq!(
+                validate_pq_v06_window_headers(&spec, &bad_headers),
+                Err(HistoricalSyncError::BodyProofCommitment {
+                    number: 10,
+                    source: BlockEpochProofError::NonCanonicalAbsent,
+                })
+            );
+
+            // A window straddling the fork must refuse a pre-fork header (`fork - 1`) that
+            // carries `epoch_proof_hash`.
+            for pre in [Some(B256::ZERO), Some(B256::repeat_byte(0xab))] {
+                let pre_fork = vec![header_at(9, pre), header_at(10, Some(B256::ZERO))];
+                assert_eq!(
+                    validate_pq_v06_window_headers(&spec, &pre_fork),
+                    Err(HistoricalSyncError::BodyProofCommitment {
+                        number: 9,
+                        source: BlockEpochProofError::BeforeFork,
+                    })
+                );
+                assert!(check_snap_window(&spec, &pre_fork).is_err());
+            }
+        }
+
+        /// The live snap-sync pivot-window check runs the historical collector: canonical windows
+        /// pass, headers committing to a body proof are reported as awaiting it, and both fork
+        /// boundary violations are refused.
+        #[test]
+        fn pq_v06_live_snap_window_check_collects_header_commitments() {
+            let mut spec = Network::Apothem.spec();
+            spec.pq_consensus_block = ForkBlock::At(0);
+            spec.pq_v06_sidecar_block = ForkBlock::At(10);
+            let win = vec![
+                header_at(9, None),
+                header_at(10, Some(B256::ZERO)),
+                header_at(11, Some(B256::repeat_byte(0xab))),
+                header_at(12, Some(B256::ZERO)),
+            ];
+            assert_eq!(
+                check_snap_window(&spec, &win),
+                Ok(SnapWindowCommitments {
+                    awaiting_body_proof: vec![11],
+                })
+            );
+            assert!(check_snap_window(&spec, &[header_at(10, None)]).is_err());
+            assert!(check_snap_window(&spec, &[header_at(9, Some(B256::ZERO))]).is_err());
+        }
+
+        #[test]
+        fn pq_v06_snap_window_uses_downloaded_body_proof_for_pruned_history() {
+            let mut spec = Network::Apothem.spec();
+            spec.xdpos.epoch = 2;
+            spec.pq_consensus_block = ForkBlock::At(0);
+            spec.pq_v06_sidecar_block = ForkBlock::At(2);
+            let epoch = 2;
+            let head_epoch = 15;
+            let (hashes, keys_root, quorum, inputs_hash, proof) = build_epoch_fixture(epoch, true);
+            let header = Header {
+                number: 6,
+                tx_root: alloy_trie::EMPTY_ROOT_HASH,
+                receipt_root: alloy_trie::EMPTY_ROOT_HASH,
+                uncle_hash: alloy_primitives::keccak256([0xc0]),
+                epoch_proof_hash: Some(proof.proof_hash()),
+                ..Header::default()
+            };
+            let body = BlockBody {
+                transactions: Vec::new(),
+                uncles: Vec::new(),
+                withdrawals: None,
+                epoch_proof: Some(Raw(proof.encode_body_item())),
+            };
+            let checked = check_chunk(
+                &BodyVerifier::new(&spec),
+                spec.chain_id,
+                &[&header],
+                vec![body],
+                vec![Raw(Bytes::from_static(&[0xc0]))],
+                1,
+            )
+            .unwrap();
+            let records: Vec<_> = checked
+                .into_iter()
+                .map(|(header, body, receipts, _)| Record {
+                    block: Block::new(header.clone(), body),
+                    receipts,
+                    diff: Default::default(),
+                    aux: Bytes::new(),
+                    codes: Default::default(),
+                })
+                .collect();
+            let mut sync = collect_snap_window_proofs(&spec, &[header], &records)
+                .unwrap()
+                .unwrap();
+            let mut sidecars = SidecarStore::default();
+            insert_sidecars(&mut sidecars, epoch, &hashes);
+            sidecars.record_proof_commit(epoch, 3);
+            assert_eq!(sidecars.prune(head_epoch), hashes.len());
+
+            assert_eq!(
+                sync.verify_epoch_coverage(epoch, head_epoch, &hashes, &sidecars),
+                Err(HistoricalSyncError::MissingSidecar {
+                    epoch,
+                    block_hash: hashes[0],
+                })
+            );
+            let verified = sync
+                .verify_epoch_proof(epoch, &hashes, keys_root, quorum, inputs_hash)
+                .unwrap();
+            assert_eq!(verified.proof_hash(), proof.proof_hash());
+            assert_eq!(
+                sync.verify_epoch_coverage(epoch, head_epoch, &hashes, &sidecars),
+                Ok(EpochSyncPolicy::SkipRawSidecars)
+            );
+
+            for (epoch, expected) in [
+                (3, EpochSyncPolicy::RequireRawSidecarsUnproven),
+                (5, EpochSyncPolicy::RequireRawSidecarsTrailing),
+            ] {
+                let block_hash = B256::repeat_byte(u8::try_from(epoch).unwrap());
+                assert_eq!(
+                    sync.verify_epoch_coverage(epoch, head_epoch, &[block_hash], &sidecars),
+                    Err(HistoricalSyncError::MissingSidecar { epoch, block_hash })
+                );
+                insert_sidecars(&mut sidecars, epoch, &[block_hash]);
+                assert_eq!(
+                    sync.verify_epoch_coverage(epoch, head_epoch, &[block_hash], &sidecars),
+                    Ok(expected)
+                );
+            }
+        }
+
+        /// A verified v0.5 proof (no v0.6 public-inputs commitment) keeps circuit version 1 even
+        /// when the collector was built with the v0.6 default.
+        #[test]
+        fn pq_v06_historical_v05_proof_is_not_stamped_v06() {
+            let (hashes, keys_root, min_quorum, _, proof) = build_epoch_fixture(1, false);
+            let hdr = header_at(90, Some(proof.proof_hash()));
+            let mut sync = HistoricalEpochSync::with_default_retention(10);
+            sync.collect_block_proof(&hdr, std::slice::from_ref(&proof))
+                .unwrap();
+            let wire = sync
+                .verify_epoch_proof(1, &hashes, keys_root, min_quorum, None)
+                .unwrap();
+            assert_eq!(wire.circuit_version, CIRCUIT_VERSION_V05);
+            assert_eq!(wire.public_inputs_hash, None);
+
+            let (h6, k6, q6, v06_hash, p6) = build_epoch_fixture(3, true);
+            let hdr6 = header_at(130, Some(p6.proof_hash()));
+            sync.collect_block_proof(&hdr6, std::slice::from_ref(&p6))
+                .unwrap();
+            let wire6 = sync.verify_epoch_proof(3, &h6, k6, q6, v06_hash).unwrap();
+            assert_eq!(wire6.circuit_version, CIRCUIT_VERSION_V06);
+            assert_eq!(wire6.public_inputs_hash, v06_hash);
+        }
+
+        /// Legacy v0.5 Option B block-body proofs sealed during a rolling upgrade verify under
+        /// active v0.6 public-inputs roots with circuit_version v0.5 and public_inputs_hash None,
+        /// while valid v0.6 proofs keep v0.6 stamping and forged/mismatched proofs are rejected.
+        #[test]
+        fn pq_v06_historical_accepts_legacy_v05_proof_under_v06_roots_and_rejects_forged() {
+            let (hashes_v05, keys_root_v05, min_quorum_v05, _, legacy_proof) =
+                build_epoch_fixture(2, false);
+            let fake_v06_inputs_hash = B256::repeat_byte(0xab);
+            let hdr_v05 = header_at(100, Some(legacy_proof.proof_hash()));
+            let mut sync = HistoricalEpochSync::with_default_retention(10);
+            sync.collect_block_proof(&hdr_v05, std::slice::from_ref(&legacy_proof))
+                .unwrap();
+
+            // Legacy v0.5 proof passes under v0.6 roots via Option B fallback and is stamped v0.5.
+            let wire_v05 = sync
+                .verify_epoch_proof(
+                    2,
+                    &hashes_v05,
+                    keys_root_v05,
+                    min_quorum_v05,
+                    Some(fake_v06_inputs_hash),
+                )
+                .unwrap();
+            assert_eq!(wire_v05.circuit_version, CIRCUIT_VERSION_V05);
+            assert_eq!(wire_v05.public_inputs_hash, None);
+
+            // Valid v0.6 proof still verifies strictly as v0.6 and carries its public_inputs_hash.
+            let (hashes_v06, keys_root_v06, min_quorum_v06, v06_hash, v06_proof) =
+                build_epoch_fixture(4, true);
+            let hdr_v06 = header_at(140, Some(v06_proof.proof_hash()));
+            sync.collect_block_proof(&hdr_v06, std::slice::from_ref(&v06_proof))
+                .unwrap();
+            let wire_v06 = sync
+                .verify_epoch_proof(4, &hashes_v06, keys_root_v06, min_quorum_v06, v06_hash)
+                .unwrap();
+            assert_eq!(wire_v06.circuit_version, CIRCUIT_VERSION_V06);
+            assert_eq!(wire_v06.public_inputs_hash, v06_hash);
+
+            // Tampered proof bytes are rejected under both v0.6 and v0.5 fallback.
+            let mut forged = legacy_proof.clone();
+            let mut bad_bytes = forged.proof_bytes.to_vec();
+            bad_bytes[0] ^= 0x01;
+            forged.proof_bytes = Bytes::from(bad_bytes);
+            let hdr_forged = header_at(180, Some(forged.proof_hash()));
+            let mut sync_forged = HistoricalEpochSync::with_default_retention(10);
+            sync_forged
+                .collect_block_proof(&hdr_forged, std::slice::from_ref(&forged))
+                .unwrap();
+            assert_eq!(
+                sync_forged.verify_epoch_proof(
+                    2,
+                    &hashes_v05,
+                    keys_root_v05,
+                    min_quorum_v05,
+                    Some(fake_v06_inputs_hash),
+                ),
+                Err(HistoricalSyncError::InvalidEpochProof { epoch: 2 })
+            );
+
+            // Wrong pq_keys_root is rejected even for an otherwise valid legacy v0.5 proof.
+            let mut sync_wrong_root = HistoricalEpochSync::with_default_retention(10);
+            sync_wrong_root
+                .collect_block_proof(&hdr_v05, std::slice::from_ref(&legacy_proof))
+                .unwrap();
+            assert_eq!(
+                sync_wrong_root.verify_epoch_proof(
+                    2,
+                    &hashes_v05,
+                    B256::repeat_byte(0xcd),
+                    min_quorum_v05,
+                    Some(fake_v06_inputs_hash),
+                ),
+                Err(HistoricalSyncError::InvalidEpochProof { epoch: 2 })
+            );
+        }
+
+        /// Under pq-devnet, QNet snap sync is permitted by pin_policy and persisted gap PQ keys
+        /// reload cleanly via PqStore for post-pivot block import.
+        #[test]
+        fn qnet_snap_pin_policy_allows_pq_devnet_and_pq_keys_persist_for_handoff() {
+            assert!(matches!(
+                super::super::pin_policy(xone_chainspec::QNET_CHAIN_ID, false, None),
+                Ok(Some(w)) if w.contains("--snap.pins")
+            ));
+            assert!(matches!(
+                super::super::pin_policy(xone_chainspec::QNET_CHAIN_ID, false, Some(1)),
+                Ok(None)
+            ));
+
+            let dir = tempfile::tempdir().unwrap();
+            let pq_dir = dir.path().join("pq-keys");
+            let gap = 71_550u64;
+            let gap_hash = B256::repeat_byte(0x42);
+            let mut vote = std::collections::BTreeMap::new();
+            vote.insert(Address::repeat_byte(0x01), Bytes::from_static(&[0xaa; 32]));
+            let gap_keys = super::super::super::hist::PqGap {
+                member: None,
+                hash: gap_hash,
+                seal: vote.clone(),
+                vote: vote.clone(),
+                timeout: vote,
+            };
+            let mut store = super::super::super::hist::PqStore {
+                dir: Some(pq_dir.clone()),
+                ..Default::default()
+            };
+            store.put(gap, gap_keys.clone()).unwrap();
+
+            let file = pq_dir.join(format!("{gap}-{gap_hash}.json"));
+            let reloaded: super::super::super::hist::PqGap =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(reloaded, gap_keys);
+        }
+    }
+}
+
+#[cfg(test)]
+mod past_pins_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use xone_primitives::{BlockInfo, ExtraFieldsV2, QuorumCert};
+
+    type Chain = BTreeMap<u64, Header>;
+    const SWITCH: u64 = 100_000_000;
+    const BASE: u64 = SWITCH - 9_000;
+
+    fn grow(chain: &mut Chain, top: u64, tag: u64) {
+        let from = chain.keys().next_back().map_or(BASE, |n| n + 1);
+        for n in from..=top {
+            let round = 900 * 50_000 + n - BASE;
+            let info = BlockInfo {
+                hash: chain.get(&(n - 1)).map_or(B256::ZERO, Header::hash),
+                round: round - 1,
+                number: n - 1,
+            };
+            let h = Header {
+                number: n,
+                parent_hash: info.hash,
+                difficulty: U256::from(1),
+                gas_used: tag,
+                timestamp: 1_700_000_000 + 2 * (n - BASE),
+                validators: if (n - BASE).is_multiple_of(900) {
+                    vec![7u8; 60].into()
+                } else {
+                    Bytes::new()
+                },
+                extra_data: ExtraFieldsV2 {
+                    round,
+                    quorum_cert: QuorumCert {
+                        proposed_block_info: info,
+                        signatures: vec![],
+                        gap_number: 0,
+                    },
+                }
+                .encode_extra()
+                .into(),
+                ..Header::default()
+            };
+            chain.insert(n, h);
+        }
+    }
+
+    fn honest() -> Chain {
+        let mut c = Chain::new();
+        grow(&mut c, SWITCH + 400, 0);
+        c
+    }
+
+    fn past(of: &Chain) -> Chain {
+        let mut c = of.clone();
+        grow(&mut c, SWITCH + 900 + PIVOT_DEPTH + 10, 9);
+        c
+    }
+
+    fn pins_of(c: &Chain) -> Vec<(u64, B256)> {
+        [SWITCH - 900, SWITCH]
+            .iter()
+            .map(|n| (*n, c[n].hash()))
+            .collect()
+    }
+
+    struct Remote {
+        chain: Chain,
+        td: u64,
+        ip: [u8; 4],
+        inbound: bool,
+    }
+
+    fn remote(chain: &Chain, td: u64, ip: [u8; 4]) -> Remote {
+        Remote {
+            chain: chain.clone(),
+            td,
+            ip,
+            inbound: false,
+        }
+    }
+
+    fn with_peers<T>(
+        remotes: Vec<Remote>,
+        f: impl FnOnce(&mut Drv<'_>, &Config, &ChainSpec, &[(PeerId, Arc<AtomicUsize>)]) -> T,
+    ) -> T {
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let in_rt = rt.enter();
+        let key = |b: u8| secp256k1::SecretKey::from_secret_bytes([b; 32]).unwrap();
+        let base = xone_net::peers::Config::new("t", spec.chain_id, spec.genesis_hash);
+        let (us, events) = Peers::new(base.clone(), key(0x31));
+        let mut asked = Vec::new();
+        for (i, r) in remotes.into_iter().enumerate() {
+            let mut c = base.clone();
+            c.head = r.chain.values().next_back().unwrap().hash();
+            c.td = U256::from(r.td);
+            let (them, mut rx) = Peers::new(c, key(0x41 + u8::try_from(i).unwrap()));
+            let (a, b) = tokio::io::duplex(1 << 22);
+            let addr = Some(std::net::SocketAddr::from((r.ip, 30303)));
+            let (dial, accept) = if r.inbound {
+                (Some(us.id()), None)
+            } else {
+                (None, Some(them.id()))
+            };
+            let (x, y) = rt.block_on(async {
+                tokio::join!(them.attach(a, dial), us.attach_from(b, accept, addr))
+            });
+            x.unwrap();
+            y.unwrap();
+            let n = Arc::new(AtomicUsize::new(0));
+            asked.push((them.id(), n.clone()));
+            let chain = r.chain;
+            let by_hash: HashMap<B256, u64> = chain.iter().map(|(n, h)| (h.hash(), *n)).collect();
+            rt.spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    if let Event::Message { peer, msg, .. } = ev {
+                        if let Eth::GetBlockBodies { id, hashes } = &msg {
+                            n.fetch_add(1, Ordering::SeqCst);
+                            let bodies = hashes
+                                .iter()
+                                .map(|_| BlockBody {
+                                    transactions: vec![],
+                                    uncles: vec![],
+                                    withdrawals: None,
+                                    epoch_proof: None,
+                                })
+                                .collect();
+                            let _ = them.send(&peer, Eth::BlockBodies { id: *id, bodies });
+                        }
+                        if let Eth::GetReceipts { id, hashes, .. } = &msg {
+                            let per_block = hashes
+                                .iter()
+                                .map(|_| Raw(Bytes::from_static(&[0xc0])))
+                                .collect();
+                            let _ = them.send(
+                                &peer,
+                                Eth::Receipts {
+                                    id: *id,
+                                    per_block,
+                                    last_incomplete: false,
+                                },
+                            );
+                        }
+                        if let Eth::GetBlockHeaders { id, query } = msg {
+                            n.fetch_add(1, Ordering::SeqCst);
+                            let from = match query.origin {
+                                Origin::Number(n) => Some(n),
+                                Origin::Hash(h) => by_hash.get(&h).copied(),
+                            };
+                            let headers = from.map_or(vec![], |f| {
+                                chain
+                                    .range(f..f + query.amount)
+                                    .map(|x| x.1.clone())
+                                    .collect()
+                            });
+                            let _ = them.send(&peer, Eth::BlockHeaders { id, headers });
+                        }
+                    }
+                }
+            });
+        }
+        drop(in_rt);
+        let stop = Shutdown::default();
+        let mut d = Drv {
+            h: rt.handle().clone(),
+            view: super::super::snapview::Handle::default(),
+            peers: us,
+            events,
+            known: BTreeMap::new(),
+            next_id: 0,
+            request_id: 0,
+            stop: &stop,
+            faults: Faults::default(),
+            pivot: PivotCool::default(),
+            n: Counts::default(),
+            shard_ids: Vec::new(),
+            chunk_bad: std::collections::BTreeSet::new(),
+            chunk_cool: HashMap::new(),
+            chunk_last: None,
+            chunk_queue: VecDeque::new(),
+            chunk_flight: HashMap::new(),
+            chunk_answered_by: HashMap::new(),
+            chunk_inbox: VecDeque::new(),
+            chunk_turn: 0,
+            sched: Sched::default(),
+            storage_window: StorageWindowTracker::default(),
+            root: None,
+            root_until: None,
+            root_moved: None,
+            shard_build: false,
+            xpre3: true,
+            root_refresh: None,
+            root_pivot: None,
+            root_recheck: None,
+            root_extensions: 0,
+            root_last_head: None,
+            last_move_reason: None,
+            header_cache: BTreeMap::new(),
+            recent: VecDeque::new(),
+            served: BTreeMap::new(),
+            dump: std::env::temp_dir().join("xone-6790-snap-fault.txt"),
+            want_snap: Arc::default(),
+            net: None,
+            gap_pools: HashMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            pq_gaps: HashMap::new(),
+            chained: BTreeMap::new(),
+            window_kept: HashMap::new(),
+            witnessed: HashMap::new(),
+            pending: VecDeque::new(),
+        };
+        d.idle(Duration::from_millis(500)).unwrap();
+        assert_eq!(d.known.len(), asked.len(), "every peer is connected");
+        let mut cfg = Config::default();
+        cfg.sync.snap_pins = Some("/nonexistent/pins.txt".into());
+        f(&mut d, &cfg, &spec, &asked)
+    }
+
+    fn window(remotes: Vec<Remote>, pins: &[(u64, B256)]) -> (SnapSyncError, Vec<usize>) {
+        with_peers(remotes, |d, cfg, spec, asked| {
+            let e = pivot_window(d, cfg, spec, pins)
+                .err()
+                .expect("nobody signed these chains: no pivot");
+            let n = asked.iter().map(|x| x.1.load(Ordering::SeqCst)).collect();
+            (e, n)
+        })
+    }
+
+    fn one_try(
+        d: &mut Drv<'_>,
+        cfg: &Config,
+        spec: &ChainSpec,
+        pins: &[(u64, B256)],
+    ) -> (PeerId, SnapSyncError) {
+        d.pivot.begin();
+        let e = pivot_once(d, cfg, spec, pins).err().unwrap();
+        assert!(is_peer_fault(&e), "{e}");
+        let p = d.pivot.fault(&e, Instant::now()).unwrap();
+        (p, e)
+    }
+
+    #[test]
+    fn pivot_once_prefers_newest_pin_then_falls_back_to_older_pinned_switch() {
+        let older = honest();
+        let newer = past(&older);
+        let mut combined_pins = pins_of(&older);
+        let next_switch = SWITCH + 900;
+        combined_pins.push((next_switch, newer[&next_switch].hash()));
+        let newest = combined_pins.iter().map(|p| p.0).max().unwrap();
+        let older_top = *older.keys().next_back().unwrap();
+        assert!(older_top < newest, "older peer head is below newest pin");
+
+        with_peers(
+            vec![
+                remote(&older, 100, [1, 1, 1, 1]),
+                remote(&newer, 50, [2, 2, 2, 2]),
+            ],
+            |d, cfg, spec, _| {
+                d.pivot.new_window();
+                d.pivot.begin();
+                let err = pivot_once(d, cfg, spec, &combined_pins)
+                    .err()
+                    .expect("pivot_once err");
+                let ep = spec.xdpos.epoch.max(1);
+                let expected_pivot = older_top - pivot_depth(spec, older_top);
+                let expected_switch = expected_pivot - (expected_pivot % ep);
+                assert!(
+                    matches!(
+                        err,
+                        SnapSyncError::BehindPins {
+                            pivot,
+                            switch,
+                            newest: n,
+                        } if pivot == expected_pivot && switch == expected_switch && n == newest
+                    ),
+                    "expected BehindPins with epoch switch {expected_switch}, got {err:?}"
+                );
+                let cooled = d.pivot.fault(&err, Instant::now()).unwrap();
+                d.fault(&cooled);
+                d.pivot.begin();
+                let next_err = pivot_once(d, cfg, spec, &combined_pins)
+                    .err()
+                    .expect("pivot_once err");
+                assert!(
+                    !matches!(next_err, SnapSyncError::BehindPins { .. }),
+                    "fresher peer must not be rejected with BehindPins, got {next_err:?}"
+                );
+            },
+        );
+
+        with_peers(
+            vec![remote(&older, 100, [3, 3, 3, 3])],
+            |d, cfg, spec, _| {
+                d.pivot.fresh_until = Some(Instant::now() - Duration::from_secs(1));
+                d.pivot.begin();
+                let err = pivot_once(d, cfg, spec, &combined_pins)
+                    .err()
+                    .expect("pivot_once err");
+                assert!(
+                    !matches!(err, SnapSyncError::BehindPins { .. }),
+                    "after FRESH_PIN_WAIT expires, older pinned peer must not be rejected with BehindPins, got {err:?}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn one_peer_past_the_pins_does_not_end_the_sync_while_another_shows_a_pinned_switch() {
+        let good = honest();
+        let forged = past(&good);
+        let (e, asked) = window(
+            vec![
+                remote(&forged, u64::MAX, [8, 8, 8, 8]),
+                remote(&good, 9, [9, 9, 9, 9]),
+            ],
+            &pins_of(&good),
+        );
+        assert!(asked[1] > 0, "the honest peer was never asked: {e}");
+        assert_eq!(e.exit_code(), NO_PEER_EXIT_CODE, "{e}");
+    }
+
+    #[test]
+    fn a_chain_past_the_pins_stops_with_the_stale_pins_code_after_a_bounded_wait() {
+        let good = honest();
+        let later = past(&good);
+        let pins = pins_of(&good);
+        for ips in [vec![[8, 8, 8, 8]], vec![[8, 8, 8, 8], [9, 9, 9, 9]]] {
+            let n = ips.len();
+            let peers = ips.into_iter().map(|ip| remote(&later, 9, ip)).collect();
+            let (e, asked) = window(peers, &pins);
+            assert_eq!(e.exit_code(), STALE_PINS_EXIT_CODE, "{n} peer(s): {e}");
+            assert!(e.to_string().contains("Refresh the file"), "{e}");
+            assert!(asked.iter().all(|a| *a > 0), "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn peers_of_one_network_group_are_asked_after_the_others_and_count_once() {
+        let good = honest();
+        let forged = past(&good);
+        let pins = pins_of(&good);
+        let (e, asked) = window(
+            vec![
+                remote(&forged, u64::MAX, [8, 8, 8, 8]),
+                remote(&forged, u64::MAX, [8, 8, 8, 9]),
+                remote(&good, 9, [9, 9, 9, 9]),
+            ],
+            &pins,
+        );
+        assert!(asked[2] > 0, "the honest peer was never asked: {asked:?}");
+        assert_eq!(e.exit_code(), NO_PEER_EXIT_CODE, "{e}");
+
+        let early = |ips: [[u8; 4]; 2], inbound: bool| {
+            let peers = ips.map(|ip| Remote {
+                inbound,
+                ..remote(&forged, 9, ip)
+            });
+            with_peers(peers.into(), |d, cfg, spec, _| {
+                one_try(d, cfg, spec, &pins);
+                assert!(d.after_pivot_fault(Duration::ZERO).is_ok(), "one claim");
+                one_try(d, cfg, spec, &pins);
+                d.after_pivot_fault(Duration::ZERO)
+                    .err()
+                    .map(|e| e.exit_code())
+            })
+        };
+        assert_eq!(early([[8, 8, 8, 8], [8, 8, 8, 9]], false), None);
+        assert_eq!(early([[8, 8, 8, 8], [9, 9, 9, 9]], true), None);
+        assert_eq!(
+            early([[8, 8, 8, 8], [9, 9, 9, 9]], false),
+            Some(STALE_PINS_EXIT_CODE)
+        );
+    }
+
+    #[test]
+    fn an_honest_peer_in_the_group_of_a_claimer_is_still_asked() {
+        let good = honest();
+        let forged = past(&good);
+        let (e, asked) = window(
+            vec![
+                remote(&forged, u64::MAX, [8, 8, 8, 8]),
+                remote(&good, 9, [8, 8, 8, 9]),
+            ],
+            &pins_of(&good),
+        );
+        assert!(asked[1] > 0, "{asked:?}");
+        assert_eq!(e.exit_code(), NO_PEER_EXIT_CODE, "{e}");
+    }
+
+    #[test]
+    fn a_claimer_that_reconnects_is_not_asked_again_and_adds_no_claim() {
+        let good = honest();
+        let forged = past(&good);
+        let pins = pins_of(&good);
+        with_peers(
+            vec![remote(&forged, 9, [8, 8, 8, 8])],
+            |d, cfg, spec, asked| {
+                let (p, e) = one_try(d, cfg, spec, &pins);
+                assert_eq!(p, asked[0].0);
+                assert!(e.to_string().contains("above every pin"), "{e}");
+                let old = d.known.remove(&p).unwrap();
+                d.on_event(Event::Connected {
+                    peer: p,
+                    version: old.version,
+                    rank: old.rank,
+                    head: old.head,
+                    subs: old.subs,
+                    inbound: old.inbound,
+                });
+                assert_eq!(d.pivot_src(), None);
+                assert_eq!(d.pivot.past.independent(), 1);
+                assert!(d.past_pins_stop(false).is_none());
+                assert_eq!(
+                    d.past_pins_stop(true).unwrap().exit_code(),
+                    STALE_PINS_EXIT_CODE
+                );
+                d.pivot.new_window();
+                assert!(d.past_pins_stop(true).is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn a_wait_that_ends_before_every_snap_peer_was_asked_is_not_a_stale_pins_stop() {
+        let good = honest();
+        let forged = past(&good);
+        let pins = pins_of(&good);
+        with_peers(
+            vec![
+                remote(&forged, u64::MAX, [8, 8, 8, 8]),
+                remote(&good, 9, [9, 9, 9, 9]),
+            ],
+            |d, cfg, spec, asked| {
+                assert_eq!(one_try(d, cfg, spec, &pins).0, asked[0].0);
+                assert!(d.past_pins_stop(true).is_none());
+                d.pivot
+                    .fault(&bad(&asked[1].0, "timed out"), Instant::now());
+                assert_eq!(
+                    d.past_pins_stop(true).unwrap().exit_code(),
+                    STALE_PINS_EXIT_CODE
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_pins_file_refreshed_during_the_wait_replaces_the_claims() {
+        let good = honest();
+        let later = past(&good);
+        let mut pins = pins_of(&good);
+        with_peers(vec![remote(&later, 9, [8, 8, 8, 8])], |d, cfg, spec, _| {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("pins.txt");
+            let mut cfg = cfg.clone();
+            cfg.sync.snap_pins = Some(file.clone());
+            one_try(d, &cfg, spec, &pins);
+            refresh_past_pins(&mut d.pivot, &cfg, &mut pins);
+            assert_eq!(pins, pins_of(&good));
+            assert!(d.past_pins_stop(true).is_some());
+            let new = (SWITCH + 900, later[&(SWITCH + 900)].hash());
+            std::fs::write(&file, format!("{} {:#x}\n", new.0, new.1)).unwrap();
+            refresh_past_pins(&mut d.pivot, &cfg, &mut pins);
+            assert!(pins.contains(&new));
+            assert!(d.past_pins_stop(true).is_none());
+            d.pivot.until.clear();
+            one_try(d, &cfg, spec, &pins);
+            assert!(d.pivot.past.pinned && d.pivot.past.by.is_empty());
+        });
+    }
+
+    #[test]
+    fn two_claims_do_not_end_the_wait_before_a_connected_peer_was_asked() {
+        let good = honest();
+        let forged = past(&good);
+        let pins = pins_of(&good);
+        with_peers(
+            vec![
+                remote(&forged, u64::MAX, [8, 8, 8, 8]),
+                remote(&forged, u64::MAX, [7, 7, 7, 7]),
+                remote(&good, 9, [9, 9, 9, 9]),
+            ],
+            |d, cfg, spec, asked| {
+                one_try(d, cfg, spec, &pins);
+                one_try(d, cfg, spec, &pins);
+                assert_eq!(d.pivot.past.independent(), 2);
+                assert!(d.after_pivot_fault(Duration::ZERO).is_ok());
+                assert_eq!(one_try(d, cfg, spec, &pins).0, asked[2].0);
+                assert!(d.past_pins_stop(true).is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn the_pivot_wait_reads_the_pins_file_again_after_a_claim() {
+        let good = honest();
+        let later = past(&good);
+        with_peers(vec![remote(&later, 9, [8, 8, 8, 8])], |d, cfg, spec, _| {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("pins.txt");
+            let hash = later[&(SWITCH + 900)].hash();
+            std::fs::write(&file, format!("{} {hash:#x}\n", SWITCH + 900)).unwrap();
+            let mut cfg = cfg.clone();
+            cfg.sync.snap_pins = Some(file);
+            let e = pivot_window(d, &cfg, spec, &pins_of(&good)).err().unwrap();
+            assert_eq!(e.exit_code(), NO_PEER_EXIT_CODE, "{e}");
+        });
+    }
+
+    fn signed_walkable(top: u64, epoch: u64, gap: u64) -> Chain {
+        let key = secp256k1::SecretKey::from_secret_bytes([0x61; 32]).unwrap();
+        let public = key.public_key().serialize_uncompressed();
+        let who = Address::from_slice(&alloy_primitives::keccak256(&public[1..])[12..]);
+        let mut c = honest();
+        grow(&mut c, top, 0);
+        let nums: Vec<u64> = c.keys().copied().collect();
+        for n in nums {
+            let Some(parent) = c.get(&(n - 1)).cloned() else {
+                continue;
+            };
+            let mut h = c[&n].clone();
+            h.parent_hash = parent.hash();
+            h.coinbase = who;
+            h.uncle_hash = alloy_primitives::keccak256([0xc0]);
+            let empty_trie = alloy_primitives::b256!(
+                "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+            );
+            h.tx_root = empty_trie;
+            h.receipt_root = empty_trie;
+            let mut f = h.extra_fields_v2().unwrap();
+            f.quorum_cert.proposed_block_info = BlockInfo {
+                hash: parent.hash(),
+                round: parent.extra_fields_v2().unwrap().round,
+                number: n - 1,
+            };
+            // A switch header's QC certifies its parent in the previous epoch, so its gap
+            // number belongs to the parent's epoch.
+            let sw = if n > SWITCH + 900 {
+                SWITCH + 900
+            } else if n > SWITCH {
+                SWITCH
+            } else {
+                SWITCH - 900
+            };
+            let g = xone_consensus::v2::gap_snapshot::gap_number(sw, epoch, gap).unwrap();
+            f.quorum_cert.gap_number = g;
+            let digest =
+                xone_consensus::v2::cert::vote_digest(&f.quorum_cert.proposed_block_info, g);
+            let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
+                secp256k1::Message::from_digest(digest.0),
+                &key,
+            );
+            let (id, rs) = sig.serialize_compact();
+            let mut b = rs.to_vec();
+            b.push(u8::from(id));
+            f.quorum_cert.signatures = vec![b.into()];
+            if !h.validators.is_empty() {
+                h.validators = who.as_slice().to_vec().into();
+            }
+            h.extra_data = f.encode_extra().into();
+            c.insert(n, h);
+        }
+        c
+    }
+
+    #[test]
+    fn repivot_crosses_epoch_switch_without_refreshing_pins_file() {
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let top = SWITCH + 900 + PIVOT_DEPTH + 10;
+        let c = signed_walkable(top, spec.xdpos.epoch, spec.xdpos.gap);
+        let next_switch = SWITCH + 900;
+        let next_hash = c[&next_switch].hash();
+        let signer = Address::from_slice(&c[&SWITCH].validators);
+        let initial_pins = pins_of(&c);
+        assert!(
+            !initial_pins.iter().any(|(n, _)| *n == next_switch),
+            "pins file must not cover the later epoch"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let pins_file = dir.path().join("pins.txt");
+        let text: String = initial_pins
+            .iter()
+            .map(|(n, h)| format!("{n} {h:#x}\n"))
+            .collect();
+        std::fs::write(&pins_file, text).unwrap();
+
+        with_peers(vec![remote(&c, 9, [8, 8, 8, 8])], |d, cfg, spec, _| {
+            let mut cfg = cfg.clone();
+            cfg.sync.snap_pins = Some(pins_file.clone());
+            assert!(
+                !cfg.sync.snap_builtin_root,
+                "--snap.builtin-root must stay off by default"
+            );
+            assert!(!cfg.sync.snap_pin_chain);
+
+            for sw in [SWITCH - 900, SWITCH, next_switch] {
+                let g = xone_consensus::v2::gap_snapshot::gap_number(
+                    sw,
+                    spec.xdpos.epoch,
+                    spec.xdpos.gap,
+                )
+                .unwrap();
+                if let Some(gh) = c.get(&g) {
+                    d.gap_pools.insert((g, gh.state_root), vec![signer]);
+                }
+            }
+
+            // Re-pivot after the run already anchored in the earlier epoch.
+            d.pivot.floor = Some(SWITCH + 100);
+            let pins = reread_pins(&cfg, &initial_pins);
+            d.pivot.begin();
+            let pivoted = pivot_once(d, &cfg, spec, &pins)
+                .expect("re-pivot across an epoch switch must verify from the held trust root");
+            assert_eq!(pivoted.anchor.provenance.switch_number, next_switch);
+            assert_eq!(pivoted.anchor.provenance.switch_hash, next_hash);
+            assert_eq!(d.chained.get(&(next_switch, next_hash)), Some(&1));
+            assert!(
+                pivoted.pin_source.contains("operator pins file")
+                    && pivoted.pin_source.contains("epochs walked: 1"),
+                "unexpected pin source: {}",
+                pivoted.pin_source
+            );
+
+            // A subsequent re-pivot within the reached epoch reuses the walked switch.
+            d.pivot.floor = Some(SWITCH + 101);
+            d.pivot.begin();
+            let second = pivot_once(d, &cfg, spec, &pins)
+                .expect("subsequent re-pivot in reached epoch must reuse walked switch");
+            assert!(
+                second.pin_source.contains("earlier --snap.pin-chain walk")
+                    && second.pin_source.contains("epochs walked: 1"),
+                "unexpected chained pin source: {}",
+                second.pin_source
+            );
+
+            // An operator pins file refresh still acts as an override without walking.
+            std::fs::write(&pins_file, format!("{next_switch} {next_hash:#x}\n")).unwrap();
+            let refreshed = reread_pins(&cfg, &pins);
+            d.pivot.floor = Some(SWITCH + 102);
+            d.pivot.begin();
+            let overridden = pivot_once(d, &cfg, spec, &refreshed)
+                .expect("refreshed pins file must override directly");
+            assert_eq!(overridden.pin_source, "operator pins file");
+        });
+    }
+
+    #[test]
+    fn repivot_epoch_walk_fails_closed_on_forged_pool_or_stale_initial_pin() {
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let top = SWITCH + 900 + PIVOT_DEPTH + 10;
+        let c = signed(top, spec.xdpos.epoch, spec.xdpos.gap);
+        let next_switch = SWITCH + 900;
+        let next_hash = c[&next_switch].hash();
+        let initial_pins = pins_of(&c);
+        let next_gap = xone_consensus::v2::gap_snapshot::gap_number(
+            next_switch,
+            spec.xdpos.epoch,
+            spec.xdpos.gap,
+        )
+        .unwrap();
+
+        // Missing trust root still fails closed on Mainnet.
+        assert!(matches!(
+            pin_policy(XDC_MAINNET, false, None),
+            Err(SnapSyncError::PinsRequired)
+        ));
+        assert!(matches!(
+            pin_policy(XDC_MAINNET, false, Some(0)),
+            Err(SnapSyncError::PinsEmpty)
+        ));
+
+        // Initial pivot (no prior anchor) with stale pins still fails closed.
+        with_peers(vec![remote(&c, 9, [8, 8, 8, 8])], |d, cfg, spec, _| {
+            let signer = Address::from_slice(&c[&SWITCH].validators);
+            d.gap_pools
+                .insert((next_gap, c[&next_gap].state_root), vec![signer]);
+            assert_eq!(d.pivot.floor, None);
+            d.pivot.begin();
+            let err = pivot_once(d, cfg, spec, &initial_pins).err().unwrap();
+            assert!(
+                err.to_string().contains("above every pin"),
+                "stale initial pin must not walk: {err}"
+            );
+            assert!(d.chained.is_empty());
+        });
+
+        // Re-pivot with a mismatched 0x88 gap pool fails closed as a peer fault.
+        with_peers(vec![remote(&c, 9, [8, 8, 8, 8])], |d, cfg, spec, _| {
+            d.gap_pools.insert(
+                (next_gap, c[&next_gap].state_root),
+                vec![Address::repeat_byte(0xee)],
+            );
+            d.pivot.floor = Some(SWITCH + 100);
+            d.pivot.begin();
+            let err = pivot_once(d, cfg, spec, &initial_pins).err().unwrap();
+            assert!(is_peer_fault(&err), "forged switch must fault peer: {err}");
+            assert!(!d.chained.contains_key(&(next_switch, next_hash)));
+        });
+    }
+
+    #[test]
+    fn repivot_epoch_walk_fails_closed_when_gap_block_state_is_missing() {
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let top = SWITCH + 900 + PIVOT_DEPTH + 10;
+        let c = signed_walkable(top, spec.xdpos.epoch, spec.xdpos.gap);
+        let next_switch = SWITCH + 900;
+        let next_gap = xone_consensus::v2::gap_snapshot::gap_number(
+            next_switch,
+            spec.xdpos.epoch,
+            spec.xdpos.gap,
+        )
+        .unwrap();
+        let initial_pins = pins_of(&c);
+
+        with_peers(vec![remote(&c, 9, [8, 8, 8, 8])], |d, cfg, spec, _| {
+            // No xOne peer serves the gap state and no --snap.gap-rpc is configured.
+            for p in d.known.values_mut() {
+                p.subs.retain(|s| !s.is_xpre());
+            }
+            let mut cfg = cfg.clone();
+            cfg.sync.snap_gap_rpc = None;
+            assert!(d.gap_pools.is_empty());
+            d.pivot.floor = Some(SWITCH + 100);
+            d.pivot.begin();
+            let err = pivot_once(d, &cfg, spec, &initial_pins)
+                .err()
+                .expect("missing gap-block state must fail closed");
+            assert!(
+                matches!(err, SnapSyncError::GapSource { number } if number == next_gap),
+                "expected missing gap-block state at {next_gap}, got {err}"
+            );
+            assert!(
+                d.chained.is_empty(),
+                "an unverified switch must not become a trust anchor"
+            );
+
+            // Once the proven gap pool is available, the same re-pivot verifies the switch.
+            let signer = Address::from_slice(&c[&SWITCH].validators);
+            d.gap_pools
+                .insert((next_gap, c[&next_gap].state_root), vec![signer]);
+            d.pivot.begin();
+            let pivoted = pivot_once(d, &cfg, spec, &initial_pins)
+                .expect("the re-pivot succeeds with the proven gap pool");
+            assert_eq!(pivoted.anchor.provenance.switch_number, next_switch);
+            assert_eq!(
+                d.chained
+                    .get(&(next_switch, c[&next_switch].hash()))
+                    .copied(),
+                Some(1)
+            );
+        });
+    }
+
+    #[test]
+    fn a_pin_chain_with_no_usable_pin_stops_at_once() {
+        let good = honest();
+        let later = past(&good);
+        let pins = [(SWITCH + 5, good[&(SWITCH + 5)].hash())];
+        with_peers(vec![remote(&later, 9, [8, 8, 8, 8])], |d, cfg, spec, _| {
+            let mut cfg = cfg.clone();
+            cfg.sync.snap_pin_chain = true;
+            let e = pivot_once(d, &cfg, spec, &pins).err().unwrap();
+            assert_eq!(e.exit_code(), STALE_PINS_EXIT_CODE, "{e}");
+        });
+    }
+
+    /// A multi-peer snap sync moved the pivot 8 times; moves 7 and 8 went back and forth between
+    /// the same two roots, because a source whose head lagged offered the older pivot again. Each
+    /// return to the older root, which the clock had moved away from, failed the gap walk back and
+    /// excluded its source for 30 min, until no snap/1 peer was left to give a pivot. The pivot
+    /// now only moves forward.
+    #[test]
+    fn pivot_distance_decision_handles_normal_slow_halted_fast_unavailable_and_disagreeing_heads() {
+        let pivot = 110_842_740;
+        let h = |n: u64| (n, B256::repeat_byte(u8::try_from(n % 251).unwrap()));
+
+        // 2 s blocks: after 208 s, head is 104 blocks above pivot -> move by block_distance.
+        assert_eq!(
+            evaluate_pivot_distance(pivot, ROOT_REFRESH_DISTANCE, &[h(pivot + 104)], false, 0),
+            DistanceDecision::Move(PivotMoveReason::BlockDistance {
+                head: pivot + 104,
+                pivot,
+                threshold: ROOT_REFRESH_DISTANCE,
+            })
+        );
+
+        // 4-5 s slow blocks: after 208 s, head is only 46..103 blocks above pivot -> keep.
+        for dist in [46u64, 73, 103] {
+            assert_eq!(
+                evaluate_pivot_distance(pivot, ROOT_REFRESH_DISTANCE, &[h(pivot + dist)], false, 0),
+                DistanceDecision::Keep {
+                    head: pivot + dist,
+                    distance: dist,
+                }
+            );
+        }
+
+        // Halted chain: keeps while below extension bound, then falls back conservatively.
+        assert_eq!(
+            evaluate_pivot_distance(
+                pivot,
+                ROOT_REFRESH_DISTANCE,
+                &[h(pivot + 64)],
+                false,
+                MAX_CLOCK_EXTENSIONS - 1,
+            ),
+            DistanceDecision::Keep {
+                head: pivot + 64,
+                distance: 64,
+            }
+        );
+        assert_eq!(
+            evaluate_pivot_distance(
+                pivot,
+                ROOT_REFRESH_DISTANCE,
+                &[h(pivot + 64)],
+                false,
+                MAX_CLOCK_EXTENSIONS,
+            ),
+            DistanceDecision::Move(PivotMoveReason::ClockFallback("extension bound reached"))
+        );
+
+        // Faster blocks (e.g. 1 s blocks): distance >= threshold moves immediately.
+        assert_eq!(
+            evaluate_pivot_distance(pivot, ROOT_DEADLINE_DISTANCE, &[h(pivot + 160)], false, 0),
+            DistanceDecision::Move(PivotMoveReason::BlockDistance {
+                head: pivot + 160,
+                pivot,
+                threshold: ROOT_DEADLINE_DISTANCE,
+            })
+        );
+
+        // Unavailable heads -> conservative clock fallback.
+        assert_eq!(
+            evaluate_pivot_distance(pivot, ROOT_REFRESH_DISTANCE, &[], false, 0),
+            DistanceDecision::Move(PivotMoveReason::ClockFallback("no verified peer head"))
+        );
+
+        // Branch conflict or wide spread between peer heads -> conservative clock fallback.
+        assert_eq!(
+            evaluate_pivot_distance(
+                pivot,
+                ROOT_REFRESH_DISTANCE,
+                &[h(pivot + 50), h(pivot + 52)],
+                true,
+                0,
+            ),
+            DistanceDecision::Move(PivotMoveReason::ClockFallback(
+                "peer heads disagree on branch",
+            ))
+        );
+        assert_eq!(
+            evaluate_pivot_distance(
+                pivot,
+                ROOT_REFRESH_DISTANCE,
+                &[h(pivot + 40), h(pivot + 80)],
+                false,
+                0,
+            ),
+            DistanceDecision::Move(PivotMoveReason::ClockFallback("peer heads disagree"))
+        );
+    }
+
+    #[test]
+    fn slow_blocks_do_not_trigger_clock_driven_pivot_moves_until_actual_distance_reaches_threshold()
+    {
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let pivot_num = SWITCH + 50;
+        // Peer head is only 60 blocks above pivot (e.g. 4-5 s/block after 250 s wall clock).
+        let slow_top = pivot_num + 60;
+        let mut slow_chain = signed(slow_top, spec.xdpos.epoch, spec.xdpos.gap);
+        slow_chain.retain(|&n, _| n <= slow_top);
+        let pivot_hash = slow_chain[&pivot_num].hash();
+        let root = slow_chain[&pivot_num].state_root;
+
+        with_peers(vec![remote(&slow_chain, 9, [8, 8, 8, 8])], |d, _, _, _| {
+            for p in d.known.values_mut() {
+                p.subs.retain(|s| !s.is_xpre());
+            }
+            d.shard_build = true;
+            d.root_pivot = Some((root, pivot_num, pivot_hash));
+            // Wall clock has passed both refresh and deadline thresholds.
+            d.root_refresh = Some((root, now().saturating_sub(30)));
+            d.root_until = Some((root, now() + 30));
+            assert!(
+                !d.refresh_root_early(root),
+                "slow blocks (distance 60 < 104) must keep the pivot"
+            );
+            assert_eq!(d.root_moved, None);
+            assert_eq!(d.root_extensions, 1);
+            assert!(d.root_recheck.is_some());
+
+            // Even past the wall-clock deadline, actual distance 60 < 120 keeps the pivot.
+            d.root_until = Some((root, now().saturating_sub(10)));
+            d.root_recheck = None;
+            assert_eq!(d.root_clock(root), RootClock::Keep);
+            assert_eq!(d.root_moved, None);
+            assert_eq!(d.root_extensions, 2);
+        });
+
+        // Once actual verified head reaches pivot + 104, early refresh moves with BlockDistance.
+        let far_top = pivot_num + ROOT_REFRESH_DISTANCE;
+        let mut far_chain = signed(far_top, spec.xdpos.epoch, spec.xdpos.gap);
+        far_chain.retain(|&n, _| n <= far_top);
+        let far_pivot_hash = far_chain[&pivot_num].hash();
+        let far_root = far_chain[&pivot_num].state_root;
+        with_peers(vec![remote(&far_chain, 9, [8, 8, 8, 8])], |d, _, _, _| {
+            for p in d.known.values_mut() {
+                p.subs.retain(|s| !s.is_xpre());
+            }
+            d.shard_build = true;
+            d.root_pivot = Some((far_root, pivot_num, far_pivot_hash));
+            d.root_refresh = Some((far_root, now().saturating_sub(30)));
+            d.root_until = Some((far_root, now() + 30));
+            assert!(
+                d.refresh_root_early(far_root),
+                "distance 104 >= 104 must move the pivot forward"
+            );
+            assert_eq!(d.root_moved, Some(far_root));
+            assert_eq!(
+                d.last_move_reason,
+                Some(PivotMoveReason::BlockDistance {
+                    head: far_top,
+                    pivot: pivot_num,
+                    threshold: ROOT_REFRESH_DISTANCE,
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn head_probe_skips_peers_without_request_ids_and_keeps_their_late_answers() {
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let pivot_num = SWITCH + 50;
+        let top = pivot_num + 60;
+        let mut c = signed(top, spec.xdpos.epoch, spec.xdpos.gap);
+        c.retain(|&n, _| n <= top);
+        let root = c[&pivot_num].state_root;
+
+        with_peers(vec![remote(&c, 9, [8, 8, 8, 8])], |d, _, _, asked| {
+            let peer = asked[0].0;
+            d.known.get_mut(&peer).unwrap().version = 100;
+            d.known
+                .get_mut(&peer)
+                .unwrap()
+                .subs
+                .retain(|s| !s.is_xpre());
+            d.root_pivot = Some((root, pivot_num, c[&pivot_num].hash()));
+            let before = asked[0].1.load(Ordering::SeqCst);
+            assert!(!d.framed(&peer));
+            assert_eq!(
+                d.check_pivot_distance(root, ROOT_REFRESH_DISTANCE),
+                DistanceDecision::Move(PivotMoveReason::ClockFallback(
+                    "no snap peers with request ids"
+                ))
+            );
+            assert_eq!(asked[0].1.load(Ordering::SeqCst), before);
+            assert_eq!(d.root_extensions, 0);
+        });
+
+        // An unframed peer does not take a probe slot from a peer with request ids.
+        with_peers(
+            vec![remote(&c, 9, [1, 1, 1, 1]), remote(&c, 9, [2, 2, 2, 2])],
+            |d, _, _, asked| {
+                let unframed = *d.known.keys().next().unwrap();
+                d.known.get_mut(&unframed).unwrap().version = 100;
+                d.root_pivot = Some((root, pivot_num, c[&pivot_num].hash()));
+                assert_eq!(
+                    d.check_pivot_distance(root, ROOT_REFRESH_DISTANCE),
+                    DistanceDecision::Keep {
+                        head: top,
+                        distance: 60,
+                    }
+                );
+                for (peer, n) in asked {
+                    let want = usize::from(*peer != unframed);
+                    assert_eq!(n.load(Ordering::SeqCst), want);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn head_probe_times_out_to_clock_fallback_and_preserves_late_header_answers() {
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let pivot_num = SWITCH + 50;
+        let top = pivot_num + 60;
+        let mut c = signed(top, spec.xdpos.epoch, spec.xdpos.gap);
+        c.retain(|&n, _| n <= top);
+        let root = c[&pivot_num].state_root;
+
+        with_peers(vec![remote(&c, 9, [8, 8, 8, 8])], |d, _, _, asked| {
+            let peer = asked[0].0;
+            d.known
+                .get_mut(&peer)
+                .unwrap()
+                .subs
+                .retain(|s| !s.is_xpre());
+            d.root_pivot = Some((root, pivot_num, c[&pivot_num].hash()));
+            d.pending.clear();
+            // A silent peer: only late answers to earlier requests arrive.
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let original = std::mem::replace(&mut d.events, rx);
+            let late = c[&pivot_num].clone();
+            for id in [Some(0), None] {
+                tx.try_send(Event::Message {
+                    peer,
+                    msg: Eth::BlockHeaders {
+                        id,
+                        headers: vec![late.clone()],
+                    },
+                    held: Default::default(),
+                })
+                .unwrap();
+            }
+            let began = Instant::now();
+            let decision = d.check_pivot_distance(root, ROOT_REFRESH_DISTANCE);
+            let elapsed = began.elapsed();
+            d.events = original;
+            assert_eq!(
+                decision,
+                DistanceDecision::Move(PivotMoveReason::ClockFallback("no verified peer head"))
+            );
+            assert!(
+                elapsed >= HEAD_PROBE_TIMEOUT,
+                "probe ended after {elapsed:?}"
+            );
+            assert!(d.next_id > 0, "the probe was sent");
+            assert_eq!(d.root_extensions, 0);
+            assert_eq!(d.root_recheck, None);
+            assert_eq!(d.root_last_head, None);
+            let kept: Vec<Option<u64>> = d
+                .pending
+                .iter()
+                .map(|(from, m)| match m {
+                    Eth::BlockHeaders { id, headers } => {
+                        assert_eq!(*from, peer);
+                        assert_eq!(headers.len(), 1);
+                        *id
+                    }
+                    other => panic!("unexpected pending message: {other:?}"),
+                })
+                .collect();
+            assert_eq!(kept, vec![Some(0), None]);
+
+            // Through the download path, a silent peer moves the pivot by the clock fallback.
+            let (_tx2, rx2) = tokio::sync::mpsc::channel(8);
+            let original = std::mem::replace(&mut d.events, rx2);
+            d.shard_build = true;
+            d.root_refresh = Some((root, now().saturating_sub(30)));
+            d.root_until = Some((root, now() + 30));
+            assert!(d.refresh_root_early(root));
+            d.events = original;
+            assert_eq!(d.root_moved, Some(root));
+            assert_eq!(
+                d.last_move_reason,
+                Some(PivotMoveReason::ClockFallback("no verified peer head"))
+            );
+        });
+    }
+
+    #[test]
+    fn header_reuse_fetches_only_newer_headers_and_discards_cache_on_reorg() {
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let lo = SWITCH - 500;
+        let top1 = SWITCH + 400;
+        let top2 = SWITCH + 420;
+        let c2 = signed(top2, spec.xdpos.epoch, spec.xdpos.gap);
+        let mut c1 = c2.clone();
+        c1.retain(|&n, _| n <= top1);
+
+        // First download populates cache; second download on same branch fetches only top1..=top2.
+        with_peers(vec![remote(&c2, 9, [8, 8, 8, 8])], |d, _, _, asked| {
+            let src = asked[0].0;
+            let first = fetch_headers_reusing(d, src, lo, top1, c1[&top1].hash()).unwrap();
+            assert_eq!(first.len(), usize::try_from(top1 - lo + 1).unwrap());
+            update_header_cache(&mut d.header_cache, &first, MAX_CACHED_HEADERS);
+            let reqs_after_first = asked[0].1.load(Ordering::SeqCst);
+            assert!(
+                reqs_after_first >= 4,
+                "initial full run should take multiple batches"
+            );
+
+            let second = fetch_headers_reusing(d, src, lo, top2, c2[&top2].hash()).unwrap();
+            let reqs_for_second = asked[0].1.load(Ordering::SeqCst) - reqs_after_first;
+            assert_eq!(second.len(), usize::try_from(top2 - lo + 1).unwrap());
+            assert_eq!(second[&top2].hash(), c2[&top2].hash());
+            assert_eq!(
+                reqs_for_second, 1,
+                "same-branch re-pivot must fetch only newer headers plus one overlap header"
+            );
+
+            // Reorg at the cached boundary: cache has a different hash at top1 -> full fallback.
+            let mut reorg_cache = first.clone();
+            reorg_cache.get_mut(&top1).unwrap().timestamp += 99;
+            update_header_cache(&mut d.header_cache, &reorg_cache, MAX_CACHED_HEADERS);
+            let before_reorg = asked[0].1.load(Ordering::SeqCst);
+            let third = fetch_headers_reusing(d, src, lo, top2, c2[&top2].hash()).unwrap();
+            let reqs_for_reorg = asked[0].1.load(Ordering::SeqCst) - before_reorg;
+            assert_eq!(third.len(), usize::try_from(top2 - lo + 1).unwrap());
+            assert_eq!(third[&top1].hash(), c2[&top1].hash());
+            assert!(
+                reqs_for_reorg >= 5,
+                "reorg at cached boundary must discard cache and download the full run"
+            );
+        });
+    }
+
+    #[test]
+    fn pivot_once_checks_head_before_downloading_headers_when_waiting_for_newer_pivot() {
+        let c = honest();
+        let top = *c.keys().next_back().unwrap();
+        let pins = pins_of(&c);
+        with_peers(vec![remote(&c, 9, [8, 8, 8, 8])], |d, cfg, spec, asked| {
+            d.pivot.floor = Some(top);
+            d.pivot.begin();
+            let err = pivot_once(d, cfg, spec, &pins).err().unwrap();
+            assert!(
+                matches!(err, SnapSyncError::PivotNotNewer { .. }),
+                "expected PivotNotNewer, got {err}"
+            );
+            let header_reqs = asked[0].1.load(Ordering::SeqCst);
+            assert!(
+                header_reqs <= 2,
+                "head check must reject non-newer pivot before full header download (saw {header_reqs} reqs)"
+            );
+        });
+    }
+
+    #[test]
+    fn a_repivot_never_moves_the_pivot_back_to_an_older_root() {
+        // pivot blocks of the failed run, in order: 110767975, then moves 1 to 8
+        let offered = [
+            110_767_975,
+            110_768_001,
+            110_768_028,
+            110_768_046,
+            110_768_072,
+            110_768_086,
+            110_768_091,
+            110_768_086,
+            110_768_091,
+        ];
+        let mut floor = None;
+        let mut used = Vec::new();
+        for pivot in offered {
+            if pivot_advances(floor, pivot) {
+                floor = Some(pivot);
+                used.push(pivot);
+            }
+        }
+        assert_eq!(
+            used,
+            [
+                110_767_975,
+                110_768_001,
+                110_768_028,
+                110_768_046,
+                110_768_072,
+                110_768_086,
+                110_768_091
+            ]
+        );
+        assert!(used.windows(2).all(|w| w[0] < w[1]), "{used:?}");
+        // the same pivot again (the chain did not advance) is not a move either
+        assert!(!pivot_advances(Some(110_768_091), 110_768_091));
+        assert!(pivot_advances(Some(110_768_091), 110_768_092));
+        assert!(pivot_advances(None, 0));
+    }
+
+    fn signed(top: u64, epoch: u64, gap: u64) -> Chain {
+        let key = secp256k1::SecretKey::from_secret_bytes([0x61; 32]).unwrap();
+        let public = key.public_key().serialize_uncompressed();
+        let who = Address::from_slice(&alloy_primitives::keccak256(&public[1..])[12..]);
+        let mut c = honest();
+        grow(&mut c, top, 0);
+        let nums: Vec<u64> = c.keys().copied().collect();
+        for n in nums {
+            let Some(parent) = c.get(&(n - 1)).cloned() else {
+                continue;
+            };
+            let mut h = c[&n].clone();
+            // the parent's extra data changed when it was signed, so link to its new hash
+            h.parent_hash = parent.hash();
+            let mut f = h.extra_fields_v2().unwrap();
+            f.quorum_cert.proposed_block_info = BlockInfo {
+                hash: parent.hash(),
+                round: parent.extra_fields_v2().unwrap().round,
+                number: n - 1,
+            };
+            let base = n - n % epoch;
+            let g = base.saturating_sub(gap);
+            f.quorum_cert.gap_number = g;
+            let digest =
+                xone_consensus::v2::cert::vote_digest(&f.quorum_cert.proposed_block_info, g);
+            let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
+                secp256k1::Message::from_digest(digest.0),
+                &key,
+            );
+            let (id, rs) = sig.serialize_compact();
+            let mut b = rs.to_vec();
+            b.push(u8::from(id));
+            f.quorum_cert.signatures = vec![b.into()];
+            if !h.validators.is_empty() {
+                h.validators = who.as_slice().to_vec().into();
+            }
+            h.extra_data = f.encode_extra().into();
+            c.insert(n, h);
+        }
+        c
+    }
+
+    /// Two snap/1 peers: the lagging one has the higher Status rank. Once both offered a pivot
+    /// that did not advance, the next tries take turns, so the lagging high-rank peer cannot keep
+    /// the advancing lower-rank peer from being asked.
+    #[test]
+    fn the_pivot_source_takes_turns_once_every_snap_peer_offered_a_pivot_that_did_not_advance() {
+        let c = honest();
+        with_peers(
+            vec![
+                remote(&c, 1_000, [8, 8, 8, 8]),
+                remote(&c, 10, [9, 9, 9, 9]),
+            ],
+            |d, _, _, asked| {
+                let (high, low) = (asked[0].0, asked[1].0);
+                assert!(d.known[&high].rank > d.known[&low].rank);
+                let not_newer = |p: PeerId| SnapSyncError::PivotNotNewer {
+                    peer: p,
+                    pivot: 110_768_086,
+                    floor: 110_768_091,
+                };
+                d.pivot.floor = Some(110_768_091);
+                assert_eq!(d.pivot_src(), Some(high), "the best head first");
+                // the high-rank peer lags: passed over while the other was never behind
+                d.pivot.ask(d.pivot_src()).unwrap();
+                assert_eq!(d.pivot.fault(&not_newer(high), Instant::now()), None);
+                assert_eq!(d.pivot_src(), Some(low));
+                // the other is not above the floor yet either: equal counts, best head first
+                d.pivot.ask(d.pivot_src()).unwrap();
+                assert_eq!(d.pivot.fault(&not_newer(low), Instant::now()), None);
+                assert_eq!(d.pivot_src(), Some(high));
+                // the lagging high-rank peer again: the lower-rank peer gets the next turn
+                d.pivot.ask(d.pivot_src()).unwrap();
+                assert_eq!(d.pivot.fault(&not_newer(high), Instant::now()), None);
+                assert_eq!(
+                    d.pivot_src(),
+                    Some(low),
+                    "the lagging high-rank peer starved the other"
+                );
+                d.pivot.ask(d.pivot_src()).unwrap();
+                assert_eq!(d.pivot.fault(&not_newer(low), Instant::now()), None);
+                assert_eq!(d.pivot_src(), Some(high));
+                // a peer that was never behind comes before both
+                d.pivot.behind.remove(&low);
+                assert_eq!(d.pivot_src(), Some(low));
+                // an accepted pivot forgets the offers that did not advance
+                d.pivot.behind.clear();
+                assert_eq!(d.pivot_src(), Some(high));
+            },
+        );
+    }
+
+    /// `pivot_once` on a verified anchor at or below the floor returns `PivotNotNewer` and cools
+    /// no peer; a floor below the pivot lets the same pivot through.
+    #[test]
+    fn a_verified_pivot_not_above_the_floor_is_refused_by_pivot_once() {
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let c = signed(
+            SWITCH + 900 + PIVOT_DEPTH + 10,
+            spec.xdpos.epoch,
+            spec.xdpos.gap,
+        );
+        let top = *c.keys().next_back().unwrap();
+        let expected = top - pivot_depth(&spec, top);
+        let mut pins = pins_of(&c);
+        pins.push((SWITCH + 900, c[&(SWITCH + 900)].hash()));
+        with_peers(vec![remote(&c, 9, [8, 8, 8, 8])], |d, cfg, spec, asked| {
+            let peer = asked[0].0;
+            d.pivot.floor = Some(SWITCH + 5_000);
+            d.pivot.begin();
+            let e = pivot_once(d, cfg, spec, &pins).err().unwrap();
+            assert!(
+                matches!(
+                    e,
+                    SnapSyncError::PivotNotNewer {
+                        peer: p,
+                        pivot,
+                        floor,
+                    } if p == peer && floor == SWITCH + 5_000 && pivot == expected
+                ),
+                "{e}"
+            );
+            assert_eq!(d.pivot.fault(&e, Instant::now()), None);
+            assert!(!d.pivot.cooling(&peer, Instant::now()));
+            assert_eq!(d.pivot.behind.get(&peer), Some(&1));
+            assert_eq!(e.exit_code(), NO_PEER_EXIT_CODE, "{e}");
+            // the floor is the pivot itself: the same pivot again is not a move forward
+            d.pivot.floor = Some(expected);
+            d.pivot.begin();
+            let e = pivot_once(d, cfg, spec, &pins).err().unwrap();
+            assert!(
+                matches!(
+                    e,
+                    SnapSyncError::PivotNotNewer {
+                        pivot,
+                        ..
+                    } if pivot == expected
+                ),
+                "{e}"
+            );
+            // a floor below the pivot lets it through to the window, which this peer does not serve
+            d.pivot.floor = Some(expected - 1);
+            d.pivot.begin();
+            let e = pivot_once(d, cfg, spec, &pins).err().unwrap();
+            assert!(
+                !matches!(e, SnapSyncError::PivotNotNewer { .. }),
+                "a pivot above the floor was refused: {e}"
+            );
+        });
+    }
+
+    /// A pivot wait that ends while every snap/1 peer offers a pivot that does not advance ends
+    /// with exit 9, so a supervisor starts the node again, as for any other pivot wait.
+    #[test]
+    fn a_pivot_wait_that_ends_on_a_pivot_that_does_not_advance_exits_with_the_no_peer_code() {
+        let c = honest();
+        with_peers(vec![remote(&c, 9, [8, 8, 8, 8])], |d, _, _, asked| {
+            let peer = asked[0].0;
+            let e = pivot_tries(
+                d,
+                |d| &mut d.pivot,
+                |d, p| d.fault(p),
+                |d| {
+                    d.pivot.ask(d.pivot_src())?;
+                    Err::<(), _>(SnapSyncError::PivotNotNewer {
+                        peer,
+                        pivot: 110_768_086,
+                        floor: 110_768_091,
+                    })
+                },
+                |d| d.idle(Duration::from_millis(20)),
+            )
+            .err()
+            .unwrap();
+            assert!(!d.pivot.any_failed(), "not a failed pivot try: {e}");
+            assert_eq!(e.exit_code(), NO_PEER_EXIT_CODE, "{e}");
+        });
+    }
+
+    /// A peer that offers a pivot that does not advance is not at fault: it does not cool down,
+    /// so a mixed set of snap/1 peers whose heads differ by a few blocks keeps every peer
+    /// available, and the peer is only passed over while another snap/1 peer can be asked.
+    #[test]
+    fn a_pivot_that_does_not_advance_cools_no_peer() {
+        let (lagging, current) = (PeerId::repeat_byte(0x07), PeerId::repeat_byte(0xae));
+        let t = Instant::now();
+        let mut c = PivotCool {
+            floor: Some(110_768_091),
+            ..PivotCool::default()
+        };
+        c.ask(Some(lagging)).unwrap();
+        let e = SnapSyncError::PivotNotNewer {
+            peer: lagging,
+            pivot: 110_768_086,
+            floor: 110_768_091,
+        };
+        assert_eq!(c.fault(&e, t), None);
+        assert!(!c.cooling(&lagging, t));
+        assert!(!c.any_failed(), "not a failed pivot try");
+        assert_eq!(c.behind.get(&lagging), Some(&1));
+        assert!(!c.behind.contains_key(&current));
+        assert!(is_peer_fault(&e), "tried again with another peer or later");
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "peer {} offers pivot 110768086, not above the pivot 110768091 already in use; waiting for a newer pivot",
+                short(&lagging)
+            )
+        );
+        // a later plain fault of the same peer still cools it
+        c.ask(Some(lagging)).unwrap();
+        assert_eq!(
+            c.fault(&bad(&lagging, "eth request timed out"), t),
+            Some(lagging)
+        );
+        assert!(c.cooling(&lagging, t));
+    }
+
+    /// A window request that is not answered within the eth timeout is expired, so its chunk or
+    /// header batch can be asked of another peer. An answer is matched only to the request of the
+    /// same peer and kind, and a framed answer only to the same request id, so answers that arrive
+    /// out of order still land on the request that asked for them.
+    #[test]
+    fn a_timed_out_window_request_expires_and_answers_match_their_request() {
+        let a = PeerId::repeat_byte(1);
+        let b = PeerId::repeat_byte(2);
+        let sent = Instant::now();
+        let flight = |peer, id, kind| EthFlight {
+            peer,
+            id,
+            kind,
+            origin: Some(Origin::Number(10)),
+            sent,
+            tag: 0,
+        };
+        let bodies = flight(a, Some(7), EthKind::Bodies);
+        assert!(!bodies.expired(sent + ETH_TIMEOUT - Duration::from_millis(1)));
+        assert!(bodies.expired(sent + ETH_TIMEOUT));
+
+        let body_answer = Eth::BlockBodies {
+            id: Some(7),
+            bodies: vec![],
+        };
+        let other_id = Eth::BlockBodies {
+            id: Some(8),
+            bodies: vec![],
+        };
+        let receipts = Eth::Receipts {
+            id: Some(7),
+            per_block: vec![],
+            last_incomplete: false,
+        };
+        assert!(flight_matches(&bodies, &a, &body_answer));
+        assert!(!flight_matches(&bodies, &a, &other_id));
+        assert!(!flight_matches(&bodies, &b, &body_answer));
+        assert!(!flight_matches(&bodies, &a, &receipts));
+
+        // a bare answer has no id: the one request of that kind to that peer owns it
+        let bare = flight(a, None, EthKind::Bodies);
+        assert!(flight_matches(&bare, &a, &other_id));
+        assert!(!flight_matches(&bare, &b, &other_id));
+
+        // a bare header answer must start at the number that was asked
+        let headers = flight(a, None, EthKind::Headers);
+        let wrong = Eth::BlockHeaders {
+            id: None,
+            headers: vec![Header {
+                number: 11,
+                ..Header::default()
+            }],
+        };
+        let right = Eth::BlockHeaders {
+            id: None,
+            headers: vec![Header {
+                number: 10,
+                ..Header::default()
+            }],
+        };
+        assert!(!flight_matches(&headers, &a, &wrong));
+        assert!(flight_matches(&headers, &a, &right));
+    }
+
+    /// The header run of the pivot window is split into batches that several snap peers serve at
+    /// the same time: with three peers on the same chain, more than one of them answers header
+    /// requests, and the run assembled from their answers is the linked chain.
+    #[test]
+    fn the_window_header_run_is_served_by_several_peers_at_once() {
+        let c = past(&honest());
+        let top = *c.keys().next_back().unwrap();
+        let lo = top - 1_000;
+        let head = c[&top].hash();
+        with_peers(
+            vec![
+                remote(&c, 3, [1, 1, 1, 1]),
+                remote(&c, 2, [2, 2, 2, 2]),
+                remote(&c, 1, [3, 3, 3, 3]),
+            ],
+            |d, _, _, asked| {
+                let src = asked[0].0;
+                let before: Vec<usize> = asked.iter().map(|x| x.1.load(Ordering::SeqCst)).collect();
+                let got = download_header_run(d, src, lo, top, head).unwrap();
+                assert_eq!(got.len() as u64, top - lo + 1);
+                assert_eq!(got[&top].hash(), head);
+                for n in lo + 1..=top {
+                    assert_eq!(
+                        got[&n].parent_hash,
+                        got[&(n - 1)].hash(),
+                        "header {n} links"
+                    );
+                }
+                let served = asked
+                    .iter()
+                    .zip(&before)
+                    .filter(|(x, b)| x.1.load(Ordering::SeqCst) > **b)
+                    .count();
+                assert!(served > 1, "only {served} peer served the header run");
+            },
+        );
+    }
+
+    /// The bodies and receipts of the window are asked in chunks, several chunks in flight on
+    /// several peers, with the bodies and the receipts of a chunk asked together. With three peers,
+    /// more than one of them serves body requests, and every block comes back checked.
+    #[test]
+    fn the_window_bodies_and_receipts_are_served_by_several_peers_at_once() {
+        let c = past(&honest());
+        let top = *c.keys().next_back().unwrap();
+        // the headers name the empty uncle list, as the empty bodies the peers serve do
+        let empty_uncles = keccak256([alloy_rlp::EMPTY_LIST_CODE]);
+        let headers: Vec<Header> = (top - 1_000..=top)
+            .map(|n| Header {
+                uncle_hash: empty_uncles,
+                tx_root: alloy_trie::EMPTY_ROOT_HASH,
+                receipt_root: alloy_trie::EMPTY_ROOT_HASH,
+                ..c[&n].clone()
+            })
+            .collect();
+        let todo: Vec<&Header> = headers.iter().collect();
+        with_peers(
+            vec![
+                remote(&c, 3, [1, 1, 1, 1]),
+                remote(&c, 2, [2, 2, 2, 2]),
+                remote(&c, 1, [3, 3, 3, 3]),
+            ],
+            |d, _, spec, asked| {
+                let first = asked[0].0;
+                let before: Vec<usize> = asked.iter().map(|x| x.1.load(Ordering::SeqCst)).collect();
+                let verifier = BodyVerifier::new(spec);
+                let (got, stats) = fetch_window_parallel(
+                    d,
+                    &verifier,
+                    spec.chain_id,
+                    &todo,
+                    first,
+                    "no bodies or receipts",
+                )
+                .unwrap();
+                assert_eq!(got.len(), todo.len());
+                for h in &headers {
+                    assert_eq!(got[&h.number].0.hash(), h.hash());
+                }
+                let served = asked
+                    .iter()
+                    .zip(&before)
+                    .filter(|(x, b)| x.1.load(Ordering::SeqCst) > **b)
+                    .count();
+                assert!(served > 1, "only {served} peer served bodies");
+                assert!(stats.peers.len() > 1, "{} peers", stats.peers.len());
+                assert!(
+                    stats.max_inflight > 1,
+                    "max in flight {}",
+                    stats.max_inflight
+                );
+            },
+        );
+    }
+
+    /// A peer that serves a body or receipts that do not match the header is charged, and after
+    /// the failure limit of this fetch it is left out so another peer serves the chunk.
+    #[test]
+    fn a_mismatching_window_peer_is_left_out_after_the_failure_limit() {
+        let liar = PeerId::repeat_byte(3);
+        let honest = PeerId::repeat_byte(4);
+        let mut faults = WindowBodyFaults::default();
+        for n in 1..MAX_PEER_FAILURES {
+            assert_eq!(faults.record(liar), n);
+            assert!(faults.eligible(&liar));
+        }
+        assert_eq!(faults.record(liar), MAX_PEER_FAILURES);
+        assert!(!faults.eligible(&liar));
+        assert!(faults.eligible(&honest));
+    }
+}
+
+#[cfg(all(test, feature = "pq-devnet"))]
+mod snap_versions_tests {
+    #![allow(clippy::unwrap_used, reason = "test code")]
+
+    use super::snap_versions;
+    use xone_chainspec::Network;
+    use xone_net::eth::codes::{PQ_AF_WIRE_VERSION, PQ_WIRE_VERSION};
+
+    /// The snap phase of a PQ chain offers the PQ versions, whose sessions carry the sidecars of
+    /// a pivot's anchor; a chain without a PQ row keeps its versions.
+    #[test]
+    fn a_pq_chain_offers_the_pq_versions_to_its_snap_joiner() {
+        let plain = vec![101, 100];
+        let mut spec = Network::Devnet.spec();
+        assert_eq!(snap_versions(&spec, plain.clone()), plain);
+        spec.set_pq_devnet(true);
+        let v = snap_versions(&spec, plain);
+        assert_eq!(v[..2], [PQ_AF_WIRE_VERSION, PQ_WIRE_VERSION]);
+        assert!(v.contains(&101));
+    }
+}
+
+#[cfg(test)]
+mod pivot_depth_tests {
+    #![allow(clippy::unwrap_used, reason = "test code")]
+
+    use super::{pivot_depth, PIVOT_DEPTH, PIVOT_DEPTH_V2};
+    use xone_chainspec::Network;
+
+    #[test]
+    fn xdc_v2_chains_pick_fresher_pivot_depth() {
+        for net in [Network::Mainnet, Network::Apothem] {
+            let spec = net.spec();
+            let sw = spec.xdpos.v2.as_ref().expect("V2 configured").switch_block;
+            assert_eq!(pivot_depth(&spec, sw), PIVOT_DEPTH);
+            assert_eq!(pivot_depth(&spec, sw + PIVOT_DEPTH - 1), PIVOT_DEPTH);
+            assert_eq!(pivot_depth(&spec, sw + PIVOT_DEPTH), PIVOT_DEPTH_V2);
+            assert_eq!(pivot_depth(&spec, sw + 10_000), PIVOT_DEPTH_V2);
+        }
+    }
+
+    #[test]
+    fn non_v2_and_ethereum_rules_keep_default_pivot_depth() {
+        let mut eth = Network::Mainnet.spec();
+        eth.ethereum_rules = true;
+        assert_eq!(pivot_depth(&eth, 200_000_000), PIVOT_DEPTH);
+
+        let mut no_v2 = Network::Mainnet.spec();
+        no_v2.xdpos.v2 = None;
+        assert_eq!(pivot_depth(&no_v2, 200_000_000), PIVOT_DEPTH);
+    }
+}
+
+#[cfg(test)]
+mod snap_geometry_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use xone_db::mdbx::Env;
+
+    fn page_size(datadir: &Path) -> usize {
+        Env::open_read_only(&datadir.join("xone").join("chain.mdbx"))
+            .unwrap()
+            .page_size()
+            .unwrap()
+    }
+
+    fn config(datadir: &Path, page_size: &str) -> Config {
+        let mut cfg = Config {
+            datadir: datadir.to_path_buf(),
+            ..Default::default()
+        };
+        cfg.sync.mode = crate::config::SyncMode::Snap;
+        cfg.set("db.page-size", page_size).unwrap();
+        cfg
+    }
+
+    fn start(cfg: &Config) -> R<()> {
+        let spec = xone_chainspec::Network::Mainnet.spec();
+        let genesis = xone_chainspec::Network::Mainnet.genesis().unwrap();
+        crate::services::snap_sync(cfg, &spec, &genesis, "test", &Shutdown::default())
+    }
+
+    #[test]
+    fn freshness_check_before_snap_sync_does_not_create_a_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let datadir = tmp.path();
+        let dir = datadir.join("xone");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = config(datadir, "16384");
+
+        assert!(is_fresh(datadir).unwrap());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        // Mainnet without pins stops before any network connection.
+        assert!(matches!(start(&cfg), Err(SnapSyncError::PinsRequired)));
+        assert!(!dir.join("chain.mdbx").exists());
+
+        let store = open_snap_store(&cfg, true).unwrap();
+        drop(store);
+        assert_eq!(page_size(datadir), 16384);
+        assert!(is_fresh(datadir).unwrap());
+    }
+
+    #[test]
+    fn disk_and_memory_snap_stores_keep_configured_pages_through_compaction() {
+        for disk in [true, false] {
+            for requested in ["0", "16384"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let cfg = config(tmp.path(), requested);
+                let store = open_snap_store(&cfg, disk).unwrap();
+                drop(store);
+                let before = page_size(tmp.path());
+                if requested == "16384" {
+                    assert_eq!(before, 16384);
+                } else {
+                    assert_eq!(
+                        cfg.db_geometry().unwrap(),
+                        xone_db::mdbx::Geometry::default()
+                    );
+                    // The default is the page size store::open writes for a new database.
+                    let plain = tempfile::tempdir().unwrap();
+                    let plain_dir = plain.path().join("xone");
+                    let opened = store::open(&plain_dir, RETENTION, None, disk).unwrap();
+                    drop(opened);
+                    let default_page = Env::open_read_only(&plain_dir.join("chain.mdbx"))
+                        .unwrap()
+                        .page_size()
+                        .unwrap();
+                    assert_eq!(before, default_page);
+                }
+                crate::autocompact::run(&tmp.path().join("xone"), false).unwrap();
+                assert_eq!(page_size(tmp.path()), before);
+                let reopened = open_snap_store(&cfg, disk).unwrap();
+                drop(reopened);
+                assert_eq!(page_size(tmp.path()), before);
+            }
+        }
+    }
+
+    #[test]
+    fn snap_sync_refuses_invalid_or_mismatched_geometry_before_downloading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut invalid = config(tmp.path(), "3072");
+        let err = start(&invalid).unwrap_err().to_string();
+        assert!(err.contains("db.page-size"), "{err}");
+        assert!(!tmp.path().join("xone").join("chain.mdbx").exists());
+
+        invalid.set("db.page-size", "4096").unwrap();
+        let store = open_snap_store(&invalid, true).unwrap();
+        drop(store);
+        let mismatch = config(tmp.path(), "16384");
+        let err = start(&mismatch).unwrap_err().to_string();
+        assert!(err.contains("4096") && err.contains("16384"), "{err}");
+        assert_eq!(page_size(tmp.path()), 4096);
+    }
+
+    #[test]
+    fn snap_store_call_sites_keep_the_configured_geometry() {
+        let src = include_str!("snapsync.rs");
+        let prod = src.split("mod snap_geometry_tests").next().unwrap();
+        assert!(prod.contains("let mut store = open_snap_store(cfg, true)?;"));
+        assert!(prod.contains("let store = open_snap_store(cfg, false)?;"));
+        let direct: Vec<_> = prod
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains("store::open("))
+            .collect();
+        assert_eq!(
+            direct,
+            ["let s = store::open(&dir, RETENTION, None, false).map_err(|e| e.to_string())?;"],
+            "snap sync must create its database through open_snap_store"
+        );
+    }
+
+    #[test]
+    fn freshness_check_treats_a_store_path_that_is_a_file_as_not_fresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("xone"), b"x").unwrap();
+        assert!(!is_fresh(tmp.path()).unwrap());
+    }
+
+    #[test]
+    fn freshness_check_preserves_interrupted_compaction_stores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("xone");
+        std::fs::create_dir_all(dir.join("chain.mdbx.old")).unwrap();
+        assert!(!is_fresh(tmp.path()).unwrap());
+        assert!(!dir.join("chain.mdbx").exists());
+
+        std::fs::write(dir.join("head.json"), b"{}").unwrap();
+        assert!(is_fresh(tmp.path()).is_err());
+        assert!(!dir.join("chain.mdbx").exists());
+
+        let swap = tempfile::tempdir().unwrap();
+        let swap_dir = swap.path().join("xone");
+        std::fs::create_dir_all(swap_dir.join("chain.mdbx.compact")).unwrap();
+        std::fs::write(swap_dir.join("compact-swap"), b"").unwrap();
+        assert!(!is_fresh(swap.path()).unwrap());
+        assert!(!swap_dir.join("chain.mdbx").exists());
+    }
+
+    #[test]
+    fn chunk_refusal_backoff_retries_before_blacklisting() {
+        let mut cool: HashMap<PeerId, (u32, Instant)> = HashMap::new();
+        let mut bad = std::collections::BTreeSet::new();
+        let p = PeerId::repeat_byte(0x42);
+        let t0 = Instant::now();
+
+        let expected = [
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_millis(1000),
+            Duration::from_millis(2000),
+        ];
+        for (i, want) in expected.iter().enumerate() {
+            let got =
+                chunk_record_empty(&mut cool, &mut bad, p, t0 + Duration::from_secs(i as u64));
+            assert_eq!(got, Some(*want));
+            assert!(!bad.contains(&p));
+        }
+        assert_eq!(
+            chunk_record_empty(&mut cool, &mut bad, p, t0 + Duration::from_secs(5)),
+            None
+        );
+        assert!(bad.contains(&p));
+        assert!(!cool.contains_key(&p));
+    }
+
+    #[test]
+    fn chunk_empty_wave_during_cooldown_counts_once() {
+        let mut cool: HashMap<PeerId, (u32, Instant)> = HashMap::new();
+        let mut bad = std::collections::BTreeSet::new();
+        let p = PeerId::repeat_byte(0x43);
+        let t0 = Instant::now();
+        let first = chunk_record_empty(&mut cool, &mut bad, p, t0);
+        assert_eq!(first, Some(Duration::from_millis(250)));
+        // Two more in-flight empties of the same wave arrive during the cooldown.
+        assert_eq!(
+            chunk_record_empty(&mut cool, &mut bad, p, t0 + Duration::from_millis(10)),
+            Some(Duration::from_millis(240))
+        );
+        assert_eq!(
+            chunk_record_empty(&mut cool, &mut bad, p, t0 + Duration::from_millis(20)),
+            Some(Duration::from_millis(230))
+        );
+        assert_eq!(cool.get(&p).map(|&(c, _)| c), Some(1));
+        assert!(!bad.contains(&p));
+        // After the cooldown a new empty is the next strike.
+        assert_eq!(
+            chunk_record_empty(&mut cool, &mut bad, p, t0 + Duration::from_millis(250)),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(cool.get(&p).map(|&(c, _)| c), Some(2));
     }
 }

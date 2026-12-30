@@ -11,6 +11,7 @@
 
 pub mod asmap;
 pub mod bft_gossip;
+pub mod dial_meter;
 pub mod disc_meter;
 pub mod discv4;
 #[cfg(feature = "rlpx-pq")]
@@ -18,9 +19,13 @@ pub mod ecies_pq;
 pub mod enr_client;
 pub mod enrtree;
 pub mod eth;
+#[cfg(feature = "monad")]
+pub mod monad;
 pub mod nat;
 pub mod netrestrict;
 pub mod peers;
+#[cfg(feature = "pq-devnet")]
+pub mod pq_cert_fetch;
 /// Devnet-only epoch proof messages (0xe6..=0xe8) and their relay rules.
 #[cfg(feature = "pq-devnet")]
 pub mod pq_epoch_proof;
@@ -30,9 +35,15 @@ pub mod pq_gossip;
 /// Devnet-only consensus sidecar (0xe5) codec and retention store.
 #[cfg(feature = "pq-devnet")]
 pub mod pq_sidecar;
+/// Devnet-only sidecar availability rules, sidecar request and DoS limits (WP v0.6).
+#[cfg(feature = "pq-devnet")]
+pub mod pq_sidecar_avail;
 /// Devnet-only announce-and-fetch gossip state for PQ votes and timeouts.
 #[cfg(feature = "pq-devnet")]
 pub mod pq_vote_fetch;
+/// Devnet-only announce-and-fetch vote gossip messages (0xe9..=0xeb).
+#[cfg(feature = "pq-devnet")]
+pub mod pq_vote_wire;
 pub mod rlpx;
 pub mod socks5;
 

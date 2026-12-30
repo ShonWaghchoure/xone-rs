@@ -8,6 +8,7 @@ running chain without wiping any datadir, and how to roll that change back.
 Everything below was checked against `main` as merged on 19 Dec 2026, with the binary
 `xone/v0.2.21`, built with `--release --features pq-devnet,rlpx-pq`. The guide
 describes devnet behaviour only. It makes no claim about XDC mainnet or Apothem.
+Section 9 describes the separate pool and block freeze rules. Its live re-run is pending.
 
 Related pages: [v0.5 PQRegistry migration note](../rpc/pq-v05-migration.md),
 [QNet 5051: add a validator](qnet5051-add-validator.md), [QNet 5051 run record](qnet-run-record.md),
@@ -117,6 +118,12 @@ registry `0x…5051`. They do not register keys on the v0.5 `PQRegistry` at `0x�
 ## 3. Genesis and fork schedule
 
 The stage rows live in the genesis `config` object. Values in `qnet.json` on `main` (19 Dec 2026):
+
+> The 5051 schedule in `crates/xone-chainspec/genesis/qnet.json` has changed since this run. On
+> `main` (21 Dec 2026) it sets `pqBlock` `5400`, `pqVerifyBlock` `5400`, `pqConsensusBlock` `6300`,
+> `pqV05Stage1Block` `5400`, `pqV05Stage2Block` `6300`, `pqV05Stage3Block` `7200` and
+> `pqV05Stage4Block` `8100`, and no `pqTxBlock`. The block numbers in sections 3 to 5 are those of
+> the 19 Dec run.
 
 | Key | Value | Meaning |
 |---|---|---|
@@ -244,6 +251,11 @@ rpc eth_getPqV05Registry '["latest"]' | jq .result
 
 - Legacy ECDSA registration on `0x…009b` (`registerOwnerPQ`, `registerCandidatePQ`) reverts
   from `freezeBlock`.
+- The pool refuses classical user transactions (types `0x00` to `0x04`, including EIP-7702) from
+  `pqV05Stage3Block`, except a `0x88` candidate's `0x89` `SignTx`. Block validation also requires
+  an active `pqEcdsaFreezeBlock`. See
+  [section 9](#9-pre-pq-and-post-pq-transaction-transfer-matrix-in-stage-4) for the error text and
+  the type `0x06` path that is left.
 - Blocks keep finalizing every 2 seconds. Check the head twice, a few seconds apart, on every node,
   and look for `producer: committed block` lines.
 - After `deadline1Block` (720), an epoch switch leaves pool members without a valid PQ vote key out
@@ -421,39 +433,99 @@ same genesis hash.
 
 ## 9. Pre-PQ and post-PQ transaction transfer matrix in Stage 4
 
-This section records a live Stage 4 (`stage4PurePq`) transfer check on QNet 5051 (19 Dec 2026,
-blocks `8634–8795`, binary `xone/v0.2.21`, gas price `625,001,000,000` wei).
-Each case sends a 1-wei native transfer from a freshly funded ephemeral EOA to an ephemeral
-recipient via `eth_sendRawTransaction`.
+The matrix describes submissions to the pool. The live run of 19 Dec 2026 (blocks
+`8634–8795`) used an earlier build. A live re-run on QNet 5051 is still pending.
 
-### Summary
+### What the code does
 
-- **Stage 4 freezes consensus ECDSA, not user EOA ECDSA.** Classical replay-protected transfers
-  (`0x00` EIP-155, `0x01` EIP-2930, `0x02` EIP-1559) succeed in Stage 4.
-- **Type `0x50` PQ account transactions are not active on QNet 5051.** The v0.5 genesis schedules
-  `pqBlock: 1`, `pqVerifyBlock: 1`, `pqConsensusBlock: 120` and `pqV05Stage1..4Block`, but does
-  not schedule `pqTxBlock`. Every valid type `0x50` transaction (modes `0` and `1`, across all
-  reserved account schemes) is therefore rejected at the txpool fork gate until a chain sets
-  `pqTxBlock`.
-- **Amsterdam (`amsterdamBlock: 1750`, EIP-8037) new-account gas.** Sending a native transfer to a
-  brand-new empty EOA with hardcoded `gas = 21,000` reverts on-chain (`status: 0x0`, observed at
-  block `8635`) because account creation consumes EIP-8037 `NEW_ACCOUNT` state gas (`eth_estimateGas`
-  returned `207,391`; actual `gasUsed` was `204,600`). Subsequent transfers to an existing EOA use
-  the standard `21,000` gas. Always use `eth_estimateGas` when funding a new address.
+The [built-in QNet 5051 schedule](../../crates/xone-chainspec/genesis/qnet.json) for genesis
+`0x49c4c492…` uses two heights for classical user transactions.
+A separate rule controls secp256k1 approvals of type `0x06` frames.
+
+| Check | Fork field | First block |
+|---|---|---|
+| Pool admission | `pqV05Stage3Block` | `7200` |
+| Block validation | `pqEcdsaFreezeBlock` | `28800` |
+| Frame approval | `pqFrameEcdsaFreezeBlock` | `unset` |
+
+The pool checks the **next block**. At head 7,199 it already refuses a classical user
+transaction. The executor checks the **block being validated**. It applies the freeze only
+when Stage 3 or Stage 4 is active and the block has reached `pqEcdsaFreezeBlock`. If that
+field is unset, this freeze never applies to block validation. For example, the type `0x02`
+transactions in blocks 8,141 and 19,095 precede the block freeze. All other block checks
+still apply.
+
+Use the [section 4 helper](#4-manual-checks-for-each-stage) to read the node's schedule
+with [`xone_pqAccountStatus`](../rpc/pq.md#xone_pqaccountstatus). The schedule is the
+same for every address.
+
+```bash
+rpc xone_pqAccountStatus '["0x0000000000000000000000000000000000000000","latest"]' | jq -e '.result.chainSchedule'
+```
+
+Compare the three fields above. A scheduled row gives the block in hex. A row with
+`"status": "not scheduled"` means the node has no activation height for that rule.
+Older builds can omit a field entirely. If a field is missing, the RPC leaves that
+height unknown. Check the node's build and genesis before drawing a conclusion.
+
+- Under XDC rules in a `pq-devnet` build, the freeze covers types `0x00` through `0x04`.
+  It exempts a `0x89` `SignTx` from a masternode candidate on the `0x88` validator contract.
+  Chains 50 and 51 have no Stage 3 or Stage 4 activation.
+- When this rule rejects a submission, `eth_sendRawTransaction` returns
+  `classical ECDSA transaction type 0x0N frozen in post-quantum Stage 3/4`. At activation
+  the pool also drops frozen transactions it already holds. The executor reports
+  `TxError::Type` once the block rule applies.
+- **EIP-7702 (`0x04`).** To use the pool for migration, complete delegation before Stage 3.
+  Section 10 records results from before the pool enforced the freeze.
+- **Other QNet settings.** Stage 4 starts at block 8,100. The genesis sets
+  `restrictedEcrecoverBlock` to `7200`, `bogotaTime` to `1765148583` and `xdcFrameFeeRule` to `"burn"`.
+- **Type `0x50` is not a user path on 5051.** It needs `pqTxBlock`, which 5051 does not set, so the
+  pool refuses it with `type 80 rejected, pool not yet at pqTxBlock`. Also, under the freeze a new
+  `0x50` registration (mode `0`) from an account that has no registry entry is refused
+  (`registration is frozen`), even on a chain that sets `pqTxBlock`.
+- **The remaining user path is an EIP-8141 type `0x06` frame transaction.** The PQ proof
+  uses the native leanSPHINCS verifier at
+  `0x00000000000000000000000000000000000081a3` (see [the worked example](#worked-example-a-type-0x06-transfer-with-a-pq-proof)).
+- **Amsterdam (EIP-8037) new-account gas.** A transfer to a new empty account needs more than
+  `21,000` gas, because creating the account costs EIP-8037 state gas. The 19 Dec run saw
+  `eth_estimateGas` `207,391` and `gasUsed` `204,600` for such a transfer. Use `eth_estimateGas`
+  for a classical transaction before Stage 3. For a type `0x06` transaction, see the gas note in the
+  worked example.
+
+#### Code references
+
+| Fact | Where |
+|---|---|
+| Classical types and candidate exception | `crates/xone-executor/src/hybrid.rs`, `refuses_ecdsa_frozen` |
+| Stage, block and frame rules | `crates/xone-evm/src/spec.rs`, `ecdsa_freeze_at`, `ecdsa_freeze_block_at`, `frame_ecdsa_freeze_at` |
+| Pool refusal for the next block | `crates/xone-builder/src/txpool/validate.rs`, `crates/xone-builder/tests/pq_ecdsa_freeze_pool.rs` |
+| Pool error text | `crates/xone-builder/src/txpool/mod.rs`, `EcdsaFrozen` |
+| Pool drops held classical transactions when the freeze starts | `crates/xone-builder/src/txpool/pending.rs:384-401` |
+| Block validation | `crates/xone-executor/src/lib.rs`, `run_block` |
+| Separate activation, unset row and QNet boundary tests | `crates/xone-executor/tests/pq_v05_ecdsa_freeze.rs` |
+| `0x50` needs `pqTxBlock` | `crates/xone-builder/src/txpool/pq.rs:576-579` |
+| New `0x50` registration refused under the freeze | `crates/xone-executor/src/pq_devnet.rs:130-135` |
+| 5051 schedule | `crates/xone-chainspec/genesis/qnet.json`, `config` |
 
 ### Pre-PQ (classical) transaction kinds
 
-| Kind | Type | Result | Observed outcome / JSON-RPC error | Failure layer and cause |
+Expected RPC and pool responses for a user who is not a `0x88` candidate, except where noted.
+
+| Kind | Type | Result | Expected JSON-RPC error | Failure layer and cause |
 |---|---|---|---|---|
-| Legacy unprotected (`v=27/28`) | `0x00` | Fail | `-32000: only replay-protected (EIP-155) transactions allowed over RPC` | RPC admission (`--rpc.allow-unprotected-txs` is off by default) |
-| Legacy EIP-155 (`chainId=5051`) | `0x00` | Pass | Block `8793`, `status: 0x1`, `gasUsed: 204,600`, `+1 wei` | Accepted (first transfer to new EOA includes EIP-8037 `NEW_ACCOUNT` state gas) |
-| EIP-2930 access list | `0x01` | Pass | Block `8794`, `status: 0x1`, `gasUsed: 25,180`, `+1 wei` | Accepted (`berlinBlock: 0` and `eip1559Block: 1100` active) |
-| EIP-1559 dynamic fee | `0x02` | Pass | Block `8795`, `status: 0x1`, `gasUsed: 21,000`, `+1 wei` | Accepted (`londonBlock: 0` and `eip1559Block: 1100` active) |
-| EIP-4844 blob tx | `0x03` | Fail | `-32000: transaction type not supported: type 3 rejected, pool not yet in Cancun` | Txpool validation: blob txs require Ethereum rules (`ethereum_rules == true`), which is false on XDC chain 5051 even though `cancunBlock: 1200` is active |
-| EIP-7702 set-code tx | `0x04` | Fail | `-32000: transaction type not supported: type 4 rejected, pool not yet in Prague` | Txpool validation: set-code txs on an XDC chain require `bogotaTime`, which is unset on chain 5051 even though `pragueBlock: 1500` is active |
-| EIP-8141 frame tx | `0x06` | Fail | `-32000: invalid sender: invalid frame format: rlp` (and fork-gated at `bogotaTime`) | Txpool decode/validation: requires valid `Hegota0` frame RLP and `bogotaTime`, which is unset on chain 5051 (`type 6 rejected, pool not yet in Bogota`) |
+| Legacy unprotected (`v=27/28`) | `0x00` | Fail | `-32000: only replay-protected (EIP-155) transactions allowed over RPC` | RPC admission (`--rpc.allow-unprotected-txs` is off by default); the freeze also refuses it |
+| Legacy EIP-155 (`chainId=5051`) | `0x00` | Refused (frozen) | `-32000: classical ECDSA transaction type 0x00 frozen in post-quantum Stage 3/4` | Txpool: Stage 3/4 ECDSA freeze |
+| EIP-2930 access list | `0x01` | Refused (frozen) | `-32000: classical ECDSA transaction type 0x01 frozen in post-quantum Stage 3/4` | Txpool: Stage 3/4 ECDSA freeze |
+| EIP-1559 dynamic fee | `0x02` | Refused (frozen) | `-32000: classical ECDSA transaction type 0x02 frozen in post-quantum Stage 3/4` | Txpool: Stage 3/4 ECDSA freeze |
+| EIP-4844 blob tx | `0x03` | Fail | `-32000: transaction type not supported: type 3 rejected, pool not yet in Cancun` | Txpool type gate, before the freeze check: blob transactions need Ethereum rules, which chain 5051 does not use. The freeze refuses `0x03` too |
+| EIP-7702 set-code tx | `0x04` | Refused (frozen) | `-32000: classical ECDSA transaction type 0x04 frozen in post-quantum Stage 3/4` | Txpool: Stage 3/4 ECDSA freeze (the Prague and Bogota type gate passes on 5051, then the freeze refuses it) |
+| `0x89` `SignTx` from a `0x88` candidate | `0x00` | Accepted | none | The one exception of the freeze, for XDPoS block signing |
+| EIP-8141 frame tx | `0x06` | Not refused by the freeze | depends on the frames | See the worked example below. From `pqFrameEcdsaFreezeBlock` (not set on 5051) an approval on a secp256k1 proof is refused |
 
 ### Post-PQ (type `0x50`) transaction kinds
+
+These rows are from the live run of 19 Dec 2026. On `main` (21 Dec 2026) the result is the same,
+because 5051 still does not set `pqTxBlock`.
 
 `eth_estimateGas` for a type `0x50` call (`mode: 0x0`, `pqAlg: 0x2`) also returns
 `-32000: failed with 50000000 gas: transaction type not supported: type 0x50 is not active at this block`.
@@ -471,6 +543,56 @@ validator keys live on `0x...009b`, not the `0x...5050` account registry.
 | leanXMSS-2L16 (`0x0006`, stateful) | `0` | 2,555 B | Fail | `-32000: transaction decode: pq algorithm 0x0006 is not an account signature scheme` | Strict codec decode: stateful XMSS is validator-only (`account: false`) |
 | ML-DSA-65 (`0x0002`, mode `2`) | `2` | 3,428 B | Fail | `-32000: transaction decode: pq transaction mode 2 is refused` | Strict codec decode: only modes `0` (register) and `1` (hybrid) are permitted |
 
+### Worked example: a type `0x06` transfer with a PQ proof
+
+This example is the `valid` fixture of the frame-account lab
+(`labs/pq/tests/frame_account.rs`, fixtures in `labs/pq/testdata/frame-account/`, notes in
+[`docs/pq/frame-account.md`](../pq/frame-account.md)). The lab fixture uses chain id `1`. On 5051
+use chain id `5051`. Section 10 has the live 5051 run of the same kind of transaction (block
+`14978`).
+
+1. **The sender is a frame account.** Its runtime code checks the claim
+   `HASCLAIM(0x81a3, storage[0], TXPARAM 8)` (verifier `0x…81a3`, key `storage[0]`, message the
+   transaction's signature hash) and then calls `APPROVE` for both scopes. `storage[0]` holds
+   `keccak256(pk)` of the leanSPHINCS-144 public key. The account must already have this code and
+   a balance. The pool accepts a classical deploy only before `pqV05Stage3Block`. The repo
+   has no test that deploys a frame account during Stage 3 or Stage 4.
+2. **The transaction** (`Profile::Hegota0`) has three frames:
+
+   | Frame | Mode | Target | Gas limit | Data or value |
+   |---|---|---|---|---|
+   | 0 | `PROOF` | `0x00000000000000000000000000000000000081a3` | `21,300` | `keccak256(pk)` (32 bytes), 32 zero bytes, the public key (36 bytes), the signature (5,646 bytes) |
+   | 1 | `VERIFY`, `APPROVE` both scopes | the sender | `10,000` | empty |
+   | 2 | `SENDER` | the recipient | `50,000` | the value to send |
+
+   The signature signs the signature hash followed by four zero bytes. The verifier costs `21,200`
+   gas (`crates/xone-evm/src/frame_claim.rs:105-109`).
+3. **Gas.** The lab test pins, for this fixture: intrinsic execution gas `110,977`, calldata floor
+   `384,800`, and maximum gas `384,800` (`labs/pq/tests/frame_account.rs:1361-1408`).
+   [`docs/pq/frame-account.md`](../pq/frame-account.md) records gas used `384,800` (the floor). The
+   live 5051 run in section 10 used `384,672`. For your own transaction, the maximum gas is
+   `max(intrinsic + the sum of the frame gas limits, calldata floor + state gas)`
+   (`FrameTx::max_gas`, `crates/xone-evm/src/frame.rs:377-389`). The leanSPHINCS proof makes the
+   calldata floor the larger value. `eth_estimateGas` takes no frames in this tree, so compute the
+   value from the transaction, as above.
+4. **Pool limits.** The pool runs the validation prefix (the proof and `VERIFY` frames) within
+   `MAX_VERIFY_GAS` (`300,000`, `crates/xone-builder/src/txpool/frame.rs:46-47`). A tampered
+   signature is refused at submission with
+   `frame transaction rejected: validation prefix: invalid frame execution: proof frame claim does not hold`
+   (section 10).
+
+The Stage 3/4 freeze itself leaves type `0x06` frame transactions available. A separate fork row,
+`pqFrameEcdsaFreezeBlock`, restricts how they are approved. From that block, once Stage 3 or 4 is
+active, a secp256k1 (`0x…81a1`) proof no longer counts as a claim: the default `VERIFY` code and
+`HASCLAIM(0x81a1, …)` do not see it. A `0x06` whose sender or sponsor approval needs that claim is
+refused by the pool and makes a block invalid. A `0x06` approved on a `0x…81a3` claim, as in this
+example, is not affected. The row must be set above the head, with every node on the same value.
+
+The QNet 5051 schedule does not set `pqFrameEcdsaFreezeBlock`, so on 5051 an ECDSA key can still
+approve a `0x06`. The owner chooses the height. The tests are
+`crates/xone-builder/tests/pq_frame_ecdsa_freeze.rs` (pool and block) and
+`crates/xone-executor/tests/pq_v05_ecdsa_freeze.rs`.
+
 ## 10. End-user PQ path (Ethereum-aligned profile vs. custom type `0x50`)
 
 ### Alignment with the Ethereum-aligned network profile
@@ -484,7 +606,8 @@ the Ethereum-aligned roadmap rather than custom transaction types:
     `HASCLAIM(0x81a3, storage[0], TXPARAM 8)` and calling `APPROVE`, and a `SENDER` frame
     executing the call or value transfer, with `xdcFrameFeeRule: "burn"`.
   - **EIP-7702 (`0x04`)** set-code delegation for same-address EOA migration onto a PQ frame
-    account.
+    account, **before `pqV05Stage3Block` only**. The Stage 3/4 pool freeze refuses type `0x04`
+    (section 9).
   - **PQ verify precompiles** (`0x0113` ML-DSA-65 and `0x0115` SLH-DSA-SHA2-128s active from
     `pqBlock: 1`; EIP-8051 `0x0026` ML-DSA-87 when `pqFixedVerifyBlock` is scheduled) for smart
     accounts and vaults.
@@ -544,6 +667,13 @@ stayed `stage4PurePq` (`stageIndex: 0x4`). The checks below ran after chain time
 | Precompile `0x0115` (SLH-DSA-SHA2-128s) valid signature (`eth_call`) | Pass | Returned `0x0000...0001` |
 | Precompile `0x0115` (SLH-DSA-SHA2-128s) 1-byte tampered signature (`eth_call`) | Pass (rejected) | Returned `0x0000...0000` |
 | Precompile `0x0113` (ML-DSA-65) valid / 1-byte tampered signature (`eth_call`) | Pass | Returned `0x0000...0001` / `0x0000...0000` |
+
+The two type `0x04` rows above predate pool enforcement. In Stage 3 or Stage 4 the pool
+refuses a type `0x04` user submission with
+`classical ECDSA transaction type 0x04 frozen in post-quantum Stage 3/4` (section 9). A frame
+account deploy sent as a classical transaction (types `0x00` to `0x02`) is refused in the same way,
+so deploy the account before `pqV05Stage3Block`. The freeze rule does not apply to the type `0x06`
+rows.
 
 An earlier attempt in the same re-run (14:36 IST) failed to deploy the fresh frame account
 because the deploy transaction's fee cap (`gasPrice * 2`) times its `800,000` gas limit came to

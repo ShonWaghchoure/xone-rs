@@ -340,7 +340,7 @@ fn an_xdc_devnet_takes_set_code_txs_from_the_bogota_second_of_its_head() {
 
 /// An XDC devnet in Bogota (custom genesis `bogotaTime`) takes a set-code tx from Prague, for
 /// the EIP-7702 same-address migration. Without Bogota, or before Prague, it is refused. No built-in
-/// XDC network sets `bogotaTime`. The pool reads its head: Prague at the head admits, Prague at the
+/// XDC network but QNet sets `bogotaTime`. The pool reads its head: Prague at the head admits, Prague at the
 /// next block does not yet.
 #[test]
 fn an_xdc_devnet_in_bogota_takes_set_code_txs_from_prague() {
@@ -353,7 +353,7 @@ fn an_xdc_devnet_in_bogota_takes_set_code_txs_from_prague() {
         Some(Address::repeat_byte(2)),
         vec![auth(&k, 51, 0)],
     );
-    for net in Network::ALL {
+    for net in Network::ALL.into_iter().filter(|n| *n != Network::Qnet) {
         assert!(!net.spec().is_bogota_at(0, u64::MAX), "{net:?}");
     }
     for (prague, bogota) in [

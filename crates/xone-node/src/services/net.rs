@@ -27,9 +27,11 @@ use tokio::{
     time::{interval, sleep},
 };
 use xone_net::{
-    discv4::Discv4,
+    dial_meter::{self, DialMeter},
+    discv4::{Discv4, Node},
     peers::{Config as PeersConfig, Peers},
     rlpx::{DisconnectReason, PeerId},
+    NetError,
 };
 
 use super::peerfile::{PeerFile, SAVE_EVERY_SECS};
@@ -355,6 +357,11 @@ pub struct NetHandle {
     /// A snap sync is waiting for its first snap/1 peer: discovery dials more nodes per tick
     /// and frees the slots of outbound peers that only offer eth.
     pub want_snap: Arc<AtomicBool>,
+    /// True while a snap sync is running (accounts + storage), so discovery keeps seeking
+    /// additional snap-serving peers until [`SNAP_TARGET_PEERS`] are connected.
+    pub snap_syncing: Arc<AtomicBool>,
+    /// Snap servers that refused or dropped us with `TooManyPeers`, retried with backoff.
+    pub(crate) snap_retry: Arc<Mutex<SnapRetryTracker>>,
 }
 
 type Dials = HashMap<PeerId, (Enode, JoinHandle<()>)>;
@@ -453,6 +460,19 @@ impl BanSource {
             Self::Rpc => "rpc",
         }
     }
+}
+
+/// One row of `admin_peerScores`: `ban_until` is Unix seconds, `None` when not banned.
+pub struct PeerScoreView {
+    pub id: String,
+    pub score: u64,
+    pub trusted: bool,
+    pub ban_until: Option<u64>,
+}
+
+/// Unix seconds at which a ban ends, from the scoreboard clock, rounded up to the second.
+fn ban_end_unix(now_unix_s: u64, now_ms: u64, until_ms: u64) -> u64 {
+    now_unix_s + until_ms.saturating_sub(now_ms).div_ceil(1000)
 }
 
 /// One row of `admin_bannedPeers`.
@@ -795,6 +815,7 @@ impl NetHandle {
                         // a failed dial is retried; the reason is the peer's
                         Some(addr) => {
                             let r = peers.dial(addr, id).await;
+                            note_dial_result(&peers.dial_meter(), &r);
                             if let Err(e) = &r {
                                 if fails == 0 {
                                     // the first failure of a run of them: why a static or boot node does not connect
@@ -835,7 +856,9 @@ impl NetHandle {
             set.spawn(async move {
                 let Ok(id) = peer_id(&e) else { return };
                 if let Some(addr) = resolve(&e).await {
-                    if peers.dial(addr, id).await.is_ok() {
+                    let r = peers.dial(addr, id).await;
+                    note_dial_result(&peers.dial_meter(), &r);
+                    if r.is_ok() {
                         remember(&pf, &peers, id, addr);
                     }
                 }
@@ -968,7 +991,7 @@ impl NetHandle {
             crate::endpoints::record("p2p", listener.local_addr().unwrap_or(self.bind.listen));
         }
         let peers = self.peers.clone();
-        self.spawn(accept_loop(listener, peers));
+        self.spawn(accept_loop(listener, peers, self.dials.clone()));
         for (e, trusted) in &self.bind.targets {
             self.add_peer(e, *trusted)?;
         }
@@ -1057,6 +1080,8 @@ impl NetHandle {
                 v5,
                 self.disc_table.clone(),
                 self.want_snap.clone(),
+                self.snap_syncing.clone(),
+                self.snap_retry.clone(),
             ));
         }
         if !self.bind.discovery_dns.is_empty() {
@@ -1129,7 +1154,9 @@ impl NetHandle {
                 return;
             }
             if let Some(addr) = resolve(&e).await {
-                if peers.dial(addr, id).await.is_ok() {
+                let r = peers.dial(addr, id).await;
+                note_dial_result(&peers.dial_meter(), &r);
+                if r.is_ok() {
                     remember(&pf, &peers, id, addr);
                 }
             }
@@ -1298,6 +1325,22 @@ impl NetHandle {
             self.restore_dial(&k);
         }
         Ok(true)
+    }
+
+    /// `admin_peerScores`: every tracked peer with its decayed score, trusted mark and ban end.
+    pub fn peer_scores(&self) -> Vec<PeerScoreView> {
+        let (now_ms, rows) = self.peers.peer_scores();
+        let now_unix_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        rows.into_iter()
+            .map(|r| PeerScoreView {
+                id: alloy_primitives::hex::encode(r.id),
+                score: r.points,
+                trusted: r.trusted,
+                ban_until: r.ban_until_ms.map(|u| ban_end_unix(now_unix_s, now_ms, u)),
+            })
+            .collect()
     }
 
     /// `admin_bannedPeers`: each ban's hex id (`enode.ID` is 64 hex), its source and the Unix
@@ -1684,6 +1727,8 @@ impl NetService {
                 lifecycle: Arc::default(),
                 banned_dials: Arc::default(),
                 want_snap: Arc::new(AtomicBool::new(false)),
+                snap_syncing: Arc::new(AtomicBool::new(false)),
+                snap_retry: Arc::new(Mutex::new(SnapRetryTracker::default())),
             },
             rt: Some(rt),
         })
@@ -1692,7 +1737,37 @@ impl NetService {
     pub fn handle(&self) -> NetHandle {
         self.h.clone()
     }
+}
 
+impl NetHandle {
+    /// Records a snap server that dropped us with `TooManyPeers`, using the listen address
+    /// saved at the last handshake. Discovery retries it with exponential backoff.
+    pub(crate) fn note_snap_too_many(&self, id: PeerId) {
+        let Some(addr) = self.saved_listen_addr(&id) else {
+            return;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        self.snap_retry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record_too_many_peers(id, addr, now);
+    }
+
+    fn saved_listen_addr(&self, id: &PeerId) -> Option<SocketAddr> {
+        let pf = self.peer_file.as_ref()?;
+        let hex = alloy_primitives::hex::encode(id);
+        let enode = pf
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .enode(&hex)?;
+        let ip: IpAddr = enode.host.trim_matches(['[', ']']).parse().ok()?;
+        Some(SocketAddr::new(ip, enode.port))
+    }
+}
+
+impl NetService {
     /// stops the listener, discovery and dials but keeps the sessions and their runtime, for
     /// a new net service over the same [`Peers`]. `None` when the service had already stopped.
     pub fn release(&mut self) -> Option<Runtime> {
@@ -1707,6 +1782,13 @@ impl NetService {
             t.abort();
         }
         save(&self.h.peer_file);
+        let (peers, inbound, outbound) = peer_directions_now(&self.h.peers);
+        let dials = self.h.peers.dial_meter().snapshot();
+        tracing::info!(
+            target: "net",
+            "releasing snap sessions: peers {peers} (inbound {inbound}, outbound {outbound}); {}",
+            dials.summary()
+        );
         self.rt.take()
     }
 }
@@ -1779,7 +1861,26 @@ impl InboundThrottle {
     }
 }
 
-async fn accept_loop(l: TcpListener, peers: Peers) {
+/// Whether an inbound connection from `ip` may start a handshake now. The address of a static,
+/// trusted or `admin_addPeer` peer skips the throttle: the throttle closes the socket before the
+/// handshake, when the dialer's identity is not known yet, so several nodes on one fleet host
+/// dialling the same validator would otherwise get one handshake in per window between them.
+/// ponytail: a peer named by a DNS host is matched only by its literal IP; resolve if one appears.
+fn admit_inbound<'a>(
+    throttle: &mut InboundThrottle,
+    reserved_hosts: impl IntoIterator<Item = &'a str>,
+    ip: IpAddr,
+    now: std::time::Instant,
+) -> bool {
+    let key = source_key(ip);
+    let reserved = reserved_hosts
+        .into_iter()
+        .filter_map(|h| h.parse::<IpAddr>().ok())
+        .any(|h| source_key(h) == key);
+    reserved || throttle.admit(ip, now)
+}
+
+async fn accept_loop(l: TcpListener, peers: Peers, dials: Arc<Mutex<Dials>>) {
     let mut throttle = InboundThrottle::default();
     loop {
         let Ok((tcp, from)) = l.accept().await else {
@@ -1787,7 +1888,12 @@ async fn accept_loop(l: TcpListener, peers: Peers) {
             continue;
         };
         // a public address that just tried is closed before any handshake work
-        if !throttle.admit(from.ip(), std::time::Instant::now()) {
+        let admitted = {
+            let d = dials.lock().unwrap_or_else(PoisonError::into_inner);
+            let hosts = d.values().map(|(e, _)| e.host.as_str());
+            admit_inbound(&mut throttle, hosts, from.ip(), std::time::Instant::now())
+        };
+        if !admitted {
             drop(tcp);
             continue;
         }
@@ -1804,12 +1910,377 @@ async fn accept_loop(l: TcpListener, peers: Peers) {
 const SNAP_HUNT_DIALS: usize = 64;
 /// Slots of outbound eth-only peers freed per tick when the table is nearly full during that wait.
 const SNAP_HUNT_FREE: usize = 8;
+/// Target number of connected snap-serving peers sought while a snap sync is running.
+pub const SNAP_TARGET_PEERS: usize = 8;
+const SNAP_RETRY_INITIAL_MS: u64 = 15_000;
+const SNAP_RETRY_MAX_MS: u64 = 120_000;
+const SNAP_RETRY_MAX_ATTEMPTS: u32 = 4;
+const SNAP_RETRY_CAPACITY: usize = 256;
+const SAVED_BACKOFF_INITIAL_MS: u64 = 60_000;
+const SAVED_BACKOFF_MAX_MS: u64 = 900_000;
+/// Wait before a peer that answered `TooManyPeers` is asked again while this node is short of
+/// peers. The peer is alive and its slots turn over, so the wait does not grow.
+const FULL_PEER_WAIT_MS: u64 = 30_000;
+const SNAP_HUNT_SLOW_AFTER_TICKS: u32 = 12;
+const SNAP_HUNT_SLOW_EVERY_TICKS: u32 = 6;
+
+/// Returns true when discovery should keep hunting snap-serving peers.
+pub(crate) fn need_more_snap_peers(
+    want_snap: bool,
+    snap_syncing: bool,
+    connected_snap: usize,
+) -> bool {
+    want_snap || (snap_syncing && connected_snap < SNAP_TARGET_PEERS)
+}
+
+/// Bounds discovery hunting once at least one snap peer is connected and no more appear.
+#[derive(Debug, Default)]
+pub(crate) struct SnapHuntBudget {
+    last_snap: usize,
+    stale_ticks: u32,
+}
+
+impl SnapHuntBudget {
+    /// Returns `(hunt_now, may_evict_eth_only)` for this discovery tick.
+    pub(crate) fn step(
+        &mut self,
+        want_snap: bool,
+        snap_syncing: bool,
+        connected_snap: usize,
+    ) -> (bool, bool) {
+        if !need_more_snap_peers(want_snap, snap_syncing, connected_snap) {
+            self.last_snap = connected_snap;
+            self.stale_ticks = 0;
+            return (false, false);
+        }
+        if want_snap || connected_snap == 0 {
+            self.last_snap = connected_snap;
+            self.stale_ticks = 0;
+            return (true, true);
+        }
+        if connected_snap != self.last_snap {
+            self.last_snap = connected_snap;
+            self.stale_ticks = 0;
+            return (true, true);
+        }
+        self.stale_ticks = self.stale_ticks.saturating_add(1);
+        // Stay in slow hunt for the rest of the snap sync: storage can outlast the first
+        // minutes, and a snap server that dropped us still needs a wider sample.
+        if self.stale_ticks >= SNAP_HUNT_SLOW_AFTER_TICKS {
+            let tick_offset = self.stale_ticks - SNAP_HUNT_SLOW_AFTER_TICKS;
+            return (
+                tick_offset.is_multiple_of(SNAP_HUNT_SLOW_EVERY_TICKS),
+                false,
+            );
+        }
+        (true, true)
+    }
+}
+
+/// Bounded exponential-backoff retry queue for snap servers dropped with `TooManyPeers`
+/// plus per-peer backoff after failed or closed handshakes so refusing saved peers are
+/// not redialed every 30 s for the whole sync.
+#[derive(Debug, Default)]
+pub(crate) struct SnapRetryTracker {
+    entries: HashMap<PeerId, (SocketAddr, u32, u64)>,
+    backoff: HashMap<PeerId, (u32, u64)>,
+}
+
+impl SnapRetryTracker {
+    pub(crate) fn record_too_many_peers(&mut self, id: PeerId, addr: SocketAddr, now_ms: u64) {
+        let attempts = self.entries.get(&id).map_or(0, |e| e.1) + 1;
+        if attempts > SNAP_RETRY_MAX_ATTEMPTS {
+            self.entries.remove(&id);
+            return;
+        }
+        if !self.entries.contains_key(&id) && self.entries.len() >= SNAP_RETRY_CAPACITY {
+            return;
+        }
+        let shift = (attempts - 1).min(4);
+        let delay = SNAP_RETRY_INITIAL_MS
+            .saturating_mul(1u64 << shift)
+            .min(SNAP_RETRY_MAX_MS);
+        self.entries
+            .insert(id, (addr, attempts, now_ms.saturating_add(delay)));
+    }
+
+    pub(crate) fn record_handshake_failure(&mut self, id: PeerId, now_ms: u64) {
+        if !self.backoff.contains_key(&id) && self.backoff.len() >= SNAP_RETRY_CAPACITY {
+            self.backoff.retain(|_, (_, until)| *until > now_ms);
+            if self.backoff.len() >= SNAP_RETRY_CAPACITY {
+                return;
+            }
+        }
+        let fails = self.backoff.get(&id).map_or(0, |e| e.0).saturating_add(1);
+        let shift = (fails - 1).min(4);
+        let delay = SAVED_BACKOFF_INITIAL_MS
+            .saturating_mul(1u64 << shift)
+            .min(SAVED_BACKOFF_MAX_MS);
+        self.backoff
+            .insert(id, (fails, now_ms.saturating_add(delay)));
+    }
+
+    /// Records a failed dial of `id` while `connected` peers are connected. A remote peer that is
+    /// full is asked again after [`FULL_PEER_WAIT_MS`] while fewer than [`GENERAL_PEER_TARGET`]
+    /// peers are connected; every other failure doubles the wait.
+    pub(crate) fn record_dial_failure(
+        &mut self,
+        id: PeerId,
+        addr: SocketAddr,
+        e: &NetError,
+        connected: usize,
+        now_ms: u64,
+    ) {
+        if matches!(e, NetError::Rejected(DisconnectReason::TooManyPeers)) {
+            self.record_too_many_peers(id, addr, now_ms);
+        }
+        self.record_handshake_failure(id, now_ms);
+        if connected < GENERAL_PEER_TARGET
+            && matches!(e, NetError::Disconnect(DisconnectReason::TooManyPeers))
+        {
+            if let Some(b) = self.backoff.get_mut(&id) {
+                *b = (0, now_ms.saturating_add(FULL_PEER_WAIT_MS));
+            }
+        }
+    }
+
+    pub(crate) fn is_backed_off(&self, id: &PeerId, now_ms: u64) -> bool {
+        self.backoff
+            .get(id)
+            .is_some_and(|(_, until)| *until > now_ms)
+    }
+
+    pub(crate) fn clear(&mut self, id: &PeerId) {
+        self.entries.remove(id);
+        self.backoff.remove(id);
+    }
+
+    pub(crate) fn take_due(&mut self, now_ms: u64, limit: usize) -> Vec<(PeerId, SocketAddr)> {
+        let mut due: Vec<(PeerId, SocketAddr, u64)> = self
+            .entries
+            .iter()
+            .filter(|(_, (_, _, at))| *at <= now_ms)
+            .map(|(id, (addr, _, at))| (*id, *addr, *at))
+            .collect();
+        due.sort_by_key(|(_, _, at)| *at);
+        due.truncate(limit);
+        // Keep the attempt count: a later TooManyPeers must lengthen the wait, not restart it.
+        for (id, _, _) in &due {
+            if let Some(entry) = self.entries.get_mut(id) {
+                entry.2 = now_ms.saturating_add(SNAP_RETRY_MAX_MS);
+            }
+        }
+        due.into_iter().map(|(id, addr, _)| (id, addr)).collect()
+    }
+
+    /// Puts a due retry back when this tick could not dial it.
+    pub(crate) fn requeue(&mut self, id: PeerId, addr: SocketAddr, now_ms: u64) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.0 = addr;
+            entry.2 = now_ms;
+        }
+    }
+}
 
 /// A discovered node is dialled at most once in this window.
 const REDIAL_COOLDOWN_MS: u64 = 30_000;
-/// Identities remembered for the redial cooldown. Discovery dials at most 16 nodes per 5 s tick,
+/// Identities remembered for the redial cooldown. Discovery dials at most 64 nodes per 5 s tick,
 /// so live cooldowns stay far below this; the bound only matters under table churn.
 const DIAL_HISTORY_MAX: usize = 4096;
+/// Target number of connected peers sought while a cold node is still filling its peer set.
+pub const GENERAL_PEER_TARGET: usize = 15;
+/// Nodes dialled per tick once the peer set is large enough and no snap hunt is running.
+const NORMAL_DIALS: usize = 16;
+/// A table node whose last pong is newer than this is preferred over older entries.
+const RECENT_BOND_MS: u64 = 5 * 60 * 1000;
+/// Discovery status is logged every this many 5 s ticks.
+const DISCOVERY_LOG_TICKS: u32 = 12;
+
+/// Nodes to dial this tick: the wide sample while hunting snap peers or while fewer than
+/// [`GENERAL_PEER_TARGET`] peers are connected, otherwise the normal sample.
+pub(crate) fn discovery_dial_take(hunting: bool, connected: usize) -> usize {
+    if hunting || connected < GENERAL_PEER_TARGET {
+        SNAP_HUNT_DIALS
+    } else {
+        NORMAL_DIALS
+    }
+}
+
+/// Saved handshake-proven peers are dialled while hunting snap peers or while the node still
+/// has fewer than [`GENERAL_PEER_TARGET`] peers.
+pub(crate) fn seek_saved_peers(hunting: bool, connected: usize) -> bool {
+    hunting || connected < GENERAL_PEER_TARGET
+}
+
+/// Saved peers to dial this tick. A snap hunt offers snap-flagged servers first. While the
+/// node still has fewer than [`GENERAL_PEER_TARGET`] peers, handshake-proven peers follow so
+/// the general set can fill without dropping the snap hunt.
+pub(crate) fn saved_peers_for_discovery(
+    hunting: bool,
+    connected: usize,
+    snap: Vec<Enode>,
+    general: Vec<Enode>,
+) -> Vec<Enode> {
+    if hunting {
+        let mut out = snap;
+        if connected < GENERAL_PEER_TARGET {
+            for e in general {
+                if !out.iter().any(|s| s.id == e.id) {
+                    out.push(e);
+                }
+            }
+        }
+        out
+    } else {
+        general
+    }
+}
+
+fn rotate_nodes(mut nodes: Vec<Node>, cursor: usize) -> Vec<Node> {
+    let n = nodes.len();
+    if n > 1 {
+        nodes.rotate_left(cursor % n);
+    }
+    nodes
+}
+
+/// Handshake-proven nodes first, then recently bonded nodes, then the rest. Each group is
+/// rotated by `cursor` so repeated ticks do not keep offering the same prefix of the table.
+pub(crate) fn order_dial_candidates(
+    entries: Vec<(Node, u64)>,
+    known: &HashSet<PeerId>,
+    now_ms: u64,
+    cursor: usize,
+) -> Vec<Node> {
+    let mut proven = Vec::new();
+    let mut recent = Vec::new();
+    let mut rest = Vec::new();
+    for (node, bond_ms) in entries {
+        if known.contains(&node.id) {
+            proven.push(node);
+        } else if now_ms.saturating_sub(bond_ms) <= RECENT_BOND_MS {
+            recent.push(node);
+        } else {
+            rest.push(node);
+        }
+    }
+    proven.sort_by_key(|n| n.id);
+    recent.sort_by_key(|n| n.id);
+    rest.sort_by_key(|n| n.id);
+    let mut out = rotate_nodes(proven, cursor);
+    out.extend(rotate_nodes(recent, cursor));
+    out.extend(rotate_nodes(rest, cursor));
+    out
+}
+
+/// Why a discovery candidate was not dialled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialSkip {
+    Connected,
+    Backoff,
+    GroupFull,
+    Cooldown,
+}
+
+impl DialSkip {
+    fn meter_index(self) -> usize {
+        match self {
+            Self::Connected => dial_meter::SKIP_CONNECTED,
+            Self::Backoff => dial_meter::SKIP_BACKOFF,
+            Self::GroupFull => dial_meter::SKIP_GROUP_FULL,
+            Self::Cooldown => dial_meter::SKIP_COOLDOWN,
+        }
+    }
+}
+
+/// Walks `ordered` until `take` candidates are accepted. A skipped node does not consume the
+/// dial budget, so a prefix of connected or cooling-down nodes cannot empty the tick.
+pub(crate) fn select_dial_targets(
+    ordered: Vec<Node>,
+    take: usize,
+    mut skip: impl FnMut(&Node) -> Option<DialSkip>,
+) -> (Vec<Node>, [u64; 4]) {
+    let mut chosen = Vec::new();
+    let mut skips = [0u64; 4];
+    for n in ordered {
+        if chosen.len() >= take {
+            break;
+        }
+        if let Some(reason) = skip(&n) {
+            skips[reason.meter_index()] += 1;
+            continue;
+        }
+        chosen.push(n);
+    }
+    (chosen, skips)
+}
+
+fn note_skips(meter: &DialMeter, skips: [u64; 4]) {
+    for (i, n) in skips.into_iter().enumerate() {
+        meter.skip_n(i, n);
+    }
+}
+
+fn note_dial_result(meter: &DialMeter, result: &Result<PeerId, NetError>) {
+    meter.attempt();
+    match result {
+        Ok(_) => meter.outcome(dial_meter::OK),
+        Err(e) => meter.fail(e),
+    }
+}
+
+fn spawn_tracked_dial(
+    peers: Peers,
+    pf: SharedPeerFile,
+    retry: Arc<Mutex<SnapRetryTracker>>,
+    id: PeerId,
+    addr: SocketAddr,
+) {
+    tokio::spawn(async move {
+        let r = peers.dial(addr, id).await;
+        note_dial_result(&peers.dial_meter(), &r);
+        match r {
+            Ok(_) => {
+                retry
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear(&id);
+                remember(&pf, &peers, id, addr);
+            }
+            Err(e) => {
+                let connected = peers.peer_count();
+                retry
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .record_dial_failure(id, addr, &e, connected, unix_now_ms());
+            }
+        }
+    });
+}
+
+fn handshake_proven(pf: &SharedPeerFile) -> HashSet<PeerId> {
+    let Some(f) = pf else {
+        return HashSet::new();
+    };
+    f.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ids()
+        .filter_map(|h| h.parse::<B512>().ok())
+        .collect()
+}
+
+fn unix_now_ms() -> u64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    u64::try_from(ms).unwrap_or(u64::MAX)
+}
+
+fn peer_directions_now(peers: &Peers) -> (usize, usize, usize) {
+    let snap = peers.snapshot();
+    let inbound = snap.iter().filter(|s| s.inbound).count();
+    (snap.len(), inbound, snap.len().saturating_sub(inbound))
+}
 
 /// When each discovered identity was last dialled, bounded in size. Expired entries are
 /// released when room is needed; an identity still in its cooldown is never forgotten to make
@@ -1891,6 +2362,8 @@ async fn discovery(
     v5: Option<Discv5Bind>,
     table_out: DiscTable,
     want_snap: Arc<AtomicBool>,
+    snap_syncing: Arc<AtomicBool>,
+    snap_retry: Arc<Mutex<SnapRetryTracker>>,
 ) {
     // Unix milliseconds: discv4 expirations are absolute Unix seconds (geth-XDC
     // p2p/discover/v4_udp.go:269 `time.Now().Add(expiration).Unix()`), not uptime.
@@ -1938,8 +2411,13 @@ async fn discovery(
     for (addr, id) in boots.iter().filter(|_| v4) {
         d.ping(now(), *addr, *id, &mut sock_t);
     }
+    tracing::info!(target: "net", "discovery started");
     let mut tick = interval(Duration::from_secs(5));
     let mut tried = DialHistory::default();
+    let mut hunt_budget = SnapHuntBudget::default();
+    let mut dial_cursor = 0usize;
+    let mut ticks = 0u32;
+    let mut inbound_noted = false;
     let dm = peers.disc_meter();
     d = d.with_meter(dm.clone());
     // discv5 lookup answers come back here and feed the dialer
@@ -2023,23 +2501,31 @@ async fn discovery(
                     let Some((id, addr)) = v5_dial_target(&enr, |e| peers.enr_eth_ok(e)) else {
                         continue;
                     };
+                    let backed_off = snap_retry
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_backed_off(&id, now());
                     if connected.len() < peers.max_peers()
                         && !connected.contains(&id)
+                        && !backed_off
                         && !peers.outbound_group_full(&id, addr.ip())
                         && tried.try_mark(id, now())
                     {
-                        let (p, pf) = (peers.clone(), pf.clone());
-                        tokio::spawn(async move {
-                            if p.dial(addr, id).await.is_ok() {
-                                remember(&pf, &p, id, addr);
-                            }
-                        });
+                        spawn_tracked_dial(
+                            peers.clone(),
+                            pf.clone(),
+                            snap_retry.clone(),
+                            id,
+                            addr,
+                        );
                     }
                 }
             }
             _ = tick.tick() => {
                 let t = now();
+                ticks = ticks.saturating_add(1);
                 d.expire(t);
+                peers.dial_meter().set_table(d.table().len());
                 *table_out.lock().unwrap_or_else(PoisonError::into_inner) = d.table().buckets();
                 // Ethereum rules: both ENRs carry our current fork id under `eth`; discv5 also
                 // looks up a random target and dials what it finds
@@ -2107,8 +2593,17 @@ async fn discovery(
                         d.find_node(t, &n, target, &mut sock_t);
                     }
                 }
-                let hunting = want_snap.load(Ordering::Relaxed);
-                if hunting && peers.peer_ids().len() + SNAP_HUNT_FREE >= peers.max_peers() {
+                let connected_snap = peers
+                    .snapshot()
+                    .iter()
+                    .filter(|s| s.snap_version > 0)
+                    .count();
+                let (hunting, may_evict) = hunt_budget.step(
+                    want_snap.load(Ordering::Relaxed),
+                    snap_syncing.load(Ordering::Relaxed),
+                    connected_snap,
+                );
+                if may_evict && peers.peer_ids().len() + SNAP_HUNT_FREE >= peers.max_peers() {
                     // the slots are full of peers that cannot serve the snap sync: free a few
                     for s in peers
                         .snapshot()
@@ -2120,24 +2615,141 @@ async fn discovery(
                     }
                 }
                 let connected = peers.peer_ids();
+                let take = discovery_dial_take(hunting, connected.len());
+                let meter = peers.dial_meter();
                 if connected.len() < peers.max_peers() {
-                    // a random part of the table each pass, not always the nodes nearest to one point
-                    let mut seed = [0u8; 8];
-                    let _ = getrandom::fill(&mut seed);
-                    let take = if hunting { SNAP_HUNT_DIALS } else { 16 };
-                    for n in d.table().sample(u64::from_le_bytes(seed), take) {
-                        if !connected.contains(&n.id)
-                            && !peers.outbound_group_full(&n.id, n.addr.ip())
-                            && tried.try_mark(n.id, t)
-                        {
-                            let (p, addr) = (peers.clone(), SocketAddr::new(n.addr.ip(), n.tcp));
-                            let pf = pf.clone();
-                            tokio::spawn(async move {
-                                if p.dial(addr, n.id).await.is_ok() {
-                                    remember(&pf, &p, n.id, addr);
-                                }
-                            });
+                    if hunting {
+                        let due = snap_retry
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take_due(t, SNAP_TARGET_PEERS);
+                        for (id, addr) in due {
+                            if connected.contains(&id) {
+                                meter.skip(dial_meter::SKIP_CONNECTED);
+                                snap_retry
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .requeue(id, addr, t);
+                            } else if peers.outbound_group_full(&id, addr.ip()) {
+                                meter.skip(dial_meter::SKIP_GROUP_FULL);
+                                snap_retry
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .requeue(id, addr, t);
+                            } else {
+                                spawn_tracked_dial(
+                                    peers.clone(),
+                                    pf.clone(),
+                                    snap_retry.clone(),
+                                    id,
+                                    addr,
+                                );
+                            }
                         }
+                    }
+                    if seek_saved_peers(hunting, connected.len()) {
+                        let saved: Vec<Enode> = pf
+                            .as_ref()
+                            .map(|f| {
+                                let g = f.lock().unwrap_or_else(PoisonError::into_inner);
+                                saved_peers_for_discovery(
+                                    hunting,
+                                    connected.len(),
+                                    g.snap_best(SNAP_TARGET_PEERS * 2),
+                                    g.best(GENERAL_PEER_TARGET),
+                                )
+                            })
+                            .unwrap_or_default();
+                        for e in saved {
+                            let Ok(id) = peer_id(&e) else {
+                                continue;
+                            };
+                            let backed_off = snap_retry
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .is_backed_off(&id, t);
+                            if connected.contains(&id) {
+                                meter.skip(dial_meter::SKIP_CONNECTED);
+                            } else if backed_off {
+                                meter.skip(dial_meter::SKIP_BACKOFF);
+                            } else if tried.try_mark(id, t) {
+                                let (p, pf, retry) =
+                                    (peers.clone(), pf.clone(), snap_retry.clone());
+                                tokio::spawn(async move {
+                                    if let Some(addr) = resolve(&e).await {
+                                        if p.outbound_group_full(&id, addr.ip()) {
+                                            p.dial_meter().skip(dial_meter::SKIP_GROUP_FULL);
+                                        } else {
+                                            spawn_tracked_dial(p, pf, retry, id, addr);
+                                        }
+                                    }
+                                });
+                            } else {
+                                meter.skip(dial_meter::SKIP_COOLDOWN);
+                            }
+                        }
+                    }
+                    // Handshake-proven and recently bonded nodes first, rotated each tick, and
+                    // keep walking the table until `take` dials start: skipped nodes do not
+                    // consume the budget.
+                    let entries: Vec<(Node, u64)> = d
+                        .table()
+                        .buckets()
+                        .into_iter()
+                        .flatten()
+                        .map(|(n, bond, _)| (n, bond))
+                        .collect();
+                    let known = handshake_proven(&pf);
+                    let ordered = order_dial_candidates(entries, &known, t, dial_cursor);
+                    dial_cursor = dial_cursor.wrapping_add(1);
+                    let (chosen, skips) = select_dial_targets(ordered, take, |n| {
+                        if connected.contains(&n.id) {
+                            return Some(DialSkip::Connected);
+                        }
+                        if snap_retry
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .is_backed_off(&n.id, t)
+                        {
+                            return Some(DialSkip::Backoff);
+                        }
+                        if peers.outbound_group_full(&n.id, n.addr.ip()) {
+                            return Some(DialSkip::GroupFull);
+                        }
+                        if !tried.try_mark(n.id, t) {
+                            return Some(DialSkip::Cooldown);
+                        }
+                        None
+                    });
+                    note_skips(&meter, skips);
+                    for n in chosen {
+                        spawn_tracked_dial(
+                            peers.clone(),
+                            pf.clone(),
+                            snap_retry.clone(),
+                            n.id,
+                            SocketAddr::new(n.addr.ip(), n.tcp),
+                        );
+                    }
+                }
+                if ticks.is_multiple_of(DISCOVERY_LOG_TICKS) {
+                    let (npeers, inbound, outbound) = peer_directions_now(&peers);
+                    tracing::info!(
+                        target: "net",
+                        "discovery: peers {npeers} (inbound {inbound}, outbound {outbound}), snap {connected_snap}, hunting {hunting}, take {take}; {}",
+                        meter.snapshot().summary()
+                    );
+                    if !inbound_noted && inbound == 0 {
+                        inbound_noted = true;
+                        let advertised = advertise
+                            .enode
+                            .read()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        tracing::info!(
+                            target: "net",
+                            "no inbound peers yet; advertised address {advertised}. If that address is not reachable from the network, inbound connections cannot arrive"
+                        );
                     }
                 }
             }
@@ -2373,6 +2985,32 @@ mod throttle_tests {
         ] {
             assert!(t.admit(lan, now) && t.admit(lan, now), "{lan}");
         }
+    }
+
+    #[test]
+    fn static_and_trusted_peer_hosts_skip_the_throttle() {
+        // Several nodes of one fleet host (validator, RPC, full node) dial the same validator:
+        // a per-address window let one handshake in per 30 s and closed the rest before the
+        // handshake, so two validators could stay unlinked (5150 halt at 35,957, 24 Dec).
+        let mut t = InboundThrottle::default();
+        let now = std::time::Instant::now();
+        let fleet: IpAddr = "192.0.2.1".parse().unwrap();
+        let other: IpAddr = "8.8.8.8".parse().unwrap();
+        let reserved = ["192.0.2.1", "seed.example.org"];
+        for i in 0..5 {
+            let at = now + Duration::from_secs(i);
+            assert!(admit_inbound(&mut t, reserved, fleet, at), "attempt {i}");
+            let mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped());
+            assert!(admit_inbound(&mut t, reserved, mapped, at), "mapped {i}");
+        }
+        // an address no static or trusted peer names keeps the throttle
+        assert!(admit_inbound(&mut t, reserved, other, now));
+        assert!(!admit_inbound(
+            &mut t,
+            reserved,
+            other,
+            now + Duration::from_secs(1)
+        ));
     }
 
     #[test]
@@ -3021,6 +3659,7 @@ mod peer_file_tests {
             gate: crate::diskguard::ImportGate::default(),
             datadir: root.join("chain"),
             tallies: std::sync::Arc::default(),
+            mining: crate::services::producer::MiningCtl::new(None, Default::default()),
             storage_sample: std::sync::Mutex::new((0, 0)),
             solo: false,
             initial_sync: std::sync::atomic::AtomicBool::new(false),
@@ -3920,7 +4559,7 @@ mod denylist_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// a ban that fails (here the denylist rewrite) is rolled back and keeps the
+    /// A ban that fails (here the denylist rewrite) is rolled back and keeps the
     /// redial job of the peer.
     #[test]
     fn xor_hunt_560_a_failed_ban_keeps_the_redial_job_of_the_peer() {
@@ -3950,7 +4589,7 @@ mod denylist_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// a ban ends the redial job of a static peer; the unban starts it again.
+    /// A ban ends the redial job of a static peer; the unban starts it again.
     #[test]
     fn xor_hunt_560_an_unban_restores_the_redial_job_of_the_peer() {
         let dir = std::env::temp_dir().join(format!("xone-unbandial-{}", std::process::id()));
@@ -4301,5 +4940,236 @@ mod client_enr_tests {
             None,
             "known id: not new"
         );
+    }
+}
+
+#[cfg(test)]
+mod peer_score_clock_tests {
+    use super::{ban_end_unix, PeerId};
+
+    #[test]
+    fn a_ban_end_is_the_remaining_time_rounded_up_to_the_second() {
+        // now is 10.000 s after start and Unix time 1_700_000_000
+        assert_eq!(ban_end_unix(1_700_000_000, 10_000, 10_000), 1_700_000_000);
+        assert_eq!(ban_end_unix(1_700_000_000, 10_000, 10_001), 1_700_000_001);
+        assert_eq!(
+            ban_end_unix(1_700_000_000, 10_000, 1_810_000),
+            1_700_000_000 + 1_800
+        );
+        // an expired end never lies before now
+        assert_eq!(ban_end_unix(1_700_000_000, 10_000, 5_000), 1_700_000_000);
+    }
+
+    #[test]
+    fn snap_retry_tracker_backs_off_too_many_peers_and_respects_target() {
+        use super::{need_more_snap_peers, PeerId, SnapRetryTracker, SNAP_TARGET_PEERS};
+        use std::net::SocketAddr;
+        assert!(need_more_snap_peers(true, false, 0));
+        assert!(need_more_snap_peers(false, true, 4));
+        assert!(!need_more_snap_peers(false, true, SNAP_TARGET_PEERS));
+        assert!(!need_more_snap_peers(false, false, 0));
+
+        let mut tracker = SnapRetryTracker::default();
+        let p = PeerId::repeat_byte(0x42);
+        let addr: SocketAddr = "127.0.0.1:30303".parse().unwrap();
+        tracker.record_too_many_peers(p, addr, 1_000);
+        assert!(tracker.take_due(15_999, 8).is_empty());
+        let due = tracker.take_due(16_000, 8);
+        assert_eq!(due, vec![(p, addr)]);
+        // A retry that could not be dialled stays due on the next tick.
+        tracker.requeue(p, addr, 16_000);
+        assert_eq!(tracker.take_due(16_000, 8), vec![(p, addr)]);
+
+        tracker.record_too_many_peers(p, addr, 16_000);
+        assert!(tracker.take_due(45_999, 8).is_empty());
+        assert_eq!(tracker.take_due(46_000, 8), vec![(p, addr)]);
+        tracker.record_too_many_peers(p, addr, 46_000);
+        assert!(tracker.take_due(105_999, 8).is_empty());
+        assert_eq!(tracker.take_due(106_000, 8), vec![(p, addr)]);
+
+        tracker.record_handshake_failure(p, 10_000);
+        assert!(tracker.is_backed_off(&p, 69_999));
+        assert!(!tracker.is_backed_off(&p, 70_000));
+        tracker.record_handshake_failure(p, 70_000);
+        assert!(tracker.is_backed_off(&p, 189_999));
+        tracker.clear(&p);
+        assert!(!tracker.is_backed_off(&p, 100_000));
+
+        let mut budget = super::SnapHuntBudget::default();
+        assert_eq!(budget.step(false, true, 1), (true, true));
+        for _ in 0..11 {
+            assert_eq!(budget.step(false, true, 1), (true, true));
+        }
+        // Tick 12 enters slow mode without evicting eth-only peers.
+        assert_eq!(budget.step(false, true, 1), (true, false));
+        assert_eq!(budget.step(false, true, 1), (false, false));
+        // Slow hunt continues for the rest of the snap sync.
+        for _ in 0..4 {
+            assert_eq!(budget.step(false, true, 1), (false, false));
+        }
+        assert_eq!(budget.step(false, true, 1), (true, false));
+        for _ in 0..50 {
+            let _ = budget.step(false, true, 1);
+        }
+        let mut saw_hunt = false;
+        for _ in 0..6 {
+            if budget.step(false, true, 1).0 {
+                saw_hunt = true;
+            }
+        }
+        assert!(
+            saw_hunt,
+            "hunt stays alive while snap peers are below target"
+        );
+        // Finding a new peer resets the budget.
+        assert_eq!(budget.step(false, true, 2), (true, true));
+    }
+
+    fn node(i: u8) -> super::Node {
+        super::Node {
+            id: PeerId::repeat_byte(i),
+            addr: "127.0.0.1:30303".parse().unwrap(),
+            tcp: 30303,
+        }
+    }
+
+    /// Reverting the wide search while total peers are low drops the dial take back to 16.
+    #[test]
+    fn wide_dials_continue_while_total_peers_are_below_fifteen() {
+        use super::{discovery_dial_take, seek_saved_peers, GENERAL_PEER_TARGET, SNAP_HUNT_DIALS};
+        assert_eq!(GENERAL_PEER_TARGET, 15);
+        assert_eq!(discovery_dial_take(false, 9), SNAP_HUNT_DIALS);
+        assert_eq!(discovery_dial_take(false, 14), SNAP_HUNT_DIALS);
+        assert_eq!(discovery_dial_take(false, 15), 16);
+        assert_eq!(discovery_dial_take(true, 20), SNAP_HUNT_DIALS);
+        assert!(seek_saved_peers(false, 9));
+        assert!(!seek_saved_peers(false, 15));
+        assert!(seek_saved_peers(true, 20));
+    }
+
+    /// Reverting the merge of the snap hunt with the 15-peer fill drops one of the two lists.
+    #[test]
+    fn snap_hunt_and_general_peer_fill_share_saved_dials() {
+        use super::saved_peers_for_discovery;
+        use crate::enode::Enode;
+        let snap = Enode {
+            id: "aa".repeat(64),
+            host: "127.0.0.1".into(),
+            port: 30301,
+            discport: None,
+        };
+        let general = Enode {
+            id: "bb".repeat(64),
+            host: "127.0.0.1".into(),
+            port: 30302,
+            discport: None,
+        };
+        let hunt_and_fill = saved_peers_for_discovery(
+            true,
+            9,
+            vec![snap.clone()],
+            vec![snap.clone(), general.clone()],
+        );
+        assert_eq!(
+            hunt_and_fill.iter().map(|e| e.port).collect::<Vec<_>>(),
+            [30301, 30302]
+        );
+        let hunt_only =
+            saved_peers_for_discovery(true, 15, vec![snap.clone()], vec![general.clone()]);
+        assert_eq!(
+            hunt_only.iter().map(|e| e.port).collect::<Vec<_>>(),
+            [30301]
+        );
+        let fill_only = saved_peers_for_discovery(false, 9, vec![snap], vec![general]);
+        assert_eq!(
+            fill_only.iter().map(|e| e.port).collect::<Vec<_>>(),
+            [30302]
+        );
+    }
+
+    #[test]
+    fn dial_candidates_prefer_handshake_proven_then_recent_and_rotate() {
+        use super::order_dial_candidates;
+        use std::collections::HashSet;
+        let now = 2_000_000;
+        let entries = vec![
+            (node(1), now - 10 * 60 * 1000),
+            (node(2), now - 1_000),
+            (node(3), now - 2_000),
+            (node(4), now - 20 * 60 * 1000),
+        ];
+        let mut known = HashSet::new();
+        known.insert(PeerId::repeat_byte(4));
+        let ordered = order_dial_candidates(entries.clone(), &known, now, 0);
+        assert_eq!(
+            ordered[0].id,
+            PeerId::repeat_byte(4),
+            "handshake-proven first"
+        );
+        assert_eq!(ordered[1].id, PeerId::repeat_byte(2));
+        assert_eq!(ordered[2].id, PeerId::repeat_byte(3));
+        assert_eq!(ordered[3].id, PeerId::repeat_byte(1), "stale bond last");
+        let rotated = order_dial_candidates(entries, &known, now, 1);
+        assert_eq!(rotated[0].id, PeerId::repeat_byte(4));
+        assert_ne!(
+            rotated[1].id, ordered[1].id,
+            "rotation changes which recent node is offered first"
+        );
+    }
+
+    /// A skipped prefix must not empty the tick: the selector keeps walking until `take` dials.
+    #[test]
+    fn skipped_candidates_do_not_consume_the_dial_budget() {
+        use super::{select_dial_targets, DialSkip};
+        let ordered: Vec<_> = (1..=16).map(node).collect();
+        let (chosen, skips) =
+            select_dial_targets(ordered, 8, |n| (n.id[0] <= 8).then_some(DialSkip::Cooldown));
+        assert_eq!(chosen.len(), 8);
+        assert_eq!(skips[super::dial_meter::SKIP_COOLDOWN], 8);
+        assert!(chosen.iter().all(|n| n.id[0] > 8));
+    }
+
+    #[test]
+    fn handshake_backoff_is_kept_after_the_snap_hunt_stops() {
+        use super::SnapRetryTracker;
+        let mut tracker = SnapRetryTracker::default();
+        let p = PeerId::repeat_byte(0x11);
+        tracker.record_handshake_failure(p, 1_000);
+        assert!(tracker.is_backed_off(&p, 60_999));
+        assert!(!tracker.is_backed_off(&p, 61_000));
+    }
+
+    /// Dials of one table node that always fails with `e`, on the 5 s discovery ticks of the
+    /// 372 s that a recorded cold sync took to reach the tip.
+    fn dials_until_tip(e: &super::NetError, connected: usize) -> usize {
+        let mut tracker = super::SnapRetryTracker::default();
+        let mut tried = super::DialHistory::default();
+        let (p, addr) = (
+            PeerId::repeat_byte(0x11),
+            "127.0.0.1:30303".parse().unwrap(),
+        );
+        (0..=372_000u64)
+            .step_by(5_000)
+            .map(|t| 1_000_000 + t)
+            .filter(|&t| {
+                let dial = !tracker.is_backed_off(&p, t) && tried.try_mark(p, t);
+                if dial {
+                    tracker.record_dial_failure(p, addr, e, connected, t);
+                }
+                dial
+            })
+            .count()
+    }
+
+    /// With the doubling backoff for a full peer, the first count drops from 11 to 3 and the
+    /// search for general peers stops long before the tip.
+    #[test]
+    fn a_full_peer_is_asked_again_while_the_node_is_short_of_peers() {
+        use super::{DisconnectReason::TooManyPeers, NetError, GENERAL_PEER_TARGET};
+        let full = NetError::Disconnect(TooManyPeers);
+        assert_eq!(dials_until_tip(&full, GENERAL_PEER_TARGET - 1), 11);
+        assert_eq!(dials_until_tip(&full, GENERAL_PEER_TARGET), 3);
+        assert_eq!(dials_until_tip(&NetError::Timeout("dial"), 0), 3);
+        assert_eq!(dials_until_tip(&NetError::Closed, 0), 3);
     }
 }

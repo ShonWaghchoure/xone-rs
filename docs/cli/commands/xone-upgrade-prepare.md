@@ -25,7 +25,7 @@ Options:
           Signature of --sums: minisign (default <sums>.minisig), or with --gpg a detached GPG signature of --sums or the binary
 
       --pubkey <file>
-          minisign public key file (default: the pinned release keys keys/xone-release.minisign.pub and keys/xone-release-2026-v1.minisign.pub, built in; a signature by either verifies)
+          minisign public key file (default: the pinned release keys keys/xone-release.minisign.pub, keys/xone-release-2026-v1.minisign.pub, keys/xone-release-2026-v2.minisign.pub and keys/xone-release-2026-v3.minisign.pub, built in; a signature by any of them verifies)
 
       --gpg
           Verify a packager GPG signature (--sig, --keyring) instead of the minisign release signature

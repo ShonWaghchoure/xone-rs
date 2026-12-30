@@ -1,0 +1,17 @@
+# Generator of the leanSig 0x0017 known-answer vectors (crates/xone-evm/tests/vectors/leansig_0017.json).
+# Standalone: its own workspace and lock, not a member of the xOneRS workspace. It runs the upstream
+# leanSig code only, at the same pin as crates/xone-evm, so the vectors come from upstream and not
+# from the xOne verifier. Run: cargo run --release --locked > ../../../crates/xone-evm/tests/vectors/leansig_0017.json
+[package]
+name = "leansig-vectors"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+leansig = { git = "https://github.com/leanEthereum/leanSig", rev = "c08a3bae74b0d85379cab72dcbefa4091546ecbb" }
+rand = "0.10"
+sha3 = "=0.10.8"
+hex = "0.4"

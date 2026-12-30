@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test: a panic is the failure report
 //! `eth_getPqPrecompiles` lists the PQ verify precompiles a call finds at a block, from the
 //! precompile row of the executor: the entries the row executes on a `pq_devnet` chain from its
-//! `pqBlock` (QNet also runs the generic 0x0101 `PQ_VERIFY` from `pqVerifyBlock` 1), an empty
+//! `pqBlock` (QNet also runs the generic 0x0101 `PQ_VERIFY` from `pqVerifyBlock` 5,400), an empty
 //! list on every other row (chains 50 and 51 included).
 
 mod common;
@@ -66,8 +66,9 @@ fn both() -> Value {
     ])
 }
 
-/// QNet from block 5400 (Stage 1): all five PQ verify precompiles in address order.
-fn qnet() -> Value {
+/// QNet from block 5400 (Stage 1) before `pqMeasuredGasBlock` (12,600): `0x0026` and `0x0114`
+/// are measured while `0x0113`, `0x0115`, and extended `0x0101` report placeholder gas.
+fn qnet_pre_measured() -> Value {
     json!([
         {
             "name": "VERIFY_MLDSA87",
@@ -78,7 +79,7 @@ fn qnet() -> Value {
             "input": "message(32) || signature || publicKey",
             "baseGas": "0x7530",
             "perWordGas": "0x0",
-            "gasIsPlaceholder": true,
+            "gasIsPlaceholder": false,
         },
         {
             "name": "PQ_VERIFY",
@@ -111,7 +112,7 @@ fn qnet() -> Value {
             "input": "publicKey || message(32) || signature",
             "baseGas": "0x32c8",
             "perWordGas": "0x0",
-            "gasIsPlaceholder": true,
+            "gasIsPlaceholder": false,
         },
         {
             "name": "VERIFY_SLHDSA_SHA2_128S",
@@ -123,6 +124,68 @@ fn qnet() -> Value {
             "baseGas": "0xea60",
             "perWordGas": "0x6",
             "gasIsPlaceholder": true,
+        }
+    ])
+}
+
+/// QNet from `pqMeasuredGasBlock` (12,600): `0x0113` (20,000) and `0x0115` (105,000) report
+/// `gasIsPlaceholder: false`; `0x0101` keeps `true` while `pqVerifyExtendedBlock` is active.
+fn qnet_measured() -> Value {
+    json!([
+        {
+            "name": "VERIFY_MLDSA87",
+            "address": word(0x0026),
+            "algId": "0x3",
+            "publicKeyBytes": "0xa20",
+            "signatureBytes": "0x1213",
+            "input": "message(32) || signature || publicKey",
+            "baseGas": "0x7530",
+            "perWordGas": "0x0",
+            "gasIsPlaceholder": false,
+        },
+        {
+            "name": "PQ_VERIFY",
+            "address": word(0x0101),
+            "algId": "0x0",
+            "publicKeyBytes": "0x0",
+            "signatureBytes": "0x0",
+            "input": "abi.encode(uint256 schemeId, bytes publicKey, bytes message, bytes signature)",
+            "baseGas": "0x0",
+            "perWordGas": "0x6",
+            "gasIsPlaceholder": true,
+        },
+        {
+            "name": "VERIFY_MLDSA65",
+            "address": word(0x0113),
+            "algId": "0x2",
+            "publicKeyBytes": "0x7a0",
+            "signatureBytes": "0xced",
+            "input": "publicKey || signature || message",
+            "baseGas": "0x4e20",
+            "perWordGas": "0x6",
+            "gasIsPlaceholder": false,
+        },
+        {
+            "name": "MLDSA44VERIFY",
+            "address": word(0x0114),
+            "algId": "0x8",
+            "publicKeyBytes": "0x520",
+            "signatureBytes": "0x974",
+            "input": "publicKey || message(32) || signature",
+            "baseGas": "0x32c8",
+            "perWordGas": "0x0",
+            "gasIsPlaceholder": false,
+        },
+        {
+            "name": "VERIFY_SLHDSA_SHA2_128S",
+            "address": word(0x0115),
+            "algId": "0x4",
+            "publicKeyBytes": "0x20",
+            "signatureBytes": "0x1eb0",
+            "input": "publicKey || signature || message",
+            "baseGas": "0x19a28",
+            "perWordGas": "0x6",
+            "gasIsPlaceholder": false,
         }
     ])
 }
@@ -144,7 +207,7 @@ fn a_pq_devnet_chain_lists_both_verifiers_and_the_executor_finds_each() {
 }
 
 #[test]
-fn every_row_without_the_flag_lists_nothing_and_qnet_lists_from_block_1() {
+fn every_row_without_the_flag_lists_nothing_and_qnet_lists_from_stage_one() {
     for net in Network::ALL.into_iter().filter(|n| !n.spec().pq_devnet()) {
         let r = rpc(net.spec(), 100);
         for params in [json!([]), json!(["0x0"]), json!(["latest"])] {
@@ -155,14 +218,16 @@ fn every_row_without_the_flag_lists_nothing_and_qnet_lists_from_block_1() {
     for net in [Network::Mainnet, Network::Apothem] {
         assert_eq!(list(&rpc(net.spec(), 100), json!([]))["result"], json!([]));
     }
-    // the canonical ladder schedules pqBlock at 5,400
-    let q = rpc(Network::Qnet.spec(), 6_000);
+    // the canonical ladder schedules pqBlock at 5,400 and pqMeasuredGasBlock at 12,600 (pqExtendedMeasuredGasBlock follows at 14,400)
+    let q = rpc(Network::Qnet.spec(), 13_000);
     assert_eq!(list(&q, json!(["0x0"]))["result"], json!([]));
     assert_eq!(list(&q, json!(["0x1517"]))["result"], json!([]));
-    assert_eq!(list(&q, json!(["0x1518"]))["result"], qnet());
+    assert_eq!(list(&q, json!(["0x1518"]))["result"], qnet_pre_measured());
+    assert_eq!(list(&q, json!(["0x3137"]))["result"], qnet_pre_measured());
+    assert_eq!(list(&q, json!(["0x3138"]))["result"], qnet_measured());
     assert_eq!(list(&q, json!(["0x708"]))["result"], json!([]));
     assert_eq!(list(&q, json!(["0x709"]))["result"], json!([]));
-    assert_eq!(list(&q, json!([]))["result"], qnet());
+    assert_eq!(list(&q, json!([]))["result"], qnet_measured());
 }
 
 #[test]

@@ -161,6 +161,7 @@ fn execute_stateless(c: &Ctx, p: &Params, version: u8) -> R {
             transactions: payload.transactions.clone(),
             uncles: vec![],
             withdrawals: payload.withdrawals.clone(),
+            epoch_proof: None,
         };
         xone_executor::stateless::execute(spec, h, &body, &w)
             .map(|out| (out.state_root, out.receipt_root))

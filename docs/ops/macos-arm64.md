@@ -2,6 +2,10 @@
 
 `ci/release-macos.sh` builds `aarch64-apple-darwin` when run on a macOS arm64 host. This repository does not add a GitHub Actions workflow for that build.
 
+macOS binaries use the system allocator even with default features. Linux release binaries use jemalloc. The build script in `bin/xone/build.rs` sets `xone_jemalloc` only for targets outside macOS and MSVC.
+
+A Linux cross-build for `aarch64-apple-darwin` skips `tikv-jemalloc-sys` but still needs a macOS SDK (`SDKROOT`) to link. For releases, run `ci/release-macos.sh` on a macOS arm64 host.
+
 ## Checklist (operator)
 
 1. On a macOS arm64 machine with the pinned toolchain from `rust-toolchain.toml` (1.100.1):

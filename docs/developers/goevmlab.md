@@ -23,7 +23,7 @@ The trace stops at the struct logger's bounds (`MAX_STRUCT_LOG_STEPS`, `MAX_TRAC
 `conformance/goevmlab/run.sh <xone-binary> [minutes]` builds goevmlab and geth's `evm` at pinned versions, wraps xone as a
 second geth-format VM, and runs `generic-fuzzer` until a mismatch or the time limit. Add clients with `NETHTEST`, `BESU_EVMTOOL`,
 `EVMONE` or `REVME`. A mismatch exits 1 and leaves the test and its traces in `$OUT`; reduce it with the `minimizer` and compare
-with `tracediff` (both built into the same `bin/`). `.github/workflows/evmlab.yml` runs the same script nightly for 60 minutes, followed by a `MODE=evm2` step on a bounded corpus (`COUNT=1000`); that second step exists but has not run on Actions yet (billing hold).
+with `tracediff` (both built into the same `bin/`). `.github/workflows/evmlab.yml` runs the same script nightly for 60 minutes, followed by a `MODE=evm2` step on a bounded corpus (`COUNT=1000`); that second step exists but has not run on Actions yet; gates run locally.
 
 ## revm vs evm2 (`MODE=evm2`)
 

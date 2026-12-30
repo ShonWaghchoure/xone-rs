@@ -19,7 +19,7 @@ A kill point is a named failpoint compiled under `fault-injection`. `fail_at(K)`
 | Unwind | U3a before commit; U3b commit returned; U4a after first truncate; U4b after all truncates | section 8 |
 | Prune | PR1 before floor commit; PR2 after commit; PR3 after first unlink; PR4 after last unlink; PR5 dir synced | section 10 |
 | Start-up repair | RP1 after truncate, before file fsync; RP2 after file fsync, before dir fsync; RP3 after quarantine copy, before truncate | section 7 |
-| Catch-up batch (`--sync.batch-blocks`) | KB1 before the batch's MDBX commit; KB2 after it | ADR section 15, batches |
+| Catch-up batch (`--sync.batch-blocks`) and persistence buffer (`--engine.persistence-threshold`) | KB1 before the batch's MDBX commit (the buffer: before its persistence thread starts); KB2 after it | ADR section 15, batches |
 
 Coverage statement: the list is the full boundary list required by `xone-rs-durability-signer-gate` step 1. A boundary added to the ADR without a new ID here fails review. Random kills (section 6) supplement this list and never replace it.
 

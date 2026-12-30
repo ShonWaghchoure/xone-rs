@@ -29,6 +29,10 @@ pub struct PqSchemeInfo {
     /// (`XdcRules::pq_fixed_verify`); `None` when the row does not move this scheme. A chain
     /// without the row, and a block before it, charge [`verify_base_gas`] (`docs/pq/precompile-devnet.md`).
     pub fixed_verify_gas: Option<u64>,
+    /// The measured WP v0.5 base gas that activates from `pqMeasuredGasBlock`
+    /// (`XdcRules::pq_measured_gas`) without retroactively repricing blocks before that fork;
+    /// `None` when the scheme has no measured WP v0.5 schedule yet.
+    pub measured_gas: Option<u64>,
     /// NIST security category (1, 2, 3 or 5) of the parameter set: FIPS 204 and 205 Table 2 and the
     /// NIST round 3 Falcon submission. `None` for a scheme with no NIST category (leanXMSS); a
     /// chain policy with a minimum category refuses it (`xone_chainspec::PqPolicy`).
@@ -47,21 +51,123 @@ impl PqSchemeInfo {
     /// [`Self::verify_gas`] with the base gas of a block: the measured [`Self::fixed_verify_gas`] when
     /// `fixed` (`XdcRules::pq_fixed_verify`) and the scheme has one, else [`Self::verify_base_gas`].
     pub fn verify_gas_at(&self, msg_len: usize, fixed: bool) -> Option<u64> {
+        self.verify_gas_for(msg_len, fixed, false)
+    }
+
+    /// [`Self::verify_gas`] under both fork flags: `measured` (`XdcRules::pq_measured_gas`) selects
+    /// [`Self::measured_gas`] when set, else `fixed` (`XdcRules::pq_fixed_verify`) selects
+    /// [`Self::fixed_verify_gas`], else [`Self::verify_base_gas`].
+    pub fn verify_gas_for(&self, msg_len: usize, fixed: bool, measured: bool) -> Option<u64> {
         let words = u64::try_from(msg_len.div_ceil(32)).unwrap_or(u64::MAX);
-        self.base_gas_at(fixed)
+        self.base_gas_for(fixed, measured)
             .map(|base| base.saturating_add(VERIFY_WORD_GAS.saturating_mul(words)))
     }
 
     /// The base gas of one verify: [`Self::fixed_verify_gas`] when `fixed` and set, else [`Self::verify_base_gas`].
     pub const fn base_gas_at(&self, fixed: bool) -> Option<u64> {
-        match (fixed, self.fixed_verify_gas) {
-            (true, Some(g)) => Some(g),
-            _ => self.verify_base_gas,
+        self.base_gas_for(fixed, false)
+    }
+
+    /// The base gas of one verify under `fixed` (`pqFixedVerifyBlock`) and `measured`
+    /// (`pqMeasuredGasBlock`).
+    pub const fn base_gas_for(&self, fixed: bool, measured: bool) -> Option<u64> {
+        if measured {
+            if let Some(g) = self.measured_gas {
+                return Some(g);
+            }
+        }
+        if fixed {
+            if let Some(g) = self.fixed_verify_gas {
+                return Some(g);
+            }
+        }
+        self.verify_base_gas
+    }
+
+    /// The base gas of one verify under `fixed`, `measured` and `extended_measured`
+    /// (`pqExtendedMeasuredGasBlock`). The extended schedule replaces the price of the seven
+    /// SLH-DSA sets that were still placeholders; every other scheme keeps
+    /// [`Self::base_gas_for`].
+    pub const fn base_gas_with_extended(
+        &self,
+        fixed: bool,
+        measured: bool,
+        extended_measured: bool,
+    ) -> Option<u64> {
+        if extended_measured {
+            if let Some(g) = extended_measured_gas(self.id) {
+                return Some(g);
+            }
+        }
+        self.base_gas_for(fixed, measured)
+    }
+
+    /// [`Self::verify_gas_for`] with the `pqExtendedMeasuredGasBlock` flag.
+    pub fn verify_gas_with_extended(
+        &self,
+        msg_len: usize,
+        fixed: bool,
+        measured: bool,
+        extended_measured: bool,
+    ) -> Option<u64> {
+        let words = u64::try_from(msg_len.div_ceil(32)).unwrap_or(u64::MAX);
+        self.base_gas_with_extended(fixed, measured, extended_measured)
+            .map(|base| base.saturating_add(VERIFY_WORD_GAS.saturating_mul(words)))
+    }
+
+    /// As [`Self::is_gas_placeholder`], with the `pqExtendedMeasuredGasBlock` flag: a set that
+    /// this fork prices is no longer a placeholder.
+    pub const fn is_gas_placeholder_with_extended(
+        &self,
+        fixed: bool,
+        measured: bool,
+        extended_measured: bool,
+    ) -> bool {
+        if extended_measured && extended_measured_gas(self.id).is_some() {
+            return false;
+        }
+        self.is_gas_placeholder(fixed, measured)
+    }
+}
+
+/// Measured base gas from `pqExtendedMeasuredGasBlock` for the seven SLH-DSA sets that stayed
+/// placeholders after `pqMeasuredGasBlock`. Highest of three paired runs of verify time
+/// over ECRECOVER time, times 3,000, rounded up to 1,000, on the Xeon E-2236 baseline host
+/// (`docs/pq/precompile-lab.md`). Falcon-512 (`0x0009`) and Falcon-1024 (`0x000a`) are not priced
+/// here.
+pub const fn extended_measured_gas(id: u16) -> Option<u64> {
+    match id {
+        0x000b => Some(300_000),
+        0x000c => Some(154_000),
+        0x000d => Some(439_000),
+        0x000e => Some(213_000),
+        0x000f => Some(440_000),
+        0x0011 => Some(448_000),
+        0x0013 => Some(645_000),
+        _ => None,
+    }
+}
+
+impl PqSchemeInfo {
+    /// Whether the active base gas for this scheme at (`fixed`, `measured`) is still a devnet
+    /// placeholder rather than a benchmarked WP v0.5 schedule.
+    ///
+    /// Schemes whose `verify_base_gas` was already measured before `pqMeasuredGasBlock`
+    /// (so `verify_base_gas == measured_gas`) are never placeholders.
+    pub const fn is_gas_placeholder(&self, fixed: bool, measured: bool) -> bool {
+        match (self.verify_base_gas, self.measured_gas) {
+            (Some(base), Some(m)) if base == m => false,
+            _ => {
+                !((measured && self.measured_gas.is_some())
+                    || (fixed && self.fixed_verify_gas.is_some()))
+            }
         }
     }
 }
 
-/// FIPS 204 Table 2, category 3. Gas: the 7 Dec 2026 devnet decision.
+/// FIPS 204 Table 2, category 3. Gas: 16,000 devnet placeholder pre-fork, and from
+/// `pqMeasuredGasBlock` the measured 20,000 (highest paired ECRECOVER-rate across non-SHA-NI and
+/// SHA-NI Xeon runs rounded up to 1,000; `docs/pq/precompile-lab.md` sections 9 & 11).
 pub const ML_DSA_65: PqSchemeInfo = PqSchemeInfo {
     id: 0x0002,
     name: "ML-DSA-65 (FIPS 204, category 3; pure ML-DSA over the preimage)",
@@ -71,6 +177,7 @@ pub const ML_DSA_65: PqSchemeInfo = PqSchemeInfo {
     account: true,
     verify_base_gas: Some(16_000),
     fixed_verify_gas: None,
+    measured_gas: Some(20_000),
     category: Some(3),
 };
 /// FIPS 204 Table 2, category 5. Gas: the 24,000 devnet placeholder, and from `pqFixedVerifyBlock` the
@@ -85,9 +192,12 @@ pub const ML_DSA_87: PqSchemeInfo = PqSchemeInfo {
     account: true,
     verify_base_gas: Some(24_000),
     fixed_verify_gas: Some(30_000),
+    measured_gas: Some(30_000),
     category: Some(5),
 };
-/// FIPS 205 Table 2, category 1. Gas: the fixed 60,000 of the 0x0115 precompile.
+/// FIPS 205 Table 2, category 1. Gas: 60,000 devnet placeholder pre-fork, and from
+/// `pqMeasuredGasBlock` the measured 105,000 (highest paired ECRECOVER-rate across non-SHA-NI and
+/// SHA-NI Xeon runs rounded up to 1,000; `docs/pq/precompile-lab.md` sections 9 & 11).
 pub const SLH_DSA_SHA2_128S: PqSchemeInfo = PqSchemeInfo {
     id: 0x0004,
     name: "SLH-DSA-SHA2-128s (FIPS 205 section 11 SHA2 set, category 1)",
@@ -97,6 +207,7 @@ pub const SLH_DSA_SHA2_128S: PqSchemeInfo = PqSchemeInfo {
     account: true,
     verify_base_gas: Some(60_000),
     fixed_verify_gas: None,
+    measured_gas: Some(105_000),
     category: Some(1),
 };
 /// The older leanXMSS profile (`docs/pq/algorithm-ids.md`): validator keys only, no EVM verifier.
@@ -110,6 +221,7 @@ pub const LEAN_XMSS_2L16: PqSchemeInfo = PqSchemeInfo {
     account: false,
     verify_base_gas: None,
     fixed_verify_gas: None,
+    measured_gas: None,
     category: None,
 };
 /// FIPS 204 Table 2, category 2. Gas: the 12,000 devnet placeholder, and from `pqFixedVerifyBlock` the
@@ -123,6 +235,7 @@ pub const ML_DSA_44: PqSchemeInfo = PqSchemeInfo {
     account: true,
     verify_base_gas: Some(12_000),
     fixed_verify_gas: Some(13_000),
+    measured_gas: Some(13_000),
     category: Some(2),
 };
 /// Falcon-512 as NIST round 3 specifies it (SHAKE256 hash-to-point, compressed `s2`): a 0x09
@@ -138,6 +251,7 @@ pub const FALCON_512: PqSchemeInfo = PqSchemeInfo {
     account: true,
     verify_base_gas: Some(16_000),
     fixed_verify_gas: None,
+    measured_gas: None,
     category: Some(1),
 };
 
@@ -155,6 +269,7 @@ pub const FALCON_1024: PqSchemeInfo = PqSchemeInfo {
     account: true,
     verify_base_gas: Some(64_000),
     fixed_verify_gas: None,
+    measured_gas: None,
     category: Some(5),
 };
 
@@ -169,6 +284,7 @@ const fn slh_row(
     public_key: usize,
     signature: usize,
     gas: u64,
+    measured: bool,
     category: u8,
 ) -> PqSchemeInfo {
     PqSchemeInfo {
@@ -180,6 +296,7 @@ const fn slh_row(
         account: true,
         verify_base_gas: Some(gas),
         fixed_verify_gas: None,
+        measured_gas: if measured { Some(gas) } else { None },
         category: Some(category),
     }
 }
@@ -191,6 +308,7 @@ pub const SLH_DSA_SHA2_128F: PqSchemeInfo = slh_row(
     32,
     17_088,
     170_000,
+    false,
     1,
 );
 pub const SLH_DSA_SHA2_192S: PqSchemeInfo = slh_row(
@@ -199,6 +317,7 @@ pub const SLH_DSA_SHA2_192S: PqSchemeInfo = slh_row(
     48,
     16_224,
     85_000,
+    false,
     3,
 );
 pub const SLH_DSA_SHA2_192F: PqSchemeInfo = slh_row(
@@ -207,6 +326,7 @@ pub const SLH_DSA_SHA2_192F: PqSchemeInfo = slh_row(
     48,
     35_664,
     250_000,
+    false,
     3,
 );
 pub const SLH_DSA_SHA2_256S: PqSchemeInfo = slh_row(
@@ -215,6 +335,7 @@ pub const SLH_DSA_SHA2_256S: PqSchemeInfo = slh_row(
     64,
     29_792,
     125_000,
+    false,
     5,
 );
 pub const SLH_DSA_SHA2_256F: PqSchemeInfo = slh_row(
@@ -223,6 +344,7 @@ pub const SLH_DSA_SHA2_256F: PqSchemeInfo = slh_row(
     64,
     49_856,
     255_000,
+    false,
     5,
 );
 pub const SLH_DSA_SHAKE_128S: PqSchemeInfo = slh_row(
@@ -231,6 +353,7 @@ pub const SLH_DSA_SHAKE_128S: PqSchemeInfo = slh_row(
     32,
     7_856,
     159_000,
+    true,
     1,
 );
 pub const SLH_DSA_SHAKE_128F: PqSchemeInfo = slh_row(
@@ -239,6 +362,7 @@ pub const SLH_DSA_SHAKE_128F: PqSchemeInfo = slh_row(
     32,
     17_088,
     170_000,
+    false,
     1,
 );
 pub const SLH_DSA_SHAKE_192S: PqSchemeInfo = slh_row(
@@ -247,6 +371,7 @@ pub const SLH_DSA_SHAKE_192S: PqSchemeInfo = slh_row(
     48,
     16_224,
     227_000,
+    true,
     3,
 );
 pub const SLH_DSA_SHAKE_192F: PqSchemeInfo = slh_row(
@@ -255,6 +380,7 @@ pub const SLH_DSA_SHAKE_192F: PqSchemeInfo = slh_row(
     48,
     35_664,
     250_000,
+    false,
     3,
 );
 pub const SLH_DSA_SHAKE_256S: PqSchemeInfo = slh_row(
@@ -263,6 +389,7 @@ pub const SLH_DSA_SHAKE_256S: PqSchemeInfo = slh_row(
     64,
     29_792,
     331_000,
+    true,
     5,
 );
 pub const SLH_DSA_SHAKE_256F: PqSchemeInfo = slh_row(
@@ -271,6 +398,7 @@ pub const SLH_DSA_SHAKE_256F: PqSchemeInfo = slh_row(
     64,
     49_856,
     649_000,
+    true,
     5,
 );
 
@@ -286,10 +414,50 @@ pub const LEAN_XMSS_160: PqSchemeInfo = PqSchemeInfo {
     account: false,
     verify_base_gas: None,
     fixed_verify_gas: None,
+    measured_gas: None,
     category: None,
 };
 
-pub const SCHEMES: [PqSchemeInfo; 19] = [
+/// leanSig `SIGAbortingTargetSumLifetime32Dim46Base8` at leanSig `c08a3bae` (WP v0.6; Poseidon1
+/// over KoalaBear, base 8, dimension 46, target sum 200, tree height 2^32). The xOne wire: a 52-byte
+/// SSZ public key and a 2,540-byte signature (4-byte little-endian leaf, then the 2,536-byte SSZ
+/// signature) over a 32-byte message (`docs/plans/pq/leansig-v06-migration-plan.md` section 5).
+/// UNAUDITED upstream code, devnet only: the verifier is `xone_evm::pq_leansig` (feature
+/// `pq-devnet`) and nothing accepts the id before a chain's `pqLeanSigV06Block`.
+pub const LEAN_SIG_V06: PqSchemeInfo = PqSchemeInfo {
+    id: 0x0017,
+    name: "leanSig-Poseidon1-KoalaBear-B8D46 (stateful; leanSig c08a3bae, h=32, 52-byte key, 2,540-byte signature)",
+    public_key: 52,
+    signature: 2_540,
+    stateful: true,
+    account: false,
+    verify_base_gas: None,
+    fixed_verify_gas: None,
+    measured_gas: None,
+    category: None,
+};
+
+/// The WP v0.6 consensus signature as the paper writes it: the leanSig
+/// `SIGAbortingTargetSumLifetime32Dim46Base8` instance (leanSig `a7bf5a31`; base 8, dimension 46, target
+/// sum 200, tree height 2^32) over **Poseidon2** KoalaBear, built from leanSig `f4773484`, the last
+/// upstream commit before Poseidon2 was replaced by Poseidon1. Same wire sizes as [`LEAN_SIG_V06`],
+/// but no `0x0017` signature verifies as `0x0018` (other permutation and sponge). Leaf rule
+/// `(round - activation_round) * 3 + type`. UNAUDITED, devnet only: the verifier is
+/// `xone_evm::pq_leansig_p2` and nothing accepts the id before a chain's `pqLeanSigP2Block`.
+pub const LEAN_SIG_P2: PqSchemeInfo = PqSchemeInfo {
+    id: 0x0018,
+    name: "leanSig-Poseidon2-KoalaBear-B8D46 (stateful; WP v0.6 as written, leanSig f4773484, h=32, 52-byte key, 2,540-byte signature)",
+    public_key: 52,
+    signature: 2_540,
+    stateful: true,
+    account: false,
+    verify_base_gas: None,
+    fixed_verify_gas: None,
+    measured_gas: None,
+    category: None,
+};
+
+pub const SCHEMES: [PqSchemeInfo; 21] = [
     ML_DSA_65,
     ML_DSA_87,
     SLH_DSA_SHA2_128S,
@@ -309,6 +477,8 @@ pub const SCHEMES: [PqSchemeInfo; 19] = [
     SLH_DSA_SHAKE_256S,
     SLH_DSA_SHAKE_256F,
     LEAN_XMSS_160,
+    LEAN_SIG_V06,
+    LEAN_SIG_P2,
 ];
 
 /// The row of `id`, or `None` for an id with no signature scheme.
@@ -411,6 +581,8 @@ mod tests {
                 (0x0014, 64, 29_792, false, true, Some(331_000)),
                 (0x0015, 64, 49_856, false, true, Some(649_000)),
                 (0x0016, 40, 2_264, true, false, None),
+                (0x0017, 52, 2_540, true, false, None),
+                (0x0018, 52, 2_540, true, false, None),
             ]
         );
     }
@@ -442,6 +614,8 @@ mod tests {
                 (0x0014, Some(5)),
                 (0x0015, Some(5)),
                 (0x0016, None),
+                (0x0017, None),
+                (0x0018, None),
             ]
         );
         for s in SCHEMES {
@@ -484,7 +658,7 @@ mod tests {
             .iter()
             .map(|s| (s.id, parameter_digest(s)))
             .collect();
-        let want: [(u16, &str); 19] = [
+        let want: [(u16, &str); 21] = [
             (
                 0x0002,
                 "335cdc6255165716cac380746af5fdccded5fbf6da26fc8e44dd2eafcc8b6813",
@@ -561,6 +735,14 @@ mod tests {
                 0x0016,
                 "094432c6752994f05a60dcce95e39e1babfa5cd49d7823305ee6db6e390a6ce4",
             ),
+            (
+                0x0017,
+                "c54b0893ace8b87907344266c6f68b7bd2557a6002485e3239d8a6ec25ef8cc3",
+            ),
+            (
+                0x0018,
+                "6fd9227f098c96fcae3d5d6f4447537176fcd3a77d01531a5600ed1d19ac2663",
+            ),
         ];
         for (g, w) in got.iter().zip(want) {
             assert_eq!(
@@ -577,19 +759,51 @@ mod tests {
         );
     }
 
-    /// `pqFixedVerifyBlock` moves ML-DSA-87 and ML-DSA-44 only; every other scheme costs the same
-    /// before and after it (`docs/pq/precompile-lab.md` section 10).
+    /// `pqFixedVerifyBlock` moves ML-DSA-87 and ML-DSA-44; `pqMeasuredGasBlock` activates the
+    /// measured WP v0.5 gas schedule for ML-DSA-65 and SLH-DSA-SHA2-128s as well
+    /// (`docs/pq/precompile-lab.md` sections 9-11).
     #[test]
-    fn the_fixed_verify_row_moves_only_ml_dsa_87_and_44() {
-        let moved: Vec<_> = SCHEMES
+    fn the_fixed_verify_and_measured_gas_rows_move_only_their_scheduled_schemes() {
+        let fixed_moved: Vec<_> = SCHEMES
             .iter()
             .filter_map(|s| s.fixed_verify_gas.map(|g| (s.id, s.verify_base_gas, g)))
             .collect();
         assert_eq!(
-            moved,
+            fixed_moved,
             [
                 (0x0003, Some(24_000), 30_000),
-                (0x0008, Some(12_000), 13_000)
+                (0x0008, Some(12_000), 13_000),
+            ]
+        );
+        let measured_all: Vec<_> = SCHEMES
+            .iter()
+            .filter_map(|s| s.measured_gas.map(|g| (s.id, s.verify_base_gas, g)))
+            .collect();
+        assert_eq!(
+            measured_all,
+            [
+                (0x0002, Some(16_000), 20_000),
+                (0x0003, Some(24_000), 30_000),
+                (0x0004, Some(60_000), 105_000),
+                (0x0008, Some(12_000), 13_000),
+                (0x0010, Some(159_000), 159_000),
+                (0x0012, Some(227_000), 227_000),
+                (0x0014, Some(331_000), 331_000),
+                (0x0015, Some(649_000), 649_000),
+            ]
+        );
+        let measured_moved: Vec<_> = measured_all
+            .iter()
+            .copied()
+            .filter(|&(_, base, g)| base != Some(g))
+            .collect();
+        assert_eq!(
+            measured_moved,
+            [
+                (0x0002, Some(16_000), 20_000),
+                (0x0003, Some(24_000), 30_000),
+                (0x0004, Some(60_000), 105_000),
+                (0x0008, Some(12_000), 13_000),
             ]
         );
         for s in SCHEMES {
@@ -597,12 +811,80 @@ mod tests {
             if s.fixed_verify_gas.is_none() {
                 assert_eq!(s.verify_gas_at(32, true), s.verify_gas(32), "{}", s.name);
             }
+            if s.measured_gas.is_none() {
+                assert_eq!(
+                    s.verify_gas_for(32, false, true),
+                    s.verify_gas(32),
+                    "{}",
+                    s.name
+                );
+            }
         }
         assert_eq!(ML_DSA_87.verify_gas_at(32, false), Some(24_006));
         assert_eq!(ML_DSA_87.verify_gas_at(32, true), Some(30_006));
         assert_eq!(ML_DSA_44.verify_gas_at(33, false), Some(12_012));
         assert_eq!(ML_DSA_44.verify_gas_at(33, true), Some(13_012));
-        assert_eq!(ML_DSA_65.verify_gas_at(32, true), Some(16_006));
+        assert_eq!(ML_DSA_65.verify_gas_for(32, true, false), Some(16_006));
+        assert_eq!(ML_DSA_65.verify_gas_for(32, true, true), Some(20_006));
+        assert_eq!(
+            SLH_DSA_SHA2_128S.verify_gas_for(32, true, false),
+            Some(60_006)
+        );
+        assert_eq!(
+            SLH_DSA_SHA2_128S.verify_gas_for(32, true, true),
+            Some(105_006)
+        );
+        assert!(ML_DSA_65.is_gas_placeholder(true, false));
+        assert!(!ML_DSA_65.is_gas_placeholder(true, true));
+        assert!(SLH_DSA_SHA2_128S.is_gas_placeholder(true, false));
+        assert!(!SLH_DSA_SHA2_128S.is_gas_placeholder(true, true));
+        assert!(ML_DSA_87.is_gas_placeholder(false, false));
+        assert!(!ML_DSA_87.is_gas_placeholder(true, false));
+        assert!(ML_DSA_44.is_gas_placeholder(false, false));
+        assert!(!ML_DSA_44.is_gas_placeholder(true, false));
+
+        // The four measured SLH-DSA-SHAKE sets (precompile-lab.md section 9) are never placeholders
+        // and keep identical base gas across all (fixed, measured) combinations.
+        for (scheme, want_gas) in [
+            (SLH_DSA_SHAKE_128S, 159_000),
+            (SLH_DSA_SHAKE_192S, 227_000),
+            (SLH_DSA_SHAKE_256S, 331_000),
+            (SLH_DSA_SHAKE_256F, 649_000),
+        ] {
+            for fixed in [false, true] {
+                for measured in [false, true] {
+                    assert_eq!(scheme.base_gas_for(fixed, measured), Some(want_gas));
+                    assert!(
+                        !scheme.is_gas_placeholder(fixed, measured),
+                        "{} should be marked measured",
+                        scheme.name
+                    );
+                }
+            }
+        }
+
+        // The nine unmeasured extended schemes (Falcon-512/1024 + 7 SLH-DSA sets) stay placeholders.
+        for scheme in [
+            FALCON_512,
+            FALCON_1024,
+            SLH_DSA_SHA2_128F,
+            SLH_DSA_SHA2_192S,
+            SLH_DSA_SHA2_192F,
+            SLH_DSA_SHA2_256S,
+            SLH_DSA_SHA2_256F,
+            SLH_DSA_SHAKE_128F,
+            SLH_DSA_SHAKE_192F,
+        ] {
+            for fixed in [false, true] {
+                for measured in [false, true] {
+                    assert!(
+                        scheme.is_gas_placeholder(fixed, measured),
+                        "{} should remain a placeholder until benchmarked",
+                        scheme.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -17,7 +17,8 @@ use fips205::traits::{KeyGen as _, SerDes as _, Signer as _};
 use xone_primitives::pq_tx::PqTx;
 use xone_primitives::Domain;
 use xone_signer::keystore_dir::Kdf;
-use xone_signer::pq_keystore::{self, PairCheck, PqSecret};
+pub use xone_signer::pq_keystore::PqSecret;
+use xone_signer::pq_keystore::{self, PairCheck};
 use zeroize::Zeroizing;
 
 /// Runs `$ml` with `$m` the `ml-dsa` parameter set of an ML-DSA id (2, 3, 8), `$slh` with `$p`
@@ -90,6 +91,11 @@ macro_rules! by_id {
     };
 }
 
+/// The keystore name of a storable scheme id, `?` for any other.
+pub fn scheme_name(id: u16) -> &'static str {
+    pq_keystore::algorithm_name(id).unwrap_or("?")
+}
+
 /// The account scheme id of `--scheme`: a number (decimal, or hex with `0x`) or a keystore name,
 /// with case, `-` and `_` ignored (`mldsa44`, `ML-DSA-87`, `slh-dsa-shake-256f`). Only a storable id
 /// is accepted.
@@ -100,8 +106,11 @@ pub fn scheme_id(s: &str) -> Result<u16, String> {
             .collect::<String>()
             .to_ascii_lowercase()
     };
-    let is_account_scheme =
-        |id: u16| pq_keystore::STORABLE.contains(&id) && id != pq_keystore::LEAN_XMSS_160_ID;
+    // the stateful consensus schemes (0x0016, 0x0017, 0x0018) are storable but not account schemes
+    let is_account_scheme = |id: u16| {
+        pq_keystore::STORABLE.contains(&id)
+            && xone_primitives::pq_scheme::scheme(id).is_some_and(|s| s.account)
+    };
     let id = match s.strip_prefix("0x") {
         Some(h) => u16::from_str_radix(h, 16).ok(),
         None => s.parse::<u16>().ok().or_else(|| {
@@ -114,12 +123,7 @@ pub fn scheme_id(s: &str) -> Result<u16, String> {
     id.filter(|&id| is_account_scheme(id)).ok_or_else(|| {
         let names: Vec<String> = pq_keystore::STORABLE
             .iter()
-            .map(|&id| {
-                format!(
-                    "{id:#06x} {}",
-                    pq_keystore::algorithm_name(id).unwrap_or("?")
-                )
-            })
+            .map(|&id| format!("{id:#06x} {}", scheme_name(id)))
             .collect();
         format!(
             "--scheme {s}: not an account scheme the keystore stores ({})",
@@ -341,7 +345,7 @@ mod tests {
             assert_eq!(scheme_id(s), Ok(id), "{s}");
         }
         // KEM, stateful, Falcon (not storable), unknown
-        for s in ["5", "6", "9", "0xa", "0x16", "falcon512", "", "0x"] {
+        for s in ["5", "6", "9", "0xa", "0x16", "0x17", "falcon512", "", "0x"] {
             assert!(scheme_id(s).is_err(), "{s}");
         }
     }
@@ -354,7 +358,7 @@ mod tests {
         let pw = xone_signer::Password::new(b"pq account".to_vec());
         for id in pq_keystore::STORABLE
             .into_iter()
-            .filter(|&id| id != pq_keystore::LEAN_XMSS_160_ID)
+            .filter(|&id| xone_primitives::pq_scheme::scheme(id).is_some_and(|s| s.account))
         {
             let (secret, pk) = new_key(id).unwrap();
             assert_eq!(

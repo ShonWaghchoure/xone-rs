@@ -176,6 +176,18 @@ pub fn register(r: &mut Registry) {
     r.add("debug_executionWitness", Cost::C3, |c, p| {
         crate::exec_witness::serve(c, p.block_ref(0)?, "debug_executionWitness")
     });
+    r.add("debug_executionWitnesses", Cost::C3, |c, p| {
+        let (from, to) = (p.number_or_latest(0)?, p.number_or_latest(1)?);
+        if from > to || to - from >= MAX_WITNESS_RANGE {
+            return Err(RpcError::invalid_params(format!(
+                "block range must be ascending and at most {MAX_WITNESS_RANGE} blocks"
+            )));
+        }
+        (from..=to)
+            .map(|n| crate::exec_witness::serve(c, BlockRef::Number(n), "debug_executionWitnesses"))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array)
+    });
     r.add("debug_getStatelessInput", Cost::C3, |c, p| {
         crate::stateless_input::serve(c, p.block_ref(0)?)
     });
@@ -195,9 +207,12 @@ pub fn register(r: &mut Registry) {
     crate::debug_compat::register(r);
 }
 
+/// Most blocks one `debug_executionWitnesses` call serves.
+const MAX_WITNESS_RANGE: u64 = 64;
+
 /// Effective XDC fork rows and consensus settings.
 fn chain_config(c: &Ctx, _: &Params) -> R {
-    use xone_chainspec::ForkBlock;
+    use xone_chainspec::{self as spec, ForkBlock};
     let s = c.be.chain.spec();
     let fork = |fb: ForkBlock| -> Value {
         match fb {
@@ -210,9 +225,94 @@ fn chain_config(c: &Ctx, _: &Params) -> R {
     for ((_, fb), key) in s
         .fork_rows()
         .into_iter()
-        .zip(xone_chainspec::ChainSpec::FORK_KEYS.iter())
+        .zip(spec::ChainSpec::FORK_KEYS.iter())
     {
         forks.insert((*key).to_string(), fork(fb));
+    }
+    for (key, _, fb) in s.optional_fork_rows() {
+        if fb != ForkBlock::Never {
+            forks.insert(key.into(), fork(fb));
+        }
+    }
+    if let Some(info) = &s.eip7910 {
+        for (timestamp, name) in &info.time_forks {
+            forks.insert(format!("{name}Time"), q(*timestamp));
+        }
+    }
+    if let Some(timestamp) = s.hegota_devnet1_time {
+        forks.insert(spec::HEGOTA_DEVNET1_TIME_KEY.into(), q(timestamp));
+    }
+    for (key, fb) in [
+        (spec::PQ_BLOCK_KEY, s.pq_block),
+        (spec::PQ_CONSENSUS_BLOCK_KEY, s.pq_consensus_block),
+        (spec::PQ_TX_BLOCK_KEY, s.pq_tx_block),
+        (spec::PQ_FIXED_VERIFY_BLOCK_KEY, s.pq_fixed_verify_block),
+        (spec::PQ_MEASURED_GAS_BLOCK_KEY, s.pq_measured_gas_block),
+        (
+            spec::PQ_EXTENDED_MEASURED_GAS_BLOCK_KEY,
+            s.pq_extended_measured_gas_block,
+        ),
+        (spec::PQ_VERIFY_BLOCK_KEY, s.pq_verify_block),
+        (
+            spec::PQ_VERIFY_EXTENDED_BLOCK_KEY,
+            s.pq_verify_extended_block,
+        ),
+        (spec::PQ_LEANSIG_V06_BLOCK_KEY, s.pq_leansig_v06_block),
+        (
+            spec::PQ_LEANSIG_CONSENSUS_BLOCK_KEY,
+            s.pq_leansig_consensus_block,
+        ),
+        (spec::PQ_LEANSIG_P2_BLOCK_KEY, s.pq_leansig_p2_block),
+        (spec::PQ_V06_NATIVE_BLOCK_KEY, s.pq_v06_native_block),
+        (
+            spec::PQ_LEANSIG_P2_CONSENSUS_BLOCK_KEY,
+            s.pq_leansig_p2_consensus_block,
+        ),
+        (spec::PQ_V05_STAGE1_BLOCK_KEY, s.pq_v05_stage1_block),
+        (spec::PQ_V05_STAGE2_BLOCK_KEY, s.pq_v05_stage2_block),
+        (spec::PQ_V05_STAGE3_BLOCK_KEY, s.pq_v05_stage3_block),
+        (spec::PQ_V05_STAGE4_BLOCK_KEY, s.pq_v05_stage4_block),
+        (spec::PQ_ECDSA_FREEZE_BLOCK_KEY, s.pq_ecdsa_freeze_block),
+        (
+            spec::PQ_FRAME_ECDSA_FREEZE_BLOCK_KEY,
+            s.pq_frame_ecdsa_freeze_block,
+        ),
+        (
+            spec::PQ_GAP_COMMIT_SPEC_EPOCH_BLOCK_KEY,
+            s.pq_gap_commit_spec_epoch_block,
+        ),
+        (
+            spec::PQ_POST_FREEZE_ONBOARDING_BLOCK_KEY,
+            s.pq_post_freeze_onboarding_block,
+        ),
+        (
+            spec::PQ_DEVNET_TREASURY_FUND_BLOCK_KEY,
+            s.pq_devnet_treasury_fund_block,
+        ),
+        (
+            spec::PQ_REGISTRY_UPGRADE_BLOCK_KEY,
+            s.pq_registry_upgrade_block,
+        ),
+        (
+            spec::PQ_REGISTRY_V2_UPGRADE_BLOCK_KEY,
+            s.pq_registry_v2_upgrade_block,
+        ),
+        (spec::PQ_BACKUP_SWITCH_BLOCK_KEY, s.pq_backup_switch_block),
+        (spec::PQ_STRICT_BLOCK_KEY, s.pq_strict_block),
+        (
+            spec::PQ_READINESS_BLOCK_KEY,
+            s.pq_readiness
+                .map_or(ForkBlock::Never, |r| ForkBlock::At(r.block)),
+        ),
+        (spec::RESTRICTED_ECRECOVER_KEY, s.restricted_ecrecover),
+    ] {
+        forks.insert(key.into(), fork(fb));
+    }
+    if !s.pq_devnet_treasury_funds.is_empty() {
+        forks.insert(
+            spec::PQ_DEVNET_TREASURY_FUNDS_KEY.into(),
+            crate::pq_json::treasury_funds(s),
+        );
     }
     let mut effective = Map::new();
     for (key, fb) in s.effective.rows() {
@@ -255,7 +355,7 @@ fn chain_config(c: &Ctx, _: &Params) -> R {
         }
         out
     });
-    Ok(json!({
+    let mut out = json!({
         "chainId": q(s.chain_id),
         "genesisHash": h256(s.genesis_hash),
         "genesisStateRoot": h256(s.genesis_state_root),
@@ -272,7 +372,11 @@ fn chain_config(c: &Ctx, _: &Params) -> R {
             "maxMasternodesV2": q(s.xdpos.max_masternodes_v2),
             "v2": v2,
         },
-    }))
+    });
+    if let Some(a) = s.new_foundation_wallet {
+        out["xdpos"][spec::NEW_FOUNDATION_WALLET_KEY] = addr(a);
+    }
+    Ok(out)
 }
 
 /// geth `DebugAPI.GetBadBlocks`: the in-memory invalid-block record, newest first.
@@ -806,7 +910,7 @@ fn account_page_json(page: &crate::api::AccountPage, no_code: bool, no_storage: 
 /// derived from a `callTracer` run (their geth hooks see the same `OnEnter` frames), and
 /// `muxTracer` runs each of its tracers and keys the results by name (geth `native/mux.go`).
 #[derive(Debug, Clone, PartialEq)]
-enum Choice {
+pub(crate) enum Choice {
     Native(Tracer),
     Noop,
     FourByte,
@@ -907,7 +1011,7 @@ fn erc7562_config(
     ))
 }
 
-fn choice(
+pub(crate) fn choice(
     name: &str,
     tc: Option<&Value>,
     trace_cfg: Option<&Map<String, Value>>,
@@ -1550,6 +1654,16 @@ fn frame(f: &CallFrame) -> Value {
     m.insert("from".into(), addr(f.from));
     m.insert("gas".into(), q(f.gas));
     m.insert("gasUsed".into(), q(f.gas_used));
+    if let Some(r) = f.regular_gas_used {
+        m.insert("regularGasUsed".into(), q(r));
+    }
+    if let Some(s) = f.state_gas_used {
+        let sign = if s < 0 { "-" } else { "" };
+        m.insert(
+            "stateGasUsed".into(),
+            json!(format!("{sign}{:#x}", s.unsigned_abs())),
+        );
+    }
     if let Some(t) = f.to {
         m.insert("to".into(), addr(t));
     }
@@ -2489,5 +2603,37 @@ mod tests {
                 "index": "0x3",
             }])
         );
+    }
+
+    #[test]
+    fn frame_gas_dimensions_are_hex_signed_and_omitted_when_absent() {
+        let plain = frame(&CallFrame {
+            kind: "CALL".into(),
+            gas_used: 0x69,
+            ..CallFrame::default()
+        });
+        assert!(plain.get("regularGasUsed").is_none());
+        assert!(plain.get("stateGasUsed").is_none());
+        let child = |state| CallFrame {
+            kind: "CALL".into(),
+            gas_used: 0x1_adca,
+            regular_gas_used: Some(0x2f4a),
+            state_gas_used: Some(state),
+            ..CallFrame::default()
+        };
+        let v = frame(&CallFrame {
+            kind: "CALL".into(),
+            regular_gas_used: Some(0x5208),
+            state_gas_used: Some(97_920),
+            calls: vec![child(-97_920), child(0)],
+            ..CallFrame::default()
+        });
+        assert_eq!(v["regularGasUsed"], json!("0x5208"));
+        assert_eq!(v["stateGasUsed"], json!("0x17e80"));
+        assert_eq!(v["gasUsed"], json!("0x0"));
+        assert_eq!(v["calls"][0]["gasUsed"], json!("0x1adca"));
+        assert_eq!(v["calls"][0]["regularGasUsed"], json!("0x2f4a"));
+        assert_eq!(v["calls"][0]["stateGasUsed"], json!("-0x17e80"));
+        assert_eq!(v["calls"][1]["stateGasUsed"], json!("0x0"));
     }
 }

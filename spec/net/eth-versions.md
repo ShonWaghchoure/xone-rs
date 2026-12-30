@@ -12,8 +12,12 @@
 8. Transactions and receipts are carried as canonical raw RLP items; their content is checked by the stage that uses them (the staged import pipeline and later). Strict RLP applies to everything: non-canonical integers or lengths, trailing bytes, nesting deeper than 32 are errors.
 9. A message that does not decode ends the session (as in geth), whoever the peer is. BFT messages are the exception: geth drops a malformed one silently; we drop and score it (Malformed, 10 points) and the session ends at the threshold.
 10. Serving bodies and receipts (`GetBlockBodies`, `GetReceipts`). The answer holds the blocks in the order asked, at most 1024, and stops once it holds 2 MiB (the block that crosses the limit is included), so one answer stays under the 10 MiB message cap of rule 7 (blocks of 20,000 transactions are 2 MiB or more each). It stops at the first hash the node does not hold: a node that retains none of the range (an anchored or minimal node below its retention floor, or an unknown hash) answers an empty list at once. It never answers a typed refusal and never stays silent, and it never skips a missing block, which would shift every later body against its hash. A client reads an empty or short answer as "not here, or not all" and asks again, or asks another peer. The read of an old block uses one MDBX read transaction and the segment files and takes neither the import lock nor the store lock, on a thread of its own.
+11. A hash that is not canonical but names a stored side block of an XDC chain is served too: its header, body and receipts, never those of the canonical block at the same height. `reverse` from a side block goes on along the canonical chain, with the same `skip` and the same limits, while the parent of the side block is canonical; when a branch switch took that parent off, the answer is the one header. Forward from a side block answers that one header, since no canonical block above has it as an ancestor. An origin given by number stays canonical. This lookup reads the store under its read lock, after the lock-free canonical one found nothing.
 
 ## Source
+
+Rule 11, XDPoSChain `8bea8665`: `eth/handler.go:476-552` (`GetHeaderByHash`, the reverse walk by parent hash, the forward ancestor check), `:610-635` `GetBodyRLP(hash)`, `:711-745` `GetReceiptsByHash`.
+
 
 At the pin (`XDCIndia/go-ethereum` `6fc8e8c2`).
 

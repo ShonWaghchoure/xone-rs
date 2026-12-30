@@ -122,6 +122,7 @@ fn run(proof: bool, engine: Engine) -> BlockOutcome {
         transactions: vec![t.unsigned_raw()],
         uncles: vec![],
         withdrawals: Some(vec![]),
+        epoch_proof: None,
     };
     set_exec_backend(engine).unwrap();
     let out = execute_simulated(

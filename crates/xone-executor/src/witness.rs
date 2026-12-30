@@ -195,6 +195,7 @@ pub fn replay(spec: &ChainSpec, w: &Witness) -> Result<crate::BlockOutcome, Witn
         transactions: w.transactions.clone(),
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     let out = execute_unsealed(spec, &view, &w.header, w.author, &body, &w.parent, &view);
     if let Some(m) = view.missing.into_inner() {
@@ -255,10 +256,10 @@ impl<E: BlockReader> BlockReader for SpyEnv<'_, E> {
 }
 
 impl<E: Env> Env for SpyEnv<'_, E> {
-    fn hash_of(&self, number: u64) -> Option<B256> {
-        let h = self.inner.hash_of(number);
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, crate::ReadError> {
+        let h = self.inner.hash_of(number)?;
         self.log.borrow_mut().ancestors.entry(number).or_insert(h);
-        h
+        Ok(h)
     }
     fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
         let v = self.inner.masternodes_at(checkpoint);
@@ -274,12 +275,12 @@ impl<E: Env> Env for SpyEnv<'_, E> {
         self.log.borrow_mut().wide.extend(v.iter().cloned());
         v
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
-        let c = self.inner.code(hash);
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, crate::ReadError> {
+        let c = self.inner.code(hash)?;
         if let Some(b) = c.clone() {
             self.log.borrow_mut().codes.entry(hash).or_insert(b);
         }
-        c
+        Ok(c)
     }
     fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
         let v = self.inner.standby_pool(switch);
@@ -363,14 +364,14 @@ impl StateRead for WitnessView<'_> {
 }
 
 impl Env for WitnessView<'_> {
-    fn hash_of(&self, number: u64) -> Option<B256> {
-        match self.w.ancestors.get(&number) {
+    fn hash_of(&self, number: u64) -> Result<Option<B256>, crate::ReadError> {
+        Ok(match self.w.ancestors.get(&number) {
             Some(h) => *h,
             None => {
                 self.miss(format!("block hash {number}"));
                 None
             }
-        }
+        })
     }
     fn masternodes_at(&self, checkpoint: u64) -> Option<Vec<Address>> {
         match self.w.masternodes.get(&checkpoint) {
@@ -384,14 +385,14 @@ impl Env for WitnessView<'_> {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
         self.w.wide.iter().map(|(a, b)| (*a, b.clone())).collect()
     }
-    fn code(&self, hash: B256) -> Option<Bytes> {
-        match self.w.codes.get(&hash) {
+    fn code(&self, hash: B256) -> Result<Option<Bytes>, crate::ReadError> {
+        Ok(match self.w.codes.get(&hash) {
             Some(c) => Some(c.clone()),
             None => {
                 self.miss(format!("code {hash}"));
                 None
             }
-        }
+        })
     }
     fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
         match self.w.standbys.get(&switch) {
@@ -878,8 +879,8 @@ mod tests {
     }
 
     impl Env for World {
-        fn hash_of(&self, n: u64) -> Option<B256> {
-            self.hashes.get(&n).copied()
+        fn hash_of(&self, n: u64) -> Result<Option<B256>, crate::ReadError> {
+            Ok(self.hashes.get(&n).copied())
         }
         fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
             None
@@ -887,8 +888,8 @@ mod tests {
         fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
             self.wide.iter().map(|(a, b)| (*a, b.clone())).collect()
         }
-        fn code(&self, h: B256) -> Option<Bytes> {
-            self.codes.get(&h).cloned()
+        fn code(&self, h: B256) -> Result<Option<Bytes>, crate::ReadError> {
+            Ok(self.codes.get(&h).cloned())
         }
         fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
             None
@@ -1003,6 +1004,7 @@ mod tests {
             transactions: vec![tx],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         let world = funded();
         let (wit, first) = export(&spec, &world, &header, author, &body, &parent, &world).unwrap();
@@ -1027,6 +1029,7 @@ mod tests {
             transactions: vec![tx],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         let world = funded();
         let (mut wit, _) = export(&spec, &world, &header, author, &body, &parent, &world).unwrap();
@@ -1045,6 +1048,7 @@ mod tests {
             transactions: vec![],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         let mut world = World::default();
         let mut bytes = vec![1u8; 40];
@@ -1096,6 +1100,7 @@ mod tests {
             transactions: vec![tx],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         let run = |o| crate::execute_overridden(&spec, &world, &header, &body, &parent, &world, o);
         assert_eq!(run(BTreeMap::new()).unwrap(), vec![vec![]]);

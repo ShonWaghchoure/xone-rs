@@ -116,6 +116,7 @@ fn run() -> Result<(), String> {
             receipts: vec![],
             diff,
             aux: Bytes::new(),
+            codes: Default::default(),
         };
         parent = rec.block.hash();
         store.commit_block(&rec, None).map_err(|e| e.to_string())?;

@@ -1,5 +1,14 @@
 # QNet 5051: add a validator (GP5 or the legacy XDPoSChain client)
 
+> **Historical procedure for the network recorded on 9 Dec 2026.** These commands and reward settings apply to
+> [the GP5 example](https://github.com/XDCIndia/go-ethereum/blob/2a4a9925197d207d3713ceb7af9458d1ff382f4c/docs/xdc/qnet5051-genesis.json#L1738-L1749) with Amsterdam at 1,750.
+> The [original network record](https://github.com/XDCIndia/go-ethereum/blob/2a4a9925197d207d3713ceb7af9458d1ff382f4c/docs/xdc/pq-5051-format.md#L6-L17) gives its block zero hash as
+> `0xcffb1130d4226cb6864ae75ad61e6990a8266bd2051127dc426fa620cf5303e6`.
+> Before using this procedure, compare the target network's block zero hash and fork schedule with that example.
+> Chain ID 5051 was reused. If the hash or schedule differs, stop and get the matching genesis and instructions
+> from the network operator. The [built-in xOneRS table](../../crates/xone-chainspec/genesis/qnet-forks.json)
+> lists genesis `0x49c4c492…` and Amsterdam at 4,500. The earlier `0x71de9583…` chain also used 4,500.
+
 This page tells an operator how to add a new masternode to XDC QNet (chain 5051) from a local machine.
 It was written from the first two additions on 9-10 Dec 2026 (a GP5 validator and the legacy
 XDPoSChain `pq5051` client). Every command here was run on the live chain or on the chain-5052 devnet.
@@ -43,8 +52,8 @@ So, before you propose:
   - Legacy client: `XDCIndia/XDPoSChain` branch `pq5051`, `make XDC` (binary `XDC`).
 - `cast` from Foundry, for contract calls.
 - `jq`.
-- The 5051 genesis: `docs/xdc/qnet5051-genesis.json` in GP5 (it carries the XDPoS values the chain
-  runs: reward 7125, timeoutPeriod 10, the round-50,000 V2 config). Do not use an older genesis with
+- The original 5051 genesis: `docs/xdc/qnet5051-genesis.json` in GP5 (it carries the XDPoS values the original chain
+  used: reward 7125, timeoutPeriod 10, the round-50,000 V2 config). Do not use an older genesis with
   reward 5000; it splits from the chain at the first reward block after round 50,000 (block 50,360).
 - The QNet peers: `ops/bootnodes/qnet.txt` in this repository. Every QNet node runs
   `--rlpx.pq strict` and `--nodiscover`, so peers are configured, not discovered.
@@ -153,6 +162,7 @@ already registered is skipped), so run the same command again to check.
 ## 5. Run the node as a signer, at the head, before you propose
 
 ```bash
+# Only for the original genesis and fork schedule checked above.
 geth init --datadir $V/data qnet5051-genesis.json
 L=ops/bootnodes/qnet.txt   # from this repository; one enode per line
 { echo "[Node.P2P]"

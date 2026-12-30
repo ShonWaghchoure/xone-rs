@@ -14,6 +14,11 @@ use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use std::io::{Read, Write};
 
 pub const VERSION: u8 = 1;
+pub const CODEC_RAW: u8 = 0;
+pub const CODEC_DEFLATE: u8 = 1;
+pub const CODEC_ZSTD: u8 = 2;
+/// Zstd compression level for contract bytecodes (written once per unique code hash, read often).
+pub const ZSTD_LEVEL: i32 = 9;
 /// Largest decoded code accepted (the EIP-3860 initcode ceiling is 49,152 bytes; deployed code is
 /// at most half that on Ethereum rules, and XDC code is below it).
 pub const MAX_CODE_LEN: usize = 49_152;
@@ -31,19 +36,40 @@ pub enum CodeError {
 }
 
 pub fn encode(code: &[u8]) -> Vec<u8> {
-    let raw = || [&[VERSION, 0][..], code].concat();
+    encode_with(code, false)
+}
+
+/// Encodes `code` using Zstd when it shrinks by at least [`MIN_GAIN`] bytes, otherwise raw.
+pub fn encode_zstd(code: &[u8]) -> Vec<u8> {
+    encode_with(code, true)
+}
+
+/// Encodes `code` using Zstd (`use_zstd = true`, schema 10) or Deflate (`use_zstd = false`,
+/// schema <= 9) when compression saves at least [`MIN_GAIN`] bytes over the raw record.
+pub fn encode_with(code: &[u8], use_zstd: bool) -> Vec<u8> {
+    let raw = || [&[VERSION, CODEC_RAW][..], code].concat();
     if code.len() < COMPRESS_MIN || code.len() > MAX_CODE_LEN {
         return raw();
     }
-    let mut e = DeflateEncoder::new(Vec::new(), Compression::new(6));
-    if e.write_all(code).is_err() {
-        return raw();
-    }
-    let Ok(z) = e.finish() else { return raw() };
+    let (codec, z) = if use_zstd {
+        let Ok(z) = zstd::bulk::compress(code, ZSTD_LEVEL) else {
+            return raw();
+        };
+        (CODEC_ZSTD, z)
+    } else {
+        let mut e = DeflateEncoder::new(Vec::new(), Compression::new(6));
+        if e.write_all(code).is_err() {
+            return raw();
+        }
+        let Ok(z) = e.finish() else { return raw() };
+        (CODEC_DEFLATE, z)
+    };
     if z.len() + MIN_GAIN > code.len() {
         return raw();
     }
-    let mut v = vec![VERSION, 1];
+    let mut v = Vec::with_capacity(6 + z.len());
+    v.push(VERSION);
+    v.push(codec);
     v.extend_from_slice(&u32::try_from(code.len()).unwrap_or(u32::MAX).to_le_bytes());
     v.extend_from_slice(&z);
     v
@@ -52,8 +78,8 @@ pub fn encode(code: &[u8]) -> Vec<u8> {
 /// The code of a row keyed by `hash`, or why the row cannot be trusted.
 pub fn decode(hash: &B256, record: &[u8]) -> Result<Vec<u8>, CodeError> {
     let versioned = match record {
-        [VERSION, 0, rest @ ..] => Some(rest.to_vec()),
-        [VERSION, 1, l0, l1, l2, l3, z @ ..] => {
+        [VERSION, CODEC_RAW, rest @ ..] => Some(rest.to_vec()),
+        [VERSION, CODEC_DEFLATE, l0, l1, l2, l3, z @ ..] => {
             let len =
                 usize::try_from(u32::from_le_bytes([*l0, *l1, *l2, *l3])).unwrap_or(usize::MAX);
             if len > MAX_CODE_LEN {
@@ -65,6 +91,16 @@ pub fn decode(hash: &B256, record: &[u8]) -> Result<Vec<u8>, CodeError> {
                 .read_to_end(&mut out);
             // exactly `len` bytes: a short or a longer stream is a forged length
             (got.is_ok() && out.len() == len).then_some(out)
+        }
+        [VERSION, CODEC_ZSTD, l0, l1, l2, l3, z @ ..] => {
+            let len =
+                usize::try_from(u32::from_le_bytes([*l0, *l1, *l2, *l3])).unwrap_or(usize::MAX);
+            if len > MAX_CODE_LEN {
+                return Err(CodeError::TooLong(len));
+            }
+            zstd::bulk::decompress(z, len)
+                .ok()
+                .filter(|out| out.len() == len)
         }
         _ => None,
     };
@@ -122,7 +158,10 @@ pub fn convert_rows(
             r.bytes_after += stored.len();
             continue;
         };
-        let already_record = matches!(stored.as_slice(), [VERSION, 0 | 1, ..]) && stored != code;
+        let already_record = matches!(
+            stored.as_slice(),
+            [VERSION, CODEC_RAW | CODEC_DEFLATE | CODEC_ZSTD, ..]
+        ) && stored != code;
         let new = encode(&code);
         let compressed = new.get(1) == Some(&1);
         if !already_record && compressed && new.len() < stored.len() {
@@ -268,6 +307,92 @@ mod tests {
         assert_eq!(
             convert_rows(out, 5, |_, _| panic!("rewrote a record")).converted,
             0
+        );
+    }
+
+    #[test]
+    fn zstd_roundtrip_validation_and_ratio() {
+        for c in [
+            vec![],
+            vec![0x60],
+            code(100),
+            zeros(5_000),
+            code(3_000),
+            zeros(MAX_CODE_LEN),
+        ] {
+            let h = keccak256(&c);
+            let r = encode_zstd(&c);
+            assert_eq!(decode(&h, &r).unwrap(), c, "zstd len {}", c.len());
+        }
+        let z = encode_zstd(&zeros(5_000));
+        assert_eq!(z[1], CODEC_ZSTD);
+        let h = keccak256(zeros(5_000));
+        for n in 0..z.len() {
+            assert!(decode(&h, &z[..n]).is_err(), "zstd cut at {n}");
+        }
+        let mut forged = z.clone();
+        forged[2..6].copy_from_slice(&(u32::MAX).to_le_bytes());
+        assert!(matches!(decode(&h, &forged), Err(CodeError::TooLong(_))));
+        let mut short = z.clone();
+        short[2..6].copy_from_slice(&10u32.to_le_bytes());
+        assert!(decode(&h, &short).is_err());
+        let mut longer = z.clone();
+        longer[2..6].copy_from_slice(&6_000u32.to_le_bytes());
+        assert!(decode(&h, &longer).is_err());
+        let noise: Vec<u8> = (0..1_000u32)
+            .map(|i| keccak256(i.to_le_bytes())[0])
+            .collect();
+        assert_eq!(encode_zstd(&noise)[1], CODEC_RAW);
+
+        // Realistic EVM-like bytecode corpus: repeated Solidity dispatcher, PUSH/DUP/SWAP/MSTORE/SLOAD motifs.
+        let motif: &[u8] = &[
+            0x60, 0x80, 0x60, 0x40, 0x52, 0x34, 0x80, 0x15, 0x61, 0x00, 0x10, 0x57, 0x60, 0x00,
+            0x80, 0xfd, 0x5b, 0x50, 0x60, 0x04, 0x36, 0x10, 0x61, 0x00, 0x41, 0x57, 0x60, 0x00,
+            0x35, 0x60, 0xe0, 0x1c, 0x80, 0x63, 0xa9, 0x05, 0x9c, 0xbb, 0x14, 0x61, 0x00, 0x46,
+            0x57, 0x5b, 0x60, 0x20, 0x60, 0x40, 0x51, 0x90, 0x81, 0x01, 0x60, 0x40, 0x52, 0x54,
+        ];
+        let mut raw_total = 0usize;
+        let mut deflate_total = 0usize;
+        let mut zstd_total = 0usize;
+        let mut deflate_rows = Vec::new();
+        let mut zstd_rows = Vec::new();
+        for i in 0..200u32 {
+            let target_len = 2_000 + usize::try_from(i % 20).unwrap() * 800;
+            let mut evm = Vec::with_capacity(target_len);
+            let mut chunk = 0u32;
+            while evm.len() < target_len {
+                evm.extend_from_slice(motif);
+                // Mix in 4-byte selectors / jumpdest offsets / constants
+                let salt = keccak256([i.to_be_bytes(), chunk.to_be_bytes()].concat());
+                evm.extend_from_slice(&salt[..8]);
+                chunk += 1;
+            }
+            evm.truncate(target_len);
+            let h = keccak256(&evm);
+            let d = encode(&evm);
+            let zr = encode_zstd(&evm);
+            raw_total += evm.len();
+            deflate_total += d.len();
+            zstd_total += zr.len();
+            deflate_rows.push((h, d));
+            zstd_rows.push((h, zr));
+        }
+        let t0 = std::time::Instant::now();
+        for (h, r) in &deflate_rows {
+            assert!(decode(h, r).is_ok());
+        }
+        let deflate_us = t0.elapsed().as_micros();
+        let t1 = std::time::Instant::now();
+        for (h, r) in &zstd_rows {
+            assert!(decode(h, r).is_ok());
+        }
+        let zstd_us = t1.elapsed().as_micros();
+        assert!(
+            zstd_total < deflate_total,
+            "zstd {zstd_total} vs deflate {deflate_total}"
+        );
+        eprintln!(
+            "coderec bench (200 contracts): raw={raw_total}B deflate={deflate_total}B zstd={zstd_total}B deflate_decode={deflate_us}us zstd_decode={zstd_us}us"
         );
     }
 }

@@ -30,12 +30,58 @@ pub const PQ_KEYS_ROOT_LEAVES: usize = 1 << PQ_KEYS_ROOT_DEPTH;
 const LEAF_PREFIX: u8 = 0x00;
 const NODE_PREFIX: u8 = 0x01;
 
-/// One active masternode PQ key committed in the epoch tree.
+/// One active masternode PQ key entry committed in the epoch tree (primary key, or
+/// concatenated primary || backup keys when the candidate holds two simultaneously active keys
+/// under WP v0.6 section 6.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveKeyLeaf {
     pub candidate: Address,
     pub scheme_id: u16,
     pub active_pk: Vec<u8>,
+}
+
+impl ActiveKeyLeaf {
+    /// Build a canonical epoch-tree leaf from a candidate's effective keys (1 or 2 keys).
+    /// Returns `None` when `keys` is empty. When a second (backup) key is present, its bytes are
+    /// concatenated after the primary key so the depth-7 (128-leaf) tree commits both keys in one
+    /// leaf per candidate while keeping single-key roots byte-identical.
+    pub fn from_effective_keys(
+        candidate: Address,
+        keys: &[&crate::v2::pq_registry_a1::CandidateKey],
+    ) -> Option<Self> {
+        let primary = keys.first()?;
+        let mut active_pk = primary.public_key.to_vec();
+        if let Some(backup) = keys.get(1) {
+            if backup.scheme_id == primary.scheme_id {
+                active_pk.extend_from_slice(&backup.public_key);
+            }
+        }
+        Some(Self {
+            candidate,
+            scheme_id: primary.scheme_id,
+            active_pk,
+        })
+    }
+}
+
+/// Split a candidate's key-map or `ActiveKeyLeaf::active_pk` value into up to 2 fixed-size PQ
+/// public keys (primary + optional backup, WP v0.6 sections 5.6 & 6.1). Empty or malformed lengths
+/// return no keys (fail-closed).
+pub fn split_candidate_keys(scheme_id: u16, entry: &[u8]) -> [Option<&[u8]>; 2] {
+    if entry.is_empty() {
+        return [None, None];
+    }
+    let Some(pk_len) = xone_primitives::pq_sizes(scheme_id).map(|s| s.public_key) else {
+        return [Some(entry), None];
+    };
+    if entry.len() == pk_len {
+        [Some(entry), None]
+    } else if entry.len() == pk_len.saturating_mul(2) {
+        let (a, b) = entry.split_at(pk_len);
+        [Some(a), Some(b)]
+    } else {
+        [None, None]
+    }
 }
 
 /// Merkle inclusion proof: sibling hashes from the leaf level up to (not including) the root.
@@ -386,5 +432,57 @@ mod tests {
             epoch_commit_writes(10, B256::ZERO, 9),
             Err(PqKeysRootError::ZeroRoot)
         );
+    }
+
+    #[test]
+    fn from_effective_keys_ignores_cross_scheme_backup_and_split_candidate_keys_checks_len() {
+        use crate::v2::pq_registry_a1::{key_hash, CandidateKey};
+        use alloy_primitives::Bytes;
+
+        let pk1 = vec![0x11u8; 1_952];
+        let pk2 = vec![0x22u8; 1_952];
+        let primary = CandidateKey {
+            scheme_id: 0x0002,
+            activation_epoch: 1,
+            key_hash: key_hash(0x0002, &pk1),
+            public_key: Bytes::from(pk1.clone()),
+        };
+        let same_scheme_backup = CandidateKey {
+            scheme_id: 0x0002,
+            activation_epoch: 1,
+            key_hash: key_hash(0x0002, &pk2),
+            public_key: Bytes::from(pk2.clone()),
+        };
+        let diff_scheme_backup = CandidateKey {
+            scheme_id: 0x0006,
+            activation_epoch: 1,
+            key_hash: key_hash(0x0006, &pk2),
+            public_key: Bytes::from(pk2.clone()),
+        };
+
+        let dual = ActiveKeyLeaf::from_effective_keys(
+            Address::repeat_byte(0x01),
+            &[&primary, &same_scheme_backup],
+        )
+        .unwrap();
+        assert_eq!(dual.active_pk.len(), 1_952 * 2);
+        let parts = split_candidate_keys(0x0002, &dual.active_pk);
+        assert_eq!(parts[0], Some(pk1.as_slice()));
+        assert_eq!(parts[1], Some(pk2.as_slice()));
+
+        // Cross-scheme backup must not be concatenated under primary.scheme_id.
+        let filtered = ActiveKeyLeaf::from_effective_keys(
+            Address::repeat_byte(0x01),
+            &[&primary, &diff_scheme_backup],
+        )
+        .unwrap();
+        assert_eq!(filtered.active_pk, pk1);
+        assert_eq!(
+            split_candidate_keys(0x0002, &filtered.active_pk),
+            [Some(pk1.as_slice()), None]
+        );
+        // Malformed length fails closed.
+        assert_eq!(split_candidate_keys(0x0002, &[0xaa; 100]), [None, None]);
+        assert_eq!(split_candidate_keys(0x0002, &[]), [None, None]);
     }
 }

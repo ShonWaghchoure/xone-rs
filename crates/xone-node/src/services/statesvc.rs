@@ -78,6 +78,20 @@ enum Bind {
     },
 }
 
+impl Bind {
+    /// The next connection, in blocking mode ([`crate::endpoints::accept_blocking`]).
+    fn accept(&self) -> io::Result<Stream> {
+        match self {
+            Bind::Tcp(l) => crate::endpoints::accept_blocking(l).map(|(s, _)| Stream::Tcp(s)),
+            Bind::Unix { listener, .. } => {
+                let (s, _) = listener.accept()?;
+                s.set_nonblocking(false)?;
+                Ok(Stream::Unix(s))
+            }
+        }
+    }
+}
+
 pub struct StateService {
     core: Arc<Core>,
     table: Arc<ViewTable>,
@@ -184,11 +198,7 @@ fn serve_loop(core: Arc<Core>, table: Arc<ViewTable>, bind: Bind, stop: Arc<Atom
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let accepted = match &bind {
-            Bind::Tcp(l) => l.accept().map(|(s, _)| Stream::Tcp(s)),
-            Bind::Unix { listener, .. } => listener.accept().map(|(s, _)| Stream::Unix(s)),
-        };
-        let inc = match accepted {
+        let inc = match bind.accept() {
             Ok(s) => {
                 failing = false;
                 Some(s)
@@ -645,6 +655,33 @@ mod bind_tests {
         drop(bind_addr(p.to_str().unwrap()).unwrap()); // the socket file stays behind
         assert!(p.exists());
         bind_addr(p.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_accepted_stream_waits_for_a_request_that_comes_late() {
+        use std::io::Read as _;
+        fn late(b: &Bind, mut c: impl io::Write + Send + 'static) -> io::Result<usize> {
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                c.write_all(b"x").unwrap();
+            });
+            let mut one = [0u8; 1];
+            let n = match b.accept().unwrap() {
+                Stream::Tcp(mut s) => s.read(&mut one),
+                Stream::Unix(mut s) => s.read(&mut one),
+            };
+            t.join().unwrap();
+            n
+        }
+        let (tcp, at) = bind_addr("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(at).unwrap();
+        assert_eq!(late(&tcp, c).unwrap(), 1);
+        let d = dir("late");
+        let p = d.join("s.sock");
+        let (unix, _) = bind_addr(p.to_str().unwrap()).unwrap();
+        let c = UnixStream::connect(&p).unwrap();
+        assert_eq!(late(&unix, c).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 

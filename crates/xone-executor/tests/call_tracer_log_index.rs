@@ -122,6 +122,7 @@ fn log_index_follows_sign_and_empty_transactions() {
         ],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     let kind = TraceKind::Call {
         only_top_call: false,

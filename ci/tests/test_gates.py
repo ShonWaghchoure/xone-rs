@@ -4,6 +4,7 @@ The fixture runner test stubs successful compiler/layering dependencies and inje
 one failing globals check. It checks the runner's final result, not Rust lint behavior.
 """
 from datetime import date
+import json
 import os
 from pathlib import Path
 import runpy
@@ -164,18 +165,123 @@ class DependencyPolicyGate(unittest.TestCase):
 
 
 class UnsafeAuditDrift(unittest.TestCase):
-    def run_drift(self, fresh_extra=""):
+    def run_drift(self, fresh_extra="", kept_count=1, kept_reason="via xone > crypto > aes"):
         table = ("| crate | version | unsafe count | FFI | reason | owner review |\n"
-                 "|---|---|---|---|---|---|\n| aes | 0.8.4 | 110 | no | via x | pending |\n")
+                 "|---|---|---|---|---|---|\n| aes | 0.8.4 | 110 | no | {} | {} |\n")
         with tempfile.TemporaryDirectory() as d:
             fresh, kept = Path(d) / "fresh.md", Path(d) / "kept.md"
-            fresh.write_text(table + fresh_extra)
-            kept.write_text(table)
+            fresh.write_text("Packages: 1.\n" + table.format("via xone > crypto > aes", "pending") + fresh_extra)
+            reviewed = table.format(kept_reason, "reviewed")
+            kept.write_text(f"Packages: {kept_count}.\n" + reviewed)
             return subprocess.run(["python3", "-I", str(ROOT / "ci/unsafe-audit-drift.py"), str(fresh), str(kept)],
                                   capture_output=True, text=True, check=False)
 
-    def test_same_table_passes(self):
+    def test_owner_review_change_passes(self):
         self.assertEqual(self.run_drift().returncode, 0)
+
+    def test_stale_total_fails_even_with_matching_rows(self):
+        self.assertIn("expected Packages: 1.", self.run_drift(kept_count=2).stderr)
+
+    def test_duplicate_row_fails(self):
+        r = self.run_drift("| aes | 0.8.4 | 110 | no | via xone > crypto > aes | pending |\n")
+        self.assertIn("duplicate unsafe audit row", r.stderr)
+
+    def test_linux_target_for_tree_and_metadata(self):
+        with tempfile.TemporaryDirectory() as d:
+            executable(Path(d) / "cargo", """#!/bin/sh
+case " $* " in
+    *" tree "*" --target x86_64-unknown-linux-gnu -e normal,no-proc-macro --prefix depth --format |{p} "*)
+        echo '0|xone v1.0.0'; echo '1|codec v2.0.0'; echo '2|httparse v1.10.1'
+        echo '2|snap v1.1.2'; echo '2|snap v1.1.3'; echo '1|snap v1.1.2 (*)' ;;
+    *" tree "*" --target x86_64-unknown-linux-gnu -e normal,build --prefix depth --format |{p} "*)
+        echo '0|xone v1.0.0'; echo '1|codec v1.0.0'; echo '1|hyper v1.11.1'; echo '1|snap v1.1.3'
+        echo '1|codec v2.0.0'; echo '2|httparse v1.10.1'; echo '2|snap v1.1.2'
+        echo '1|snap v1.1.2 (*)' ;;
+    *" metadata "*" --filter-platform x86_64-unknown-linux-gnu "*)
+        echo '{"packages":[{"name":"xone","version":"1.0.0","id":"x","source":null,
+              "manifest_path":"missing/Cargo.toml"},
+              {"name":"snap","version":"1.1.2","id":"s","source":"reg","manifest_path":"s/Cargo.toml"},
+              {"name":"snap","version":"1.1.3","id":"t","source":"reg","manifest_path":"t/Cargo.toml"},
+              {"name":"hyper","version":"1.11.1","id":"h","source":"reg","manifest_path":"h/Cargo.toml"},
+              {"name":"codec","version":"1.0.0","id":"a","source":"reg","manifest_path":"a/Cargo.toml"},
+              {"name":"httparse","version":"1.10.1","id":"p","source":"reg","manifest_path":"p/Cargo.toml"},
+              {"name":"codec","version":"2.0.0","id":"b","source":"reg","manifest_path":"b/Cargo.toml"}],
+              "resolve":{"nodes":[{"id":"x","deps":[
+                  {"pkg":"p","dep_kinds":[{"kind":null}]},
+                  {"pkg":"s","dep_kinds":[{"kind":null}]},
+                  {"pkg":"t","dep_kinds":[{"kind":null}]},
+                  {"pkg":"h","dep_kinds":[{"kind":"build"}]},
+                  {"pkg":"a","dep_kinds":[{"kind":"build"}]},
+                  {"pkg":"b","dep_kinds":[{"kind":"build"},{"kind":null}]}]},
+                  {"id":"s","deps":[]},{"id":"t","deps":[]},{"id":"h","deps":[]},
+                  {"id":"a","deps":[]},{"id":"p","deps":[]},
+                  {"id":"b","deps":[{"pkg":"p","dep_kinds":[{"kind":null}]}]}]}}' ;;
+    *) exit 1 ;;
+esac
+""")
+            env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}")
+            r = subprocess.run(["bash", str(ROOT / "ci/unsafe-audit.sh")], env=env,
+                               capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Packages: 7.", r.stdout)
+            self.assertIn("| codec | 1.0.0 | 0 | no | build only, direct dependency", r.stdout)
+            self.assertIn("| codec | 2.0.0 | 0 | no | direct dependency", r.stdout)
+            # Only workspace metadata has the direct edge from xone to httparse.
+            self.assertIn("| httparse | 1.10.1 | 0 | no | HTTP request input, via xone > codec > httparse |", r.stdout)
+            # Only the traced version in the normal tree gets a label.
+            self.assertIn("| snap | 1.1.2 | 0 | no | peer frame input, direct dependency", r.stdout)
+            # The build tree has a shorter route. Prefer the normal one.
+            self.assertIn("| snap | 1.1.3 | 0 | no | via xone > codec > snap |", r.stdout)
+            self.assertIn("| hyper | 1.11.1 | 0 | no | build only, direct dependency", r.stdout)
+
+    def test_workspace_bump_retains_traced_input_paths(self):
+        # A refresh can match Cargo yet silently drop version-specific labels.
+        version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+        table = (ROOT / "docs/assurance/unsafe-ffi-audit.md").read_text()
+        for name, label in (("xone-db", "segment file"), ("xone-keccak", "encoded trie node")):
+            with self.subTest(crate=name):
+                prefix = f"| {name} (local) | {version} |"
+                row = next((line for line in table.splitlines() if line.startswith(prefix)), "")
+                self.assertIn(f"| {label} input,", row, f"Recheck {name} input at {version}")
+
+    def test_segment_label_includes_native_library_version(self):
+        # The same Rust wrapper version can bundle a different Zstandard release.
+        versions = ("2.2.0+zstd.1.6.0", "2.2.0+zstd.1.6.1")
+        packages = [("xone", "1.0.0"), *(("zstd-sys", v) for v in versions)]
+        meta = {
+            "packages": [{"name": name, "version": v, "id": v, "source": "reg",
+                          "manifest_path": "missing/Cargo.toml"} for name, v in packages],
+            "resolve": {"nodes": [
+                {"id": "1.0.0", "deps": [{"pkg": v, "dep_kinds": [{"kind": None}]} for v in versions]},
+                *({"id": v, "deps": []} for v in versions),
+            ]},
+        }
+        with tempfile.TemporaryDirectory() as d:
+            tree = Path(d) / "tree"
+            tree.write_text("0|xone v1.0.0\n" + "".join(f"1|zstd-sys v{v}\n" for v in versions))
+            table = subprocess.check_output(
+                ["python3", "-I", str(ROOT / "ci/unsafe-audit.py"), tree, tree],
+                input=json.dumps(meta), text=True, cwd=d,
+            )
+        self.assertIn(f"| zstd-sys | {versions[0]} | 0 | yes | frozen segment or peer state chunk input,", table)
+        self.assertIn(f"| zstd-sys | {versions[1]} | 0 | yes | direct dependency", table)
+
+    def test_changed_input_label_fails(self):
+        r = self.run_drift(kept_reason="peer frame input, via xone > crypto > aes")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("aes", r.stderr)
+
+    def test_build_only_marker_is_checked_even_when_counts_match(self):
+        r = self.run_drift(kept_reason="build only, via xone > crypto > aes")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("aes", r.stderr)
+
+    def test_changed_path_fails_even_when_counts_and_scope_match(self):
+        for reason in ("direct dependency of xone", "via xone > other > aes"):
+            with self.subTest(reason=reason):
+                r = self.run_drift(kept_reason=reason)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("via xone > crypto > aes", r.stderr)
 
     def test_new_package_fails(self):
         r = self.run_drift("| evil | 1.0.0 | 5 | no | via y | pending |\n")

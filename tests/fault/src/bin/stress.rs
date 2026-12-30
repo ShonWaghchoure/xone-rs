@@ -72,6 +72,7 @@ fn run() -> Result<(), String> {
             transactions: b.transactions.iter().map(from_wire).collect(),
             uncles: b.uncles.clone(),
             withdrawals: None,
+            epoch_proof: None,
         };
         core.import(b.header.clone(), body, now())
             .map_err(|e| format!("block {}: {e}", b.header.number))?;

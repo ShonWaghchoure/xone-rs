@@ -75,7 +75,29 @@ fn network_init(s: &ArgMatches) -> ExitCode {
                 .transpose()?,
             pq_v05: s.get_flag("pq-v05"),
         };
-        let made = init(out, &plan)?;
+        let made = if s.get_flag("pq-v06-native") {
+            let stage4 = s.get_one::<String>("stage4").map_or("none", String::as_str);
+            let native = xone_node::netgen::NativeV06 {
+                devnet: s.get_flag("devnet"),
+                leaves_log2: num(s, "leaves-log2")?,
+                genesis_time: s
+                    .get_one::<String>("genesis-time")
+                    .map(|_| num(s, "genesis-time"))
+                    .transpose()?,
+                stage4: (stage4 != "none")
+                    .then(|| stage4.parse().map_err(|_| "--stage4: a block or none"))
+                    .transpose()?,
+                light_kdf: s.get_flag("lightkdf"),
+                first_v2: s.get_flag("first-v2"),
+                leansig_p2_switch: s
+                    .get_one::<String>("leansig-p2-switch")
+                    .map(|_| num(s, "leansig-p2-switch"))
+                    .transpose()?,
+            };
+            xone_node::netgen::init_v06_native(out, &plan, &native)?
+        } else {
+            init(out, &plan)?
+        };
         println!(
             "network {} of {} masternodes, genesis {}",
             out.display(),
@@ -93,6 +115,9 @@ fn network_init(s: &ArgMatches) -> ExitCode {
         }
         for (i, (a, e)) in made.masternodes.iter().zip(&made.enodes).enumerate() {
             println!("node{}: masternode {a}, {e}", i + 1);
+        }
+        for note in &made.notes {
+            println!("{note}");
         }
         println!(
             "start a node: xone --config {}/node1/config.toml",

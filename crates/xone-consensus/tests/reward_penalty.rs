@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use alloy_primitives::{keccak256, Address, B256, U256};
-use xone_chainspec::{apothem, ChainSpec, ForkBlock};
+use xone_chainspec::{apothem, ChainSpec, ForkBlock, Network};
 use xone_consensus::chain::{BlockReader, Error, HeaderView, SignTx, SignTxCounter, SignedBlock};
 use xone_consensus::penalty::{v1 as pv1, v2 as pv2};
 use xone_consensus::reward::{self, proportional, tiered, v1, v2, Holders, RewardWindow, Rule};
@@ -671,6 +671,7 @@ fn v2_post_upgrade_release_needs_the_limit_and_enough_signs() {
 #[test]
 fn v2_parole_dedup_counts_a_pair_once() {
     let mut s = pspec(true);
+    s.chain_id = 2040;
     let mut c = epoch_chain(vec![vec![a(3)], vec![a(3)]]);
     c.sign(80, a(3), 75);
     c.sign(81, a(3), 75);
@@ -684,6 +685,40 @@ fn v2_parole_dedup_counts_a_pair_once() {
         pv2::penalties(&s, &c, &input(&nodes, &cands)).unwrap(),
         vec![a(3)]
     );
+}
+
+#[test]
+fn apothem_counts_a_repeated_sign_tx_once_toward_parole() {
+    let s = pspec(true);
+    assert_eq!(s.parole_dedup, ForkBlock::Never);
+    let nodes = [a(1), a(2)];
+    let cands = [a(1), a(2), a(3)];
+    let run = |s: &ChainSpec, signs: &[(u64, u64)]| {
+        let mut c = epoch_chain(vec![vec![a(3)], vec![a(3)]]);
+        for (at, signed) in signs {
+            c.sign(*at, a(3), *signed);
+        }
+        pv2::penalties(s, &c, &input(&nodes, &cands)).unwrap()
+    };
+    assert!(run(&s, &[(80, 75), (81, 60)]).is_empty());
+    assert_eq!(run(&s, &[(80, 75), (81, 75)]), vec![a(3)]);
+    assert!(run(&s, &[(80, 75), (81, 75), (82, 60)]).is_empty());
+
+    let mut other = s.clone();
+    other.genesis_hash = B256::ZERO;
+    assert!(run(&other, &[(80, 75), (81, 75)]).is_empty());
+}
+
+#[test]
+fn parole_counts_once_from_the_apothem_upgrade_only() {
+    let s = apothem();
+    assert!(!s.parole_counts_once(83_599_999));
+    assert!(s.parole_counts_once(83_600_000));
+    for net in Network::ALL {
+        if net != Network::Apothem {
+            assert!(!net.spec().parole_counts_once(90_000_000), "{}", net.name());
+        }
+    }
 }
 
 #[test]
@@ -967,6 +1002,8 @@ fn qnet_previous_schedule() -> xone_chainspec::ChainSpec {
     spec.xdpos.reward_checkpoint = 900;
     let v2 = spec.xdpos.v2.as_mut().unwrap();
     v2.switch_block = 900;
+    // The canonical genesis adds a round-1800 config; the previous schedule had only round 0.
+    v2.configs.retain(|round, _| *round == 0);
     let base = v2.configs[&0].clone();
     v2.configs.insert(
         50_000,

@@ -22,7 +22,6 @@ run() {
   local man=${NOTES_MANIFEST_TEST:-$here/fixtures/notes/empty.toml}
   rec=$(PATH="$t/bin:$PATH" FAKE_NOTES=$f NOTES_MANIFEST="$man" NOTES_STATE=$s NOTES_OUT=$o NOTES_NOW=$1 "$script" 2>"$t/err") || rc=$?
 }
-calls() { [ -f "$f/calls.log" ] && wc -l < "$f/calls.log" || echo 0; }
 
 # 1. first run: every wanted note is new; the unrelated note is not fetched; the state is saved.
 fresh first; run $T0
@@ -92,7 +91,7 @@ echo "ok    notes-watch: two failures do not stop"
 fresh hour; run $T0; cp "$s" "$t/h.json"; : > "$f/calls.log"
 run $((T0 + 3599))
 [ "$rc" = 3 ] || fail "within-hour rc=$rc"
-[ "$(calls)" = 0 ] || fail "fetched within the hour"
+[ ! -s "$f/calls.log" ] || fail "fetched within the hour"
 cmp -s "$s" "$t/h.json" || fail "state changed within the hour"
 run $((T0 + 3600))
 [ "$rc" != 3 ] || fail "an hour later still refused"
@@ -105,12 +104,16 @@ rm "$f/list.code"; run $((T0 + 60))
 [ "$rc" = 3 ] || fail "retry after failed run rc=$rc"
 echo "ok    notes-watch: failed run counts for the hour"
 
-# 11. the real manifest lists the three notes the filter would not all catch.
+# 11. The real manifest adds notes outside the listing filter.
 slugs=$("$here/../manifest.py" notes)
-printf '%s\n' "$slugs" | grep -qx 'pq-devnet-5' || fail "pq-devnet-5 missing from the manifest"
-printf '%s\n' "$slugs" | grep -qx 'orb-devnet-1' || fail "orb-devnet-1 missing from the manifest"
-printf '%s\n' "$slugs" | grep -qx 'hegota-devnet-1-draft' || fail "hegota-devnet-1-draft missing from the manifest"
-echo "ok    notes-watch: manifest lists pq-devnet-5, orb-devnet-1, hegota-devnet-1"
+for slug in pq-devnet-5 orb-devnet-1 hegota-devnet-0 hegota-devnet-1-draft; do
+  grep -Fxq "$slug" <<< "$slugs" || fail "$slug missing from the manifest"
+done
+fresh manifest
+NOTES_MANIFEST_TEST=$here/../networks.toml run $T0
+[ "$rc" = 10 ] || fail "real manifest rc=$rc"
+[ "$(grep -Fc '/hegota-devnet-0/download' "$f/calls.log")" = 1 ] || fail "expected one hegota-devnet-0 fetch"
+echo "ok    notes-watch: manifest includes both Hegota notes"
 
 # 12. a slug outside the pq-/daisugi- filter is fetched, and a pin the text dropped is recorded.
 fresh pins
@@ -139,3 +142,39 @@ grep -q 'HTTP 404' "$rec" || fail "404 not recorded"
 NOTES_MANIFEST_TEST=$t/pins.toml run $((T0 + 3600))
 [ "$rc" = 0 ] || fail "second 404 rc=$rc $(cat "$t/err")"
 echo "ok    notes-watch: unpublished note"
+
+# 14. Report a note disappearing, changing access and returning, including changes between empty responses.
+rm "$f/orb-devnet-1.code"
+echo 'scope deadbeef keepme01' > "$f/orb-devnet-1.txt"
+NOTES_MANIFEST_TEST=$t/pins.toml run $((T0 + 7200))
+[ "$rc" = 10 ] || fail "published note rc=$rc"
+prev=200
+now=$((T0 + 7200))
+for code in 404 403 404 200; do
+  echo "$code" > "$f/orb-devnet-1.code"
+  now=$((now + 3600))
+  NOTES_MANIFEST_TEST=$t/pins.toml run "$now"
+  [ "$rc" = 10 ] || fail "HTTP $prev -> $code rc=$rc"
+  grep -F 'orb-devnet-1' "$rec" | grep -Fq "HTTP $prev -> $code" || fail "missing HTTP $prev -> $code"
+  prev=$code
+done
+echo "ok    notes-watch: manifest note status transitions"
+
+# 15. A dot is literal in a slug. Fetch both notes, even when the listing has only the hyphenated one.
+fresh literal
+cat > "$t/literal.toml" <<'TOML'
+[[note]]
+slug = "pq-devnet-3"
+name = "listed"
+[[note]]
+slug = "pq.devnet-3"
+name = "manifest only"
+pins = ["deadbeef"]
+TOML
+echo 'scope: two' > "$f/pq.devnet-3.txt"
+NOTES_MANIFEST_TEST=$t/literal.toml run $T0
+[ "$rc" = 10 ] || fail "literal slug rc=$rc"
+[ "$(grep -Fc '/pq-devnet-3/download' "$f/calls.log")" = 1 ] || fail "listed note must be fetched once"
+[ "$(grep -Fc '/pq.devnet-3/download' "$f/calls.log")" = 1 ] || fail "dotted note must be fetched once"
+grep -F 'pq.devnet-3' "$rec" | grep -Fq 'deadbeef' || fail "dotted note missing pin not reported"
+echo "ok    notes-watch: literal manifest slugs"

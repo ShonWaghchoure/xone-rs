@@ -93,6 +93,36 @@ class Rollback(unittest.TestCase):
         self.assertNotEqual(run(self.d, self.b).returncode, 0)
         self.assertFalse(Path(str(self.d) + ".failed").exists())
 
+    def attest(self, p, v):
+        (p / "xone/pq-keys").mkdir(parents=True, exist_ok=True)
+        (p / "xone/pq-keys/leansig-attestation.json").write_text(v)
+        (p / "xone/pq-keys/leansig-attestation.started").write_text("")
+
+    def test_current_leansig_attestation_record_is_kept(self):
+        self.signer()
+        self.attest(self.d, "epoch-9")
+        self.attest(self.b, "epoch-3")
+        self.assertEqual(run(self.d, self.b).returncode, 0)
+        self.assertEqual((self.d / "xone/pq-keys/leansig-attestation.json").read_text(), "epoch-9")
+        self.assertTrue((self.d / "xone/pq-keys/leansig-attestation.started").exists())
+
+    def test_backup_leansig_attestation_record_is_not_restored(self):
+        # the current record is gone but its marker shows the key signed: the older backup copy
+        # must not come back, and the marker stays so the node refuses to attest
+        self.signer()
+        self.attest(self.b, "epoch-3")
+        (self.d / "xone/pq-keys").mkdir(parents=True)
+        (self.d / "xone/pq-keys/leansig-attestation.started").write_text("")
+        self.assertEqual(run(self.d, self.b).returncode, 0)
+        self.assertFalse((self.d / "xone/pq-keys/leansig-attestation.json").exists())
+        self.assertTrue((self.d / "xone/pq-keys/leansig-attestation.started").exists())
+
+    def test_backup_leansig_attestation_record_alone_is_dropped(self):
+        self.attest(self.b, "epoch-3")
+        self.assertEqual(run(self.d, self.b).returncode, 0)
+        self.assertFalse((self.d / "xone/pq-keys/leansig-attestation.json").exists())
+        self.assertFalse((self.d / "xone/pq-keys/leansig-attestation.started").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

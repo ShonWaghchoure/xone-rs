@@ -121,6 +121,7 @@ fn run(
         transactions: txs.iter().map(Tx::unsigned_raw).collect(),
         uncles: vec![],
         withdrawals: Some(vec![]),
+        epoch_proof: None,
     };
     let senders = [SENDER; 2];
     set_exec_backend(engine).unwrap();

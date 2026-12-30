@@ -464,6 +464,8 @@ pub(crate) fn v2_header_info(c: &Ctx, h: Header) -> R {
             let mut enc = Vec::new();
             alloy_rlp::Encodable::encode(&x.quorum_cert, &mut enc);
             m["encodedQC"] = json!(STANDARD.encode(&enc));
+        } else if let Ok(x) = h.extra_fields_v3() {
+            m["round"] = json!(x.round);
         }
         if let Ok(mn) = c.be.consensus.masternodes(h.parent_hash) {
             m["masternodes"] = addrs(&mn);

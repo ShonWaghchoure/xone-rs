@@ -92,9 +92,27 @@ pub fn resume<S: Store>(store: &mut S) -> Result<Resumed, ResumeError> {
         let h = store
             .canonical_hash(n)
             .ok_or(ResumeError::MissingCanonical { number: n })?;
-        let header = store
-            .header(h)
-            .ok_or(ResumeError::MissingHeader { number: n, hash: h })?;
+        let Some(header) = store.header(h) else {
+            // an evicted header whose cold volume is not available is stored but offline: the
+            // node starts on the hot volume. The child above the gap still names this block by
+            // its canonical hash, so that link is checked; this header's own parent hash is
+            // unreadable, so the link check restarts below the gap.
+            if store.header_offline(n) {
+                if let Some((cn, parent)) = above {
+                    if parent != h {
+                        return Err(ResumeError::BrokenLink { number: cn });
+                    }
+                }
+                xone_db::cold::COLD_OFFLINE_HEADERS
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    "resume: canonical header #{n} is offline because its cold volume is detached; the node starts; links whose parent hash is in an unreadable header are checked on the next start after the volume is back"
+                );
+                above = None;
+                continue;
+            }
+            return Err(ResumeError::MissingHeader { number: n, hash: h });
+        };
         if let Some((cn, parent)) = above {
             if parent != h {
                 return Err(ResumeError::BrokenLink { number: cn });

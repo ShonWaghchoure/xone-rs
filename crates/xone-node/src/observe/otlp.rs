@@ -35,11 +35,18 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const BATCH: usize = 32;
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+static EXPORT_ERRORS: AtomicU64 = AtomicU64::new(0);
 static LAYER: OnceLock<OtlpLayer> = OnceLock::new();
 
 /// Spans dropped because the export queue was full, since process start.
 pub fn dropped() -> u64 {
     DROPPED.load(Relaxed)
+}
+
+/// Export batches whose HTTP POST to the collector failed, since process start
+/// (`xone_otlp_export_errors_total`).
+pub fn export_errors() -> u64 {
+    EXPORT_ERRORS.load(Relaxed)
 }
 
 /// The layer installed by [`Otlp::new`], if any, so the tracing subscriber can attach it.
@@ -244,6 +251,14 @@ where
     }
 }
 
+/// Counts and logs a failed export POST (`xone_otlp_export_errors_total`).
+fn note_export(r: Result<(), String>) {
+    if let Err(e) = r {
+        EXPORT_ERRORS.fetch_add(1, Relaxed);
+        tracing::warn!("otlp: export failed: {e}");
+    }
+}
+
 impl Service for Otlp {
     fn name(&self) -> &str {
         "otlp"
@@ -267,9 +282,7 @@ impl Service for Otlp {
                             }
                         }
                         let body = batch_body(&batch);
-                        if let Err(e) = post(&target, &body) {
-                            eprintln!("otlp: {e}");
-                        }
+                        note_export(post(&target, &body));
                     }
                 })
                 .map_err(|e| ServiceError(e.to_string()))?,
@@ -383,6 +396,7 @@ mod tests {
                     .collect(),
                 uncles: b.uncles.clone(),
                 withdrawals: None,
+                epoch_proof: None,
             },
         )
     }
@@ -445,5 +459,26 @@ mod tests {
         assert!(body.contains("\"name\":\"rpc\""), "{body}");
         assert!(body.contains("\"eth_call\""), "{body}");
         assert!(body.contains("\"C1\""), "{body}");
+    }
+
+    #[test]
+    fn a_failed_export_post_is_counted() {
+        // a port nobody listens on: the POST fails
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let target = parse_otlp(&format!("http://{addr}")).unwrap();
+        let before = export_errors();
+        // the export thread hands each POST result to note_export
+        note_export(post(&target, "{}"));
+        assert!(export_errors() > before, "the failed POST is counted");
+        note_export(Ok(()));
+        assert_eq!(
+            export_errors(),
+            before + 1,
+            "a successful POST is not counted"
+        );
+        let out = crate::observe::metrics::encode(&crate::observe::metrics::Snapshot::default());
+        assert!(out.contains("\nxone_otlp_export_errors_total "), "{out}");
     }
 }

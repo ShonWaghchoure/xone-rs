@@ -367,6 +367,8 @@ pub struct Exit<'a> {
     pub gas_left: u64,
     /// A create that succeeded: the new contract.
     pub created: Option<Address>,
+    pub state_gas: i64,
+    pub state_spilled: u64,
 }
 
 /// A tracer. Every hook defaults to doing nothing.
@@ -732,12 +734,15 @@ impl<T: Tracer> Hooked<T> {
     pub fn call_end(&mut self, i: &CallInputs, o: &CallOutcome) {
         if T::FRAMES {
             let r = &o.result;
+            let (state_gas, state_spilled) = state_used(r.result, r);
             self.0.exit(&Exit {
                 kind: call_kind(i.scheme),
                 result: r.result,
                 output: &r.output,
                 gas_left: gas_left(r),
                 created: None,
+                state_gas,
+                state_spilled,
             });
         }
     }
@@ -775,12 +780,15 @@ impl<T: Tracer> Hooked<T> {
                 (InstructionResult::Return, None) => InstructionResult::NonceOverflow,
                 (x, _) => x,
             };
+            let (state_gas, state_spilled) = state_used(result, r);
             self.0.exit(&Exit {
                 kind: create_kind(i),
                 result,
                 output: &r.output,
                 gas_left: gas_left(r),
                 created: o.address.filter(|_| r.result.is_ok()),
+                state_gas,
+                state_spilled,
             });
         }
     }
@@ -807,6 +815,14 @@ fn gas_left(r: &revm::interpreter::InterpreterResult) -> u64 {
         g.remaining()
     } else {
         r.gas.remaining()
+    }
+}
+
+fn state_used(result: InstructionResult, r: &revm::interpreter::InterpreterResult) -> (i64, u64) {
+    if result.is_ok() {
+        (r.gas.state_gas_spent(), r.gas.state_gas_spilled())
+    } else {
+        (0, 0)
     }
 }
 

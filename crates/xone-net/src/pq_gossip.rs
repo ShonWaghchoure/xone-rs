@@ -9,17 +9,17 @@
 //! unaffected. Pure state: no I/O and no wall clock; the caller sends the returned messages and
 //! supplies logical ticks.
 //!
-//! Vote gossip: the paper replaces vote flooding with announce-and-fetch on the new eth version
-//! but assigns no message codes to vote announcements or vote fetches. Until codes are assigned,
-//! votes that arrive as full 0xe0/0xe1 messages keep their existing path and are only recorded as
-//! known in the announce-and-fetch state, so a later announcement of the same body is not fetched.
+//! Vote gossip: on the announce-and-fetch eth version ([`crate::eth::codes::PQ_AF_WIRE_VERSION`])
+//! a vote or timeout is announced by digest (0xe9), fetched once (0xea) and delivered (0xeb), see
+//! `spec/consensus/pq-vote-announce-fetch.md`. Full 0xe0/0xe1 bodies keep their existing path and
+//! are recorded as known here, so a later announcement of the same body is not fetched.
 //!
 //! Side-channel note: sidecars, proofs, votes and announcements are public gossip data; no secret
 //! key material is handled.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use alloy_primitives::keccak256;
+use alloy_primitives::{keccak256, B256};
 
 use crate::eth::codes::{self, PQ_WIRE_RESERVED};
 use crate::pq_epoch_proof::{
@@ -31,6 +31,7 @@ use crate::pq_sidecar::{
 };
 use crate::pq_vote_fetch::{AnnounceOutcome, PayloadOutcome, VoteAnnouncement, VoteFetch};
 use crate::rlpx::PeerId;
+use xone_primitives::limits::Offence;
 
 /// Why an inbound PQ message was ignored or dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +61,23 @@ pub struct GossipOutcome {
 
 /// Invalid, unknown-block, or out-of-window sidecars from one peer before disconnecting it.
 pub const MAX_SIDECAR_STRIKES: u8 = 8;
+/// 0xe5 chunk bodies remembered (by hash) so that none is relayed twice or pushed to a peer that
+/// already has it, even after the store dropped it (settled away, pruned or evicted).
+pub const MAX_SEEN_SIDECAR_CHUNKS: usize = 16 * 1024;
+/// 0xe5 bytes pushed to one peer in one tick; anything above it is left to the 0xec fetch.
+pub const MAX_SIDECAR_PUSH_BYTES_PER_PEER_PER_TICK: usize = 1024 * 1024;
+
+/// Result of one inbound announce-and-fetch message: messages to send, a fetched `(code, body)`
+/// for the consensus verifier, and the offence of the sender, if any: `Invalid` for a malformed
+/// message or a bad body, `Useless` for a body nobody asked it for.
+/// Messages to send as `(peer, code, body)`.
+pub type Frames = Vec<(PeerId, u64, Vec<u8>)>;
+
+pub type VoteGossipResult = (
+    Vec<(PeerId, u64, Vec<u8>)>,
+    Option<(u64, Vec<u8>)>,
+    Option<Offence>,
+);
 
 /// PQ gossip state of one node.
 #[derive(Clone, Debug, Default)]
@@ -75,6 +93,12 @@ pub struct PqGossip {
     ids: BTreeMap<u64, PeerId>,
     next_id: u64,
     tick: u64,
+    vote_tick: u64,
+    /// Per chunk body hash: whether it was pushed already, and the peers known to have it.
+    seen: HashMap<B256, (bool, BTreeSet<u64>)>,
+    seen_order: VecDeque<B256>,
+    /// 0xe5 bytes pushed to each peer this tick.
+    pushed: BTreeMap<u64, usize>,
 }
 
 impl PqGossip {
@@ -97,6 +121,21 @@ impl PqGossip {
 
     pub fn sidecars_mut(&mut self) -> &mut SidecarStore {
         &mut self.sidecars
+    }
+
+    /// Enable or disable archive retention on the sidecar store.
+    pub fn set_archive(&mut self, archive: bool) {
+        self.sidecars.set_archive(archive);
+    }
+
+    /// Keep archive-retained sidecars on disk under `dir` (see [`SidecarStore::set_archive_dir`]).
+    pub fn set_archive_dir(&mut self, dir: impl Into<std::path::PathBuf>) {
+        self.sidecars.set_archive_dir(dir);
+    }
+
+    /// Whether archive sidecar retention is active.
+    pub fn is_archive(&self) -> bool {
+        self.sidecars.is_archive()
     }
 
     pub fn proofs(&self) -> &EpochProofRelay {
@@ -130,6 +169,8 @@ impl PqGossip {
         };
         self.ids.remove(&id);
         self.sidecar_strikes.remove(&id);
+        self.pushed.remove(&id);
+        self.votes.remove_peer(id, self.vote_tick);
         let out = self.proofs.remove_peer(id, self.tick);
         self.map_out(out)
     }
@@ -214,9 +255,12 @@ impl PqGossip {
     }
 
     fn sidecar_epoch_in_window(&self, epoch: u64) -> bool {
-        let floor = self
-            .current_epoch
-            .saturating_sub(self.sidecars.retention_epochs());
+        let floor = if self.sidecars.is_archive() {
+            0
+        } else {
+            self.current_epoch
+                .saturating_sub(self.sidecars.retention_epochs())
+        };
         let ceiling = self.current_epoch.saturating_add(1);
         epoch >= floor && epoch <= ceiling
     }
@@ -251,22 +295,66 @@ impl PqGossip {
             out.dropped = true;
             return;
         }
+        let digest = keccak256(body);
+        self.seen_entry(digest).1.insert(id);
+        let epoch = chunk.epoch;
         match self.sidecars.insert_from(Some(id), chunk) {
             Ok(outcome) => {
                 out.sidecar_complete = outcome == InsertOutcome::Complete;
-                // relay the new validated chunk once to the other PQ peers
-                for p in self.pq_ids() {
-                    if p != id {
-                        send.push(Outbound {
-                            peer: p,
-                            code: SIDECAR_CODE,
-                            body: body.to_vec(),
-                        });
-                    }
+                // relay a new chunk of the current or previous epoch once to the other PQ peers
+                if self.is_recent_epoch(epoch) {
+                    send.extend(self.push_once(digest, body));
                 }
             }
             Err(_) => out.dropped = true,
         }
+    }
+
+    /// Only chunks of the current or previous epoch are pushed; older ones are fetched over 0xec.
+    fn is_recent_epoch(&self, epoch: u64) -> bool {
+        epoch.saturating_add(1) >= self.current_epoch
+    }
+
+    fn seen_entry(&mut self, digest: B256) -> &mut (bool, BTreeSet<u64>) {
+        if !self.seen.contains_key(&digest) {
+            if self.seen_order.len() >= MAX_SEEN_SIDECAR_CHUNKS {
+                if let Some(old) = self.seen_order.pop_front() {
+                    self.seen.remove(&old);
+                }
+            }
+            self.seen_order.push_back(digest);
+        }
+        self.seen.entry(digest).or_default()
+    }
+
+    /// Push `body` to every PQ peer that does not have it yet, the first time only, within each
+    /// peer's per-tick budget.
+    fn push_once(&mut self, digest: B256, body: &[u8]) -> Vec<Outbound> {
+        if std::mem::replace(&mut self.seen_entry(digest).0, true) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for p in self.pq_ids() {
+            let used = self.pushed.get(&p).copied().unwrap_or(0);
+            if self.seen_entry(digest).1.contains(&p)
+                || used.saturating_add(body.len()) > MAX_SIDECAR_PUSH_BYTES_PER_PEER_PER_TICK
+            {
+                continue;
+            }
+            self.pushed.insert(p, used.saturating_add(body.len()));
+            self.seen_entry(digest).1.insert(p);
+            out.push(Outbound {
+                peer: p,
+                code: SIDECAR_CODE,
+                body: body.to_vec(),
+            });
+        }
+        out
+    }
+
+    /// Start a new push budget window (see [`MAX_SIDECAR_PUSH_BYTES_PER_PEER_PER_TICK`]).
+    pub fn clear_push_budget(&mut self) {
+        self.pushed.clear();
     }
 
     /// Store a local sidecar chunk and relay it to every PQ peer.
@@ -275,17 +363,71 @@ impl PqGossip {
         chunk: &SidecarChunk,
     ) -> Result<Vec<(PeerId, u64, Vec<u8>)>, SidecarError> {
         let body = chunk.encode()?;
-        self.sidecars.insert(chunk.clone())?;
-        let send = self
-            .pq_ids()
-            .into_iter()
-            .map(|peer| Outbound {
-                peer,
-                code: SIDECAR_CODE,
-                body: body.clone(),
-            })
-            .collect();
+        if let Err(err) = self.sidecars.insert(chunk.clone()) {
+            if matches!(err, SidecarError::BudgetExceeded | SidecarError::StoreFull)
+                && self
+                    .sidecars
+                    .evict_oldest_settled(chunk.block_hash, chunk.payload.len())
+                    > 0
+            {
+                self.sidecars.insert(chunk.clone())?;
+            } else {
+                return Err(err);
+            }
+        }
+        let send = self.push_once(keccak256(&body), &body);
         Ok(self.map_out(send))
+    }
+
+    /// Store a chunk of a block the caller waits to import, without relaying it. The caller has
+    /// checked the chunk's epoch and hash against that block's header, so this also works for the
+    /// first block of the PQ fork, before the head makes gossip active. A sender whose session
+    /// has ended since is charged nothing: the caller settles the chunk against the header at once.
+    pub fn store_awaited_sidecar(
+        &mut self,
+        from: &PeerId,
+        chunk: SidecarChunk,
+    ) -> Option<Result<InsertOutcome, SidecarError>> {
+        let id = self.peers.get(from).copied();
+        if let (Some(p), Ok(body)) = (id, chunk.encode()) {
+            self.seen_entry(keccak256(&body)).1.insert(p);
+        }
+        match self.sidecars.insert_from(id, chunk.clone()) {
+            Err(SidecarError::BudgetExceeded | SidecarError::StoreFull)
+                if self
+                    .sidecars
+                    .evict_oldest_settled(chunk.block_hash, chunk.payload.len())
+                    > 0 =>
+            {
+                Some(self.sidecars.insert_from(id, chunk))
+            }
+            res => Some(res),
+        }
+    }
+
+    /// The frames that pass a stored, checked sidecar on to every PQ peer but `from` and the
+    /// peers that already have it, once, and only for the current or previous epoch.
+    pub fn relay_sidecar(
+        &mut self,
+        from: &PeerId,
+        chunks: &[SidecarChunk],
+    ) -> Vec<(PeerId, u64, Vec<u8>)> {
+        let from = self.peers.get(from).copied();
+        let mut out = Vec::new();
+        for c in chunks {
+            let Ok(body) = c.encode() else {
+                continue;
+            };
+            if !self.is_recent_epoch(c.epoch) {
+                continue;
+            }
+            let digest = keccak256(&body);
+            if let Some(p) = from {
+                self.seen_entry(digest).1.insert(p);
+            }
+            out.extend(self.push_once(digest, &body));
+        }
+        self.map_out(out)
     }
 
     /// Store a locally produced and verified epoch proof and return `0xe6` announcements for PQ peers.
@@ -298,20 +440,30 @@ impl PqGossip {
         self.map_out(out)
     }
 
-    /// Epoch switch: advance the head epoch and prune sidecars outside the retention window.
+    pub fn store_local_proof(&mut self, proof: EpochProof) {
+        if self.active {
+            self.proofs.insert_local(proof, &[]);
+        }
+    }
+
+    /// Epoch switch: advance the head epoch, offer the pooled proofs to every peer again and prune
+    /// sidecars outside the retention window.
     pub fn on_epoch_switch(&mut self, current_epoch: u64) -> usize {
         if current_epoch > self.current_epoch {
             self.current_epoch = current_epoch;
         }
+        self.proofs.forget_offers();
         self.sidecars.prune(self.current_epoch)
     }
 
-    /// Advance logical time; returns proof requests to retry with another announcer. Vote fetch
-    /// timeouts only update the announce-and-fetch state, since no vote fetch code is assigned.
+    /// Advance logical time; returns proof requests to retry with another announcer and the
+    /// announcements of pooled proofs that a peer was not offered yet. Vote fetch timeouts are
+    /// taken by [`Self::on_vote_tick`].
     pub fn on_tick(&mut self) -> Vec<(PeerId, u64, Vec<u8>)> {
         self.tick = self.tick.wrapping_add(1);
-        let out = self.proofs.on_tick(self.tick);
-        let _ = self.votes.on_tick(self.tick);
+        self.clear_push_budget();
+        let mut out = self.proofs.on_tick(self.tick);
+        out.extend(self.proofs.offer_pooled(&self.pq_ids()));
         self.map_out(out)
     }
 
@@ -324,9 +476,113 @@ impl PqGossip {
     /// An announce-and-fetch vote announcement from `peer` (once announcement codes exist).
     pub fn on_vote_announce(&mut self, peer: &PeerId, a: VoteAnnouncement) -> AnnounceOutcome {
         match self.gate(peer) {
-            Ok(id) => self.votes.on_announce(id, a, self.tick),
+            Ok(id) => self.votes.on_announce(id, a, self.vote_tick),
             Err(_) => AnnounceOutcome::Invalid,
         }
+    }
+
+    /// An announce-and-fetch message (0xe9 announcement or 0xeb body) from `peer`. Returns the
+    /// messages to send as `(peer, code, body)` and the fetched `(code, body)` to hand to the
+    /// consensus verifier, if a fetch completed with a valid body.
+    pub fn on_vote_gossip(&mut self, peer: &PeerId, code: u64, body: &[u8]) -> VoteGossipResult {
+        let Ok(id) = self.gate(peer) else {
+            return (Vec::new(), None, None);
+        };
+        let (mut send, deliver, offence) = self.on_vote_message(id, code, body);
+        for f in self.votes.drain(id, self.vote_tick) {
+            send.extend(self.get_vote(f.peer, f.digest));
+        }
+        (send, deliver, offence)
+    }
+
+    fn on_vote_message(&mut self, id: u64, code: u64, body: &[u8]) -> VoteGossipResult {
+        use crate::pq_vote_wire::VoteGossipMessage;
+        let invalid = (Vec::new(), None, Some(Offence::Invalid));
+        let Ok(msg) = VoteGossipMessage::decode(code, body) else {
+            return invalid;
+        };
+        match msg {
+            VoteGossipMessage::Announce { .. } => {
+                let Some(a) = msg.to_announcement() else {
+                    return invalid;
+                };
+                match self.votes.on_announce(id, a, self.vote_tick) {
+                    AnnounceOutcome::Fetch(f) => (self.get_vote(f.peer, f.digest), None, None),
+                    AnnounceOutcome::Invalid => invalid,
+                    _ => (Vec::new(), None, None),
+                }
+            }
+            VoteGossipMessage::Body {
+                code: c,
+                digest: d,
+                body: b,
+            } => {
+                let Some(b) = b else {
+                    // the peer does not send it now: try an alternate; not an offence, its cache is
+                    // bounded. An answer nobody asked for is useless.
+                    return match self.votes.on_missing(id, d, self.vote_tick) {
+                        PayloadOutcome::Retry(f) => (self.get_vote(f.peer, f.digest), None, None),
+                        PayloadOutcome::Unsolicited => (Vec::new(), None, Some(Offence::Useless)),
+                        _ => (Vec::new(), None, None),
+                    };
+                };
+                match self.votes.on_payload(id, d, &b, self.vote_tick) {
+                    PayloadOutcome::Accepted { payload, .. } => {
+                        let ok = crate::eth::BftMessage::decode_body(c, &payload)
+                            .is_ok_and(|m| m.code() == c && m.encode_body() == payload);
+                        if ok {
+                            (Vec::new(), Some((c, payload)), None)
+                        } else {
+                            invalid
+                        }
+                    }
+                    PayloadOutcome::Retry(f) => (
+                        self.get_vote(f.peer, f.digest),
+                        None,
+                        Some(Offence::Invalid),
+                    ),
+                    // a late answer after a timeout looks the same: a light score only
+                    PayloadOutcome::Unsolicited => (Vec::new(), None, Some(Offence::Useless)),
+                    _ => invalid,
+                }
+            }
+            // requests are answered by the session from the body cache, never routed here
+            VoteGossipMessage::Get { .. } => (Vec::new(), None, None),
+        }
+    }
+
+    fn get_vote(&self, id: u64, digest: alloy_primitives::B256) -> Vec<(PeerId, u64, Vec<u8>)> {
+        match self.ids.get(&id) {
+            Some(p) => vec![(
+                *p,
+                crate::eth::codes::GET_VOTE,
+                crate::pq_vote_wire::VoteGossipMessage::Get { digest }.encode(),
+            )],
+            None => Vec::new(),
+        }
+    }
+
+    /// Advance vote fetch time, also while [`Self::on_tick`] is paused: timed-out fetches retry with
+    /// another announcer and queued fetches start. Returns the requests to send and the peers that
+    /// announced a body and did not serve it in time.
+    pub fn on_vote_tick(&mut self) -> (Frames, Vec<PeerId>) {
+        let mut send = Vec::new();
+        let mut slow = Vec::new();
+        self.vote_tick = self.vote_tick.wrapping_add(1).max(self.tick);
+        for (p, o) in self.votes.on_tick(self.vote_tick) {
+            if !matches!(o, PayloadOutcome::Retry(f) if f.peer == p) {
+                slow.extend(self.ids.get(&p).copied());
+            }
+            if let PayloadOutcome::Retry(f) = o {
+                send.extend(self.get_vote(f.peer, f.digest));
+            }
+        }
+        (send, slow)
+    }
+
+    /// Score of a PQ peer in the announce-and-fetch state.
+    pub fn vote_score(&self, peer: &PeerId) -> Option<crate::pq_vote_fetch::PeerScore> {
+        self.peers.get(peer).map(|id| self.votes.score(*id))
     }
 
     /// A fetched vote payload from `peer`.
@@ -337,7 +593,7 @@ impl PqGossip {
         payload: &[u8],
     ) -> PayloadOutcome {
         match self.gate(peer) {
-            Ok(id) => self.votes.on_payload(id, digest, payload, self.tick),
+            Ok(id) => self.votes.on_payload(id, digest, payload, self.vote_tick),
             Err(_) => PayloadOutcome::Unsolicited,
         }
     }
@@ -356,7 +612,7 @@ mod tests {
 
     struct Chain;
     impl EpochChainView for Chain {
-        fn active_circuit_version(&self) -> u16 {
+        fn active_circuit_version(&self, _epoch: u64) -> u16 {
             1
         }
         fn epoch_committed(&self, _e: u64) -> bool {
@@ -425,6 +681,72 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_chunk_coming_back_is_not_relayed_again() {
+        // An epoch attestation rides 0xe5 under a block's key; settle drops it as a variant that
+        // does not match the header, so every copy from another peer used to look new and was
+        // pushed to every peer again: a relay loop across the validators.
+        let (mut g, a, b, _) = setup();
+        let d = PeerId::repeat_byte(4);
+        g.on_connected(d, PQ_WIRE_VERSION);
+        g.on_epoch_switch(2);
+        let body = chunk(1, 0, 1).encode().unwrap();
+        let (_, send) = g.on_message(&a, SIDECAR_CODE, &body, &Chain, &Yes);
+        assert_eq!(send.len(), 2, "pushed once to b and d");
+        assert_eq!(
+            g.sidecars_mut().settle(1, B256::repeat_byte(1), |_| false),
+            Some(false)
+        );
+        assert!(g.sidecars().get(1, B256::repeat_byte(1)).is_none());
+        for p in [b, d, a] {
+            let (_, send) = g.on_message(&p, SIDECAR_CODE, &body, &Chain, &Yes);
+            assert!(
+                send.is_empty(),
+                "a chunk already relayed is never pushed again"
+            );
+            g.sidecars_mut().settle(1, B256::repeat_byte(1), |_| false);
+        }
+    }
+
+    #[test]
+    fn old_epoch_chunks_are_stored_but_not_pushed() {
+        let (mut g, a, b, _) = setup();
+        g.on_epoch_switch(5);
+        let old = chunk(3, 0, 1);
+        let (o, send) = g.on_message(&a, SIDECAR_CODE, &old.encode().unwrap(), &Chain, &Yes);
+        assert!(!o.dropped && send.is_empty());
+        assert!(g.sidecars().get(3, B256::repeat_byte(1)).is_some());
+        assert!(g.relay_sidecar(&a, &[old]).is_empty());
+        let recent = chunk(4, 0, 1);
+        assert_eq!(g.relay_sidecar(&a, std::slice::from_ref(&recent)).len(), 1);
+        // and once only
+        assert!(g.relay_sidecar(&b, &[recent]).is_empty());
+    }
+
+    #[test]
+    fn relay_skips_peers_that_sent_the_chunk_and_is_budgeted() {
+        let (mut g, a, b, _) = setup();
+        let d = PeerId::repeat_byte(4);
+        g.on_connected(d, PQ_WIRE_VERSION);
+        g.on_epoch_switch(2);
+        let c = chunk(2, 0, 1);
+        g.store_awaited_sidecar(&b, c.clone());
+        let send = g.relay_sidecar(&a, &[c]);
+        assert_eq!(send.iter().map(|s| s.0).collect::<Vec<_>>(), vec![d]);
+        // a bulk push stops at the per-peer budget of one tick
+        let big = |i: u16| SidecarChunk {
+            payload: Bytes::from(vec![7u8; 100_000]),
+            ..chunk(2, i, 64)
+        };
+        let all: Vec<_> = (0..64).map(big).collect();
+        let n = g
+            .relay_sidecar(&a, &all)
+            .iter()
+            .filter(|s| s.0 == d)
+            .count();
+        assert!(n < 64 && n * 100_000 <= MAX_SIDECAR_PUSH_BYTES_PER_PEER_PER_TICK + 200);
+    }
+
+    #[test]
     fn non_pq_sessions_and_inactive_fork_ignore_pq_messages() {
         let (mut g, a, _, c) = setup();
         let body = chunk(1, 0, 1).encode().unwrap();
@@ -461,7 +783,14 @@ mod tests {
                 &Yes,
             );
         }
-        assert_eq!(g.sidecars().len(), 11);
+        // Epoch switches keep every unproven epoch, even older than 10.
+        assert_eq!(g.sidecars().len(), 16);
+        // Unproven epochs older than 10 are retained (prover outage).
+        assert_eq!(g.on_epoch_switch(20), 0);
+        assert!(g.sidecars().get(0, B256::repeat_byte(1)).is_some());
+        for e in 5..10u64 {
+            g.sidecars_mut().record_proof_commit(e, e + 1);
+        }
         assert_eq!(g.on_epoch_switch(20), 5);
         assert!(g.sidecars().get(10, B256::repeat_byte(1)).is_some());
         assert!(g.sidecars().get(9, B256::repeat_byte(1)).is_none());
@@ -669,7 +998,7 @@ mod sg_gap_tests {
     /// Models `reader.header(h).is_some()`: every hash is a stored header.
     struct AllKnown;
     impl EpochChainView for AllKnown {
-        fn active_circuit_version(&self) -> u16 {
+        fn active_circuit_version(&self, _epoch: u64) -> u16 {
             1
         }
         fn epoch_committed(&self, _e: u64) -> bool {
@@ -688,7 +1017,7 @@ mod sg_gap_tests {
     /// A node that has not imported the block yet.
     struct NotYetImported;
     impl EpochChainView for NotYetImported {
-        fn active_circuit_version(&self) -> u16 {
+        fn active_circuit_version(&self, _epoch: u64) -> u16 {
             1
         }
         fn epoch_committed(&self, _e: u64) -> bool {
@@ -868,6 +1197,105 @@ mod sg_gap_tests {
                 !o2.disconnect.contains(&relayer),
                 "honest relayer must not be disconnected for relaying two variants (block {i})"
             );
+        }
+    }
+
+    #[test]
+    fn archive_gossip_retains_sidecars_across_epoch_switches() {
+        let mut g = PqGossip::new();
+        g.set_active(true);
+        g.set_archive(true);
+        assert!(g.is_archive());
+
+        let p = PeerId::repeat_byte(0x42);
+        g.on_connected(p, PQ_WIRE_VERSION);
+
+        for epoch in 0..=14u64 {
+            let chunk = SidecarChunk {
+                epoch,
+                block_hash: h(epoch + 1),
+                scheme_id: 1,
+                chunk_index: 0,
+                chunk_count: 1,
+                payload: Bytes::from_static(b"sidecar-payload"),
+            };
+            let body = chunk.encode().unwrap();
+            g.on_epoch_switch(epoch);
+            let (out, _) = g.on_message(&p, SIDECAR_CODE, &body, &AllKnown, &NoV);
+            assert!(out.sidecar_complete);
+        }
+
+        // Advance well past K = 10: archive retains every epoch from 0..=14.
+        assert_eq!(g.on_epoch_switch(25), 0);
+        assert_eq!(g.sidecars().len(), 15);
+        assert!(g.sidecars().is_complete(0, h(1)));
+
+        // Far-future spam (> current_epoch + 1) is still dropped even on an archive node.
+        let future = SidecarChunk {
+            epoch: 27,
+            block_hash: h(99),
+            scheme_id: 1,
+            chunk_index: 0,
+            chunk_count: 1,
+            payload: Bytes::from_static(b"future"),
+        };
+        let (out, _) = g.on_message(&p, SIDECAR_CODE, &future.encode().unwrap(), &AllKnown, &NoV);
+        assert!(out.dropped);
+        assert_eq!(g.sidecars().len(), 15);
+    }
+
+    #[test]
+    fn awaited_and_originated_sidecars_never_wedge_on_peer_or_store_budget() {
+        let mut g = PqGossip::new();
+        // Tight non-archive budgets: 1 KiB per-peer, 2 KiB total store.
+        *g.sidecars_mut() = SidecarStore::with_byte_budgets(10, 1024, 2048, 1024);
+        let peer = PeerId::repeat_byte(0x50);
+        g.on_connected(peer, PQ_WIRE_VERSION);
+        g.set_active(true);
+
+        // One peer serves 16 awaited 256 B sidecars (4 KiB total: 4x peer cap, 2x store cap).
+        for i in 1..=16u64 {
+            let epoch = 18 + i / 4;
+            let hash = h(i);
+            let payload = Bytes::from(vec![u8::try_from(i).unwrap(); 256]);
+            let chunk = SidecarChunk {
+                epoch,
+                block_hash: hash,
+                scheme_id: 1,
+                chunk_index: 0,
+                chunk_count: 1,
+                payload: payload.clone(),
+            };
+            assert_eq!(
+                g.store_awaited_sidecar(&peer, chunk),
+                Some(Ok(InsertOutcome::Complete)),
+                "awaited sidecar wedged at block {i}"
+            );
+            assert_eq!(
+                g.sidecars_mut()
+                    .settle(epoch, hash, |raw| raw == payload.as_ref()),
+                Some(true),
+                "settle failed at block {i}"
+            );
+        }
+
+        // Local origination also evicts oldest settled entries instead of wedging on store cap.
+        for i in 17..=24u64 {
+            let epoch = 18 + i / 4;
+            let hash = h(i);
+            let chunk = SidecarChunk {
+                epoch,
+                block_hash: hash,
+                scheme_id: 1,
+                chunk_index: 0,
+                chunk_count: 1,
+                payload: Bytes::from(vec![u8::try_from(i).unwrap(); 256]),
+            };
+            assert!(
+                g.originate_sidecar(&chunk).is_ok(),
+                "local originate_sidecar wedged at block {i}"
+            );
+            assert!(g.sidecars().is_complete(epoch, hash));
         }
     }
 }

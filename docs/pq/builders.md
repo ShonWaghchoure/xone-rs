@@ -63,17 +63,26 @@ Next: run it on an Apothem datadir (the owner's go and a host are needed), and f
 
 ## 4. Bundlers and ERC-4337 accounts (devnet only)
 
-Devnet only. This section gives inputs for a bundler or wallet author. It does not say that any bundler supports PQ accounts, and it activates nothing. The verify gas below is a devnet placeholder, not a price for any public network ([precompile-devnet.md](precompile-devnet.md)).
+These examples cover devnet verification costs for bundlers and wallets. Check the [activation schedule](precompile-devnet.md) for the chain and block you plan to simulate. The figures do not establish public-network prices or bundler support.
 
-**Find the verify precompiles.** An account that checks a PQ signature calls a precompile from `validateUserOp`. A call to an address with no code succeeds with empty output, so a bundler must know which addresses are precompiles. A node with the `pq-devnet` feature serves `eth_getPqPrecompiles(block?)`. It returns one entry per active verify precompile: `name`, `address`, `algId`, `publicKeyBytes`, `signatureBytes`, `input` (`publicKey || signature || message`), `baseGas`, `perWordGas` and `gasIsPlaceholder`. The list comes from the same table that the executor registers on revm and on evm2. It is empty on every row without the `pq_devnet` flag (chains 50 and 51 included), and the method does not exist in a build without `pq-devnet`. `crates/xone-evm/tests/pq_verify_list.rs` and `crates/xone-rpc/tests/pq_precompiles.rs` check this.
+**Find the verify precompiles.** An account that checks a PQ signature calls a precompile from `validateUserOp`. A call to an empty address can succeed with empty output. Query [`eth_getPqPrecompiles`](../rpc/pq.md) for the simulation block and match the address and `input` layout before budgeting gas. Recheck if inclusion crosses a fork. A build without `pq-devnet` has no such method. Chains 50 and 51 return an empty list in a build with the feature.
 
-| Precompile | Address | `algId` | Key | Signature | Base gas | Gas per message word |
-| --- | --- | --- | --- | --- | --- | --- |
-| ML-DSA-65 | `0x0113` | `0x2` | 1,952 bytes | 3,309 bytes | 16,000 | 6 |
-| SLH-DSA-SHA2-128s | `0x0115` | `0x4` | 32 bytes | 7,856 bytes | 60,000 | 6 |
+The two addresses below take `publicKey || signature || message`. Use the [QNet schedule](README.md#qnet-schedule) to select the column. The first base price applies from `pqBlock` until `pqMeasuredGasBlock` takes effect. Use the second price starting at that block. A chain without the price change keeps the first price.
+
+| Precompile | Address | `algId` | Key | Signature | Base before fork | Base from fork |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| ML-DSA-65 | `0x0113` | `0x2` | 1,952 bytes | 3,309 bytes | 16,000 | 20,000 |
+| SLH-DSA-SHA2-128s | `0x0115` | `0x4` | 32 bytes | 7,856 bytes | 60,000 | 105,000 |
 
 **Size of the signature field.** The signature of a user operation is at least the signature bytes of the table: 3,309 bytes for ML-DSA-65 and 7,856 bytes for SLH-DSA-SHA2-128s. The hybrid lab account (`labs/pq/aa/contracts/PqUserOpAccount.sol`) puts a 65-byte ECDSA signature before the ML-DSA-65 signature, so its field is 3,374 bytes. An account that holds no key in storage must also carry the key in the field: add 1,952 bytes or 32 bytes. The user operation grows by the same amount in the bundle calldata.
 
-**Verify gas inside `verificationGasLimit`.** The call charges `baseGas + perWordGas * ceil(message / 32)` and never reverts for a bad signature or a wrong input length. It returns 0 in both cases. A message of 32 bytes (a user operation hash) costs 16,006 gas for ML-DSA-65 and 60,006 gas for SLH-DSA-SHA2-128s. The 116-byte message of the lab account (tag, chain id, account address, user operation hash) costs 16,024 and 60,024. These figures come from `pq_verify_list.rs`. `verificationGasLimit` must also cover the account code, the signature copy and the nonce and deposit work of the entry point. This repository does not measure that part.
+**Verify gas inside `verificationGasLimit`.** Both addresses charge `baseGas + 6 * ceil(message_bytes / 32)`. A bad signature or a short input returns 0 if the call has enough gas.
+
+| Message | ML-DSA-65 before fork | ML-DSA-65 from fork | SHA2-128s before fork | SHA2-128s from fork |
+| --- | ---: | ---: | ---: | ---: |
+| User operation hash (32 bytes, one word) | 16,006 | 20,006 | 60,006 | 105,006 |
+| Lab account (116 bytes, four words) | 16,024 | 20,024 | 60,024 | 105,024 |
+
+The lab account signs the tag, chain id, account address and user operation hash. `verificationGasLimit` must also cover the account code, the signature copy and the nonce and deposit work of the entry point. This repository does not measure that part.
 
 **What `erc7562Tracer` shows for a verify call.** `crates/xone-rpc/tests/erc7562.rs` traces a `validateUserOp`-shaped account that does a `STATICCALL` to each verify precompile and to `ECRECOVER` (`0x01`), on revm and on evm2. The two engines give equal traces. Each precompile callee is a `STATICCALL` child frame with no opcodes and no error, and one `contractSize` entry of `{"contractSize": 0, "opcode": 250}`, the same entry as the `ECRECOVER` callee. There is no `extCodeAccessInfo` entry. The trace does not mark a callee as a precompile, and an empty address gives the same entry. A bundler that applies ERC-7562 rules must exempt the addresses of `eth_getPqPrecompiles` (as it exempts `0x01`) and must not treat `contractSize` 0 as proof that the callee is a precompile. The same test shows that a verify address on a row without the flag costs no gas, so a call to an unlisted address verifies nothing.

@@ -64,6 +64,7 @@ fn header_from_json(v: &Value) -> Header {
         requests_hash: opt(v, "requestsHash", |v, k| get!(v, k)),
         block_access_list_hash: opt(v, "blockAccessListHash", |v, k| get!(v, k)),
         slot_number: opt(v, "slotNumber", qty),
+        epoch_proof_hash: None,
         layout: xone_primitives::HeaderLayout::Xdc,
         next_validators: Bytes::new(),
     }

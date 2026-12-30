@@ -116,6 +116,7 @@ fn commit(s: &mut MdbxStore<OsDir>, hashes: &mut Vec<B256>, d: StateDiff) {
             receipts: vec![],
             diff: d,
             aux: Default::default(),
+            codes: Default::default(),
         },
         None,
     )

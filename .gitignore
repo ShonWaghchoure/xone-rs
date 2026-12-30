@@ -39,6 +39,7 @@ __pycache__/
 /conformance/eest/fixtures/
 /conformance/eest/fixtures_hegota-devnet.tar.gz
 /conformance/eest/hegota/
+/conformance/eest/hegota-devnet1/
 /conformance/eest-bench/fixtures_benchmark.tar.gz
 /conformance/eest-bench/fixtures
 /conformance/ethtests/*.tar.gz

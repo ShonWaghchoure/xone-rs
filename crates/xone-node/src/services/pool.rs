@@ -2,8 +2,9 @@
 //! reset on every new head of the chain, serving the RPC `PoolApi`.
 //!
 //! Newly executable transactions are packed with [`crate::services::txgossip`] and sent to peers
-//! (`Transactions` 0x02); [`PropStats`] records the effects. The default authority is
-//! [`Authority::Syncing`] until the producer sets it.
+//! (`Transactions` 0x02); [`PropStats`] records the effects. On XDC rules the authority is the
+//! candidate set of the head, with or without a producer; while the node syncs, special transactions
+//! from peers and the RPC are refused.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -97,6 +98,10 @@ const FRAME_TX_TYPE: u8 = 6;
 const MAX_DEFERRED_FRAMES: usize = 4096;
 /// Deferred frame transactions admitted per batch, so a new import waits for one batch at most.
 const DEFERRED_FRAME_BATCH: usize = 64;
+/// A deferred frame transaction in a drain batch: the peer that sent it and its bytes.
+type DeferredFrame<'a> = (xone_net::rlpx::PeerId, &'a [u8]);
+/// Shortest gap between two warnings that the deferred frame queue dropped transactions.
+const DEFERRED_FRAME_DROP_WARN_SECS: u64 = 60;
 
 /// Held from the start to the end of a block import ([`PoolShared::block_import_guard`]).
 pub struct BlockImportGuard {
@@ -393,10 +398,19 @@ pub struct PoolShared {
     /// Block imports in progress (`BlockImportGuard`): while non-zero, frame transactions a
     /// peer gossiped wait in `deferred_frames` instead of being validated.
     imports: std::sync::atomic::AtomicUsize,
-    /// Gossiped frame transactions held back during a block import, with the sender's address.
-    deferred_frames: Mutex<std::collections::VecDeque<(Option<std::net::IpAddr>, Bytes)>>,
+    syncing: std::sync::atomic::AtomicBool,
+    /// Gossiped frame transactions held back during a block import, with the sending peer and
+    /// its address, so the drain can still score and credit that peer.
+    deferred_frames: Mutex<
+        std::collections::VecDeque<(xone_net::rlpx::PeerId, Option<std::net::IpAddr>, Bytes)>,
+    >,
     /// Deferred frame transactions dropped because the queue was full.
     deferred_frames_dropped: std::sync::atomic::AtomicU64,
+    /// Unix second of the last warning about a full deferred frame queue (0: none yet).
+    deferred_frames_drop_warned: std::sync::atomic::AtomicU64,
+    /// Permanent refusals of deferred frame transactions, per sending peer, until the chain
+    /// service takes them ([`PoolShared::take_deferred_frame_charges`]).
+    deferred_frame_charges: Mutex<HashMap<xone_net::rlpx::PeerId, usize>>,
     /// the last pending view, per head and admission generation (`pending::cached`).
     pub(super) pending: super::pending::PendingCache,
 }
@@ -489,7 +503,7 @@ struct CoreCode {
 impl xone_builder::txpool::CodeReader for CoreCode {
     fn code(&self, hash: alloy_primitives::B256) -> Option<alloy_primitives::Bytes> {
         let hist = read_hist(&self.core).ok()?;
-        xone_executor::Env::code(&*hist, hash)
+        xone_executor::Env::code(&*hist, hash).ok().flatten()
     }
 }
 
@@ -501,13 +515,18 @@ impl PoolShared {
     /// A pool with the operator's `[txpool]` limits.
     pub fn with_config(core: Arc<Core>, cfg: &Config) -> Result<Self, String> {
         let (number, _) = core.head();
-        let (gas, time, next_base) = {
+        let (gas, time, next_base, authority) = {
             let h = core.hist.read();
             let t = &h.tip().header;
-            (t.gas_limit, t.timestamp, pending_base_fee(&core.spec, t))
+            (
+                t.gas_limit,
+                t.timestamp,
+                pending_base_fee(&core.spec, t),
+                head_authority(&core.spec, &h),
+            )
         };
-        let mut pool = Pool::new(core.spec.clone(), cfg, Authority::Syncing, number, gas)
-            .map_err(|e| e.to_string())?;
+        let mut pool =
+            Pool::new(core.spec.clone(), cfg, authority, number, gas).map_err(|e| e.to_string())?;
         // the time forks of the head from the start, not from the first new block
         pool.start_at(time, next_base).map_err(|e| e.to_string())?;
         pool.set_prefix_simulator(Arc::new(CoreSim { core: core.clone() }));
@@ -542,8 +561,11 @@ impl PoolShared {
             prewarm: std::sync::atomic::AtomicBool::new(false),
             prewarm_runs: std::sync::atomic::AtomicU64::new(0),
             imports: std::sync::atomic::AtomicUsize::new(0),
+            syncing: std::sync::atomic::AtomicBool::new(false),
             deferred_frames: Mutex::new(std::collections::VecDeque::new()),
             deferred_frames_dropped: std::sync::atomic::AtomicU64::new(0),
+            deferred_frames_drop_warned: std::sync::atomic::AtomicU64::new(0),
+            deferred_frame_charges: Mutex::new(HashMap::new()),
             pending: Default::default(),
         })
     }
@@ -1153,7 +1175,10 @@ impl PoolShared {
                 .zip(decoded)
                 .filter_map(|(i, d)| {
                     if let Ok(t) = &d {
-                        if !l.permits(t.tx.from, t.tx.to) {
+                        if !l.permits(
+                            t.tx.from,
+                            t.tx.to.filter(|_| !self.core.spec.ethereum_rules),
+                        ) {
                             out[i] = Some((Err(NOT_AUTHORIZED.to_owned()), false));
                             return None;
                         }
@@ -1188,6 +1213,24 @@ impl PoolShared {
                 })
                 .unzip(),
         };
+        let (todo, decoded): (Vec<usize>, Vec<_>) =
+            if self.core.spec.ethereum_rules || origin == Origin::Internal || !self.is_syncing() {
+                (todo, decoded)
+            } else {
+                todo.into_iter()
+                    .zip(decoded)
+                    .filter_map(|(i, d)| {
+                        if let Ok(t) = &d {
+                            if t.is_special() {
+                                let e = TxError::SpecialTxNotFromSigner(t.tx.from);
+                                out[i] = Some((Err(e.to_string()), false));
+                                return None;
+                            }
+                        }
+                        Some((i, d))
+                    })
+                    .unzip()
+            };
         // The PQ signatures are verified here, with no pool lock: the cheap checks and the
         // origin's budget run under it first, and the verdicts go back in under it below.
         // A check that does not admit (`check_only`, forward-only) uses the same path and keeps
@@ -1456,7 +1499,12 @@ impl PoolShared {
 
     /// Moves the frame transactions (type `0x06`) of a gossip delivery into the deferred queue
     /// while a block import is in progress. Returns how many were held.
-    fn defer_gossiped_frames(&self, ip: Option<std::net::IpAddr>, raws: &mut Vec<Bytes>) -> usize {
+    fn defer_gossiped_frames(
+        &self,
+        peer: xone_net::rlpx::PeerId,
+        ip: Option<std::net::IpAddr>,
+        raws: &mut Vec<Bytes>,
+    ) -> usize {
         if !self.importing() || !raws.iter().any(|r| r.first() == Some(&FRAME_TX_TYPE)) {
             return 0;
         }
@@ -1472,7 +1520,7 @@ impl PoolShared {
             }
             held += 1;
             if q.len() < MAX_DEFERRED_FRAMES {
-                q.push_back((ip, r.clone()));
+                q.push_back((peer, ip, r.clone()));
             } else {
                 dropped += 1;
             }
@@ -1480,20 +1528,47 @@ impl PoolShared {
         });
         drop(q);
         if dropped > 0 {
-            self.deferred_frames_dropped
-                .fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
+            let total = self
+                .deferred_frames_dropped
+                .fetch_add(dropped, std::sync::atomic::Ordering::Relaxed)
+                + dropped;
+            // at most one warning a minute while the queue stays full
+            let now = now_unix();
+            let last = self
+                .deferred_frames_drop_warned
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(last) >= DEFERRED_FRAME_DROP_WARN_SECS
+                && self
+                    .deferred_frames_drop_warned
+                    .compare_exchange(
+                        last,
+                        now.max(1),
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                tracing::warn!(
+                    target: "xone_node::pool",
+                    dropped,
+                    total,
+                    limit = MAX_DEFERRED_FRAMES,
+                    "deferred frame transaction queue full during block import; gossiped frame transactions dropped"
+                );
+            }
         }
         held
     }
 
     /// Admits the frame transactions held back during block imports, unless another import
-    /// started meanwhile. Each keeps the verify origin of the peer that sent it.
+    /// started meanwhile. Each keeps the verify origin of the peer that sent it, and that peer
+    /// gets the same inclusion credit and permanent-refusal charge as a delivery admitted at once.
     fn admit_deferred_frames(&self) {
         loop {
             if self.importing() {
                 return;
             }
-            let batch: Vec<(Option<std::net::IpAddr>, Bytes)> = {
+            let batch: Vec<(xone_net::rlpx::PeerId, Option<std::net::IpAddr>, Bytes)> = {
                 let mut q = self
                     .deferred_frames
                     .lock()
@@ -1505,20 +1580,64 @@ impl PoolShared {
                 return;
             }
             let head = self.core.head().1;
-            let mut by_origin: Vec<(Origin, Vec<&[u8]>)> = Vec::new();
-            for (ip, raw) in &batch {
+            // grouped by verify origin, as one delivery is; each entry keeps its sender
+            let mut by_origin: Vec<(Origin, Vec<DeferredFrame<'_>>)> = Vec::new();
+            for (peer, ip, raw) in &batch {
                 let o = Self::wire_origin(*ip);
                 match by_origin.iter_mut().find(|(x, _)| *x == o) {
-                    Some((_, v)) => v.push(&raw[..]),
-                    None => by_origin.push((o, vec![&raw[..]])),
+                    Some((_, v)) => v.push((*peer, &raw[..])),
+                    None => by_origin.push((o, vec![(*peer, &raw[..])])),
                 }
             }
-            for (origin, refs) in by_origin {
+            for (origin, items) in by_origin {
+                let refs: Vec<&[u8]> = items.iter().map(|(_, r)| *r).collect();
                 let out = self.admit_from(head, &refs, false, origin);
                 let results: Vec<_> = out.iter().map(|(r, _)| r.clone()).collect();
                 self.count_rejected(&results);
+                let mut credited: Vec<(xone_net::rlpx::PeerId, Vec<B256>)> = Vec::new();
+                let mut charged: HashMap<xone_net::rlpx::PeerId, usize> = HashMap::new();
+                for ((peer, _), (res, permanent)) in items.iter().zip(&out) {
+                    if *permanent {
+                        *charged.entry(*peer).or_default() += 1;
+                    }
+                    if let Ok(h) = res {
+                        match credited.iter_mut().find(|(p, _)| p == peer) {
+                            Some((_, v)) => v.push(*h),
+                            None => credited.push((*peer, vec![*h])),
+                        }
+                    }
+                }
+                for (peer, hashes) in &credited {
+                    self.gossip_known(peer, hashes, true);
+                }
+                if !charged.is_empty() {
+                    let mut q = self
+                        .deferred_frame_charges
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for (peer, bad) in charged {
+                        *q.entry(peer).or_default() += bad;
+                    }
+                }
             }
         }
+    }
+
+    /// Permanent refusals of deferred frame transactions since the last call, per sending peer:
+    /// what the chain service charges those peers, as it charges a delivery admitted at once.
+    pub fn take_deferred_frame_charges(&self) -> Vec<(xone_net::rlpx::PeerId, usize)> {
+        self.deferred_frame_charges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .collect()
+    }
+
+    /// Deferred frame transactions dropped because the queue was full
+    /// (`xone_txpool_deferred_frames_dropped_total`).
+    pub fn deferred_frames_dropped(&self) -> u64 {
+        self.deferred_frames_dropped
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Gossiped frame transactions waiting for the end of a block import.
@@ -1541,14 +1660,14 @@ impl PoolShared {
     /// budget key.
     pub fn add_wire(
         &self,
-        _peer: &xone_net::rlpx::PeerId,
+        peer: &xone_net::rlpx::PeerId,
         ip: Option<std::net::IpAddr>,
         txs: &[Raw],
     ) -> (usize, Vec<B256>) {
         let mut raws: Vec<Bytes> = txs.iter().map(from_wire).collect();
         // While a block is imported, gossiped frame transactions wait: their validation can run
         // up to MAX_VERIFY_GAS each, and a flood of them would take CPU from the import.
-        self.defer_gossiped_frames(ip, &mut raws);
+        self.defer_gossiped_frames(*peer, ip, &mut raws);
         let refs: Vec<&[u8]> = raws.iter().map(|r| &r[..]).collect();
         let origin = Self::wire_origin(ip);
         let out = self.admit_from(self.core.head().1, &refs, false, origin);
@@ -1585,6 +1704,14 @@ impl PoolShared {
             .clone()
     }
 
+    pub fn set_syncing(&self, on: bool) {
+        self.syncing.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_syncing(&self) -> bool {
+        self.syncing.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Who may send special transactions (the producer's own sign transactions need its node to be a candidate).
     pub fn set_authority(&self, a: Authority) {
         self.lock().pool.set_authority(a);
@@ -1596,6 +1723,10 @@ impl PoolShared {
     /// The consensus encoding of a pooled transaction, if the pool still holds it.
     pub fn raw(&self, hash: &B256) -> Option<Bytes> {
         self.lock().raws.get(hash)
+    }
+
+    pub fn holds(&self, hash: &B256) -> bool {
+        self.lock().raws.contains_key(hash)
     }
 
     fn gossip_handle(&self) -> Option<Arc<super::txgossip::TxGossip>> {
@@ -1757,7 +1888,7 @@ impl PoolShared {
     }
 
     pub fn reset(&self) -> usize {
-        let (number, hash, gas, time, next_base, included) = {
+        let (number, hash, gas, time, next_base, included, authority) = {
             let h = self.core.hist.read();
             let t = h.tip();
             (
@@ -1771,6 +1902,7 @@ impl PoolShared {
                     .iter()
                     .map(|t| xone_executor::tx::tx_hash(t))
                     .collect::<Vec<_>>(),
+                head_authority(&self.core.spec, &h),
             )
         };
         let branch = self.core.take_branch();
@@ -1786,6 +1918,9 @@ impl PoolShared {
         let pool = &mut g.pool;
         // Ethereum time forks and the EIP-1559 base fee come from the head header
         pool.set_head_info(time, next_base);
+        if *pool.authority() != authority {
+            pool.set_authority(authority);
+        }
         // a pool that cannot reset keeps its transactions; the next head tries again
         let done = self.on_state(hash, |st| {
             let r = match &touched {
@@ -2281,6 +2416,14 @@ impl Service for PoolService {
     }
 }
 
+fn head_authority(spec: &xone_chainspec::ChainSpec, hist: &super::hist::HistInner) -> Authority {
+    if spec.ethereum_rules {
+        Authority::Syncing
+    } else {
+        Authority::candidates(hist.special_senders())
+    }
+}
+
 /// Under Ethereum rules, the EIP-1559 base fee of the block after `head`; `None` on XDC chains
 /// (the pool prices with the fixed tier there) and before London.
 fn pending_base_fee(
@@ -2366,5 +2509,191 @@ mod tests {
             PoolShared::wire_origin(Some(v6a)),
             PoolShared::wire_origin(Some(v6c))
         );
+    }
+
+    /// A pool on an Ethereum-rules chain with Bogota from genesis, funding the dev account.
+    fn frame_pool(tag: &str) -> Arc<PoolShared> {
+        let json = format!(
+            r#"{{"config":{{"chainId":{},"homesteadBlock":0,"eip150Block":0,"eip155Block":0,
+            "eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,
+            "istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,
+            "terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,"shanghaiTime":0,
+            "cancunTime":0,"bogotaTime":0}},
+            "nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x1c9c380",
+            "difficulty":"0x0","mixHash":"0x{}","coinbase":"0x{}","baseFeePerGas":"0x7",
+            "alloc":{{"{:?}":{{"balance":"0x3635c9adc5dea00000"}}}}}}"#,
+            crate::dev::CHAIN_ID,
+            "0".repeat(64),
+            "0".repeat(40),
+            crate::dev::DEV_ACCOUNT,
+        );
+        let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+        let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+        let dir = std::env::temp_dir().join(format!("xone-deferred-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Arc::new(Core::open(spec, &g, &dir.join("xone"), 0).unwrap());
+        Arc::new(PoolShared::new(core).unwrap())
+    }
+
+    /// A hegota-devnet-0 frame transaction of the dev account: proof frame, VERIFY, one call.
+    fn valid_frame_tx() -> Vec<u8> {
+        use xone_evm::frame::{Frame, FrameTx, Mode, Profile, APPROVE_SCOPE};
+        let key = secp256k1::SecretKey::from_secret_bytes(
+            alloy_primitives::hex::decode(crate::dev::DEV_ACCOUNT_KEY)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )
+        .unwrap();
+        let frame = |mode, flags, to, gas, data: Vec<u8>| Frame {
+            mode,
+            flags,
+            to,
+            execution_gas: gas,
+            state_gas: 0,
+            value: U256::ZERO,
+            data: data.into(),
+        };
+        let mut proof = crate::dev::DEV_ACCOUNT.into_word().to_vec();
+        proof.extend_from_slice(&[0; 32 + 65]);
+        let mut t = FrameTx {
+            chain_id: crate::dev::CHAIN_ID,
+            profile: Profile::Hegota0,
+            nonce_keys: vec![],
+            nonce_seq: 0,
+            sender: crate::dev::DEV_ACCOUNT,
+            frames: vec![
+                frame(
+                    Mode::Proof,
+                    0,
+                    Some(xone_evm::frame_claim::SECP256K1_VERIFIER),
+                    40_000,
+                    proof,
+                ),
+                frame(Mode::Verify, APPROVE_SCOPE, None, 50_000, vec![]),
+                frame(
+                    Mode::Default,
+                    0,
+                    Some(Address::repeat_byte(0x77)),
+                    30_000,
+                    vec![],
+                ),
+            ],
+            max_fee: U256::from(10u64)
+                .pow(U256::from(17))
+                .to_be_bytes_trimmed_vec()
+                .into(),
+            max_priority_fee: U256::from(10_000_000_000u64)
+                .to_be_bytes_trimmed_vec()
+                .into(),
+            blob_hashes: vec![],
+        };
+        let h = t.signature_hash();
+        let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
+            secp256k1::Message::from_digest(h.0),
+            &key,
+        );
+        let (id, rs) = sig.serialize_compact();
+        let mut d = t.frames[0].data[..64].to_vec();
+        d.push(u8::from(id));
+        d.extend_from_slice(&rs);
+        t.frames[0].data = d.into();
+        t.encode()
+    }
+
+    fn frame_gossip(pool: &PoolShared) -> Arc<super::super::txgossip::TxGossip> {
+        let (peers, _) = xone_net::peers::Peers::new(
+            xone_net::peers::Config::new("test", 1, pool.core.genesis),
+            secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap(),
+        );
+        let g = Arc::new(super::super::txgossip::TxGossip::new(
+            peers,
+            xone_net::rlpx::PeerId::repeat_byte(9),
+        ));
+        pool.set_gossip(g.clone());
+        g
+    }
+
+    /// A well-formed type 0x06 transaction above the pool's size limit: refused for good
+    /// (`Oversized`). `tag` makes each one distinct.
+    fn invalid_frame(tag: u8) -> Raw {
+        let raw = valid_frame_tx();
+        let mut t = xone_evm::frame::FrameTx::decode(&raw[1..]).unwrap();
+        t.frames[2].data = vec![tag; 140 * 1024].into();
+        Raw(Bytes::from(t.encode()))
+    }
+
+    #[test]
+    fn a_deferred_invalid_frame_tx_charges_its_sending_peer() {
+        let pool = frame_pool("invalid");
+        let peer = xone_net::rlpx::PeerId::repeat_byte(0x11);
+        let other = xone_net::rlpx::PeerId::repeat_byte(0x22);
+        let ip = Some("192.0.2.7".parse().unwrap());
+        // the same item admitted at once is a permanent refusal
+        let (bad_now, _) = pool.add_wire(&peer, ip, &[invalid_frame(1)]);
+        assert_eq!(bad_now, 1, "an invalid frame tx is refused for good");
+
+        let guard = pool.block_import_guard();
+        let (bad, admitted) = pool.add_wire(&other, ip, &[invalid_frame(2)]);
+        assert_eq!((bad, admitted.len()), (0, 0), "held back, not judged yet");
+        assert!(pool.take_deferred_frame_charges().is_empty());
+        drop(guard);
+        assert_eq!(pool.deferred_frames_len(), 0);
+        assert_eq!(
+            pool.take_deferred_frame_charges(),
+            vec![(other, 1)],
+            "the drain charges the peer that sent the deferred frame tx"
+        );
+        assert!(pool.take_deferred_frame_charges().is_empty(), "taken once");
+    }
+
+    #[test]
+    fn a_deferred_valid_frame_tx_credits_its_sending_peer() {
+        let pool = frame_pool("valid");
+        let g = frame_gossip(&pool);
+        let peer = xone_net::rlpx::PeerId::repeat_byte(0x33);
+        let raw = valid_frame_tx();
+        let hash = xone_executor::tx::tx_hash(&raw);
+        let guard = pool.block_import_guard();
+        pool.add_wire(&peer, None, &[Raw(Bytes::from(raw.clone()))]);
+        assert_eq!(pool.deferred_frames_len(), 1);
+        assert_eq!(g.first_sender(&hash), None);
+        drop(guard);
+        assert_eq!(pool.deferred_frames_len(), 0);
+        let direct = pool.add_raws(&[raw.as_slice()]);
+        assert!(
+            pool.take_deferred_frame_charges().is_empty(),
+            "a valid frame tx charges nobody: {direct:?}"
+        );
+        assert_eq!(
+            g.first_sender(&hash),
+            Some(peer),
+            "the drain credits the peer that delivered the deferred frame tx"
+        );
+    }
+
+    #[test]
+    fn deferred_frame_overflow_is_counted_and_exported() {
+        let pool = frame_pool("overflow");
+        let peer = xone_net::rlpx::PeerId::repeat_byte(0x44);
+        let guard = pool.block_import_guard();
+        let batch: Vec<Raw> = (0..=MAX_DEFERRED_FRAMES)
+            .map(|i| Raw(Bytes::from(vec![0x06, 0xc2, 0x82, (i >> 8) as u8, i as u8])))
+            .collect();
+        pool.add_wire(&peer, None, &batch);
+        assert_eq!(pool.deferred_frames_len(), MAX_DEFERRED_FRAMES);
+        assert_eq!(pool.deferred_frames_dropped(), 1);
+        drop(guard);
+
+        let s = crate::observe::metrics::Snapshot {
+            txpool_deferred_frames_dropped: pool.deferred_frames_dropped(),
+            ..Default::default()
+        };
+        let text = crate::observe::metrics::encode(&s);
+        assert!(
+            text.contains("xone_txpool_deferred_frames_dropped_total 1\n"),
+            "the drop counter is exported"
+        );
+        assert!(text.contains("# TYPE xone_txpool_deferred_frames_dropped_total counter"));
     }
 }

@@ -3,6 +3,7 @@
 //!
 //! The fork-id rows are copied from go-ethereum `core/forkid/forkid_test.go` (`TestCreation`) at
 //! commit `1223cf3a08` (2026-10-23): (head block, head time, fork hash, next fork).
+//! Mainnet Amsterdam rows match besu-eth/besu#12351 and eth-clients/mainnet#20.
 //! Hoodi Amsterdam rows match geth #36247 and Besu #12058 (merged). A wrong value here would
 //! split the node from its network at that fork.
 //! Attribution (go-ethereum Authors, LGPL-3.0-or-later; values only, no code): /NOTICE.
@@ -47,8 +48,10 @@ const MAINNET: &[(u64, u64, u32, u64)] = &[
     (30000000, 1765290070, 0x5167e2a6, 1765290071), // Last Osaka block
     (30000000, 1765290071, 0xcba2a1c0, 1767747671), // First BPO1 block
     (30000000, 1767747670, 0xcba2a1c0, 1767747671), // Last BPO1 block
-    (30000000, 1767747671, 0x07c9462e, 0), // First BPO2 block
-    (50000000, 2000000000, 0x07c9462e, 0), // Future BPO2 block
+    (30000000, 1767747671, 0x07c9462e, 1800974423), // First BPO2 block
+    (30000000, 1800974422, 0x07c9462e, 1800974423), // Last BPO2 block
+    (30000000, 1800974423, 0xb58019c7, 0), // First Amsterdam block
+    (50000000, 2000000000, 0xb58019c7, 0), // Future Amsterdam block
 ];
 
 const SEPOLIA: &[(u64, u64, u32, u64)] = &[
@@ -161,13 +164,13 @@ fn blob_parameters_of_each_fork_on_each_network() {
                 );
             }
         }
-        if net == EthereumNetwork::Hoodi {
-            let amsterdam = spec.time_fork("amsterdam").expect("hoodi amsterdam");
-            assert_eq!(
-                active_blob_schedule(info, amsterdam),
-                info.blob_schedule.get("bpo2"),
-                "hoodi amsterdam keeps the BPO2 blob schedule"
-            );
-        }
+        let amsterdam = spec.time_fork("amsterdam").expect("amsterdam");
+        assert!(!info.blob_schedule.contains_key("amsterdam"));
+        assert_eq!(
+            active_blob_schedule(info, amsterdam),
+            info.blob_schedule.get("bpo2"),
+            "{} Amsterdam keeps the BPO2 blob schedule",
+            net.name()
+        );
     }
 }

@@ -593,6 +593,46 @@ fn minisign_signed_sums_stage_and_other_key_tampered_or_missing_minisign_are_ref
     let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(plan["status"], json!("staged"));
 
+    // a signature by the 2026 v2 key is accepted too
+    let _ = fs::remove_dir_all(&dd);
+    let v2 = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../keys/xone-release-2026-v2.minisign.pub"),
+    )
+    .unwrap();
+    let v2 = v2.lines().last().unwrap().to_owned();
+    assert_ne!(v2, pinned, "the 2026 v2 key must differ from the primary");
+    assert_ne!(v2, legacy, "the 2026 v2 key must differ from the first key");
+    sign(&v2);
+    let out = prepare(&path, &["--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // a signature by the 2026 v3 key (E5AFAF5A3CE3E869) is accepted too
+    let _ = fs::remove_dir_all(&dd);
+    let v3 = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../keys/xone-release-2026-v3.minisign.pub"),
+    )
+    .unwrap();
+    assert!(v3.starts_with("untrusted comment: minisign public key E5AFAF5A3CE3E869"));
+    let v3 = v3.lines().last().unwrap().to_owned();
+    assert_eq!(
+        v3,
+        "RWRp6OM8Wq+v5c44KCm1Nu3l0Xf4+nRcAlQukxFbESdvM7I2gejekzAc"
+    );
+    assert_ne!(v3, pinned, "the 2026 v3 key must differ from the primary");
+    assert_ne!(v3, legacy, "the 2026 v3 key must differ from the first key");
+    assert_ne!(v3, v2, "the 2026 v3 key must differ from the 2026 v2 key");
+    sign(&v3);
+    let out = prepare(&path, &["--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
     // a signature by the first key (v0.2.13 and earlier) is accepted too
     let _ = fs::remove_dir_all(&dd);
     sign(&legacy);

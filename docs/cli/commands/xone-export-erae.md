@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Write blocks of the datadir of an Ethereum network (--chain) as EraE noproofs files (.ere), one per 8192 blocks, into a directory, including post-merge history. Also writes checksums_sha256.txt.
+Write blocks of the datadir of an Ethereum network (--chain) or an XDC network as EraE noproofs files (.ere), one per 8192 blocks, into a directory, including post-merge history. Also writes checksums_sha256.txt.
 
 Usage: xone export-erae [OPTIONS] <dir>
 

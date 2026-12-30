@@ -21,7 +21,11 @@ const SIGNERS: &str = "0x0000000000000000000000000000000000000089";
 
 /// The raw HTTP body of one `eth_getLogs`: kept as text, so equality is byte equality.
 fn raw(port: u16, params: Value) -> String {
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_getLogs", "params": params});
+    call(port, "eth_getLogs", params)
+}
+
+fn call(port: u16, method: &str, params: Value) -> String {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     let body = body.to_string();
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     write!(
@@ -61,6 +65,9 @@ fn kept_address_logs_survive_the_prune_byte_for_byte() {
     let before = raw(http, kept.clone());
     let logs: Value = serde_json::from_str::<Value>(&before).unwrap()["result"].clone();
     assert!(!logs.as_array().unwrap().is_empty(), "{before}");
+    // the last log: its transaction has one before it in the block, so gas used needs the row
+    let kept_tx = json!([logs.as_array().unwrap().last().unwrap()["transactionHash"]]);
+    let receipt = call(http, "eth_getTransactionReceipt", kept_tx.clone());
 
     // as `prune_history` does once a window passes: store rows first, then the memory copy
     built
@@ -76,6 +83,8 @@ fn kept_address_logs_survive_the_prune_byte_for_byte() {
         "unfiltered below the floor: {probe}"
     );
     assert_eq!(raw(http, kept), before);
+    // the body is still held, so the kept receipt is served as before
+    assert_eq!(call(http, "eth_getTransactionReceipt", kept_tx), receipt);
     let other = raw(
         http,
         json!([{"fromBlock": "0x1", "toBlock": "0x14", "address": "0x00000000000000000000000000000000000000aa"}]),

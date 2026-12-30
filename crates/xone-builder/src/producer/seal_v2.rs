@@ -9,7 +9,7 @@
 
 use alloy_primitives::{Address, U256};
 use xone_consensus::{
-    unit::{Sealer, UnitError},
+    unit::{Sealer, SigningMode, UnitError},
     v2::safety::{Intent, Kind},
 };
 use xone_primitives::{ExtraFieldsV2, Header, QuorumCert};
@@ -93,24 +93,38 @@ pub fn prepare(p: &Prepare<'_>) -> Result<Header, Error> {
 /// `bind_bal` is the chain's `balSealBlock` rule for this block (`V2::is_bal_seal`): the digest then
 /// binds the block access list hash (geth xdc.24 `sealHash`).
 pub fn seal<S: Sealer>(
-    mut h: Header,
+    h: Header,
     round: u64,
     unit: &mut S,
     bind_bal: bool,
+    mode: SigningMode,
 ) -> Result<Header, Error> {
     let digest = h.v2_sig_hash_with(bind_bal);
+    seal_digest(h, round, unit, digest, mode)
+}
+
+/// [`seal`] over a given `digest` (the v0.6 seal that also binds the epoch proof hash). `mode` is
+/// the signing family of the block's epoch.
+pub fn seal_digest<S: Sealer>(
+    mut h: Header,
+    round: u64,
+    unit: &mut S,
+    digest: alloy_primitives::B256,
+    mode: SigningMode,
+) -> Result<Header, Error> {
     // a hybrid unit (devnet only) signs `SealV2` over the seal hash; any other signs as before
     let sig = unit.sign_payload(
         Intent::new(Kind::Propose, round, digest),
         digest.as_slice(),
         None,
+        mode,
     )?;
     h.validator = sig.bytes;
     Ok(h)
 }
 
 /// Lab only (`pq-profiles-lab`): the proposal under a post-quantum signature profile. As [`seal`], with
-/// the gap of the header's epoch (`v2::profile::seal_gap`), so the unit signs the typed action the
+/// the gap of the header's epoch (`v2::epoch_switch::seal_gap`), so the unit signs the typed action the
 /// verifier rebuilds. A unit without a profile signs as [`seal`] does.
 #[cfg(feature = "pq-profiles-lab")]
 pub fn seal_profiled<S: Sealer>(
@@ -130,6 +144,7 @@ pub fn seal_profiled<S: Sealer>(
         },
         digest.as_slice(),
         None,
+        SigningMode::Classical,
     )?;
     h.validator = sig.bytes;
     Ok(h)

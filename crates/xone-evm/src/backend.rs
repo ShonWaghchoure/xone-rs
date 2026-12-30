@@ -7,5 +7,5 @@
 // Only the modules the remaining callers use; new callers use [`crate::api`] instead.
 pub use revm::{
     bytecode, context, context_interface, database, database_interface, handler, inspector,
-    interpreter, primitives, state, Database, InspectEvm, MainBuilder, MainContext,
+    interpreter, primitives, state, Database, DatabaseCommit, InspectEvm, MainBuilder, MainContext,
 };

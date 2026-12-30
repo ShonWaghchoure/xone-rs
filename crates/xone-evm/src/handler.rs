@@ -37,8 +37,8 @@ use revm::{
         Transaction,
     },
     handler::{
-        instructions::EthInstructions, pre_execution, EthFrame, EvmTr, FrameResult, Handler,
-        ItemOrResult,
+        instructions::EthInstructions, post_execution, pre_execution, EthFrame, EvmTr, FrameResult,
+        Handler, ItemOrResult,
     },
     interpreter::{
         interpreter::EthInterpreter, interpreter_action::FrameInit, CallInputs, CallScheme,
@@ -95,6 +95,8 @@ pub enum XdcTxError {
     Invalid(#[from] InvalidTransaction),
     #[error("balance credit above the legal bound: {0}")]
     WideBalance(#[from] WideBalanceError),
+    #[error("refund counter below zero")]
+    RefundBelowZero,
 }
 
 pub type XdcError<DB> = EVMError<<DB as Database>::Error, XdcTxError>;
@@ -224,9 +226,17 @@ pub fn instructions<DB: Database + StorageProbe>(
         t[usize::from(DELEGATECALL)] = In::new(d::call::<DELEGATECALL, DB>);
         t[usize::from(STATICCALL)] = In::new(d::call::<STATICCALL, DB>);
     }
+    if r.hegota_devnet1 {
+        i.insert_instruction(
+            crate::vouch::OPCODE,
+            revm::interpreter::Instruction::new(crate::vouch::instruction::<DB>),
+            crate::vouch::GAS,
+        );
+    }
+    let initcode_deposit = r.hegota_devnet1;
     if r.bogota {
-        // 0xFF stays Amsterdam's SELFDESTRUCT: EELS 58942c65 dropped EIP-4758 SENDALL and EIP-8298
-        // SETCODEFROM, so no Bogota opcode replaces it.
+        // 0xFF keeps Amsterdam's SELFDESTRUCT instruction: on hegota-devnet-1 the journal makes it
+        // EIP-4758 SENDALL
         // EIP-8141 frame opcodes, and the state-gas charging ones without spill in frames
         use crate::frame_ops as f;
         use revm::bytecode::opcode::{CREATE, CREATE2, SSTORE};
@@ -241,6 +251,15 @@ pub fn instructions<DB: Database + StorageProbe>(
         for (op, func) in frame_opcodes::<DB>() {
             i.insert_instruction(op, func.map_or_else(In::unknown, In::new), 0);
         }
+    }
+    if initcode_deposit {
+        use crate::self_delegate::ending;
+        use revm::bytecode::opcode::{RETURN, SELFDESTRUCT, STOP};
+        use revm::interpreter::Instruction as In;
+        let t = i.instruction_table_mut();
+        t[usize::from(STOP)] = In::new(ending::<STOP, DB>);
+        t[usize::from(RETURN)] = In::new(ending::<RETURN, DB>);
+        t[usize::from(SELFDESTRUCT)] = In::new(ending::<SELFDESTRUCT, DB>);
     }
     i
 }
@@ -289,6 +308,8 @@ pub fn build_evm_with_rules<DB: Database + StorageProbe>(
     ctx.cfg = r.cfg();
     ctx.block = r.block_env(block);
     ctx.journaled_state.eip7610 = r.ethereum_rules;
+    ctx.journaled_state.vouches = r.hegota_devnet1.then(Default::default);
+    ctx.journaled_state.sendall = r.hegota_devnet1;
     ctx.journaled_state.wide_balance_fix = r.wide_balance_fix;
     let precompiles = XdcPrecompiles::new(&crate::precompiles::row(spec, &r, block.number))
         .with_claim_only(r.proof_frames)
@@ -360,6 +381,8 @@ where
                 }
                 ItemOrResult::Result(r) => r,
             };
+            let mut result = result;
+            crate::self_delegate::deposit_created(evm.ctx().journal_mut(), &mut result);
             if let Some(r) = evm.frame_return_result(result)? {
                 // EIP-7851: the transaction's frame ended; write its pending indicators
                 crate::self_delegate::write_pending(evm.ctx().journal_mut(), &r)?;
@@ -424,9 +447,12 @@ impl<DB: Database + StorageProbe, I> Handler for XdcHandler<DB, I> {
     /// (`preCheck`; the executor runs that check before it sets the token price) and never the
     /// token price, so the base-fee comparison runs against zero here too.
     fn validate_env(&self, evm: &mut Self::Evm) -> Result<(), Self::Error> {
-        let priced = evm.ctx_ref().chain().rules.header_has_basefee;
+        let rules = &evm.ctx_ref().chain().rules;
+        let priced = rules.header_has_basefee;
+        let special =
+            !rules.ethereum_rules && is_special_tx(evm.ctx_ref().tx().kind().to().copied());
         let token_call = evm.ctx_ref().chain().token_fee.is_some();
-        if priced && !token_call && !is_special_tx(evm.ctx_ref().tx().kind().to().copied()) {
+        if priced && !token_call && !special {
             return revm::handler::validation::validate_env(evm.ctx());
         }
         let basefee = std::mem::take(&mut evm.ctx().block.basefee);
@@ -629,12 +655,27 @@ impl<DB: Database + StorageProbe, I> Handler for XdcHandler<DB, I> {
                 }
                 ItemOrResult::Result(r) => r,
             };
+            let mut result = result;
+            crate::self_delegate::deposit_created(evm.ctx().journal_mut(), &mut result);
             if let Some(r) = evm.frame_return_result(result)? {
                 // EIP-7851: the transaction's frame ended; write its pending indicators
                 crate::self_delegate::write_pending(evm.ctx().journal_mut(), &r)?;
                 return Ok(r);
             }
         }
+    }
+
+    fn refund(
+        &self,
+        evm: &mut Self::Evm,
+        exec: &mut FrameResult,
+        eip7702_refund: i64,
+    ) -> Result<(), Self::Error> {
+        if exec.gas().refunded().saturating_add(eip7702_refund) < 0 {
+            return Err(EVMError::Transaction(XdcTxError::RefundBelowZero));
+        }
+        post_execution::refund(evm.ctx().cfg().gas_params(), exec.gas_mut(), eip7702_refund);
+        Ok(())
     }
 
     fn reimburse_caller(

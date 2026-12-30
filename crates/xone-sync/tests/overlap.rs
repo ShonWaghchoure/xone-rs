@@ -484,6 +484,9 @@ fn disk_state_import_rows_equal_the_rebuilt_rows() {
             w.put(t, &k, &v).unwrap();
         }
     }
+    // the scratch rows are of the datadir's layout
+    let schema = rd.get(T::Meta, b"schema").unwrap().unwrap();
+    w.put(T::Meta, b"schema", &schema).unwrap();
     w.commit().unwrap();
     drop(rd);
     let root = xone_sync::mdbx::trierows::rebuild_parallel(&tmp, 2).unwrap();
@@ -539,4 +542,501 @@ fn a_proof_below_the_retained_window_is_outside_the_window() {
         .is_some());
     drop(d);
     let _ = std::fs::remove_dir_all(dd);
+}
+
+/// Imports `bs` on the disk state the way `import_run` does with overlap: each block is prepared
+/// while the block before it commits, then that commit is flushed and the prepared block handed off.
+fn import_overlapped_disk_open<D: xone_db::segments::SegDir + Send + Sync + 'static>(
+    c: &Chain<MdbxStore<D>, XdcExecutor, Accept>,
+    bs: &[Block],
+) -> Result<(), String>
+where
+    D::File: Sync,
+{
+    let mut it = bs.iter().cloned();
+    if let Some(b) = it.next() {
+        c.insert_open(b, u64::MAX).map_err(|e| e.to_string())?;
+    }
+    for b in it {
+        let p = c.prepare_open(b, u64::MAX);
+        c.flush_pipeline().map_err(|e| e.to_string())?;
+        let p = p.map_err(|e| e.to_string())?;
+        c.commit_prepared(p).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn import_overlapped_disk<D: xone_db::segments::SegDir + Send + Sync + 'static>(
+    c: &Chain<MdbxStore<D>, XdcExecutor, Accept>,
+    bs: &[Block],
+) -> Result<(), String>
+where
+    D::File: Sync,
+{
+    import_overlapped_disk_open(c, bs)?;
+    c.flush_pipeline().map_err(|e| e.to_string())
+}
+
+fn import_sequential_disk<D: xone_db::segments::SegDir + Send + Sync + 'static>(
+    c: &Chain<MdbxStore<D>, XdcExecutor, Accept>,
+    bs: &[Block],
+) -> Result<(), String>
+where
+    D::File: Sync,
+{
+    for b in bs {
+        c.insert_open(b.clone(), u64::MAX)
+            .map_err(|e| e.to_string())?;
+        c.flush_pipeline().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn reopen_disk(dir: &Path) -> MdbxStore<OsDir> {
+    MdbxStore::open(
+        &dir.join("chain.mdbx"),
+        OsDir::open(dir).unwrap(),
+        Config {
+            retention: 128,
+            per_file: 1_000,
+            max_chunk_bytes: 0,
+            preimages: Default::default(),
+            readahead: Default::default(),
+            group_commit: Some(std::time::Duration::from_secs(1)),
+            disk_state: true,
+            cache_mb: 64,
+            trie_cache_mb: 0,
+            geometry: Default::default(),
+        },
+    )
+    .unwrap()
+}
+
+/// On the disk state an invalid block (a body that does not match its header) whose parent is still committing is
+/// refused with the error the sequential import gives, is not stored, and the next valid blocks
+/// extend the same head as the sequential import.
+#[test]
+fn an_invalid_block_over_an_in_flight_parent_on_the_disk_state_is_refused_as_sequential() {
+    let bs = blocks();
+    // a block with transactions, with its last transaction dropped: its body does not match its header
+    let bad_at = (900..bs.len())
+        .find(|i| !bs[*i].body.transactions.is_empty())
+        .unwrap();
+    let mut body = bs[bad_at].body.clone();
+    body.transactions.pop();
+    let bad = Block::new(bs[bad_at].header.clone(), body);
+    let run = |overlap: bool, tag: &str| {
+        let (c, dir) = chain(tag, true);
+        c.set_overlap(overlap);
+        let err;
+        if overlap {
+            import_overlapped_disk_open(&c, &bs[..bad_at]).unwrap();
+            // the parent of `bad` is in flight: prepare it before the flush
+            let p = c.prepare_open(bad.clone(), u64::MAX);
+            c.flush_pipeline().unwrap();
+            err = match p.and_then(|p| c.commit_prepared(p)) {
+                Ok(o) => panic!("invalid block accepted: {o:?}"),
+                Err(e) => Some(e.to_string()),
+            };
+        } else {
+            import_sequential_disk(&c, &bs[..bad_at]).unwrap();
+            err = Some(
+                c.insert_open(bad.clone(), u64::MAX)
+                    .expect_err("invalid block accepted")
+                    .to_string(),
+            );
+            c.flush_pipeline().unwrap();
+        }
+        let head = c.head();
+        if overlap {
+            import_overlapped_disk(&c, &bs[bad_at..bad_at + 50]).unwrap();
+        } else {
+            import_sequential_disk(&c, &bs[bad_at..bad_at + 50]).unwrap();
+        }
+        let end = c.head();
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+        (err, head, end)
+    };
+    let seq = run(false, "dbad-seq");
+    let ov = run(true, "dbad-ov");
+    assert!(
+        seq.0.as_deref().unwrap().contains("transaction root"),
+        "{:?}",
+        seq.0
+    );
+    assert_eq!(seq.0, ov.0, "same refusal");
+    assert_eq!(seq.1, ov.1, "same head after the refusal");
+    assert_eq!(seq.2, ov.2, "same head after the blocks that follow");
+    assert_eq!(seq.2 .0, bs[bad_at + 49].number());
+}
+
+/// On the disk state a rewind (`set_head`) and a re-import over blocks imported with overlap end
+/// on the head, records and receipts of the sequential run, and a restart after the rewind opens
+/// on that head with its trie rows.
+#[test]
+fn a_rewind_and_restart_after_an_overlapped_disk_run_match_the_sequential_run() {
+    let bs = blocks();
+    let back = bs[bs.len() - 40].number();
+    let heads = |overlap: bool, tag: &str| {
+        let (c, dir) = chain(tag, true);
+        c.set_overlap(overlap);
+        if overlap {
+            // Leave the last block in flight so set_head flushes an active overlapped commit.
+            import_overlapped_disk_open(&c, &bs).unwrap();
+        } else {
+            import_sequential_disk(&c, &bs).unwrap();
+        }
+        c.set_head(back).unwrap();
+        let rewound = c.head();
+        drop(c);
+        // Restart on the rewound store, restore the executor context, and re-import the tail.
+        let store = reopen_disk(&dir);
+        assert_eq!(store.head(), rewound, "reopened head after rewind");
+        let exec = XdcExecutor::restore(NET, &store).unwrap();
+        let c = Chain::new(NET.spec(), store, exec, accept as Accept);
+        c.set_overlap(overlap);
+        if overlap {
+            import_overlapped_disk(&c, &bs[bs.len() - 39..]).unwrap();
+        } else {
+            import_sequential_disk(&c, &bs[bs.len() - 39..]).unwrap();
+        }
+        let end = c.head();
+        drop(c);
+        // Restart again after the re-import: head must match end.
+        let store = reopen_disk(&dir);
+        let reopened = store.head();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        (rewound, end, reopened)
+    };
+    let seq = heads(false, "drew-seq");
+    let ov = heads(true, "drew-ov");
+    assert_eq!(seq.0, ov.0, "same head after the rewind");
+    assert_eq!(seq.0 .0, back);
+    assert_eq!(seq.1, ov.1, "same head after the re-import");
+    assert_eq!(seq.2, ov.2, "same head after the restart");
+    assert_eq!(ov.2, ov.1);
+}
+
+/// A fresh disk-state chain in a directory of its own.
+fn disk_chain_in(dir: &Path) -> Chain<MdbxStore<OsDir>, XdcExecutor, Accept> {
+    let mut store = MdbxStore::open(
+        &dir.join("chain.mdbx"),
+        OsDir::open(dir).unwrap(),
+        Config {
+            retention: 128,
+            per_file: 1_000,
+            max_chunk_bytes: 0,
+            preimages: Default::default(),
+            readahead: Default::default(),
+            group_commit: Some(std::time::Duration::from_secs(1)),
+            disk_state: true,
+            cache_mb: 64,
+            trie_cache_mb: 16,
+            geometry: Default::default(),
+        },
+    )
+    .unwrap();
+    let (g, flat, _) = genesis(NET).unwrap();
+    store.init_anchor(g, flat).unwrap();
+    Chain::new(
+        NET.spec(),
+        store,
+        XdcExecutor::new(NET).unwrap(),
+        accept as Accept,
+    )
+}
+
+/// On the disk state, while the commit of block `N` cannot write (another writer holds the
+/// database's write transaction), block `N+1` is prepared over `N`: it executes on the pinned
+/// snapshot of the committed tables plus `N`'s diff, and its state root is computed on a scratch
+/// copy of the head trie, so the head trie holds `N`'s diff and not `N+1`'s while `N` is in flight.
+#[test]
+fn a_disk_block_over_a_parent_held_in_flight_reads_the_pinned_snapshot_and_leaves_the_head_trie() {
+    let bs = blocks();
+    let dir = tempfile::tempdir().unwrap();
+    let seq_dir = tempfile::tempdir().unwrap();
+    // the diffs of the sequential run, to look for them among the held diffs
+    let seq = disk_chain_in(seq_dir.path());
+    for b in &bs[..1200] {
+        seq.insert_open(b.clone(), u64::MAX).unwrap();
+        seq.flush_pipeline().unwrap();
+    }
+    let diffs: Vec<_> = seq.with_store(|s| {
+        bs[..1200]
+            .iter()
+            .map(|b| s.record(b.hash()).unwrap().diff)
+            .collect()
+    });
+    drop(seq);
+    // a block that changes accounts, whose child also does, with a different diff
+    let n = (1..1198)
+        .find(|i| {
+            !diffs[*i].accounts.is_empty()
+                && !diffs[*i + 1].accounts.is_empty()
+                && diffs[*i] != diffs[*i + 1]
+        })
+        .unwrap();
+
+    let ov = disk_chain_in(dir.path());
+    ov.set_overlap(true);
+    import_overlapped_disk(&ov, &bs[..n]).unwrap();
+    let env = ov.with_store(|s| s.env());
+    // the database's one write transaction: the commit of block 21 waits for it
+    let held = env.write().unwrap();
+    ov.insert_open(bs[n].clone(), u64::MAX).unwrap();
+    let pinned_before = ov.overlap_pinned();
+    let p = ov.prepare_open(bs[n + 1].clone(), u64::MAX).unwrap();
+    assert_eq!(
+        ov.overlap_pinned(),
+        pinned_before + 1,
+        "block 22 was prepared on the pinned snapshot while block 21 could not commit"
+    );
+    assert_eq!(
+        ov.head().1,
+        bs[n - 1].hash(),
+        "block 21 is still in flight: the head is block 20"
+    );
+    ov.with_store(|s| {
+        assert!(
+            s.head_holds_diff(&diffs[n]),
+            "the head trie holds the diff of block 21, the block in flight"
+        );
+        assert!(
+            !s.head_holds_diff(&diffs[n + 1]),
+            "the head trie does not hold the diff of block 22, rooted on a scratch copy"
+        );
+    });
+    drop(held);
+    ov.flush_pipeline().unwrap();
+    ov.commit_prepared(p).unwrap();
+    ov.flush_pipeline().unwrap();
+    import_overlapped_disk(&ov, &bs[n + 2..n + 20]).unwrap();
+    assert_eq!(ov.head().1, bs[n + 19].hash());
+    assert_eq!(ov.overlap_stats().1, 0, "no overlapped block runs again");
+    ov.with_store(|s| {
+        // older records keep no diff once they leave the retained window
+        for b in &bs[n..n + 20] {
+            assert_eq!(
+                s.record(b.hash()).unwrap().diff,
+                diffs[b.number() as usize - 1],
+                "block {}",
+                b.number()
+            );
+        }
+    });
+}
+
+/// An `OsDir` whose kill point `K15` (the commit of a block) fails with an I/O error while armed.
+struct FailCommit(OsDir, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl xone_db::segments::SegDir for FailCommit {
+    type File = <OsDir as xone_db::segments::SegDir>::File;
+    fn create(&self, name: &str) -> std::io::Result<Self::File> {
+        xone_db::segments::SegDir::create(&self.0, name)
+    }
+    fn open(&self, name: &str) -> std::io::Result<Option<Self::File>> {
+        xone_db::segments::SegDir::open(&self.0, name)
+    }
+    fn list(&self, dir: &str) -> std::io::Result<Vec<String>> {
+        xone_db::segments::SegDir::list(&self.0, dir)
+    }
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        xone_db::segments::SegDir::rename(&self.0, from, to)
+    }
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        xone_db::segments::SegDir::remove(&self.0, name)
+    }
+    fn sync(&self, dir: &str) -> std::io::Result<()> {
+        xone_db::segments::SegDir::sync(&self.0, dir)
+    }
+    fn boot_id(&self) -> String {
+        "test-boot".into()
+    }
+    fn probe(&self, point: &'static str) -> Option<xone_db::segments::Probe> {
+        (point == "K15" && self.1.swap(false, std::sync::atomic::Ordering::SeqCst))
+            .then_some(xone_db::segments::Probe::Io)
+    }
+}
+
+fn disk_chain_failing(
+    dir: &Path,
+    fail: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Chain<MdbxStore<FailCommit>, XdcExecutor, Accept> {
+    let mut store = MdbxStore::open(
+        &dir.join("chain.mdbx"),
+        FailCommit(OsDir::open(dir).unwrap(), fail.clone()),
+        Config {
+            retention: 128,
+            per_file: 1_000,
+            max_chunk_bytes: 0,
+            preimages: Default::default(),
+            readahead: Default::default(),
+            group_commit: Some(std::time::Duration::from_secs(1)),
+            disk_state: true,
+            cache_mb: 64,
+            trie_cache_mb: 16,
+            geometry: Default::default(),
+        },
+    )
+    .unwrap();
+    let (g, flat, _) = genesis(NET).unwrap();
+    store.init_anchor(g, flat).unwrap();
+    Chain::new(
+        NET.spec(),
+        store,
+        XdcExecutor::new(NET).unwrap(),
+        accept as Accept,
+    )
+}
+
+/// On the disk state with overlap, a commit that fails is reported at the flush, the blocks after
+/// it are not published past it, and a restart opens the last published head with its trie rows;
+/// the re-import from there ends on the head and records of the sequential run.
+#[test]
+fn a_failed_commit_on_the_disk_state_with_overlap_is_reported_and_the_restart_recovers() {
+    let bs = blocks();
+    let seq_dir = tempfile::tempdir().unwrap();
+    let seq = disk_chain_in(seq_dir.path());
+    import_sequential_disk(&seq, &bs[..60]).unwrap();
+    let seq_head = seq.head();
+    let seq_diffs: Vec<_> = seq.with_store(|s| {
+        bs[..60]
+            .iter()
+            .map(|b| s.record(b.hash()).unwrap().diff)
+            .collect()
+    });
+    drop(seq);
+
+    let dir = tempfile::tempdir().unwrap();
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ov = disk_chain_failing(dir.path(), &fail);
+    ov.set_overlap(true);
+    import_overlapped_disk(&ov, &bs[..30]).unwrap();
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    // block 31's commit fails; block 32 may be prepared over it before the failure is collected
+    let mut failed = ov
+        .insert_open(bs[30].clone(), u64::MAX)
+        .err()
+        .map(|e| e.to_string());
+    if failed.is_none() {
+        let p = ov.prepare_open(bs[31].clone(), u64::MAX);
+        failed = ov.flush_pipeline().err().map(|e| e.to_string());
+        if failed.is_none() {
+            failed = p.err().map(|e| e.to_string());
+        }
+    }
+    if failed.is_none() {
+        failed = ov.flush_pipeline().err().map(|e| e.to_string());
+    }
+    assert!(failed.is_some(), "the failed commit was not reported");
+    let published = ov.head();
+    assert!(
+        published.0 <= 30,
+        "a block whose commit failed, or one after it, was published: {published:?}"
+    );
+    drop(ov);
+
+    // restart: the last published head, and the tail imported again with overlap
+    let store = reopen_disk(dir.path());
+    assert_eq!(store.head(), published, "restart opens the published head");
+    let exec = XdcExecutor::restore(NET, &store).unwrap();
+    let (c, _resumed) = Chain::open(NET.spec(), store, exec, accept as Accept).unwrap();
+    c.set_overlap(true);
+    let from = c.head().0 as usize;
+    import_overlapped_disk(&c, &bs[from..60]).unwrap();
+    assert_eq!(c.head(), seq_head);
+    c.with_store(|s| {
+        for (i, b) in bs[..60].iter().enumerate() {
+            assert_eq!(
+                s.record(b.hash()).unwrap().diff,
+                seq_diffs[i],
+                "block {}",
+                i + 1
+            );
+        }
+    });
+}
+
+mod common;
+
+/// On the disk state with overlap, a side block (a sibling of the head) that arrives while the
+/// head's commit is in flight is stored as a side block and leaves the head where the sequential
+/// import leaves it, and the canonical blocks after it extend the same head.
+#[test]
+fn a_side_block_over_an_in_flight_head_on_the_disk_state_is_kept_as_sequential() {
+    use xone_sync::chain::Outcome;
+    let run = |overlap: bool| {
+        let mut w = common::World::new(true, 1);
+        for l in ["s1", "m2", "m3", "a2"] {
+            w.make(l);
+        }
+        let spec = w.spec.clone();
+        let anchor = w.blocks["s0"].block.header.clone();
+        let (s1, m2, m3, a2) = (w.block("s1"), w.block("m2"), w.block("m3"), w.block("a2"));
+        let exec = w.exec.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = MdbxStore::open(
+            &dir.path().join("chain.mdbx"),
+            OsDir::open(dir.path()).unwrap(),
+            Config {
+                retention: 128,
+                per_file: 1_000,
+                max_chunk_bytes: 0,
+                preimages: Default::default(),
+                readahead: Default::default(),
+                group_commit: Some(std::time::Duration::from_secs(1)),
+                disk_state: true,
+                cache_mb: 64,
+                trie_cache_mb: 16,
+                geometry: Default::default(),
+            },
+        )
+        .unwrap();
+        store
+            .init_anchor(anchor, xone_state::MemFlat::default())
+            .unwrap();
+        let c = Chain::new(spec, store, exec, accept as Accept);
+        c.set_overlap(overlap);
+        c.insert_open(s1, u64::MAX).unwrap();
+        c.flush_pipeline().unwrap();
+        // m2's commit is in flight when its sibling a2 arrives
+        c.insert_open(m2.clone(), u64::MAX).unwrap();
+        let side = if overlap {
+            let p = c.prepare_open(a2.clone(), u64::MAX);
+            c.flush_pipeline().unwrap();
+            p.and_then(|p| c.commit_prepared(p))
+        } else {
+            c.flush_pipeline().unwrap();
+            c.insert_open(a2.clone(), u64::MAX)
+        };
+        let side = side.map_err(|e| e.to_string());
+        let after_side = c.head();
+        let stored_side = c.with_store(|s| Store::record(s, a2.hash()).is_some());
+        c.insert_open(m3.clone(), u64::MAX).unwrap();
+        c.flush_pipeline().unwrap();
+        let end = c.head();
+        let known_side = c.insert_open(a2.clone(), u64::MAX);
+        c.flush_pipeline().unwrap();
+        (
+            side,
+            after_side,
+            stored_side,
+            end,
+            known_side.map_err(|e| e.to_string()),
+            m2.hash(),
+            m3.hash(),
+        )
+    };
+    let seq = run(false);
+    let ov = run(true);
+    assert_eq!(seq.0, Ok(Outcome::Side), "the sibling is a side block");
+    assert_eq!(seq.1 .1, seq.5, "the side block leaves the head on m2");
+    assert_eq!(seq.3 .1, seq.6);
+    assert_eq!(seq.0, ov.0, "same outcome for the side block");
+    assert_eq!(seq.1, ov.1, "same head after the side block");
+    assert_eq!(seq.2, ov.2, "the side block is stored the same way");
+    assert_eq!(seq.3, ov.3, "same head after the next canonical block");
+    assert_eq!(seq.4, ov.4, "the side block again answers the same");
 }

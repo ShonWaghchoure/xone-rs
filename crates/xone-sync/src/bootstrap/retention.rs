@@ -45,6 +45,7 @@ pub enum Rule {
     QcEpoch,
     ThreeChain,
     TcWalk,
+    LeanSigOrigin,
     RpcMasternodes,
     RpcMissedRounds,
     RpcGetLogs,
@@ -90,7 +91,7 @@ pub enum Error {
 
 impl Rule {
     /// The rules a block triggers by itself. They set the retention.
-    pub const CONSENSUS: [Rule; 11] = [
+    pub const CONSENSUS: [Rule; 12] = [
         Rule::V1Reward,
         Rule::V2Reward,
         Rule::TieredReward,
@@ -102,6 +103,7 @@ impl Rule {
         Rule::QcEpoch,
         Rule::ThreeChain,
         Rule::TcWalk,
+        Rule::LeanSigOrigin,
     ];
     /// The rules a client request triggers. They are served inside the retention, not the reverse.
     pub const RPC: [Rule; 3] = [
@@ -200,6 +202,15 @@ impl Rule {
             // timeout.go:334-362: the switch of the TC's epoch; xOne serves the previous epoch,
             // so up to 2E below n, and its gap snapshot up to E-1+G below that switch.
             Self::TcWalk if v2 => vec![(Class::Header, two), (Class::GapSnapshot, pool)],
+            // xOne only, devnet row `pqLeanSigConsensusBlock`: r0 of the leanSig leaves is read from
+            // the first epoch-switch header at or above the row, and a node finds that header by
+            // reading the headers from the row on (it is below row + E).
+            // ponytail: holds every header from the row for good; a pinned (number, hash) of the
+            // activation switch block in the chain spec would cut it to one header
+            Self::LeanSigOrigin => match spec.pq_leansig_consensus_block {
+                xone_chainspec::ForkBlock::At(row) if row < n => vec![(Class::Header, n - row)],
+                _ => Vec::new(),
+            },
             // api_extended.go:171-215: switch of the block (E-1), then its gap block (E-1+G).
             Self::RpcMasternodes if v2 => {
                 let l = two.saturating_add(g) - 2;

@@ -108,10 +108,213 @@ fn dump_threads() -> String {
     out
 }
 
+/// Set once the follower's watchdog thread runs. The early cover below stops at its next tick.
+static FOLLOWER_WATCHDOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pings systemd from before snap sync until the follower's watchdog runs.
+///
+/// Snap sync runs in `main` before `services::build`, and the follower's watchdog starts only
+/// inside `services::build`. Without this cover a unit with `WatchdogSec=` kills a cold snap
+/// sync that is still downloading, five minutes after the start.
+///
+/// The cover pings on every tick, without a progress check. The follower's watchdog does the
+/// same while the initial sync is not done, and for the same reason: before a pivot is chosen a
+/// snap sync can wait up to 15 minutes for a usable peer, a pivot move or a wait for peers can
+/// take minutes without a stored row, and the progress gauge is idle again while the install
+/// finishes and the follower opens the store. A progress check on that gauge would stop the
+/// pings during healthy waits.
+pub struct EarlyCover {
+    done: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EarlyCover {
+    /// Whether this cover started a thread. False when the unit asks for no watchdog.
+    pub fn is_running(&self) -> bool {
+        self.thread.is_some()
+    }
+}
+
+impl Drop for EarlyCover {
+    fn drop(&mut self) {
+        // Waking the thread ends the pings, and the join ends the thread, before the guard returns.
+        self.done.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Start the early cover when the unit asks for a watchdog. Drop the guard once the services
+/// are built: if the follower's watchdog did not start (the build failed), the pings end there.
+pub fn cover_before_services() -> EarlyCover {
+    FOLLOWER_WATCHDOG.store(false, Relaxed);
+    SNAP_WORK_BEGAN.store(false, Relaxed);
+    let none = EarlyCover {
+        done: None,
+        thread: None,
+    };
+    let Some(iv) = interval(
+        std::env::var("WATCHDOG_USEC").ok().as_deref(),
+        std::env::var("WATCHDOG_PID").ok().as_deref(),
+    ) else {
+        return none;
+    };
+    let Ok(sock) = std::env::var("NOTIFY_SOCKET") else {
+        return none;
+    };
+    begin_early_cover(sock, iv)
+}
+
+fn begin_early_cover(sock: String, iv: Duration) -> EarlyCover {
+    let mut guard = EarlyCover {
+        done: None,
+        thread: None,
+    };
+    notify(&sock, "WATCHDOG=1");
+    let (done, rx) = std::sync::mpsc::channel::<()>();
+    let tick = (iv / 2).max(Duration::from_millis(1));
+    let spawned = std::thread::Builder::new()
+        .name("snap-watchdog".into())
+        .spawn(move || loop {
+            if FOLLOWER_WATCHDOG.load(Relaxed) {
+                break;
+            }
+            match rx.recv_timeout(tick) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if FOLLOWER_WATCHDOG.load(Relaxed) {
+                        break;
+                    }
+                    notify(&sock, "WATCHDOG=1");
+                }
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        });
+    match spawned {
+        Ok(t) => {
+            guard.done = Some(done);
+            guard.thread = Some(t);
+        }
+        Err(e) => {
+            tracing::warn!(target: "chain", "watchdog: cannot feed systemd before the services start: {e}");
+        }
+    }
+    guard
+}
+
+/// Time allowed for the one compaction at a clean stop. Ordinary stops keep the unit's timeout.
+pub(crate) const COMPACT_STOP_SECS: u64 = 15 * 60;
+
+pub(crate) struct CompactionStop {
+    done: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for CompactionStop {
+    fn drop(&mut self) {
+        // Waking the thread ends the pings before the guard returns.
+        self.done.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+pub(crate) fn extend_compaction_stop() -> Option<CompactionStop> {
+    let Ok(sock) = std::env::var("NOTIFY_SOCKET") else {
+        return None;
+    };
+    let iv = interval(
+        std::env::var("WATCHDOG_USEC").ok().as_deref(),
+        std::env::var("WATCHDOG_PID").ok().as_deref(),
+    );
+    Some(begin_compaction_stop(
+        sock,
+        iv,
+        Duration::from_secs(COMPACT_STOP_SECS),
+    ))
+}
+
+/// The chain head no longer moves during a clean stop, so the ordinary watchdog may stop
+/// pinging. Feed systemd separately while this compaction runs, for no longer than the
+/// requested stop extension.
+fn begin_compaction_stop(sock: String, iv: Option<Duration>, bound: Duration) -> CompactionStop {
+    let mut guard = CompactionStop {
+        done: None,
+        thread: None,
+    };
+    extend_compaction_stop_to(&sock);
+    let Some(iv) = iv else {
+        return guard;
+    };
+    let began = Instant::now();
+    notify(&sock, "WATCHDOG=1");
+    let (done, rx) = std::sync::mpsc::channel::<()>();
+    let tick = (iv / 2).max(Duration::from_millis(1));
+    let spawned = std::thread::Builder::new()
+        .name("compact-watchdog".into())
+        .spawn(move || loop {
+            let left = bound.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(tick.min(left)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if began.elapsed() >= bound {
+                        break;
+                    }
+                    notify(&sock, "WATCHDOG=1");
+                }
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        });
+    match spawned {
+        Ok(t) => {
+            guard.done = Some(done);
+            guard.thread = Some(t);
+        }
+        Err(e) => {
+            tracing::warn!(target: "chain", "watchdog: cannot feed systemd during compaction: {e}");
+        }
+    }
+    guard
+}
+
+/// Operators of containers and units without a notification socket must set their own stop grace.
+pub(crate) fn note_compaction_stop_grace(enabled: bool) {
+    if enabled && std::env::var_os("NOTIFY_SOCKET").is_none() {
+        eprintln!(
+            "db: --db.autocompact is on without a service notification socket; allow 15 minutes in the service or container stop timeout"
+        );
+    }
+}
+
+pub(crate) fn extend_compaction_stop_to(sock: &str) {
+    notify(
+        sock,
+        &format!("EXTEND_TIMEOUT_USEC={}", COMPACT_STOP_SECS * 1_000_000),
+    );
+}
+
 fn signal(stats: &NodeStats) -> Option<Signal> {
     let core = &stats.core;
     let head = core.hist.inner.try_read().ok()?.tip().header.number;
     Some((head, core.engine_tallies.last_call.load(Relaxed)))
+}
+
+/// Serializes short reads of the node by the watchdog with the clean stop, so a read that
+/// began before the node was dropped has released the store before compaction starts.
+static READ: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_weak<T, R>(weak: &std::sync::Weak<T>, f: impl FnOnce(&T) -> R) -> Option<R> {
+    let _read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    let value = weak.upgrade()?;
+    Some(f(&value))
+}
+
+/// Waits for an in-flight watchdog read to release its temporary reference to the node.
+pub(crate) fn wait_for_read() {
+    let _read = READ.lock().unwrap_or_else(|e| e.into_inner());
 }
 
 /// Start the watchdog thread when the unit asks for it.
@@ -126,16 +329,41 @@ pub fn spawn(stats: Arc<NodeStats>, period_secs: u64) {
     let Ok(sock) = std::env::var("NOTIFY_SOCKET") else {
         return;
     };
-    let stats2 = stats.clone();
+    // The watchdog must not keep the node or its datadir lock alive after the services stop.
+    let weak = Arc::downgrade(&stats);
+    let weak2 = weak.clone();
     // Read only the latch: initial_sync_done() can block on the chain lock and peers mutex.
     // The stall watcher (stall.rs) sets the latch.
-    run_thread(
+    let started = run_thread(
         iv,
         limit,
         sock,
-        move || signal(&stats),
-        move || !stats2.initial_sync.load(Relaxed),
+        move || read_weak(&weak, signal).flatten(),
+        move || read_weak(&weak2, |s| !s.initial_sync.load(Relaxed)).unwrap_or(false),
     );
+    // The follower's watchdog is running: the early cover stops at its next tick. If its
+    // thread did not start, the cover stays until it is dropped after the build.
+    note_follower_watchdog(started);
+}
+
+/// Record whether the follower's watchdog thread started.
+fn note_follower_watchdog(started: bool) {
+    if started {
+        FOLLOWER_WATCHDOG.store(true, Relaxed);
+    }
+}
+
+/// Set by snap sync when it begins real work on an empty datadir.
+static SNAP_WORK_BEGAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called by snap sync once it has decided to fill this datadir, after its own checks.
+pub fn note_snap_work_began() {
+    SNAP_WORK_BEGAN.store(true, Relaxed);
+}
+
+/// Whether snap sync began real work in this process.
+pub fn snap_work_began() -> bool {
+    SNAP_WORK_BEGAN.load(Relaxed)
 }
 
 fn run_thread(
@@ -144,8 +372,8 @@ fn run_thread(
     sock: String,
     signal: impl Fn() -> Option<Signal> + Send + 'static,
     syncing: impl Fn() -> bool + Send + 'static,
-) {
-    let _ = std::thread::Builder::new()
+) -> bool {
+    std::thread::Builder::new()
         .name("watchdog".into())
         .spawn(move || {
             let mut l = Liveness::new(Instant::now(), limit);
@@ -160,7 +388,8 @@ fn run_thread(
                 }
                 std::thread::sleep(iv / 2);
             }
-        });
+        })
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -249,5 +478,222 @@ mod tests {
         while rx.recv(&mut buf).is_ok() && Instant::now() < end {}
         assert!(rx.recv(&mut buf).is_err(), "pinged while parked");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn compaction_socket(_name: &str) -> (tempfile::TempDir, String, UnixDatagram) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify").to_str().unwrap().to_string();
+        let rx = UnixDatagram::bind(&path).unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        (dir, path, rx)
+    }
+
+    fn receive(rx: &UnixDatagram) -> Option<String> {
+        let mut buf = [0u8; 128];
+        rx.recv(&mut buf)
+            .ok()
+            .map(|n| String::from_utf8_lossy(&buf[..n]).into_owned())
+    }
+
+    fn assert_quiet(rx: &UnixDatagram) {
+        rx.set_nonblocking(true).unwrap();
+        assert_eq!(receive(rx), None);
+    }
+
+    #[test]
+    fn stop_compaction_feeds_watchdog_until_it_ends() {
+        let (dir, path, rx) = compaction_socket("compact");
+        let guard = begin_compaction_stop(
+            path,
+            Some(Duration::from_millis(40)),
+            Duration::from_secs(30),
+        );
+        assert_eq!(
+            receive(&rx).as_deref(),
+            Some("EXTEND_TIMEOUT_USEC=900000000")
+        );
+        for _ in 0..4 {
+            assert_eq!(receive(&rx).as_deref(), Some("WATCHDOG=1"));
+        }
+        drop(guard);
+        assert_quiet(&rx);
+        drop(rx);
+        drop(dir);
+    }
+
+    #[test]
+    fn stop_compaction_stops_feeding_watchdog_at_the_extension_limit() {
+        let (dir, path, rx) = compaction_socket("compact-limit");
+        let mut guard = begin_compaction_stop(
+            path,
+            Some(Duration::from_millis(20)),
+            Duration::from_millis(80),
+        );
+        assert_eq!(
+            receive(&rx).as_deref(),
+            Some("EXTEND_TIMEOUT_USEC=900000000")
+        );
+        assert_eq!(receive(&rx).as_deref(), Some("WATCHDOG=1"));
+        let t = guard.thread.take().unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        while !t.is_finished() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t.is_finished(), "the feeder outlived the stop extension");
+        t.join().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        while receive(&rx).is_some() {}
+        std::thread::sleep(Duration::from_millis(60));
+        assert_quiet(&rx);
+        drop(rx);
+        drop(dir);
+    }
+
+    #[test]
+    fn stop_compaction_without_watchdog_only_extends_the_timeout() {
+        let (dir, path, rx) = compaction_socket("compact-off");
+        let guard = begin_compaction_stop(path, None, Duration::from_secs(30));
+        assert_eq!(
+            receive(&rx).as_deref(),
+            Some("EXTEND_TIMEOUT_USEC=900000000")
+        );
+        drop(guard);
+        assert_quiet(&rx);
+        drop(rx);
+        drop(dir);
+    }
+
+    #[test]
+    fn watchdog_reads_do_not_keep_the_observed_node_alive() {
+        let node = Arc::new(7u64);
+        let weak = Arc::downgrade(&node);
+        assert_eq!(read_weak(&weak, |n| *n), Some(7));
+        assert_eq!(Arc::strong_count(&node), 1);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let w = weak.clone();
+        let reader = std::thread::spawn(move || {
+            read_weak(&w, |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(node);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            wait_for_read();
+            done_tx.send(weak.upgrade().is_none()).unwrap();
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        release_tx.send(()).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        reader.join().unwrap();
+        waiter.join().unwrap();
+        let gone = std::sync::Weak::<u64>::new();
+        assert_eq!(read_weak(&gone, |n| *n), None);
+    }
+
+    /// The two early-cover tests share the handoff flag.
+    static EARLY_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn early_socket() -> (tempfile::TempDir, String, UnixDatagram) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify").to_str().unwrap().to_string();
+        let rx = UnixDatagram::bind(&path).unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        (dir, path, rx)
+    }
+
+    fn early_receive(rx: &UnixDatagram) -> Option<String> {
+        let mut buf = [0u8; 64];
+        rx.recv(&mut buf)
+            .ok()
+            .map(|n| String::from_utf8_lossy(&buf[..n]).into_owned())
+    }
+
+    /// The early cover keeps pinging well past one watchdog interval, as a snap sync needs.
+    #[test]
+    fn early_cover_pings_until_the_follower_watchdog_starts() {
+        let _serial = EARLY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        FOLLOWER_WATCHDOG.store(false, Relaxed);
+        let (_dir, path, rx) = early_socket();
+        let mut guard = begin_early_cover(path, Duration::from_millis(40));
+        for _ in 0..6 {
+            assert_eq!(early_receive(&rx).as_deref(), Some("WATCHDOG=1"));
+        }
+        // The follower's watchdog starts: the cover stops without waiting for the guard.
+        FOLLOWER_WATCHDOG.store(true, Relaxed);
+        let t = guard.thread.take().unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        while !t.is_finished() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            t.is_finished(),
+            "the early cover kept running after the handoff"
+        );
+        t.join().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        while early_receive(&rx).is_some() {}
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(early_receive(&rx), None, "pinged after the handoff");
+        drop(guard);
+        FOLLOWER_WATCHDOG.store(false, Relaxed);
+    }
+
+    /// Dropping the guard (snap sync or the build ended without a follower) ends the pings
+    /// and the thread, so nothing of the cover outlives the start.
+    #[test]
+    fn dropping_the_early_cover_ends_its_pings_and_thread() {
+        let _serial = EARLY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        FOLLOWER_WATCHDOG.store(false, Relaxed);
+        let (_dir, path, rx) = early_socket();
+        let guard = begin_early_cover(path, Duration::from_millis(40));
+        assert_eq!(early_receive(&rx).as_deref(), Some("WATCHDOG=1"));
+        assert_eq!(early_receive(&rx).as_deref(), Some("WATCHDOG=1"));
+        let started = Instant::now();
+        drop(guard);
+        // A tick is 20 ms; the drop wakes the thread instead of waiting for a long sleep.
+        assert!(started.elapsed() < Duration::from_secs(2));
+        rx.set_nonblocking(true).unwrap();
+        while early_receive(&rx).is_some() {}
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            early_receive(&rx),
+            None,
+            "pinged after the guard was dropped"
+        );
+    }
+
+    #[test]
+    fn snap_work_is_recorded_only_when_snap_sync_says_it_began() {
+        SNAP_WORK_BEGAN.store(false, Relaxed);
+        assert!(!snap_work_began());
+        note_snap_work_began();
+        assert!(snap_work_began());
+        SNAP_WORK_BEGAN.store(false, Relaxed);
+    }
+
+    #[test]
+    fn a_cover_without_a_watchdog_is_not_running() {
+        let cover = EarlyCover {
+            done: None,
+            thread: None,
+        };
+        assert!(!cover.is_running());
+    }
+
+    #[test]
+    fn the_handoff_waits_for_the_follower_thread_to_start() {
+        let _serial = EARLY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        FOLLOWER_WATCHDOG.store(false, Relaxed);
+        note_follower_watchdog(false);
+        assert!(!FOLLOWER_WATCHDOG.load(Relaxed));
+        note_follower_watchdog(true);
+        assert!(FOLLOWER_WATCHDOG.load(Relaxed));
+        FOLLOWER_WATCHDOG.store(false, Relaxed);
     }
 }

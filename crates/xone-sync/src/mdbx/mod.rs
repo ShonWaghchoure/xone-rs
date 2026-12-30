@@ -16,20 +16,32 @@
 //! Kill points: [`KillPoint`] names every step; the store asks its segment directory whether one fires
 //! (`SegDir::probe`). Only the in-memory disk of the fault harness ever answers yes.
 
+pub mod acctpre;
+pub mod archive_trie;
+pub mod checkpoint;
 pub mod codec;
+pub mod codelen;
 pub mod coderec;
 pub mod detached;
 pub mod diskflat;
+pub mod dry;
 pub(crate) mod histidx;
 pub mod history;
 mod logindex;
+pub mod parity;
+mod persist;
 pub mod prebuild;
+pub mod prune;
+pub mod retire;
 pub mod rowsnap;
+pub mod shardruns;
 pub(crate) mod slotcs;
 pub mod snapserve;
 pub mod snapstate;
 pub mod tables;
+pub mod trieprune;
 pub mod trierows;
+pub mod txcache;
 
 /// EIP-7928 `HISTORY_PRUNE_EPOCHS` (14,299) in blocks: block access lists are kept this long.
 const BAL_RETENTION_BLOCKS: u64 = 14_299 * 32;
@@ -44,11 +56,12 @@ use std::{
 use crate::bootstrap::retention::{AddrWindow, ReceiptKeep, Window};
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use codec::{
-    body_rlp, dec_account, dec_block, dec_body, dec_diff, dec_header, dec_link, dec_receipts,
-    dec_record, dec_tx_state, enc_block, enc_diff, enc_link, enc_record, enc_slot_value,
-    enc_tx_state, header_rlp, receipts_rlp,
+    body_rlp, dec_account, dec_block_pq_v06, dec_body, dec_diff, dec_header_pq_v06, dec_link,
+    dec_receipts, dec_record_pq_v06, dec_tx_state, enc_block, enc_diff, enc_link, enc_record,
+    enc_slot_value, enc_tx_state, header_rlp, receipts_rlp,
 };
 use diskflat::{DiskFlat, Flat};
+use prune::{PruneMode, PruneSegment};
 use trierows::{migrate_packed_paths, rebuild, write_flush, MdbxRows, TRIEROOT_KEY};
 use xone_consensus::{
     v2::commit::Link,
@@ -76,6 +89,8 @@ use crate::store::{
     Unwound,
 };
 
+pub use persist::{BufferLimits, BufferStats, BUFFER_MAX_BLOCKS, BUFFER_STALL_MICROS};
+
 const COMMITTED_KEY: &[u8] = b"committed";
 /// `Meta` rows (32-byte hash): the consensus client's safe and finalized blocks.
 const SAFE_KEY: &[u8] = b"engine-safe";
@@ -86,6 +101,161 @@ const RECEIPT_KEEP_KEY: &[u8] = b"receipt-keep";
 /// whose node writes its consensus rows). A datadir without it was made by an older build.
 const HISTORY_KEY: &[u8] = b"history";
 const FROZEN_KEY: &[u8] = b"frozen_xseg";
+
+/// Removes a seeded side file that the store has taken over. A failure is logged: the next open
+/// finds the same published state, and taking it over again changes nothing.
+fn remove_seeded(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            tracing::warn!("storage: cannot remove {}: {e}", path.display());
+        }
+    }
+}
+
+/// The list a seed bootstrap leaves in the static root: one segment name and first block per
+/// frozen chunk it stored as a .seg.v2 file.
+const SEEDED_FROZEN_FILE: &str = "frozen.seed";
+/// Meta row: existing frozen chunks were checked once for packed payloads adopted by an earlier build.
+const FROZEN_PACKED_CHECKED_KEY: &[u8] = b"frozen_packed_checked";
+
+/// Adds the frozen chunks a seed bootstrap listed in frozen.seed to frozen_xseg, so the reader
+/// opens their .seg.v2 files and later freeze rounds skip them, then removes the list. A listed
+/// chunk whose .seg.v2 file is missing is refused.
+fn adopt_seeded_frozen<D: SegDir>(
+    env: &Env,
+    static_root: &Path,
+    segs: &mut Segs<D>,
+) -> Result<(), OpenError> {
+    let path = static_root.join(SEEDED_FROZEN_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(OpenError::Corrupt(format!("{}: {e}", path.display()))),
+    };
+    let bad = |why: String| OpenError::Corrupt(format!("{}: {why}", path.display()));
+    let mut rows = segs.frozen_rows();
+    let mut seeded = Vec::new();
+    if let Some(text) = &text {
+        for (i, l) in text.lines().enumerate() {
+            let l = l.trim();
+            if l.is_empty() {
+                continue;
+            }
+            let mut it = l.split_whitespace();
+            let parsed = match (it.next(), it.next(), it.next()) {
+                (Some(seg), Some(first), None) => {
+                    segment_from_name(seg).zip(first.parse::<u64>().ok())
+                }
+                _ => None,
+            };
+            let Some((s, first)) = parsed else {
+                return Err(bad(format!("line {}: expected <segment> <first>", i + 1)));
+            };
+            let v2 = static_root
+                .join(xone_db::segments::seg_dir(s).trim_start_matches("static/"))
+                .join(format!("{first:010}.seg.v2"));
+            if !v2.is_file() {
+                return Err(bad(format!("line {}: {} is missing", i + 1, v2.display())));
+            }
+            seeded.push((s, first));
+            if !rows.contains(&(s, first)) {
+                rows.push((s, first));
+            }
+        }
+    }
+
+    let marker = parse_schema(env.read()?.get(T::Meta, SCHEMA_KEY)?.as_deref())?;
+    let mut packed = false;
+    let mut record_check = false;
+    if marker != SchemaMarker::Version(SCHEMA) {
+        // Newly seeded chunks, and (once) chunks an earlier build adopted without raising the marker.
+        let previous = env
+            .read()?
+            .get(T::Meta, FROZEN_PACKED_CHECKED_KEY)?
+            .is_some();
+        let existing: &[(Segment, u64)] = if previous { &[] } else { &rows };
+        let mut checked = std::collections::HashSet::new();
+        let mut complete = true;
+        for &(s, first) in seeded.iter().chain(existing.iter()) {
+            if !matches!(s, Segment::Bodies | Segment::Receipts)
+                || !checked.insert((xone_db::segments::seg_dir(s), first))
+            {
+                continue;
+            }
+            let name = xone_db::segments::freeze::v2_path(s, first);
+            let f = segs.dir.open(&name);
+            let f = match f {
+                Err(_) if !seeded.contains(&(s, first)) && segs.dir.offline_link(&name) => {
+                    // Recheck on a later open, when the cold volume is back.
+                    None
+                }
+                other => other?,
+            };
+            let Some(f) = f else {
+                // An existing frozen chunk may be offline; a new seeded chunk was checked above.
+                if seeded.contains(&(s, first)) {
+                    return Err(OpenError::Corrupt(format!("{name} is missing")));
+                }
+                complete = false;
+                continue;
+            };
+            packed = xone_db::segments::freeze::frozen_chunk_is_packed(&f).map_err(|e| {
+                OpenError::Corrupt(format!(
+                    "{name}: cannot check frozen chunk for packed payloads: {e}"
+                ))
+            })?;
+            if packed {
+                break;
+            }
+        }
+        record_check = !previous && complete && !checked.is_empty();
+    }
+    if text.is_none() && !packed && !record_check {
+        return Ok(());
+    }
+    rows.sort_by_key(|&(s, c)| (xone_db::segments::seg_dir(s), c));
+    let tx = env.write()?;
+    if packed {
+        let current = parse_schema(tx.get(T::Meta, SCHEMA_KEY)?.as_deref())?;
+        match current {
+            SchemaMarker::Version(SCHEMA) => {}
+            SchemaMarker::Version(v) if (SCHEMA_V10..SCHEMA).contains(&v) => {
+                // Same transaction as the frozen rows: an older build must refuse this datadir.
+                tx.put(T::Meta, SCHEMA_KEY, &SCHEMA.to_le_bytes())?;
+            }
+            other => {
+                let v = match other {
+                    SchemaMarker::Version(v) => v.to_string(),
+                    SchemaMarker::Absent => "1".to_string(),
+                };
+                return Err(OpenError::Corrupt(format!(
+                    "{}: packed seeded body or receipt chunks cannot be adopted by a datadir of schema {v}; \
+                     raising it to {SCHEMA} would change its trie layout. Use an unpacked seed or a new datadir",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if text.is_some() {
+        tx.put(T::Meta, FROZEN_KEY, &encode_frozen(&rows))?;
+    }
+    if record_check {
+        tx.put(T::Meta, FROZEN_PACKED_CHECKED_KEY, &[1])?;
+    }
+    tx.commit()?;
+    segs.load_frozen(&rows);
+    if text.is_some() {
+        remove_seeded(&path);
+    }
+    Ok(())
+}
+
+fn segment_from_name(name: &str) -> Option<Segment> {
+    Segment::ALL
+        .into_iter()
+        .find(|s| xone_db::segments::seg_dir(*s).trim_start_matches("static/") == name)
+}
+
 /// `Meta` row (u64 BE): the first block whose `TxLookup` and log index rows an archive catch-up left out to
 /// build in bulk later ([`MdbxStore::build_deferred_index`]); every block from it up is without rows.
 const IDX_DEFER_KEY: &[u8] = b"idx_deferred";
@@ -161,6 +331,149 @@ const SCHEMA_V2: u64 = 2;
 /// Version 3: adds the `BlockAccessLists` table. Opening a version 2 datadir creates the
 /// empty table and writes the marker ([`MdbxStore::open`]); nothing else changes, so the datadir
 /// keeps all its rows. An older build refuses a version 3 datadir ([`OpenError::Schema`]).
+fn head_trie_root_of(rd: &Rd<'_>) -> Option<B256> {
+    match rd.get(T::Meta, TRIEROOT_KEY) {
+        Ok(Some(m)) if m.len() == 32 => Some(B256::from_slice(&m)),
+        _ => None,
+    }
+}
+
+/// Outcome of a proof run outside the store lock: the head moved while it ran, so ask again.
+pub enum Proved<T> {
+    Done(T),
+    Moved,
+}
+
+/// The head a disk proof is built on, and the environment to read it from ([`MdbxStore::proof_job`]).
+pub struct DiskProofJob {
+    env: Arc<Env>,
+    head_n: u64,
+    base: u64,
+    head_root: Option<B256>,
+}
+
+impl DiskProofJob {
+    /// [`MdbxStore::disk_proofs_at`] over the head the job was taken at. Needs no store lock: when a
+    /// commit moves the head before the proof is done, the answer is [`Proved::Moved`].
+    #[allow(clippy::type_complexity)]
+    pub fn prove(
+        &self,
+        number: u64,
+        state_root: B256,
+        targets: &[(alloy_primitives::Address, Vec<B256>)],
+        gone: &xone_state::trie::Gone,
+    ) -> Result<
+        Proved<
+            Option<(
+                Vec<(alloy_primitives::Address, xone_state::trie::AccountProof)>,
+                Vec<Bytes>,
+            )>,
+        >,
+        StoreError,
+    > {
+        let moved = || self.env.read().ok().and_then(|rd| head_trie_root_of(&rd)) != self.head_root;
+        let r = self.prove_at_head(number, state_root, targets, gone);
+        // a commit between the job and the end may have made the rows differ: not a damaged store
+        if moved() {
+            return Ok(Proved::Moved);
+        }
+        r.map(Proved::Done)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prove_at_head(
+        &self,
+        number: u64,
+        state_root: B256,
+        targets: &[(alloy_primitives::Address, Vec<B256>)],
+        gone: &xone_state::trie::Gone,
+    ) -> Result<
+        Option<(
+            Vec<(alloy_primitives::Address, xone_state::trie::AccountProof)>,
+            Vec<Bytes>,
+        )>,
+        StoreError,
+    > {
+        let head_n = self.head_n;
+        if number > head_n {
+            return Ok(None);
+        }
+        let damaged = |e: String| StoreError::Damaged(e);
+        let rd = self
+            .env
+            .read()
+            .map_err(|e| StoreError::Read(e.to_string()))?;
+        let Some(head_root) = head_trie_root_of(&rd) else {
+            return Ok(None);
+        };
+        if Some(head_root) != self.head_root {
+            return Ok(None);
+        }
+        let prove_all = |row: &dyn Fn(&[u8]) -> Option<Vec<u8>>| {
+            let proofs = targets
+                .iter()
+                .map(|(a, slots)| prove_rows(state_root, *a, slots, row).map(|p| (*a, p)))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Some((proofs, collapse_rows(state_root, gone, row)?)))
+        };
+        if number == head_n {
+            if head_root != state_root {
+                return Ok(None);
+            }
+            return prove_all(&|key| trierows::trienode(&rd, key));
+        }
+        // below the oldest block with a changeset the undo cannot reach: out of range, not damage
+        if number < self.base {
+            return Err(StoreError::OutsideWindow {
+                number,
+                why: format!("the oldest retained block is {} (head {head_n})", self.base),
+            });
+        }
+        // the prior values of every key changed above `number`: the oldest change of a key last
+        let mut accounts = BTreeMap::new();
+        let mut storage = BTreeMap::new();
+        let mut rows = 0usize;
+        for k in (number + 1..=head_n).rev() {
+            let cs = changeset_of(&rd, k)?;
+            rows += cs.accounts.len() + cs.storage.len();
+            if rows > PROOF_UNDO_ROWS {
+                return Err(StoreError::OutsideWindow {
+                    number,
+                    why: format!(
+                        "more than {PROOF_UNDO_ROWS} state changes between block {number} and the head {head_n}: too far below the head to prove"
+                    ),
+                });
+            }
+            accounts.extend(cs.accounts);
+            storage.extend(cs.storage);
+        }
+        let mut trie = StateTrie::persisted(Arc::new(MdbxRows(self.env.clone())), head_root);
+        let (root, _undo) = trie.apply(&accounts, &storage);
+        if let Some(fault) = trie.fault() {
+            return Err(StoreError::Read(Missing::from(fault.clone()).to_string()));
+        }
+        if root != state_root {
+            return Err(damaged(format!(
+                "the head state with blocks {}..={head_n} undone does not give the state root of block {number}",
+                number + 1
+            )));
+        }
+        let flush = trie.collect();
+        let put: std::collections::HashMap<_, _> = flush.put.into_iter().collect();
+        let del: std::collections::HashSet<_> = flush.del.into_iter().collect();
+        let del_prefix = flush.del_prefix;
+        prove_all(&|key| {
+            if let Some(v) = put.get(key) {
+                return Some(v.clone());
+            }
+            if del.contains(key) || del_prefix.iter().any(|p| key.starts_with(p)) {
+                return None;
+            }
+            trierows::trienode(&rd, key)
+        })
+    }
+}
+
 #[cfg(test)]
 const SCHEMA_V3: u64 = 3;
 /// Version 4: `TrieNodes` is DUP_SORT by owner in a datadir created by that version
@@ -179,10 +492,67 @@ const SCHEMA_V5: u64 = 5;
 /// before. A version 5 datadir opens as it is (its rows read the same) and takes the marker, and
 /// branches written from then on are packed. A build that reads up to 5 refuses a version 6 datadir
 /// ([`OpenError::Schema`]), which may hold packed branches.
-const SCHEMA: u64 = 6;
+const SCHEMA_V6: u64 = 6;
+/// Version 7: the version 6 layout of a datadir whose archive history has retired into
+/// `static/history/` ([`retire`]). The rows are those of version 6; the marker is raised in the
+/// transaction that first publishes `hist_retired`, so a build that reads up to 6 refuses the
+/// datadir at open ([`OpenError::Schema`]) instead of answering retired blocks with head values
+/// (ADR-005 section 12: a newer datadir is always refused). A datadir that has not retired stays
+/// at version 6.
+/// Version 7 under the name `retire` writes it by.
+pub(super) const SCHEMA_RETIRED: u64 = 7;
+/// Version 8: `TrieNodes` omits the leaf rows that the flat tables give
+/// ([`trierows::LEAFLESS_SCHEMA`]). Only a datadir with no state yet is marked 8; one of version 5,
+/// 6 or 7 keeps its marker and its leaf rows. A leafless datadir that later retires its archive
+/// history stays at 8. A build that reads up to 7 refuses an 8.
+const SCHEMA_V8: u64 = trierows::LEAFLESS_SCHEMA;
+/// Version 9: leafless and omits bottom branches whose children are all leaves.
+const SCHEMA_V9: u64 = trierows::BOTTOM_OMIT_SCHEMA;
+/// Version 10: a datadir that omits every `TrieNodes` row whose subtree holds at most 64 leaves
+/// and encodes `Bytecodes` with Zstd. Existing schema-8 and schema-9 datadirs keep their markers.
+const SCHEMA_V10: u64 = trierows::SUBTREE_OMIT_SCHEMA;
+/// Version 11: a new datadir has the schema-10 `TrieNodes` and `Bytecodes` layout and packs
+/// `HashedStorages` slots into bounded unique-key multi-slot buckets with optional Zstd value
+/// compression. Schema 6 to 10 datadirs keep their markers and their `HashedStorages` layout.
+const SCHEMA_V11: u64 = xone_db::mdbx::PACKED_HS_SCHEMA;
+const SCHEMA: u64 = xone_db::mdbx::PACKED_STATIC_SCHEMA;
 // Compaction and copy refuse a datadir above this build's schema (`xone_db::mdbx::KNOWN_SCHEMA`):
 // raising `SCHEMA` fails the build until that guard is raised with it.
 const _: () = assert!(SCHEMA == xone_db::mdbx::KNOWN_SCHEMA);
+/// The layout of the release before this one: what `--db.compat-schema previous` writes for a new
+/// or snap-synced datadir (`xone_db::migrations::PREVIOUS_LAYOUT`).
+pub const PREVIOUS_SCHEMA: u64 = SCHEMA_V11;
+const _: () = assert!(PREVIOUS_SCHEMA == xone_db::migrations::PREVIOUS_LAYOUT);
+
+/// `--db.compat-schema previous` for this process: a new or snap-synced datadir is created at
+/// [`PREVIOUS_SCHEMA`] with the `HashedStorages` layout of that schema, so the previous release
+/// can open it if the rollout is rolled back. Set once at start-up, before any store opens.
+static COMPAT_PREVIOUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the process-wide `N-1` schema opt-in (`--db.compat-schema previous`).
+pub fn set_compat_schema_previous(previous: bool) {
+    COMPAT_PREVIOUS.store(previous, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the process-wide `N-1` schema opt-in is set.
+pub fn compat_schema_previous() -> bool {
+    COMPAT_PREVIOUS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// What an existing `chain.mdbx` holds, read without writing: its `schema` marker and whether
+/// `HashedAccounts` is empty. `None` when there is no database yet.
+fn peek_schema(path: &Path) -> Result<Option<(SchemaMarker, bool)>, OpenError> {
+    if !path.join("mdbx.dat").exists() {
+        return Ok(None);
+    }
+    let env = Env::open_read_only(path)?;
+    let rd = env.read()?;
+    let marker = parse_schema(rd.get(T::Meta, SCHEMA_KEY)?.as_deref())?;
+    // a read error is not "holds state": propagate it, or a fresh datadir under the opt-in
+    // would be opened packed and then stamped with the previous schema
+    let empty = rd.is_empty(T::HashedAccounts)?;
+    Ok(Some((marker, empty)))
+}
 /// `Meta` row of a datadir made with `--gcmode archive` (value `archive`): every block commit writes
 /// its changeset into `AccountHistory` and `StorageHistory` too. Written on an empty datadir only.
 const GCMODE_KEY: &[u8] = b"gcmode";
@@ -207,6 +577,8 @@ struct CommitStage {
     manifest: Manifest,
     new_base: u64,
     defer: bool,
+    /// The block goes into the persistence buffer.
+    buffered: bool,
     trie: Option<(B256, Flush)>,
     /// the true storage root of each account whose slots the block changes.
     roots: BTreeMap<B256, B256>,
@@ -215,12 +587,16 @@ struct CommitStage {
 }
 
 /// Holds a pinned MDBX read transaction for the life of a state view.
-struct PinnedState<V> {
+struct PinnedState<'a, V> {
     inner: V,
+    _watch: Option<diskflat::Watch<'a>>,
     _pin: Option<diskflat::PinGuard>,
 }
 
-impl<V: StateRead> StateRead for PinnedState<V> {
+impl<V: StateRead> StateRead for PinnedState<'_, V> {
+    fn read_failed(&self) -> bool {
+        self.inner.read_failed()
+    }
     fn as_sync(&self) -> Option<&(dyn StateRead + Sync)> {
         self.inner.as_sync()
     }
@@ -236,8 +612,8 @@ impl<V: StateRead> StateRead for PinnedState<V> {
     fn root_with_side(&self, diff: &StateDiff) -> Result<B256, Missing> {
         self.inner.root_with_side(diff)
     }
-    fn root_task(&self) -> Option<xone_state::RootTask> {
-        self.inner.root_task()
+    fn simulation_arena(&self) -> Option<Box<dyn xone_state::SimulationArena>> {
+        self.inner.simulation_arena()
     }
 }
 
@@ -249,8 +625,13 @@ struct PinnedHead {
 }
 
 impl StateRead for PinnedHead {
+    fn read_failed(&self) -> bool {
+        self.flat.failures() != 0
+    }
     fn as_sync(&self) -> Option<&(dyn StateRead + Sync)> {
-        Some(self)
+        // the pin serves this thread only: another thread would read a newer transaction, which a
+        // commit in flight may have moved, and leave its rows in this view's caches
+        None
     }
     fn account(&self, address: alloy_primitives::Address) -> Option<xone_state::Account> {
         use xone_state::FlatRead;
@@ -292,6 +673,9 @@ impl LongView {
 }
 
 impl StateRead for LongView {
+    fn read_failed(&self) -> bool {
+        LongView::read_failed(self)
+    }
     fn as_sync(&self) -> Option<&(dyn StateRead + Sync)> {
         // another thread would read a newer transaction than the pinned one
         match self {
@@ -330,10 +714,14 @@ pub struct Config {
     /// directory syncs and MDBX runs `SafeNoSync`. [`MdbxStore::steady`] syncs the segment chunks the
     /// deferred blocks wrote to, then makes MDBX steady; it runs on the first block commit `t` after
     /// the last steady point, before every other write transaction, and when the owner calls it (the
-    /// node does on close). A crash of the process loses nothing (the bytes are in the page cache); a
-    /// crash of the system rolls MDBX back to its last steady commit, whose segment bytes were synced
-    /// before it, and the restart cuts the frames above it (ADR-005 section 7) and fetches those
-    /// blocks again. [`Store::durability`] is not `Durable` while blocks are deferred.
+    /// node does on close). A crash of the process loses nothing (the bytes are in the page cache).
+    /// A crash of the system does not roll MDBX back to its last steady commit: with `WriteMap` the
+    /// kernel can write committed pages, the meta page included, back at any time. So the segment
+    /// frames a commit references are synced before that commit reaches MDBX, also for a deferred
+    /// block commit and for a batch flush that is not a steady point. MDBX on disk then never names
+    /// frames that are not on disk; frames above the recovered head are cut (ADR-005 section 7) and
+    /// those blocks are fetched again. [`Store::durability`] is not `Durable` while blocks are
+    /// deferred.
     pub group_commit: Option<std::time::Duration>,
     /// `--state.disk`: the head state is read from the `HashedAccounts` and `HashedStorages` tables
     /// behind bounded caches ([`DiskFlat`]) instead of a copy of every row in memory. The rows, the
@@ -395,6 +783,18 @@ pub enum OpenError {
     /// A version-1 row the migration cannot re-key. Nothing was written.
     #[error("schema 1 to 2 migration: {0}; nothing was changed")]
     Corrupt(String),
+    /// A `Meta` row that is present but does not decode (`manifest`, `committed`). Absence is a
+    /// fresh datadir; a malformed row is corruption and opening without it would reset the head
+    /// or drop the committed finality floor.
+    #[error("{0}: this datadir is damaged; refusing to open. Nothing was changed. Restore the datadir from a backup, or sync a new datadir")]
+    MetaCorrupt(String),
+    /// The `schema_version` rows keep this build out ([`xone_db::migrations::refusal`]).
+    #[error("{0}")]
+    SchemaVersion(String),
+    /// `--db.compat-schema previous` on a datadir already at this build's schema. Nothing was
+    /// written: the packed `HashedStorages` layout is not rewritten back.
+    #[error("--db.compat-schema previous keeps a new datadir at schema {PREVIOUS_SCHEMA}, but this datadir is already at schema {0}; nothing was changed. Start without --db.compat-schema, or use a new datadir")]
+    CompatSchema(u64),
 }
 
 /// What the `schema` row says, with a malformed row kept apart from an absent one.
@@ -403,6 +803,13 @@ enum SchemaMarker {
     /// No row: a version-1 datadir, or one that holds nothing yet.
     Absent,
     Version(u64),
+}
+
+fn check_schema_supported(v: u64, supported: u64) -> Result<(), OpenError> {
+    if v > supported {
+        return Err(OpenError::Schema(v));
+    }
+    Ok(())
 }
 
 fn parse_schema(row: Option<&[u8]>) -> Result<SchemaMarker, OpenError> {
@@ -414,9 +821,7 @@ fn parse_schema(row: Option<&[u8]>) -> Result<SchemaMarker, OpenError> {
             if v == 0 {
                 return Err(OpenError::SchemaMarker(b.len()));
             }
-            if v > SCHEMA {
-                return Err(OpenError::Schema(v));
-            }
+            check_schema_supported(v, SCHEMA)?;
             Ok(SchemaMarker::Version(v))
         }
     }
@@ -824,11 +1229,30 @@ fn prune_log_index<D: SegDir>(
     Ok(at)
 }
 
+/// The body and receipt checkpoints follow the manifest floors, in the transaction that writes
+/// them; `lower`: a history backfill.
+fn checkpoint_floors(tx: &Wr, m: &Manifest, lower: bool) -> R<()> {
+    // entries are in `Segment::ALL` order: headers, bodies, receipts
+    prune::moved(tx, PruneSegment::Bodies, m.entries[1].first_block, lower)?;
+    prune::moved(tx, PruneSegment::Receipts, m.entries[2].first_block, lower)
+}
+
 fn del_tx_lookup(tx: &Wr, body: &Body) -> R<()> {
     for t in &body.transactions {
         tx.del(T::TxLookup, xone_executor::tx::tx_hash(t).as_slice())?;
     }
     Ok(())
+}
+
+/// The head hash a slot filter is stamped with: the manifest's, zero before the first one.
+pub fn slot_filter_head(env: &Env) -> Result<B256, String> {
+    let row = env
+        .read()
+        .and_then(|rd| rd.get(T::Meta, MANIFEST_KEY))
+        .map_err(|e| e.to_string())?;
+    Ok(row
+        .and_then(|b| Manifest::decode(&b).ok())
+        .map_or(B256::ZERO, |m| m.head_hash))
 }
 
 fn hashed_skey(ha: &B256, hs: &B256) -> [u8; 64] {
@@ -854,6 +1278,17 @@ fn put_slot(tx: &Wr, ha: &B256, hs: &B256, v: &[u8]) -> R<()> {
 
 fn del_slot(tx: &Wr, ha: &B256, hs: &B256) -> R<()> {
     tx.del(T::HashedStorages, &hashed_skey(ha, hs))
+}
+
+fn put_code_rows(tx: &Wr, codes: &[(B256, Bytes)]) -> R<()> {
+    if codes.is_empty() {
+        return Ok(());
+    }
+    let zstd = trierows::omits_subtree(tx)?;
+    for (h, c) in codes {
+        tx.put(T::Bytecodes, h.as_slice(), &coderec::encode_with(c, zstd))?;
+    }
+    Ok(())
 }
 
 /// Keeps what execution knows: the address and the slot behind a hash. Never read back for
@@ -884,24 +1319,42 @@ const SCAN_PAGE: usize = 1024;
 /// receipt`. The old format is the bare receipt, which never starts with `0xff` (a list prefix
 /// of that size is 2^64 bytes).
 const SELECTIVE_V1: u8 = 0xff;
+/// Format 2 adds the two gas fields of [`SelectiveReceipt::gas_before`] after the log offset.
+const SELECTIVE_V2: u8 = 0xfe;
 
-fn enc_selective(block: B256, tx: B256, log_offset: u64, receipt: &[u8]) -> Vec<u8> {
-    let mut v = vec![SELECTIVE_V1];
+/// `gas_before`: [`SelectiveReceipt::gas_before`].
+fn enc_selective(
+    block: B256,
+    tx: B256,
+    log_offset: u64,
+    gas_before: (u64, u64),
+    receipt: &[u8],
+) -> Vec<u8> {
+    let mut v = vec![SELECTIVE_V2];
     v.extend_from_slice(block.as_slice());
     v.extend_from_slice(tx.as_slice());
     v.extend_from_slice(&log_offset.to_be_bytes());
+    v.extend_from_slice(&gas_before.0.to_be_bytes());
+    v.extend_from_slice(&gas_before.1.to_be_bytes());
     v.extend_from_slice(receipt);
     v
 }
 
 fn dec_selective(tx_index: u64, v: &[u8]) -> Option<SelectiveReceipt> {
-    let v = v.strip_prefix(&[SELECTIVE_V1])?;
+    let (&tag, v) = v.split_first()?;
+    let u = |at: usize| Some(u64::from_be_bytes(v.get(at..at + 8)?.try_into().ok()?));
+    let (gas_before, at) = match tag {
+        SELECTIVE_V1 => (None, 72),
+        SELECTIVE_V2 => (Some((u(72)?, u(80)?)), 88),
+        _ => return None,
+    };
     Some(SelectiveReceipt {
         block: B256::from_slice(v.get(..32)?),
         tx_index,
         tx_hash: B256::from_slice(v.get(32..64)?),
         log_offset: u64::from_be_bytes(v.get(64..72)?.try_into().ok()?),
-        receipt: Bytes::copy_from_slice(v.get(72..)?),
+        gas_before,
+        receipt: Bytes::copy_from_slice(v.get(at..)?),
     })
 }
 
@@ -934,6 +1387,16 @@ fn encode_receipt_keep(k: &ReceiptKeep) -> Vec<u8> {
         }
     }
     v
+}
+
+/// The stored `--history.retain-logs` list of a datadir open for reading (`xone db`).
+pub fn receipt_keep_of(rd: &xone_db::mdbx::Rd<'_>) -> ReceiptKeep {
+    rd.get(T::Meta, RECEIPT_KEEP_KEY)
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(decode_receipt_keep)
+        .unwrap_or_else(|| ReceiptKeep::new(std::collections::BTreeSet::new(), 0))
 }
 
 fn decode_receipt_keep(b: &[u8]) -> Option<ReceiptKeep> {
@@ -990,6 +1453,38 @@ fn decode_receipt_keep(b: &[u8]) -> Option<ReceiptKeep> {
 // state key first. Rows of each table are collected and written in key order with
 // `put_ordered`, the same pattern as `put_tx_lookup`.
 
+type DiffRows<const N: usize> = Vec<([u8; N], Vec<u8>)>;
+
+/// Sorts staged rows by key, keeping the last value inserted for a repeated key.
+fn finish_diff_rows<const N: usize>(rows: &mut DiffRows<N>) {
+    if rows.windows(2).all(|w| w[0].0 < w[1].0) {
+        return;
+    }
+    if !rows.windows(2).all(|w| w[0].0 <= w[1].0) {
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_unstable_by(|&a, &b| rows[a].0.cmp(&rows[b].0).then(a.cmp(&b)));
+        // Apply the permutation in place, following its cycles.
+        for start in 0..order.len() {
+            let mut at = start;
+            while order[at] != start {
+                let next = order[at];
+                rows.swap(at, next);
+                order[at] = at;
+                at = next;
+            }
+            order[at] = at;
+        }
+    }
+    rows.dedup_by(|later, kept| {
+        if later.0 == kept.0 {
+            std::mem::swap(later, kept);
+            true
+        } else {
+            false
+        }
+    });
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "one changeset row per call; a context struct would be a redesign"
@@ -1001,20 +1496,13 @@ fn record_slot_cs(
     ha: &B256,
     hs: &B256,
     prior: Vec<u8>,
-    storage_cs: &mut BTreeMap<[u8; slotcs::KEY_LEN], Vec<u8>>,
-    storage_hist: &mut BTreeMap<[u8; 72], Vec<u8>>,
+    storage_cs: &mut DiffRows<{ slotcs::KEY_LEN }>,
     storage_histidx: &mut Vec<[u8; 64]>,
-    recorded: &mut std::collections::BTreeSet<(B256, B256)>,
 ) {
-    if archive {
-        if index {
-            storage_histidx.push(hashed_skey(ha, hs));
-        } else {
-            storage_hist.insert(hist_skey(ha, hs, n), prior.clone());
-        }
+    if archive && index {
+        storage_histidx.push(hashed_skey(ha, hs));
     }
-    storage_cs.insert(slotcs::key(n, ha, hs), prior);
-    recorded.insert((*ha, *hs));
+    storage_cs.push((slotcs::key(n, ha, hs), prior));
 }
 
 #[cfg(test)]
@@ -1035,40 +1523,69 @@ fn write_diff_keys(
     let ha_of = |a: &Address| keys.address.get(a).copied().unwrap_or_else(|| keccak256(a));
     let hs_of = |s: &B256| keys.slot.get(s).copied().unwrap_or_else(|| keccak256(s));
 
-    let mut account_cs = BTreeMap::<[u8; 40], Vec<u8>>::new();
-    let mut account_hist = BTreeMap::<[u8; 40], Vec<u8>>::new();
-    let mut account_histidx: Vec<[u8; 32]> = Vec::new();
-    let mut storage_cs = BTreeMap::<[u8; slotcs::KEY_LEN], Vec<u8>>::new();
-    let mut storage_hist = BTreeMap::<[u8; 72], Vec<u8>>::new();
-    let mut storage_histidx: Vec<[u8; 64]> = Vec::new();
-    let mut hashed_accounts_put = BTreeMap::<[u8; 32], Vec<u8>>::new();
+    let mut account_cs = DiffRows::<40>::with_capacity(d.accounts.len());
+    let mut account_histidx: Vec<[u8; 32]> =
+        Vec::with_capacity(if index { d.accounts.len() } else { 0 });
+    let mut storage_cs = DiffRows::<{ slotcs::KEY_LEN }>::with_capacity(d.storage.len());
+    let mut storage_histidx: Vec<[u8; 64]> =
+        Vec::with_capacity(if index { d.storage.len() } else { 0 });
+    let mut hashed_accounts_put = DiffRows::<32>::with_capacity(d.accounts.len());
     let mut hashed_accounts_del: Vec<[u8; 32]> = Vec::new();
-    let mut hashed_storage_put = BTreeMap::<[u8; 64], Vec<u8>>::new();
+    let mut hashed_storage_put = DiffRows::<64>::with_capacity(d.storage.len());
     let mut hashed_storage_del: Vec<[u8; 64]> = Vec::new();
-    let mut preimages = BTreeMap::<[u8; 32], Vec<u8>>::new();
-    let mut slot_cs_recorded = std::collections::BTreeSet::<(B256, B256)>::new();
+    let mut preimages =
+        DiffRows::<32>::with_capacity(d.accounts.len().saturating_add(d.storage.len()));
+    let mut wiped_slots: Vec<(B256, B256)> = Vec::new();
 
-    let take_preimage = |hash: B256, pre: &[u8], out: &mut BTreeMap<[u8; 32], Vec<u8>>| {
+    let take_preimage = |hash: B256, pre: &[u8], out: &mut DiffRows<32>| {
         if keep == Preimages::Required && pre.len() != 20 {
             return;
         }
-        out.insert(hash.0, pre.to_vec());
+        if out
+            .last()
+            .is_some_and(|(k, v)| *k == hash.0 && v.as_slice() == pre)
+        {
+            return;
+        }
+        out.push((hash.0, pre.to_vec()));
     };
 
-    for (a, new) in &d.accounts {
-        let ha = ha_of(a);
-        let prior = match tx.get(T::HashedAccounts, ha.as_slice())? {
-            None => vec![0],
-            Some(r) => [&[1][..], &r].concat(),
-        };
-        if archive {
-            if index {
-                account_histidx.push(ha.0);
-            } else {
-                account_hist.insert(hist_key(&ha, n), prior.clone());
-            }
+    let mut accounts: Vec<(B256, &Address, &Option<Account>)> = d
+        .accounts
+        .iter()
+        .map(|(a, new)| (ha_of(a), a, new))
+        .collect();
+    accounts.sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(y.1)));
+
+    let mut storage: Vec<([u8; 64], &Address, &B256, &U256)> = Vec::with_capacity(d.storage.len());
+    storage.extend(
+        d.storage
+            .iter()
+            .filter(|((a, _), _)| !matches!(d.accounts.get(a), Some(None)))
+            .map(|((a, s), v)| (hashed_skey(&ha_of(a), &hs_of(s)), a, s, v)),
+    );
+    storage.sort_unstable_by(|x, y| {
+        x.0.cmp(&y.0)
+            .then_with(|| x.1.cmp(y.1))
+            .then_with(|| x.2.cmp(y.2))
+    });
+
+    let mut account_reader = tx.sorted_reader(T::HashedAccounts);
+    let encode_prior = |r: &[u8]| {
+        let mut prior = Vec::with_capacity(1 + r.len());
+        prior.push(1);
+        prior.extend_from_slice(r);
+        prior
+    };
+
+    for &(ha, a, new) in &accounts {
+        let prior = account_reader
+            .get_with(ha.as_slice(), encode_prior)?
+            .unwrap_or_else(|| vec![0]);
+        if archive && index {
+            account_histidx.push(ha.0);
         }
-        account_cs.insert(cs_key(n, &ha), prior);
+        account_cs.push((cs_key(n, &ha), prior));
         if new.is_none() || d.wiped.contains(a) {
             // collect first, then delete after every prior is read: a recreate may put
             // a slot this wipe removed, and the storage loop still needs the old value
@@ -1082,10 +1599,9 @@ fn write_diff_keys(
                     &hs,
                     enc_slot_value(U256::from_be_slice(v)),
                     &mut storage_cs,
-                    &mut storage_hist,
                     &mut storage_histidx,
-                    &mut slot_cs_recorded,
                 );
+                wiped_slots.push((ha, hs));
                 hashed_storage_del.push(k.try_into().map_err(|_| MdbxError::corrupted())?);
                 Ok(())
             })?;
@@ -1094,38 +1610,48 @@ fn write_diff_keys(
             take_preimage(ha, a.as_slice(), &mut preimages);
         }
     }
-    for ((a, s), v) in &d.storage {
-        if matches!(d.accounts.get(a), Some(None)) {
-            continue;
-        }
-        let (ha, hs) = (ha_of(a), hs_of(s));
-        let prior = tx
-            .get(T::HashedStorages, &hashed_skey(&ha, &hs))?
-            .unwrap_or_else(|| vec![0; 32]);
-        if !d.wiped.contains(a) || !slot_cs_recorded.contains(&(ha, hs)) {
+    if !wiped_slots.windows(2).all(|w| w[0] <= w[1]) {
+        wiped_slots.sort_unstable();
+    }
+
+    let mut storage_reader = tx.sorted_reader(T::HashedStorages);
+    let mut previous_slot: Option<[u8; 64]> = None;
+    for &(key, a, s, v) in &storage {
+        let ha = B256::from_slice(&key[..32]);
+        let hs = B256::from_slice(&key[32..]);
+        // Every processed storage entry leaves its slot recorded.
+        let recorded = previous_slot == Some(key)
+            || (!wiped_slots.is_empty() && wiped_slots.binary_search(&(ha, hs)).is_ok());
+        previous_slot = Some(key);
+        let record = !d.wiped.contains(a) || !recorded;
+        let prior = storage_reader.get_with(&key, |p| {
+            record.then(|| enc_slot_value(U256::from_be_slice(p)))
+        })?;
+        if record {
             record_slot_cs(
                 n,
                 archive,
                 index,
                 &ha,
                 &hs,
-                enc_slot_value(U256::from_be_slice(&prior)),
+                prior.flatten().unwrap_or_else(|| vec![0]),
                 &mut storage_cs,
-                &mut storage_hist,
                 &mut storage_histidx,
-                &mut slot_cs_recorded,
             );
         }
         if v.is_zero() {
-            hashed_storage_del.push(hashed_skey(&ha, &hs));
+            hashed_storage_del.push(key);
         } else {
-            hashed_storage_put.insert(hashed_skey(&ha, &hs), v.to_be_bytes::<32>().to_vec());
+            hashed_storage_put.push((key, enc_slot_value(*v)));
             take_preimage(ha, a.as_slice(), &mut preimages);
             take_preimage(hs, s.as_slice(), &mut preimages);
         }
     }
-    for (a, new) in &d.accounts {
-        let ha = ha_of(a);
+    drop(storage_reader);
+    drop(storage);
+    drop(wiped_slots);
+
+    for &(ha, _, new) in &accounts {
         match new {
             Some(x) => {
                 // the row keeps the trie's storage root, not the one the executor read
@@ -1137,39 +1663,47 @@ fn write_diff_keys(
                     .rlp(),
                     _ => x.rlp(),
                 };
-                hashed_accounts_put.insert(ha.0, rlp);
+                hashed_accounts_put.push((ha.0, rlp));
             }
             None => hashed_accounts_del.push(ha.0),
         }
     }
     // an account whose slots changed but that the diff does not list (an XDC system write)
     // gets its row rewritten with the new root, and a changeset row so an unwind restores it
-    let listed: std::collections::BTreeSet<B256> = d.accounts.keys().map(ha_of).collect();
     for (ha, r) in roots {
-        if listed.contains(ha) {
+        if accounts
+            .binary_search_by(|(listed, _, _)| listed.cmp(ha))
+            .is_ok()
+        {
             continue;
         }
-        let Some(row) = tx.get(T::HashedAccounts, ha.as_slice())? else {
+        let Some((prior, decoded)) = account_reader.get_with(ha.as_slice(), |row| {
+            (encode_prior(row), codec::dec_account(row))
+        })?
+        else {
             continue;
         };
-        let Some(mut acc) = codec::dec_account(&row) else {
+        let Some(mut acc) = decoded else {
             continue;
         };
         if acc.storage_root == *r {
             continue;
         }
-        let prior = [&[1][..], &row].concat();
-        if archive {
-            if index {
-                account_histidx.push(ha.0);
-            } else {
-                account_hist.insert(hist_key(ha, n), prior.clone());
-            }
+        if archive && index {
+            account_histidx.push(ha.0);
         }
-        account_cs.insert(cs_key(n, ha), prior);
+        account_cs.push((cs_key(n, ha), prior));
         acc.storage_root = *r;
-        hashed_accounts_put.insert(ha.0, acc.rlp());
+        hashed_accounts_put.push((ha.0, acc.rlp()));
     }
+    drop(account_reader);
+    drop(accounts);
+
+    finish_diff_rows(&mut account_cs);
+    finish_diff_rows(&mut storage_cs);
+    finish_diff_rows(&mut hashed_storage_put);
+    finish_diff_rows(&mut hashed_accounts_put);
+    finish_diff_rows(&mut preimages);
 
     tx.put_ordered(
         T::AccountChangeSets,
@@ -1180,56 +1714,72 @@ fn write_diff_keys(
         storage_cs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
     )?;
     if archive && !index {
+        // Archive history holds the same priors, with the block number after the state key.
         tx.put_ordered(
             T::AccountHistory,
-            account_hist
-                .iter()
-                .map(|(k, v)| (k.as_slice(), v.as_slice())),
+            account_cs.iter().map(|(k, v)| {
+                let mut h = [0u8; 40];
+                h[..32].copy_from_slice(&k[8..]);
+                h[32..].copy_from_slice(&k[..8]);
+                (h, v.as_slice())
+            }),
         )?;
         tx.put_ordered(
             T::StorageHistory,
-            storage_hist
-                .iter()
-                .map(|(k, v)| (k.as_slice(), v.as_slice())),
+            storage_cs.iter().map(|(k, v)| {
+                let mut h = [0u8; 72];
+                h[..64].copy_from_slice(&k[8..]);
+                h[64..].copy_from_slice(&k[..8]);
+                (h, v.as_slice())
+            }),
         )?;
     }
-    account_histidx.sort();
+    account_histidx.sort_unstable();
     for p in account_histidx {
         histidx::append_height(tx, T::AccountHistIdx, &p, n)?;
     }
-    storage_histidx.sort();
+    storage_histidx.sort_unstable();
     for p in storage_histidx {
         histidx::append_height(tx, T::StorageHistIdx, &p, n)?;
     }
 
-    hashed_storage_del.sort();
+    hashed_storage_del.sort_unstable();
     hashed_storage_del.dedup();
+    let mut put_at = 0;
     for k in &hashed_storage_del {
-        if !hashed_storage_put.contains_key(k) {
+        while put_at < hashed_storage_put.len() && hashed_storage_put[put_at].0 < *k {
+            put_at += 1;
+        }
+        if hashed_storage_put.get(put_at).is_none_or(|(p, _)| p != k) {
             tx.del(T::HashedStorages, k)?;
         }
     }
+    drop(hashed_storage_del);
     tx.put_ordered(
         T::HashedStorages,
         hashed_storage_put
             .iter()
             .map(|(k, v)| (k.as_slice(), v.as_slice())),
     )?;
-    hashed_accounts_del.sort();
+    drop(hashed_storage_put);
+    hashed_accounts_del.sort_unstable();
     hashed_accounts_del.dedup();
     for k in &hashed_accounts_del {
         tx.del(T::HashedAccounts, k)?;
     }
+    drop(hashed_accounts_del);
     tx.put_ordered(
         T::HashedAccounts,
         hashed_accounts_put
             .iter()
             .map(|(k, v)| (k.as_slice(), v.as_slice())),
     )?;
+    drop(hashed_accounts_put);
     tx.put_ordered(
         T::Preimages,
         preimages.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
     )?;
+    drop(preimages);
     // the changeset the rows above hold, from the staged rows: no second read of the priors
     changeset_rows(
         account_cs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
@@ -1423,7 +1973,8 @@ impl ChangeRows {
     /// empty changeset. `None` when the store cannot be read.
     fn kept(rd: &Rd, number: u64) -> Option<bool> {
         if rd.get(T::Meta, GCMODE_KEY).ok()?.as_deref() == Some(b"archive") {
-            return Some(true);
+            // retired changesets are in `static/history/`, read by `history` only
+            return Some(number >= history::retired_end(rd).ok()?);
         }
         let m = Manifest::decode(&rd.get(T::Meta, MANIFEST_KEY).ok()??).ok()?;
         let below = rd
@@ -1688,28 +2239,18 @@ fn prove_rows(
     let damaged = |e: String| StoreError::Damaged(e);
     let ha = alloy_primitives::keccak256(address);
     let row = |prefix: &[u8], nibs: &[u8]| row(&xone_state::pathpack::pack_key_nibs(prefix, nibs));
-    let (account_proof, leaf) =
-        xone_state::rowproof::prove_from_rows(state_root, ha, &|n| row(&[ACCOUNT_PREFIX], n))
+    let prepared =
+        xone_state::rowproof::prepare_account_proof(state_root, ha, &|n| row(&[ACCOUNT_PREFIX], n))
             .map_err(|e| damaged(format!("account trie: {e}")))?;
-    let account = leaf
-        .map(|v| {
-            <xone_state::Account as alloy_rlp::Decodable>::decode(&mut v.as_slice())
-                .map_err(|e| damaged(format!("account leaf: {e}")))
-        })
-        .transpose()?;
-    let storage_root = account
-        .as_ref()
-        .map_or(alloy_trie::EMPTY_ROOT_HASH, |a| a.storage_root);
+    let storage_root = prepared.storage_root;
     let mut prefix = vec![STORAGE_PREFIX];
     prefix.extend_from_slice(ha.as_slice());
+    let hashed: Vec<B256> = slots.iter().map(alloy_primitives::keccak256).collect();
+    let proven =
+        xone_state::rowproof::prove_many_from_rows(storage_root, &hashed, &|n| row(&prefix, n))
+            .map_err(|e| damaged(format!("storage trie: {e}")))?;
     let mut storage = Vec::with_capacity(slots.len());
-    for slot in slots {
-        let (proof, leaf) = xone_state::rowproof::prove_from_rows(
-            storage_root,
-            alloy_primitives::keccak256(slot),
-            &|n| row(&prefix, n),
-        )
-        .map_err(|e| damaged(format!("storage trie: {e}")))?;
+    for (slot, (proof, leaf)) in slots.iter().zip(proven) {
         let value = match leaf {
             Some(v) => <U256 as alloy_rlp::Decodable>::decode(&mut v.as_slice())
                 .map_err(|e| damaged(format!("storage leaf: {e}")))?,
@@ -1718,8 +2259,8 @@ fn prove_rows(
         storage.push((*slot, value, proof));
     }
     Ok(xone_state::trie::AccountProof {
-        account,
-        account_proof,
+        account: prepared.account,
+        account_proof: prepared.proof,
         storage_root,
         storage,
     })
@@ -1773,6 +2314,10 @@ pub type TrieRows = (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>);
 
 pub struct MdbxStore<D: SegDir> {
     env: Arc<Env>,
+    /// Code lengths in memory ([`codelen::CodeLens`]), shared with the readers.
+    code_lens: Arc<codelen::CodeLens>,
+    /// Recent canonical transaction locations in memory ([`txcache::TxLocCache`]), shared with readers.
+    tx_cache: Arc<txcache::TxLocCache>,
     segs: Segs<D>,
     cfg: Config,
     path: PathBuf,
@@ -1786,6 +2331,8 @@ pub struct MdbxStore<D: SegDir> {
     base: u64,
     /// `--gcmode archive`: the `gcmode` row of `Meta`.
     archive: bool,
+    /// `--state.archive-proofs` ([`Self::set_archive_proofs`]).
+    archive_proofs: Option<archive_trie::Intervals>,
     state: StateProvider<Flat>,
     side: HashMap<B256, Record>,
     stateless: HashMap<B256, Block>,
@@ -1811,10 +2358,19 @@ pub struct MdbxStore<D: SegDir> {
     batch: Option<BatchLimits>,
     /// Blocks in the open batch of the environment.
     batched: u64,
-    /// Per-transaction diffs to write with the next matching [`Self::commit_block`].
-    pending_tx_state: std::sync::Mutex<Option<(u64, Vec<StateDiff>)>>,
+    /// [`Self::set_buffer`]: the multi-block persistence buffer.
+    buffer: persist::Buffer,
+    /// [`Self::set_async_persist`]: block commits publish into the batch overlay in memory and a
+    /// persistence thread writes them to MDBX.
+    async_persist: bool,
+    /// Per-transaction diffs to write with the [`Self::commit_block`] of the block
+    /// `(number, hash)` they were queued for. Keyed by hash as well as number, and held per
+    /// block, so a side block at the same height, or the next block executed while this
+    /// block's commit is in flight, cannot replace or claim them.
+    pending_tx_state: std::sync::Mutex<HashMap<(u64, B256), Vec<StateDiff>>>,
     /// The block access list to write with the next matching [`Self::commit_block`].
     pending_bal: std::sync::Mutex<Option<(u64, B256, Bytes)>>,
+    failed_row_reads: std::sync::atomic::AtomicU64,
     /// [`Self::set_defer_index`].
     defer_idx: bool,
     /// The `idx_deferred` row, [`NO_DEFER`] when absent.
@@ -1823,6 +2379,11 @@ pub struct MdbxStore<D: SegDir> {
     log_from: std::sync::atomic::AtomicU64,
     /// Whole-state copies [`Store::state_rows`] has made on this store (read by tests).
     state_copies: std::sync::atomic::AtomicU64,
+    /// Block at which WP v0.6 header decoding activates; `u64::MAX` when never/unscheduled.
+    pq_v06_sidecar_from: Arc<std::sync::atomic::AtomicU64>,
+    /// This open used the `N-1` schema opt-in (`--db.compat-schema previous`): body and receipt
+    /// chunks freeze unpacked and the marker is not raised to [`SCHEMA`].
+    compat_previous: bool,
 }
 
 impl<D: SegDir> MdbxStore<D> {
@@ -1832,9 +2393,35 @@ impl<D: SegDir> MdbxStore<D> {
         self.state_copies.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Configure the WP v0.6 sidecar fork block for fork-aware header decoding on reads.
+    pub fn set_pq_v06_sidecar_from(&self, from: Option<u64>) {
+        self.pq_v06_sidecar_from.store(
+            from.unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    fn pq_v06_sidecar_from(&self) -> Option<u64> {
+        let v = self
+            .pq_v06_sidecar_from
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (v != u64::MAX).then_some(v)
+    }
+
     /// P2, P3: opens `chain.mdbx` at `path` over the segment directory `dir`. Nothing is checked
     /// beyond that: [`crate::chain::resume`] runs `scan`, `reconcile` and `repair`.
     pub fn open(path: &Path, dir: D, cfg: Config) -> Result<Self, OpenError> {
+        Self::open_with_compat(path, dir, cfg, compat_schema_previous())
+    }
+
+    /// [`Self::open`] with the `N-1` schema opt-in given explicitly instead of taken from the
+    /// process setting.
+    pub fn open_with_compat(
+        path: &Path,
+        dir: D,
+        cfg: Config,
+        compat_previous: bool,
+    ) -> Result<Self, OpenError> {
         if let Some(f) = dir.open(FSYNC_FAILED)? {
             let mut b = vec![0u8; usize::try_from(f.size()?).unwrap_or(0)];
             f.read_at(0, &mut b)?;
@@ -1844,16 +2431,44 @@ impl<D: SegDir> MdbxStore<D> {
             }
         }
         let names: Vec<&str> = T::ALL.iter().map(|t| t.name()).collect();
-        let env = Env::open_geometry_with(
-            path,
-            &names,
-            cfg.group_commit.is_none(),
-            cfg.geometry,
-            cfg.readahead,
-        )?;
+        // the N-1 opt-in: only a datadir that holds nothing yet is created at the previous layout;
+        // an existing one keeps its layout, and one already at this build's schema is refused
+        let peeked = if compat_previous {
+            peek_schema(path)?
+        } else {
+            None
+        };
+        let fresh_before = compat_previous
+            && match peeked {
+                None => true,
+                Some((SchemaMarker::Absent, empty)) => empty,
+                Some(_) => false,
+            };
+        if let Some((SchemaMarker::Version(v), _)) = peeked {
+            if v == SCHEMA {
+                return Err(OpenError::CompatSchema(v));
+            }
+        }
+        let durable = cfg.group_commit.is_none();
+        // the previous layout is schema 11 (packed HashedStorages): only a previous layout
+        // before 11 creates HashedStorages in the DUP_SORT layout
+        let env = if fresh_before && PREVIOUS_SCHEMA < SCHEMA_V11 {
+            Env::open_geometry_previous(path, &names, durable, cfg.geometry, cfg.readahead)?
+        } else {
+            Env::open_geometry_packed(path, &names, durable, cfg.geometry, cfg.readahead)?
+        };
         let mut s = Self {
             env: Arc::new(env),
-            segs: Segs::new_with(dir, cfg.per_file, cfg.max_chunk_bytes),
+            code_lens: Arc::new(codelen::CodeLens::new(codelen::DEFAULT_CODE_LENS_BYTES)),
+            tx_cache: Arc::new(txcache::TxLocCache::new(
+                txcache::DEFAULT_TX_LOC_CACHE_BYTES,
+            )),
+            segs: {
+                let mut segs = Segs::new_with(dir, cfg.per_file, cfg.max_chunk_bytes);
+                // under the opt-in, frozen body and receipt chunks stay in the unpacked v2 format
+                segs.set_pack_static(!compat_previous);
+                segs
+            },
             state: StateProvider::new(Flat::Mem(CowFlat::default()), 0, B256::ZERO, cfg.retention),
             cfg,
             path: path.to_owned(),
@@ -1864,6 +2479,7 @@ impl<D: SegDir> MdbxStore<D> {
             anchor: None,
             base: 0,
             archive: false,
+            archive_proofs: None,
             side: HashMap::new(),
             stateless: HashMap::new(),
             degraded: None,
@@ -1877,21 +2493,42 @@ impl<D: SegDir> MdbxStore<D> {
             sync_each_fallback: false,
             batch: None,
             batched: 0,
-            pending_tx_state: std::sync::Mutex::new(None),
+            buffer: persist::Buffer::default(),
+            async_persist: false,
+            pending_tx_state: std::sync::Mutex::new(HashMap::new()),
             pending_bal: std::sync::Mutex::new(None),
+            failed_row_reads: Default::default(),
             defer_idx: false,
             idx_from: std::sync::atomic::AtomicU64::new(NO_DEFER),
             log_from: std::sync::atomic::AtomicU64::new(NO_DEFER),
             state_copies: std::sync::atomic::AtomicU64::new(0),
+            pq_v06_sidecar_from: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            compat_previous,
         };
         let schema = {
             let rd = s.env.read()?;
             let row = rd.get(T::Meta, SCHEMA_KEY)?;
             parse_schema(row.as_deref())?
         };
+        // the operator's `xone db migrate` steps: refuse before anything is written
+        {
+            use xone_db::migrations::{refusal, status, CURRENT};
+            let st = status(&s.env.read()?).map_err(|e| OpenError::SchemaVersion(e.to_string()))?;
+            // a datadir that holds nothing yet is at no version: it is stamped below
+            let fresh = schema == SchemaMarker::Absent
+                && s.env.read()?.get(T::Meta, MANIFEST_KEY)?.is_none();
+            if fresh && st.in_progress.is_none() && CURRENT > st.version {
+                let tx = s.env.write()?;
+                xone_db::migrations::set_version(&tx, CURRENT)?;
+                tx.commit()?;
+            } else if let Some(why) = refusal(st, CURRENT, true) {
+                return Err(OpenError::SchemaVersion(why));
+            }
+        }
         // trie rows of an older schema are under fixed-width path keys; refuse them before
         // anything (the version 1 migration too) is written
-        let readable = matches!(schema, SchemaMarker::Version(v) if v == SCHEMA || v == SCHEMA_V5);
+        let readable =
+            matches!(schema, SchemaMarker::Version(v) if (SCHEMA_V5..=SCHEMA).contains(&v));
         if !readable && !s.env.read()?.is_empty(T::TrieNodes)? {
             return Err(OpenError::TrieLayout(match schema {
                 SchemaMarker::Absent => 1,
@@ -1903,23 +2540,101 @@ impl<D: SegDir> MdbxStore<D> {
         }
         // either TrieNodes layout (DUP_SORT, or the unique-key table of an older datadir) holds the
         // variable-length keys of version 5; version 6 adds packed branches (DUP_SORT layout only)
-        let want = SCHEMA;
-        if schema != SchemaMarker::Version(want) {
+        // a datadir that holds state keeps its layout (no silent rewrite); only a new one is leafless
+        let new = schema == SchemaMarker::Absent && s.env.read()?.is_empty(T::HashedAccounts)?;
+        let want = if new && compat_previous {
+            PREVIOUS_SCHEMA
+        } else if new || schema == SchemaMarker::Version(SCHEMA) {
+            SCHEMA
+        } else if schema == SchemaMarker::Version(SCHEMA_V11) {
+            SCHEMA_V11
+        } else if schema == SchemaMarker::Version(SCHEMA_V10) {
+            SCHEMA_V10
+        } else if schema == SchemaMarker::Version(SCHEMA_V9) {
+            SCHEMA_V9
+        } else if schema == SchemaMarker::Version(SCHEMA_V8) {
+            SCHEMA_V8
+        } else {
+            SCHEMA_V6
+        };
+        // a datadir below schema 10 keeps its layout, so its frozen chunks stay unpacked (the packed
+        // marker 12 would also switch on the slow small-subtree omission)
+        s.segs
+            .set_pack_static(!compat_previous && want >= SCHEMA_V10);
+        // a retired datadir (version 7) keeps its marker
+        if schema != SchemaMarker::Version(want) && schema != SchemaMarker::Version(SCHEMA_RETIRED)
+        {
             // version 2 (or a datadir just migrated from 1): the new table exists, empty, since
             // `Env::open_geometry_with` created it; one committed row says so
+            if schema == SchemaMarker::Version(SCHEMA_V5) && want == SCHEMA_V6 {
+                tracing::warn!(
+                    "storage: raising the schema marker 5 -> 6 (packed TrieNodes branches); a build that reads up to schema 5 refuses this datadir from now on, so keep a copy taken before this start if a rollback to that build is planned"
+                );
+            }
             let tx = s.env.write()?;
             tx.put(T::Meta, SCHEMA_KEY, &want.to_le_bytes())?;
             tx.commit()?;
+        }
+        // a datadir that retired before the marker was raised (schema 6 with `hist_retired`)
+        // takes version 7 on its first open with this build. Only a marker below 7 is raised:
+        // a retired datadir stays at 7, and a leafless datadir (version 8) is never lowered to 7,
+        // whether or not it has retired.
+        if s.env.read()?.get(T::Meta, history::RETIRED_KEY)?.is_some() {
+            let tx = s.env.write()?;
+            let cur = tx.get(T::Meta, SCHEMA_KEY)?.and_then(|b| le_u64(&b));
+            if cur.is_none_or(|v| v < SCHEMA_RETIRED) {
+                tracing::warn!(
+                    "storage: raising the schema marker to 7 (archive history retired); a build that reads up to schema 6 refuses this datadir from now on"
+                );
+                tx.put(T::Meta, SCHEMA_KEY, &SCHEMA_RETIRED.to_le_bytes())?;
+                tx.commit()?;
+            }
+        }
+        // a seed bootstrap left verified retired history and its row: an archive publishes the
+        // row once every file reads back as the row records, then removes the file
+        let store_dir = s.path.parent().unwrap_or(&s.path).to_path_buf();
+        let static_root = xone_db::segments::static_root_of(&store_dir).map_err(|e| {
+            OpenError::Corrupt(format!("segment tree of {}: {e}", store_dir.display()))
+        })?;
+        let seeded = static_root.join("history").join(retire::SEEDED_ROW_FILE);
+        // only a missing file means no seeded row: any other read error is reported
+        match std::fs::read(&seeded) {
+            Ok(row) => {
+                if retire::adopt(&s.env, &s.segs.dir, &row)
+                    .map_err(|e| OpenError::Corrupt(format!("seeded retired history: {e}")))?
+                    .is_some()
+                {
+                    remove_seeded(&seeded);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(OpenError::Corrupt(format!("{}: {e}", seeded.display())));
+            }
         }
         let rd = s.env.read()?;
         s.generation = rd
             .get(T::Meta, GEN_KEY)?
             .and_then(|b| le_u64(&b))
             .unwrap_or(0);
-        s.manifest = rd
-            .get(T::Meta, MANIFEST_KEY)?
-            .and_then(|b| Manifest::decode(&b).ok());
-        s.committed = rd.get(T::Meta, COMMITTED_KEY)?.and_then(|b| dec_link(&b));
+        // A missing row is a fresh datadir. A row that is present but does not decode is
+        // corruption: opening without it would reset the head to genesis or drop the
+        // committed finality floor, so refuse instead.
+        s.manifest = match rd.get(T::Meta, MANIFEST_KEY)? {
+            None => None,
+            Some(b) => Some(Manifest::decode(&b).map_err(|e| {
+                OpenError::MetaCorrupt(format!("the Meta manifest row does not decode ({e:?})"))
+            })?),
+        };
+        s.committed = match rd.get(T::Meta, COMMITTED_KEY)? {
+            None => None,
+            Some(b) => Some(dec_link(&b).ok_or_else(|| {
+                OpenError::MetaCorrupt(format!(
+                    "the Meta committed row does not decode ({} bytes)",
+                    b.len()
+                ))
+            })?),
+        };
         s.anchor = rd.get(T::Meta, ANCHOR_KEY)?.map(Bytes::from);
         s.archive = rd.get(T::Meta, GCMODE_KEY)?.as_deref() == Some(b"archive");
         let frozen = rd.get(T::Meta, FROZEN_KEY)?;
@@ -1935,6 +2650,10 @@ impl<D: SegDir> MdbxStore<D> {
         }
         drop(rd);
         histidx::migrate(&s.env)?;
+        logindex::init(&s.env)?;
+        if let Some(why) = logindex::rollback_warning(&s.env.read()?)? {
+            tracing::warn!("storage: {why}");
+        }
         if let Some(m) = &s.manifest {
             s.segs.recover_rewrites(m).map_err(io::Error::other)?;
             s.head = (m.head_number, m.head_hash);
@@ -1945,6 +2664,8 @@ impl<D: SegDir> MdbxStore<D> {
                 s.segs.load_frozen(&rows);
             }
         }
+        // frozen chunks a seed bootstrap stored as .seg.v2 join the frozen set
+        adopt_seeded_frozen(&s.env, &static_root, &mut s.segs)?;
         Ok(s)
     }
 
@@ -2067,6 +2788,14 @@ impl<D: SegDir> MdbxStore<D> {
                 tx.put(T::SegIdx, &seg_key(s, *block), &start.to_le_bytes())?;
             }
             tx.put(T::Meta, FROZEN_KEY, &blob)?;
+            // the first packed body or receipt chunk raises the marker to 12 in the same commit;
+            // under `--db.compat-schema previous` those chunks are frozen unpacked and the marker stays
+            if !self.compat_previous && matches!(s, Segment::Bodies | Segment::Receipts) {
+                let cur = tx.get(T::Meta, SCHEMA_KEY)?.and_then(|b| le_u64(&b));
+                if cur.is_some_and(|v| (SCHEMA_V10..SCHEMA).contains(&v)) {
+                    tx.put(T::Meta, SCHEMA_KEY, &SCHEMA.to_le_bytes())?;
+                }
+            }
             Ok(())
         })();
         r.map_err(|e| self.db_failed(&e))?;
@@ -2087,9 +2816,22 @@ impl<D: SegDir> MdbxStore<D> {
     }
 
     fn rd(&self) -> Result<Rd<'_>, StoreError> {
-        self.env
-            .read()
-            .map_err(|e| StoreError::Damaged(e.to_string()))
+        self.env.read().map_err(|e| StoreError::Read(e.to_string()))
+    }
+
+    fn noted<V, E>(&self, r: Result<V, E>) -> Option<V> {
+        if r.is_err() {
+            self.failed_row_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        r.ok()
+    }
+
+    fn no_failed_row(&self, since: u64) -> Result<(), StoreError> {
+        match self.row_read_failures() == since {
+            true => Ok(()),
+            false => Err(StoreError::Read("a table row".into())),
+        }
     }
 
     fn alive(&self) -> Result<(), StoreError> {
@@ -2260,18 +3002,37 @@ impl<D: SegDir> MdbxStore<D> {
     }
 
     fn commit_steady(&mut self, tx: Wr<'_>) -> Result<(), StoreError> {
-        self.sync_deferred()?;
-        tx.commit().map_err(|e| self.commit_failed(&e))?;
+        // into the batch first: a persist thread waits for this transaction, so it cannot be
+        // waited for while the transaction is open
+        if self.env.batch_open() {
+            tx.commit().map_err(|e| self.commit_failed(&e))?;
+            self.sync_deferred()?;
+        } else {
+            self.sync_deferred()?;
+            tx.commit().map_err(|e| self.commit_failed(&e))?;
+        }
         self.sync_env()
     }
 
     /// Group commit: syncs the segment chunks and directories the deferred blocks wrote to.
     fn sync_deferred(&mut self) -> Result<(), StoreError> {
+        self.join_persist()?;
         let Some(from) = self.deferred else {
             return Ok(());
         };
+        self.sync_segments_from(from, self.head.0, true)
+    }
+
+    /// Syncs the segment chunks that hold blocks `from` to `through`, and the segment
+    /// directories when `dirs`. Runs before a commit that reaches MDBX while blocks are deferred.
+    fn sync_segments_from(
+        &mut self,
+        from: u64,
+        through: u64,
+        dirs: bool,
+    ) -> Result<(), StoreError> {
         for s in Segment::ALL {
-            let last = self.segs.chunk(s, self.head.0.max(from));
+            let last = self.segs.chunk(s, through.max(from));
             let mut c = self.segs.chunk(s, from);
             while c <= last {
                 self.segs.sync_chunk(s, c).map_err(|_| self.sync_failed())?;
@@ -2282,7 +3043,10 @@ impl<D: SegDir> MdbxStore<D> {
                 c = next;
             }
         }
-        self.segs.sync_dirs().map_err(|_| self.sync_failed())
+        if dirs {
+            self.segs.sync_dirs().map_err(|_| self.sync_failed())?;
+        }
+        Ok(())
     }
 
     fn sync_env(&mut self) -> Result<(), StoreError> {
@@ -2294,6 +3058,11 @@ impl<D: SegDir> MdbxStore<D> {
         }
         self.deferred = None;
         self.steady_at = std::time::Instant::now();
+        // The commit thread just synced (here, or in each durable commit), so the WriteMap pages
+        // are clean. Drop them while RssFile is above the snap page-release cap. The
+        // snap-page-release thread stops at install, and release_pages on other threads cannot
+        // drop pages that are still dirty, so without this the mapped pages stay resident.
+        let _ = self.env.release_clean_pages_above_cap();
         Ok(())
     }
 
@@ -2312,6 +3081,12 @@ impl<D: SegDir> MdbxStore<D> {
     /// published in this process and not in MDBX, and a restart reopens at the last flush.
     fn flush_batch(&mut self) -> Result<(), StoreError> {
         use KillPoint::*;
+        self.join_persist()?;
+        // the flush writes MDBX: the deferred segment frames reach the device first, also when
+        // the flush is not a steady point
+        if self.deferred.is_some() {
+            self.sync_deferred()?;
+        }
         self.step(KB1)?;
         if let Err(e) = self.env.flush_batch() {
             let cause = e.cause();
@@ -2322,6 +3097,8 @@ impl<D: SegDir> MdbxStore<D> {
             return Err(StoreError::Degraded(cause));
         }
         self.batched = 0;
+        self.buffer.flushed = self.head.0;
+        self.buffer.marks.clear();
         self.step(KB2)
     }
 
@@ -2338,6 +3115,7 @@ impl<D: SegDir> MdbxStore<D> {
 
     /// Group commit: every committed block is on the device after this returns. A no-op otherwise.
     pub fn steady(&mut self) -> Result<(), StoreError> {
+        self.join_persist()?;
         if self.deferred.is_none() && self.env.batch_bytes() == 0 {
             return Ok(());
         }
@@ -2348,26 +3126,32 @@ impl<D: SegDir> MdbxStore<D> {
 
     // ---- reads
 
-    fn seg_start(&self, rd: &Rd, s: Segment, n: u64) -> Option<u64> {
-        le_u64(&rd.get(T::SegIdx, &seg_key(s, n)).ok()??)
+    fn seg_start(&self, rd: &Rd, s: Segment, n: u64) -> Result<Option<u64>, StoreError> {
+        rd.get(T::SegIdx, &seg_key(s, n))
+            .map(|row| row.as_deref().and_then(le_u64))
+            .map_err(|e| StoreError::Read(e.to_string()))
     }
 
     fn read_seg(&self, rd: &Rd, s: Segment, n: u64) -> Result<Vec<u8>, StoreError> {
         let start = self
-            .seg_start(rd, s, n)
+            .seg_start(rd, s, n)?
             .ok_or_else(|| StoreError::Damaged(format!("no index row for {s:?} of block {n}")))?;
-        self.segs
-            .read(s, n, start)
-            .map_err(|e| StoreError::Damaged(e.to_string()))
+        self.segs.read(s, n, start).map_err(|e| match e {
+            SegError::Io(_) => StoreError::Read(e.to_string()),
+            _ => StoreError::Damaged(e.to_string()),
+        })
     }
 
     fn canonical_number(&self, rd: &Rd, hash: B256) -> Option<u64> {
-        be_u64(&rd.get(T::HeaderNumbers, hash.as_slice()).ok()??)
+        be_u64(&self.noted(rd.get(T::HeaderNumbers, hash.as_slice()))??)
     }
 
     fn header_at(&self, rd: &Rd, n: u64) -> Result<Header, StoreError> {
-        dec_header(&self.read_seg(rd, Segment::Headers, n)?)
-            .ok_or_else(|| StoreError::Damaged(format!("header of block {n}")))
+        dec_header_pq_v06(
+            &self.read_seg(rd, Segment::Headers, n)?,
+            self.pq_v06_sidecar_from(),
+        )
+        .ok_or_else(|| StoreError::Damaged(format!("header of block {n}")))
     }
 
     /// The header of canonical block `n`, CRC-checked; `None` when `n` is not in the canonical index.
@@ -2427,6 +3211,7 @@ impl<D: SegDir> MdbxStore<D> {
             receipts,
             diff,
             aux: Bytes::from(aux),
+            codes: Default::default(),
         })
     }
 
@@ -2446,10 +3231,13 @@ impl<D: SegDir> MdbxStore<D> {
 
     /// The memory flat state at canonical block `number` with `hash`.
     ///
-    /// When the store has moved past that block, the retained changesets are applied in reverse
-    /// onto a copy of the head. Used to reopen a memory-state node whose checkpoint was written
-    /// without rows (snapshot import always installs into the tables).
-    pub fn mem_flat_at(&self, number: u64, hash: B256) -> Result<MemFlat, StoreError> {
+    /// A snapshot of the head, not a copy: when the store has moved past that block, the retained
+    /// changesets are applied in reverse into the snapshot's delta, so the memory it adds grows with
+    /// the blocks reverted, not with the state. Drop it before writing to the store again.
+    ///
+    /// Used by a rewind below the committed block, and to reopen a memory-state node whose
+    /// checkpoint was written without rows (snapshot import always installs into the tables).
+    pub fn mem_flat_at(&self, number: u64, hash: B256) -> Result<CowFlat, StoreError> {
         if self.cfg.disk_state {
             return Err(StoreError::Damaged(
                 "mem_flat_at: the head state is on disk (--state.disk)".into(),
@@ -2480,14 +3268,7 @@ impl<D: SegDir> MdbxStore<D> {
                 "reverted state at {number} does not give the header's state root"
             )));
         }
-        let mut out = MemFlat::default();
-        for (ha, acc) in flat.hashed_accounts() {
-            for (hs, v) in flat.hashed_slots(ha) {
-                out.set_hashed_slot(ha, hs, v);
-            }
-            out.set_hashed_account(ha, Some(acc));
-        }
-        Ok(out)
+        Ok(flat)
     }
 
     /// The post-state of `hash` (canonical in the window, or side) as a view that borrows nothing:
@@ -2498,6 +3279,14 @@ impl<D: SegDir> MdbxStore<D> {
             return None;
         };
         Some(self.owned_with(hash, || flat.snapshot()))
+    }
+
+    /// A simulation arena at the state of canonical block `hash` (`eth_simulateV1`): a scratch
+    /// copy of the head trie placed at that block. `None` for a side block, a block outside the
+    /// retained window, or a state that cannot be placed there; the caller then roots through
+    /// [`StateRead::root_with`].
+    pub fn simulation_arena(&self, hash: B256) -> Option<Box<dyn xone_state::SimulationArena>> {
+        self.state.at(hash).ok()?.simulation_arena()
     }
 
     /// [`Self::owned_state`] for a caller that may hold it long (RPC). Memory state: `None` while
@@ -2568,6 +3357,12 @@ impl<D: SegDir> MdbxStore<D> {
     }
 
     /// `--state.disk` is on.
+    /// Whether the head trie holds `diff`, a diff whose root was computed and whose commit has not
+    /// finished (`--sync.overlap`).
+    pub fn head_holds_diff(&self, diff: &xone_state::StateDiff) -> bool {
+        self.state.pending_key_hashes(diff).is_some()
+    }
+
     pub fn disk_state(&self) -> bool {
         self.cfg.disk_state
     }
@@ -2613,6 +3408,68 @@ impl<D: SegDir> MdbxStore<D> {
         .map(Some)
     }
 
+    /// `--state.archive-proofs`: from the next block on, every commit keeps the trie rows it
+    /// replaces. Refused without the disk state, or when blocks were committed without recording
+    /// since the store's tip.
+    pub fn set_archive_proofs(
+        &mut self,
+        iv: Option<archive_trie::Intervals>,
+    ) -> Result<(), StoreError> {
+        if iv.is_some() {
+            if !self.cfg.disk_state {
+                return Err(StoreError::Damaged(
+                    "--state.archive-proofs needs --state.disk".into(),
+                ));
+            }
+            let range =
+                archive_trie::range(&self.rd()?).map_err(|e| StoreError::Read(e.to_string()))?;
+            if let Some(r) = range.filter(|r| (r.tip, r.tip_hash) != self.head) {
+                return Err(StoreError::Damaged(format!(
+                    "--state.archive-proofs: recorded up to block {}, the head is {}: blocks were committed without the flag. Start without it, or empty the store with `xone db clear ArchiveTrie --yes` to record again from the head",
+                    r.tip, self.head.0
+                )));
+            }
+        }
+        self.archive_proofs = iv;
+        Ok(())
+    }
+
+    /// `eth_getProof` at canonical block `hash` from the `--state.archive-proofs` store, each node
+    /// checked down from `state_root`, the header's. `None` when the flag is off or the block is
+    /// not recorded. One read transaction; nothing is built or held.
+    #[allow(clippy::type_complexity)]
+    pub fn archived_proofs(
+        &self,
+        number: u64,
+        hash: B256,
+        state_root: B256,
+        targets: &[(alloy_primitives::Address, Vec<B256>)],
+    ) -> Result<Option<Vec<(alloy_primitives::Address, xone_state::trie::AccountProof)>>, StoreError>
+    {
+        if self.archive_proofs.is_none() {
+            return Ok(None);
+        }
+        let rd = self.rd()?;
+        let read = |e: MdbxError| StoreError::Read(e.to_string());
+        let recorded = archive_trie::range(&rd)
+            .map_err(read)?
+            .is_some_and(|r| (r.start..=r.tip).contains(&number));
+        let canonical = rd.get(T::CanonicalHeaders, &be(number)).map_err(read)?;
+        if !recorded || canonical.as_deref() != Some(hash.as_slice()) {
+            return Ok(None);
+        }
+        targets
+            .iter()
+            .map(|(a, slots)| {
+                prove_rows(state_root, *a, slots, &|key| {
+                    archive_trie::node_at(&rd, key, number)
+                })
+                .map(|p| (*a, p))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
     /// [`Self::disk_proof`] for canonical block `number`: the head's rows, with the retained
     /// changesets of the blocks above `number` undone in memory (`StateTrie::apply` over the prior
     /// values, then `collect`: the nodes that differ at `number`), read through as an overlay. The
@@ -2650,78 +3507,28 @@ impl<D: SegDir> MdbxStore<D> {
         )>,
         StoreError,
     > {
-        let head_n = self.head.0;
-        if number > head_n {
-            return Ok(None);
+        // under the store lock nothing commits, so the head cannot move
+        Ok(
+            match self.proof_job().prove(number, state_root, targets, gone)? {
+                Proved::Done(o) => o,
+                Proved::Moved => None,
+            },
+        )
+    }
+
+    /// What [`DiskProofJob::prove`] needs from the store, taken under the store read lock; the
+    /// proof itself then runs without it, so a deep undo does not hold up block import.
+    pub fn proof_job(&self) -> DiskProofJob {
+        DiskProofJob {
+            env: self.env.clone(),
+            head_n: self.head.0,
+            base: self.base,
+            head_root: self.head_trie_root(),
         }
-        let damaged = |e: String| StoreError::Damaged(e);
-        let rd = self.rd()?;
-        let head_root = match rd
-            .get(T::Meta, TRIEROOT_KEY)
-            .map_err(|e| damaged(e.to_string()))?
-        {
-            Some(m) if m.len() == 32 => B256::from_slice(&m),
-            _ => return Ok(None),
-        };
-        let prove_all = |row: &dyn Fn(&[u8]) -> Option<Vec<u8>>| {
-            let proofs = targets
-                .iter()
-                .map(|(a, slots)| prove_rows(state_root, *a, slots, row).map(|p| (*a, p)))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Some((proofs, collapse_rows(state_root, gone, row)?)))
-        };
-        if number == head_n {
-            if head_root != state_root {
-                return Ok(None);
-            }
-            return prove_all(&|key| trierows::trienode(&rd, key));
-        }
-        // below the oldest block with a changeset the undo cannot reach: out of range, not damage
-        if number < self.base {
-            return Err(StoreError::OutsideWindow {
-                number,
-                why: format!("the oldest retained block is {} (head {head_n})", self.base),
-            });
-        }
-        // the prior values of every key changed above `number`: the oldest change of a key last
-        let mut accounts = BTreeMap::new();
-        let mut storage = BTreeMap::new();
-        let mut rows = 0usize;
-        for k in (number + 1..=head_n).rev() {
-            let cs = changeset_of(&rd, k)?;
-            rows += cs.accounts.len() + cs.storage.len();
-            if rows > PROOF_UNDO_ROWS {
-                return Err(StoreError::OutsideWindow {
-                    number,
-                    why: format!(
-                        "more than {PROOF_UNDO_ROWS} state changes between block {number} and the head {head_n}: too far below the head to prove"
-                    ),
-                });
-            }
-            accounts.extend(cs.accounts);
-            storage.extend(cs.storage);
-        }
-        let mut trie = StateTrie::persisted(Arc::new(MdbxRows(self.env.clone())), head_root);
-        let (root, _undo) = trie.apply(&accounts, &storage);
-        if root != state_root || trie.failed() {
-            return Err(damaged(format!(
-                "the head state with blocks {}..={head_n} undone does not give the state root of block {number}",
-                number + 1
-            )));
-        }
-        let flush = trie.collect();
-        let put: std::collections::HashMap<_, _> = flush.put.into_iter().collect();
-        let del: std::collections::HashSet<_> = flush.del.into_iter().collect();
-        let del_prefix = flush.del_prefix;
-        prove_all(&|key| {
-            if let Some(v) = put.get(key) {
-                return Some(v.clone());
-            }
-            if del.contains(key) || del_prefix.iter().any(|p| key.starts_with(p)) {
-                return None;
-            }
-            trierows::trienode(&rd, key)
-        })
+    }
+
+    fn head_trie_root(&self) -> Option<B256> {
+        self.env.read().ok().and_then(|rd| head_trie_root_of(&rd))
     }
 
     /// The store's MDBX environment, for snapshot import into the state tables.
@@ -2735,6 +3542,28 @@ impl<D: SegDir> MdbxStore<D> {
             Flat::Disk(f) => Some(f.stats()),
             Flat::Mem(_) => None,
         }
+    }
+
+    /// `--state.slot-filter-mb`: attaches the absent-slot filter beside `chain.mdbx`
+    /// ([`Env::attach_slot_filter`]). `Err` is why it stays off. Before anything else writes.
+    pub fn attach_slot_filter(&self, mb: u32) -> Result<(), String> {
+        let head = slot_filter_head(&self.env)?;
+        let file = self.path.with_file_name(xone_db::slotfilter::FILE_NAME);
+        self.env
+            .attach_slot_filter(&file, u64::from(mb) << 20, head)
+    }
+
+    /// Builds and saves the filter from the rows the store holds now, in one pass: after a snap
+    /// install, before anything else writes. Returns the rows.
+    pub fn build_slot_filter(&self, mb: u32) -> Result<u64, String> {
+        let head = slot_filter_head(&self.env)?;
+        let file = self.path.with_file_name(xone_db::slotfilter::FILE_NAME);
+        self.env.build_slot_filter(&file, u64::from(mb) << 20, head)
+    }
+
+    /// Saves the attached filter, if any, at a clean stop: after the last write.
+    pub fn save_slot_filter(&self) -> Result<(), String> {
+        self.env.save_slot_filter(slot_filter_head(&self.env)?)
     }
 
     /// The hashed keys of the disk-state caches for a warm-start file, at most `max`
@@ -2812,7 +3641,7 @@ impl<D: SegDir> MdbxStore<D> {
 
     /// A read of the disk flat state failed: stop before a block is committed on a wrong answer.
     fn flat_failed(&mut self) -> Result<(), StoreError> {
-        if matches!(self.state.flat(), Flat::Disk(f) if f.failed()) || self.state.trie_failed() {
+        if matches!(self.state.flat(), Flat::Disk(f) if f.failed()) {
             // stop; the tables are not at fault, so the next start may go on (no fsync guard)
             tracing::error!("xone-db: a read of the disk state failed (fail-stop)");
             self.dead = Some(Dead::Failed(Cause::Io));
@@ -2835,6 +3664,10 @@ impl<D: SegDir> MdbxStore<D> {
             })
             .map(|rows| rows.iter().filter_map(|(k, _)| be_u64(k)).collect())
             .unwrap_or_else(|_| Vec::new())
+    }
+
+    pub fn side_record(&self, hash: B256) -> Option<&Record> {
+        self.side.get(&hash)
     }
 
     /// Hashes of the side blocks with state and of the stateless ones, sorted.
@@ -2860,8 +3693,20 @@ impl<D: SegDir> MdbxStore<D> {
     /// Contract code by hash (`Bytecodes`). Accepts both bare legacy rows and
     /// compressed records.
     pub fn code(&self, hash: B256) -> Option<Bytes> {
-        let b = self.rd().ok()?.get(T::Bytecodes, hash.as_slice()).ok()??;
-        Some(Bytes::from(coderec::decode(&hash, &b).ok()?))
+        // decode from the row while it is borrowed from the page: no owned copy of the row first
+        let decoded = self
+            .rd()
+            .ok()?
+            .get_with(T::Bytecodes, hash.as_slice(), |b| coderec::decode(&hash, b))
+            .ok()??;
+        let code = Bytes::from(decoded.ok()?);
+        self.code_lens.insert(hash, code.len());
+        Some(code)
+    }
+
+    /// The length of contract code `hash` ([`StoreReader::code_len`]).
+    pub fn code_len(&self, hash: B256) -> Result<Option<u32>, StoreError> {
+        code_len_of(&self.env, &self.code_lens, hash)
     }
 
     /// A consensus row (`ConsensusEpoch` or `ConsensusSnapshot`) of block `number`.
@@ -2930,6 +3775,56 @@ impl<D: SegDir> MdbxStore<D> {
             }))
     }
 
+    /// Records the configured prune mode of each segment in `PruneCheckpoints` and brings the
+    /// rows of a datadir pruned by an older build up to its floors. Warns when a mode asks for
+    /// blocks that are already deleted.
+    pub fn set_prune_modes(
+        &mut self,
+        modes: &[(PruneSegment, PruneMode)],
+    ) -> Result<(), StoreError> {
+        let head = self.head.0;
+        let manifest = self.manifest.clone();
+        let mut widened = Vec::new();
+        self.small_txn(
+            |tx| {
+                widened.clear();
+                if let Some(m) = &manifest {
+                    checkpoint_floors(tx, m, true)?;
+                }
+                if let Some(n) = tx
+                    .get(T::Meta, PRUNE_CS_BELOW_KEY)?
+                    .and_then(|b| be_u64(&b))
+                {
+                    for s in [PruneSegment::AccountHistory, PruneSegment::StorageHistory] {
+                        prune::moved(tx, s, n, false)?;
+                    }
+                }
+                let to = tx.get(T::Meta, TX_PRUNED_TO_KEY)?.and_then(|b| be_u64(&b));
+                let bodies = manifest.as_ref().map_or(0, |m| m.entries[1].first_block);
+                prune::moved(
+                    tx,
+                    PruneSegment::TransactionLookup,
+                    to.unwrap_or(0).max(bodies),
+                    false,
+                )?;
+                for &(s, mode) in modes {
+                    if let Some(below) = prune::set_mode(tx, s, mode, head)? {
+                        widened.push((s, mode, below));
+                    }
+                }
+                Ok(())
+            },
+            |_| (),
+        )?;
+        for (s, mode, below) in widened {
+            tracing::warn!(
+                "prune: {} is now {mode}, but blocks below {below} are already deleted and do not come back",
+                s.name()
+            );
+        }
+        Ok(())
+    }
+
     /// Records the effective state window and applies it to this process.
     pub fn set_state_history(&mut self, n: u64) -> Result<(), StoreError> {
         self.small_txn(
@@ -2954,6 +3849,32 @@ impl<D: SegDir> MdbxStore<D> {
         )
     }
 
+    /// Publishes the verified retired history a seed bootstrap left under `static/history/`
+    /// ([`retire::SEEDED_ROW_FILE`]), once the datadir is an archive. A fresh datadir takes its
+    /// `gcmode` after it opens, so the open-time adoption leaves the row file for this call.
+    /// Returns the retired end, or `None` when there is no seeded row or the datadir is not an
+    /// archive.
+    pub fn adopt_seeded_history(&mut self) -> Result<Option<u64>, StoreError> {
+        let store_dir = self.path.parent().unwrap_or(&self.path).to_path_buf();
+        let seeded = xone_db::segments::static_root_of(&store_dir)
+            .map_err(|e| {
+                StoreError::Damaged(format!("segment tree of {}: {e}", store_dir.display()))
+            })?
+            .join("history")
+            .join(retire::SEEDED_ROW_FILE);
+        // only a missing file means no seeded row: any other read error is reported
+        let row = match std::fs::read(&seeded) {
+            Ok(row) => row,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StoreError::Damaged(format!("{}: {e}", seeded.display()))),
+        };
+        let end = retire::adopt(&self.env, &self.segs.dir, &row)?;
+        if end.is_some() {
+            remove_seeded(&seeded);
+        }
+        Ok(end)
+    }
+
     // ---- writes outside the head: one MDBX transaction each
 
     /// S5 and S6 for a write that does not move the head: the rows and `after` (the in-memory
@@ -2968,7 +3889,8 @@ impl<D: SegDir> MdbxStore<D> {
         let tx = env.write().map_err(|e| self.db_failed(&e))?;
         f(&tx).map_err(|e| self.db_failed(&e))?;
         self.step(KillPoint::K14)?;
-        if side_joins_group(self.defer_side, self.deferred) {
+        let buffered = self.buffer.limits.is_some() && self.env.batch_open();
+        if buffered || side_joins_group(self.defer_side, self.deferred) {
             tx.commit().map_err(|e| self.commit_failed(&e))?;
         } else {
             self.commit_steady(tx)?;
@@ -3022,9 +3944,16 @@ impl<D: SegDir> MdbxStore<D> {
         &mut self,
         codes: impl IntoIterator<Item = (B256, Bytes)>,
     ) -> Result<(), StoreError> {
+        let zstd = self
+            .rd()
+            .ok()
+            .and_then(|rd| trierows::omits_subtree(&rd).ok())
+            .unwrap_or(false);
+        let codes: Vec<(B256, Bytes)> = codes.into_iter().collect();
+        let lens: Vec<(B256, usize)> = codes.iter().map(|(h, c)| (*h, c.len())).collect();
         let rows: Vec<(B256, Vec<u8>)> = codes
             .into_iter()
-            .map(|(h, c)| (h, coderec::encode(&c)))
+            .map(|(h, c)| (h, coderec::encode_with(&c, zstd)))
             .collect();
         if rows.is_empty() {
             return Ok(());
@@ -3037,7 +3966,11 @@ impl<D: SegDir> MdbxStore<D> {
                 Ok(())
             },
             |_| (),
-        )
+        )?;
+        for (h, len) in lens {
+            self.code_lens.insert(h, len);
+        }
+        Ok(())
     }
 
     /// Removes one bytecode row and leaves the account that names `hash` in place.
@@ -3049,7 +3982,9 @@ impl<D: SegDir> MdbxStore<D> {
                 Ok(())
             },
             |_| (),
-        )
+        )?;
+        self.code_lens.remove(&hash);
+        Ok(())
     }
 
     fn read_receipt_keep(&self) -> ReceiptKeep {
@@ -3146,10 +4081,15 @@ impl<D: SegDir> MdbxStore<D> {
                 .map(|b| b.transactions)
                 .filter(|t| t.len() == recs.len());
             let mut offset = 0u64;
+            // the previous receipt's stored gas, and the sum of all before it
+            let (mut prev_gas, mut gas_sum) = (0u64, 0u64);
             for (i, raw) in recs.iter().enumerate() {
                 let Ok(r) = Receipt::decode(raw) else {
                     continue;
                 };
+                let gas_before = (prev_gas, gas_sum);
+                prev_gas = r.cumulative_gas_used;
+                gas_sum = gas_sum.saturating_add(r.cumulative_gas_used);
                 let first = offset;
                 offset += u64::try_from(r.logs.len()).unwrap_or(u64::MAX);
                 if !keep.keep_logs_at(n, r.logs.iter().map(|l| l.address)) {
@@ -3158,7 +4098,13 @@ impl<D: SegDir> MdbxStore<D> {
                 let mut key = be(n).to_vec();
                 key.extend_from_slice(&u32::try_from(i).unwrap_or(u32::MAX).to_be_bytes());
                 let row = match &txs {
-                    Some(t) => enc_selective(B256::from_slice(&hb), keccak256(&t[i]), first, raw),
+                    Some(t) => enc_selective(
+                        B256::from_slice(&hb),
+                        keccak256(&t[i]),
+                        first,
+                        gas_before,
+                        raw,
+                    ),
                     None => raw.to_vec(),
                 };
                 tx.put(T::SelectiveReceipts, &key, &row)
@@ -3168,6 +4114,8 @@ impl<D: SegDir> MdbxStore<D> {
         }
         keep.selective_from = lowest;
         keep.full_from = to;
+        prune::moved(tx, PruneSegment::ReceiptsLogFilter, to, false)
+            .map_err(|e| StoreError::Damaged(e.to_string()))?;
         tx.put(T::Meta, RECEIPT_KEEP_KEY, &encode_receipt_keep(keep))
             .map_err(|e| StoreError::Damaged(e.to_string()))?;
         Ok(())
@@ -3357,35 +4305,93 @@ impl<D: SegDir> MdbxStore<D> {
         Ok(usize::try_from(to - from + 1).unwrap_or(usize::MAX))
     }
 
+    /// Log index catch-up of a v2 datadir: indexes up to `max` retained blocks next to the
+    /// coverage, first those above it, then downward to the receipt floor (what a snap sync and a
+    /// history download left out). Returns the blocks done; 0 when there is nothing to do, on a v1
+    /// datadir, and while a forward build is pending ([`Self::build_deferred_index`]).
+    pub fn backfill_log_index(&mut self, max: usize) -> Result<usize, StoreError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.alive()?;
+        if max == 0
+            || self.manifest.is_none()
+            || self.log_from.load(Relaxed) != NO_DEFER
+            || self.idx_from.load(Relaxed) != NO_DEFER
+        {
+            return Ok(0);
+        }
+        let (version, cov) = {
+            let rd = self.rd()?;
+            logindex::status(&rd).map_err(|e| StoreError::Damaged(e.to_string()))?
+        };
+        if version != 2 {
+            return Ok(0);
+        }
+        let head = self.head.0;
+        let floor = self.log_floor()?;
+        let max = u64::try_from(max).unwrap_or(u64::MAX);
+        let (from, to) = match cov {
+            Some((_, t)) if t < head => (t + 1, head.min(t.saturating_add(max))),
+            Some((f, _)) if f > floor => (floor.max(f.saturating_sub(max)), f - 1),
+            Some(_) => return Ok(0),
+            None => (floor.max(head.saturating_sub(max - 1)), head),
+        };
+        if from > to {
+            return Ok(0);
+        }
+        let keys = self.log_keys(from, to)?;
+        self.small_txn(|tx| logindex::put_sorted(tx, keys, from, to), |_| {})?;
+        Ok(usize::try_from(to - from + 1).unwrap_or(usize::MAX))
+    }
+
+    /// The lowest block the catch-up may index: the receipt floor, or above it what a bounded
+    /// prune has already taken out of the index.
+    fn log_floor(&self) -> Result<u64, StoreError> {
+        let pruned = self
+            .rd()?
+            .get(T::Meta, PRUNE_LOG_CURSOR_KEY)
+            .map_err(|e| StoreError::Damaged(e.to_string()))?
+            .as_deref()
+            .and_then(be_u64);
+        Ok(pruned.map_or(self.receipt_floor(), |p| p.max(self.receipt_floor())))
+    }
+
+    /// The first block whose receipts are retained.
+    fn receipt_floor(&self) -> u64 {
+        self.manifest
+            .as_ref()
+            .map_or(0, |m| m.entries[2].first_block)
+    }
+
+    /// The log index keys of the blocks `from..=to`, read from the receipt segments.
+    fn log_keys(&self, from: u64, to: u64) -> Result<Vec<Vec<u8>>, StoreError> {
+        let mut keys = Vec::new();
+        let rd = self.rd()?;
+        for n in from..=to {
+            let start = rd
+                .get(T::SegIdx, &seg_key(Segment::Receipts, n))
+                .map_err(|e| StoreError::Damaged(e.to_string()))?
+                .and_then(|b| le_u64(&b))
+                .ok_or_else(|| bad_row("index of a log index rebuild block", n))?;
+            let raw = self
+                .segs
+                .read(Segment::Receipts, n, start)
+                .map_err(|e| StoreError::Damaged(e.to_string()))?;
+            let rcpts = dec_receipts(&raw).ok_or_else(|| bad_row("receipts", n))?;
+            logindex::keys_of(n, &rcpts, &mut keys);
+        }
+        Ok(keys)
+    }
+
     /// The log index rows of up to `max` blocks from the `logindex_rebuild` row (not below the receipt
     /// floor), in one transaction with the new start, or without the row when the head is reached.
     /// Only the log index: the `TxLookup` rows were not cleared.
     fn build_log_index(&mut self, max: usize) -> Result<usize, StoreError> {
         use std::sync::atomic::Ordering::Relaxed;
         let head = self.head.0;
-        let floor = self
-            .manifest
-            .as_ref()
-            .map_or(0, |m| m.entries[2].first_block);
+        let floor = self.receipt_floor();
         let from = self.log_from.load(Relaxed).max(floor);
         let to = head.min(from.saturating_add(u64::try_from(max).unwrap_or(u64::MAX) - 1));
-        let mut keys = Vec::new();
-        if from <= to {
-            let rd = self.rd()?;
-            for n in from..=to {
-                let start = rd
-                    .get(T::SegIdx, &seg_key(Segment::Receipts, n))
-                    .map_err(|e| StoreError::Damaged(e.to_string()))?
-                    .and_then(|b| le_u64(&b))
-                    .ok_or_else(|| bad_row("index of a log index rebuild block", n))?;
-                let raw = self
-                    .segs
-                    .read(Segment::Receipts, n, start)
-                    .map_err(|e| StoreError::Damaged(e.to_string()))?;
-                let rcpts = dec_receipts(&raw).ok_or_else(|| bad_row("receipts", n))?;
-                logindex::keys_of(n, &rcpts, &mut keys);
-            }
-        }
+        let keys = self.log_keys(from, to)?;
         let next = if to >= head { NO_DEFER } else { to + 1 };
         self.small_txn(
             |tx| {
@@ -3449,7 +4455,7 @@ impl<D: SegDir> MdbxStore<D> {
                 for (ha, acc) in flat.hashed_accounts() {
                     put_account(tx, &ha, &acc.rlp())?;
                     for (hs, v) in flat.hashed_slots(ha) {
-                        put_slot(tx, &ha, &hs, &v.to_be_bytes::<32>())?;
+                        put_slot(tx, &ha, &hs, &enc_slot_value(v))?;
                     }
                 }
                 for p in flat.preimages() {
@@ -3457,7 +4463,16 @@ impl<D: SegDir> MdbxStore<D> {
                 }
             }
             None => {
+                let profile_phases = b.body.transactions.len() >= 300;
+                let t0 = profile_phases.then(std::time::Instant::now);
                 self.put_index(tx, rec)?;
+                let t_index = t0.map(|t| t.elapsed().as_micros());
+                // before the flat rows change: a leafless datadir makes the leaf rows that the
+                // archive saves from them
+                if let (Some(iv), Some((_, rows))) = (self.archive_proofs, trie) {
+                    archive_trie::record(tx, n, b.hash(), b.parent(), rows, iv)?;
+                }
+                let t1 = profile_phases.then(std::time::Instant::now);
                 cs = write_diff_keys(
                     tx,
                     n,
@@ -3467,21 +4482,40 @@ impl<D: SegDir> MdbxStore<D> {
                     self.archive,
                     self.cfg.preimages,
                 )?;
+                let t_flat = t1.map(|t| t.elapsed().as_micros());
+                let t2 = profile_phases.then(std::time::Instant::now);
                 if let Some((root, rows)) = trie {
                     // the trie rows of the block and the root they are, with the block's own rows
                     write_flush(tx, rows)?;
                     tx.put(T::Meta, TRIEROOT_KEY, root.as_slice())?;
                 }
+                if let (Some(idx_us), Some(flat_us), Some(t2)) = (t_index, t_flat, t2) {
+                    let trie_us = t2.elapsed().as_micros();
+                    let trie_puts = trie.map_or(0, |(_, r)| r.put.len());
+                    let trie_dels = trie.map_or(0, |(_, r)| r.del.len());
+                    tracing::debug!(
+                        block = n,
+                        txs = b.body.transactions.len(),
+                        index_us = idx_us,
+                        flat_us = flat_us,
+                        trie_flush_us = trie_us,
+                        trie_puts,
+                        trie_dels,
+                        "large-block store commit phases"
+                    );
+                }
                 tx.put(T::BlockDiffs, &be(n), &enc_diff(&rec.diff))?;
                 if !rec.aux.is_empty() {
                     tx.put(T::Aux, &be(n), &rec.aux)?;
                 }
+                put_code_rows(tx, &rec.codes)?;
                 if let Ok(mut g) = self.pending_tx_state.lock() {
-                    if g.as_ref().is_some_and(|(k, _)| *k == n) {
-                        if let Some((_, diffs)) = g.take() {
-                            tx.put(T::TxStateHist, &be(n), &enc_tx_state(&diffs))?;
-                        }
+                    if let Some(diffs) = g.remove(&(n, b.hash())) {
+                        tx.put(T::TxStateHist, &be(n), &enc_tx_state(&diffs))?;
                     }
+                    // a block queued for this height or below that did not become canonical
+                    // is never written; drop it so side blocks do not accumulate
+                    g.retain(|(k, _), _| *k > n);
                 }
                 if let Ok(mut g) = self.pending_bal.lock() {
                     if g.as_ref()
@@ -3511,6 +4545,9 @@ impl<D: SegDir> MdbxStore<D> {
                     if !self.archive {
                         for t in [T::AccountChangeSets, slotcs::TABLE] {
                             tx.del_range(t, &[], Some(&upto))?;
+                        }
+                        for s in [PruneSegment::AccountHistory, PruneSegment::StorageHistory] {
+                            prune::moved(tx, s, new_base + 1, false)?;
                         }
                     }
                 }
@@ -3580,26 +4617,53 @@ impl<D: SegDir> MdbxStore<D> {
         let b = &rec.block;
         let n = b.number();
         // group commit defers the syncs of a block; the first commit of a datadir is always steady
-        let defer = self.cfg.group_commit.is_some() && anchor.is_none();
-        let batch = defer && self.batch.is_some() && catching_up(b.header.timestamp);
+        let defer = (self.cfg.group_commit.is_some() || self.async_persist) && anchor.is_none();
+        let catch_up = defer && self.batch.is_some() && catching_up(b.header.timestamp);
+        let buffered = defer && !catch_up && self.buffer.limits.is_some();
+        let batch = catch_up || buffered;
         if !batch {
             // the tip (or a datadir's first block): one transaction per block again
             self.end_batch()?;
         }
-        if steady_before_block(
+        if buffered {
+            self.buffer_block()?;
+        } else if steady_before_block(
             self.defer_side,
             defer,
             self.deferred,
             self.cfg.group_commit,
             self.steady_at.elapsed(),
-        ) {
+        ) || (self.defer_side
+            && defer
+            && self.deferred.is_some()
+            && self.cfg.group_commit.is_some()
+            && self.env.group_commit_pages_above_cap())
+        {
             self.steady()?;
         }
-        if batch {
+        if catch_up && !self.env.batch_open() {
+            // the same start of a batch the persistence buffer counts from
             self.env.begin_batch();
+            self.buffer.flushed = self.head.0;
+            self.buffer.marks.clear();
         }
         // S2 execute: nothing durable
         self.step(K05)?;
+        let keys = self
+            .state
+            .pending_key_hashes(&rec.diff)
+            .unwrap_or_else(|| rec.diff.key_hashes());
+        let (trie, roots) = if self.cfg.disk_state && anchor.is_none() {
+            let trie = self
+                .state
+                .trie_rows_keys(&rec.diff, &keys)
+                .map_err(CommitError::from)?;
+            let roots = self.state.storage_roots(&keys).map_err(CommitError::from)?;
+            (Some(trie), roots)
+        } else {
+            (None, BTreeMap::new())
+        };
+        self.flat_failed()?;
         // S3 stage
         let payloads = [
             header_rlp(&b.header),
@@ -3657,23 +4721,12 @@ impl<D: SegDir> MdbxStore<D> {
         } else {
             self.base.max(n.saturating_sub(self.cfg.retention))
         };
-        let keys = self
-            .state
-            .pending_key_hashes(&rec.diff)
-            .unwrap_or_else(|| rec.diff.key_hashes());
-        let trie = (self.cfg.disk_state && anchor.is_none())
-            .then(|| self.state.trie_rows_keys(&rec.diff, &keys));
-        let roots = if trie.is_some() {
-            self.state.storage_roots(&keys)
-        } else {
-            BTreeMap::new()
-        };
-        self.flat_failed()?;
         Ok(CommitStage {
             staged,
             manifest,
             new_base,
             defer,
+            buffered,
             trie,
             roots,
             keys,
@@ -3695,6 +4748,7 @@ impl<D: SegDir> MdbxStore<D> {
             manifest,
             new_base,
             defer,
+            buffered,
             ..
         } = st;
         let n = rec.block.number();
@@ -3708,6 +4762,13 @@ impl<D: SegDir> MdbxStore<D> {
             return Err(e);
         }
         if defer {
+            // without an open batch the commit writes MDBX: the segment frames it references
+            // reach the device first (a commit into the batch is synced before its flush)
+            if !self.env.batch_open() {
+                let from = self.deferred.unwrap_or(n);
+                let dirs = st.staged.iter().any(|s| s.created);
+                self.sync_segments_from(from, n, dirs)?;
+            }
             tx.commit().map_err(|e| self.commit_failed(&e))?;
             self.deferred.get_or_insert(n);
         } else {
@@ -3719,6 +4780,9 @@ impl<D: SegDir> MdbxStore<D> {
         // S7 publish: the visible lengths swap
         self.segs.publish(&manifest);
         self.step(K17)?;
+        if buffered {
+            return self.persist_due();
+        }
         if let (Some(l), true) = (self.batch, defer && self.env.batch_open()) {
             self.batched += 1;
             if self.batched >= l.blocks || self.env.batch_bytes() >= l.bytes {
@@ -3726,7 +4790,14 @@ impl<D: SegDir> MdbxStore<D> {
             }
         }
         match self.cfg.group_commit {
-            Some(t) if defer && !self.defer_side && self.steady_at.elapsed() >= t => self.steady(),
+            Some(t)
+                if defer
+                    && !self.defer_side
+                    && (self.steady_at.elapsed() >= t
+                        || self.env.group_commit_pages_above_cap()) =>
+            {
+                self.steady()
+            }
             _ => Ok(()),
         }
     }
@@ -3814,6 +4885,7 @@ impl<D: SegDir> MdbxStore<D> {
             receipts: Vec::new(),
             diff: StateDiff::default(),
             aux: Bytes::new(),
+            codes: Default::default(),
         };
         self.commit_inner(&rec, None, Some(flat))?;
         self.reconciling = false;
@@ -3998,12 +5070,14 @@ impl<D: SegDir> MdbxStore<D> {
         );
         let mut side = HashMap::new();
         for (_, v) in rd.range(T::SideBlocks, &[], None).map_err(db)? {
-            let r = dec_record(&v).ok_or_else(|| bad("a side block"))?;
+            let r = dec_record_pq_v06(&v, self.pq_v06_sidecar_from())
+                .ok_or_else(|| bad("a side block"))?;
             side.insert(r.block.hash(), r);
         }
         let mut stateless = HashMap::new();
         for (_, v) in rd.range(T::Stateless, &[], None).map_err(db)? {
-            let b = dec_block(&v).ok_or_else(|| bad("a stateless block"))?;
+            let b = dec_block_pq_v06(&v, self.pq_v06_sidecar_from())
+                .ok_or_else(|| bad("a stateless block"))?;
             stateless.insert(b.hash(), b);
         }
         drop(rd);
@@ -4069,14 +5143,22 @@ impl<D: SegDir> MdbxStore<D> {
                 tx.del_range(t, &[], Some(&upto))?;
             }
             histidx::prune_below(&tx, floor)?;
+            checkpoint_floors(&tx, &m, false)?;
+            for s in [PruneSegment::AccountHistory, PruneSegment::StorageHistory] {
+                prune::moved(&tx, s, floor, false)?;
+            }
+            prune::moved(&tx, PruneSegment::TransactionLookup, floor, false)?;
             Self::meta_rows(&tx, &m)
         })();
         r.map_err(|e| self.db_failed(&e))?;
         self.commit_steady(tx)?;
+        self.tx_cache.invalidate_below(floor);
         self.generation = m.generation;
         self.manifest = Some(m.clone());
         self.step(PR2)?;
-        self.unlink_below(&m, true)
+        self.unlink_below(&m, true)?;
+        let _ = self.env.release_pages();
+        Ok(())
     }
 
     /// Prunes `TxLookup` rows for canonical blocks strictly below `floor`, advancing in chunks
@@ -4104,10 +5186,13 @@ impl<D: SegDir> MdbxStore<D> {
         let tx = env.write().map_err(|e| self.db_failed(&e))?;
         let r = (|| -> R<()> {
             prune_tx_lookup(&tx, &self.segs, from, to, &mut Lim::none())?;
+            prune::moved(&tx, PruneSegment::TransactionLookup, to, false)?;
             tx.put(T::Meta, TX_PRUNED_TO_KEY, &be(to))
         })();
         r.map_err(|e| self.db_failed(&e))?;
         self.commit_steady(tx)?;
+        self.tx_cache.invalidate_below(to);
+        let _ = self.env.release_pages();
         Ok(to - from)
     }
 
@@ -4145,11 +5230,38 @@ impl<D: SegDir> MdbxStore<D> {
 /// and an import never waits for them: each call is one MDBX read transaction, and a header is read
 /// from its segment frame (CRC-checked) and checked against the canonical index. The node's history
 /// reads what is below its memory window through it.
+/// [`MdbxStore::code_len`] and [`StoreReader::code_len`]: the table first, else the row, decoded
+/// and checked against its hash, whose length is then recorded.
+fn code_len_of(env: &Env, lens: &codelen::CodeLens, hash: B256) -> Result<Option<u32>, StoreError> {
+    if let Some(len) = lens.get(&hash) {
+        return Ok(Some(len));
+    }
+    let db = |e: MdbxError| StoreError::Read(e.to_string());
+    let len = env
+        .read()
+        .map_err(db)?
+        .get_with(T::Bytecodes, hash.as_slice(), |b| {
+            coderec::decode(&hash, b).map(|c| c.len())
+        })
+        .map_err(db)?
+        .map(|decoded| {
+            decoded.map_err(|e| StoreError::Damaged(format!("the row of code {hash}: {e}")))
+        })
+        .transpose()?;
+    if let Some(len) = len {
+        lens.insert(hash, len);
+    }
+    Ok(len.and_then(|l| u32::try_from(l).ok()))
+}
+
 pub struct StoreReader<D: SegDir> {
     env: Arc<Env>,
+    code_lens: Arc<codelen::CodeLens>,
+    tx_cache: Arc<txcache::TxLocCache>,
     segs: std::sync::RwLock<Segs<D>>,
     /// The `frozen_xseg` row `segs` was loaded from.
     frozen_seen: std::sync::Mutex<Option<Vec<u8>>>,
+    pq_v06_sidecar_from: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl<D: SegDir + Clone> MdbxStore<D> {
@@ -4159,10 +5271,24 @@ impl<D: SegDir + Clone> MdbxStore<D> {
         self.segs.set_reader_budget(n);
     }
 
+    pub fn account_changes(&self, number: u64) -> Option<Vec<(B256, Option<xone_state::Account>)>> {
+        let rd = self.env.read().ok()?;
+        if !ChangeRows::kept(&rd, number)? {
+            return None;
+        }
+        let rows = rd.prefix(T::AccountChangeSets, &be(number)).ok()?;
+        let accounts = rows.iter().map(|(k, v)| (k.as_slice(), v.as_slice()));
+        let cs = changeset_rows(accounts, std::iter::empty())?;
+        Some(cs.accounts.into_iter().collect())
+    }
+
     pub fn reader(&self) -> StoreReader<D> {
         StoreReader {
             env: self.env.clone(),
+            code_lens: self.code_lens.clone(),
+            tx_cache: self.tx_cache.clone(),
             frozen_seen: std::sync::Mutex::new(None),
+            pq_v06_sidecar_from: self.pq_v06_sidecar_from.clone(),
             segs: std::sync::RwLock::new({
                 let mut s = Segs::new_with(
                     self.segs.dir.clone(),
@@ -4242,17 +5368,84 @@ impl<D: SegDir + Clone> MdbxStore<D> {
 }
 
 impl<D: SegDir> StoreReader<D> {
+    /// A reader of a datadir another process may be writing: `chain.mdbx` at `path` is opened
+    /// read-only, `dir` must be a read-only segment directory, and nothing is checked or repaired.
+    /// `pq_v06_sidecar_from` is the chain's WP v0.6 sidecar block, so headers from it on decode with slot 9.
+    pub fn open_live(
+        path: &Path,
+        dir: D,
+        pq_v06_sidecar_from: Option<u64>,
+    ) -> Result<Self, StoreError> {
+        let env = Env::open_read_only(path).map_err(|e| StoreError::Damaged(e.to_string()))?;
+        Ok(Self {
+            env: Arc::new(env),
+            code_lens: Arc::new(codelen::CodeLens::new(codelen::DEFAULT_CODE_LENS_BYTES)),
+            tx_cache: Arc::new(txcache::TxLocCache::new(0)),
+            frozen_seen: std::sync::Mutex::new(None),
+            pq_v06_sidecar_from: Arc::new(std::sync::atomic::AtomicU64::new(
+                pq_v06_sidecar_from.unwrap_or(u64::MAX),
+            )),
+            segs: std::sync::RwLock::new(Segs::new(dir, xone_db::segments::BLOCKS_PER_FILE)),
+        })
+    }
+
+    /// The database, for reads of rows this type has no accessor for.
+    pub fn env(&self) -> Arc<Env> {
+        self.env.clone()
+    }
+
+    /// The committed (final) block number, when the store records one.
+    pub fn committed_number(&self) -> Result<Option<u64>, StoreError> {
+        Ok(self
+            .get(T::Meta, COMMITTED_KEY)?
+            .and_then(|b| dec_link(&b))
+            .map(|l| l.number))
+    }
+
+    fn pq_v06_sidecar_from(&self) -> Option<u64> {
+        let v = self
+            .pq_v06_sidecar_from
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (v != u64::MAX).then_some(v)
+    }
+
     fn get(&self, t: T, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        let db = |e: MdbxError| StoreError::Damaged(e.to_string());
+        let db = |e: MdbxError| StoreError::Read(e.to_string());
         self.env.read().map_err(db)?.get(t, key).map_err(db)
     }
 
     /// Contract code by hash from the persistent `Bytecodes` table, with no store lock. `Ok(None)`:
     /// the store holds no code with this hash; `Err`: the read itself failed.
     pub fn code(&self, hash: B256) -> Result<Option<Bytes>, StoreError> {
-        Ok(self
-            .get(T::Bytecodes, hash.as_slice())?
-            .and_then(|b| coderec::decode(&hash, &b).ok().map(Bytes::from)))
+        let db = |e: MdbxError| StoreError::Read(e.to_string());
+        // decode from the row while it is borrowed from the page: no owned copy of the row first
+        let code = self
+            .env
+            .read()
+            .map_err(db)?
+            .get_with(T::Bytecodes, hash.as_slice(), |b| coderec::decode(&hash, b))
+            .map_err(db)?
+            .map(|decoded| {
+                decoded
+                    .map(Bytes::from)
+                    .map_err(|e| StoreError::Damaged(format!("the row of code {hash}: {e}")))
+            })
+            .transpose()?;
+        if let Some(c) = &code {
+            self.code_lens.insert(hash, c.len());
+        }
+        Ok(code)
+    }
+
+    /// The length of contract code `hash`, from the code-length table when it holds it, else by
+    /// reading and decoding the row (which fills the table). `Ok(None)`: no code with this hash.
+    pub fn code_len(&self, hash: B256) -> Result<Option<u32>, StoreError> {
+        code_len_of(&self.env, &self.code_lens, hash)
+    }
+
+    /// Hits, misses and size of the code-length table.
+    pub fn code_len_stats(&self) -> codelen::CodeLenStats {
+        self.code_lens.stats()
     }
 
     /// The canonical hash of block `n`.
@@ -4273,7 +5466,7 @@ impl<D: SegDir> StoreReader<D> {
 
     /// The header of canonical block `n`.
     pub fn header(&self, n: u64) -> Result<Option<Header>, StoreError> {
-        let db = |e: MdbxError| StoreError::Damaged(e.to_string());
+        let db = |e: MdbxError| StoreError::Read(e.to_string());
         let rd = self.env.read().map_err(db)?;
         let Some(hash) = rd.get(T::CanonicalHeaders, &be(n)).map_err(db)? else {
             return Ok(None);
@@ -4288,7 +5481,10 @@ impl<D: SegDir> StoreReader<D> {
             .ok_or_else(|| bad_row("header index", n))?;
         let h = self
             .seg_read(&rd, Segment::Headers, n, start)
-            .and_then(|b| dec_header(&b).ok_or_else(|| bad_row("header", n)))?;
+            .and_then(|b| {
+                dec_header_pq_v06(&b, self.pq_v06_sidecar_from())
+                    .ok_or_else(|| bad_row("header", n))
+            })?;
         if h.hash() != B256::from_slice(&hash) {
             return Err(bad_row("header (hash differs from the index)", n));
         }
@@ -4382,6 +5578,21 @@ impl<D: SegDir> StoreReader<D> {
             .map(|v| U256::from_be_slice(&v)))
     }
 
+    /// Whether the body of canonical block `hash` (number `n`) is present in `SegIdx`,
+    /// without reading or decoding the segment file.
+    pub fn has_body(&self, n: u64, hash: B256) -> Result<bool, StoreError> {
+        let db = |e: MdbxError| StoreError::Damaged(e.to_string());
+        let rd = self.env.read().map_err(db)?;
+        if rd.get(T::CanonicalHeaders, &be(n)).map_err(db)?.as_deref() != Some(hash.as_slice()) {
+            return Ok(false);
+        }
+        Ok(rd
+            .get(T::SegIdx, &seg_key(Segment::Bodies, n))
+            .map_err(db)?
+            .and_then(|b| le_u64(&b))
+            .is_some())
+    }
+
     /// The body of canonical block `hash` (number `n`), see [`Self::frame_of`].
     pub fn body(&self, n: u64, hash: B256) -> Result<Option<Body>, StoreError> {
         self.frame_of(Segment::Bodies, n, hash)?
@@ -4398,7 +5609,12 @@ impl<D: SegDir> StoreReader<D> {
 
     /// Block number and index of transaction `hash` in the canonical chain.
     pub fn tx(&self, hash: B256) -> Result<Option<(u64, u32)>, StoreError> {
-        self.get(T::TxLookup, hash.as_slice())?
+        let expected_gen = match self.tx_cache.get_or_gen(&hash) {
+            Ok(loc) => return Ok(Some(loc)),
+            Err(gen) => gen,
+        };
+        let found = self
+            .get(T::TxLookup, hash.as_slice())?
             .map(|b| {
                 let n = be_u64(&b);
                 let i = b
@@ -4408,7 +5624,16 @@ impl<D: SegDir> StoreReader<D> {
                 n.zip(i)
                     .ok_or_else(|| StoreError::Damaged(format!("transaction index row of {hash}")))
             })
-            .transpose()
+            .transpose()?;
+        if let Some(loc) = found {
+            self.tx_cache.insert_if_gen(hash, loc, expected_gen);
+        }
+        Ok(found)
+    }
+
+    /// Hit/miss counters and resident size of the transaction-location cache.
+    pub fn tx_cache_stats(&self) -> txcache::TxLocCacheStats {
+        self.tx_cache.stats()
     }
 
     /// The row of block `n` in a block-keyed table.
@@ -4463,16 +5688,91 @@ fn bad_row(what: &str, n: u64) -> StoreError {
 }
 
 impl<D: SegDir> MdbxStore<D> {
-    fn unwind_inner(&mut self, number: u64, blocks: Unwound) -> Result<(), StoreError> {
+    pub fn rewind_below_committed(
+        &mut self,
+        number: u64,
+        committed: Option<Link>,
+    ) -> Result<(), StoreError> {
+        if committed.is_some_and(|c| c.number > number) {
+            return Err(StoreError::Unwind(number));
+        }
+        self.unwind_inner(number, Unwound::Drop, Some(committed))
+    }
+
+    pub fn rewind_floor(&self) -> u64 {
+        self.manifest.as_ref().map_or(0, |m| {
+            m.entries
+                .iter()
+                .map(|e| e.first_block)
+                .fold(self.base, u64::max)
+        })
+    }
+
+    pub fn check_rewind(&self, number: u64) -> Result<(), String> {
+        let Some(m) = &self.manifest else {
+            return Err("the store holds no block".into());
+        };
+        for e in &m.entries {
+            if number < e.first_block {
+                return Err(format!(
+                    "the {} below block {} are pruned",
+                    format!("{:?}", e.segment).to_lowercase(),
+                    e.first_block
+                ));
+            }
+        }
+        if number < self.base {
+            return Err(format!(
+                "the state changesets needed to go below block {} are pruned",
+                self.base
+            ));
+        }
+        let hash = self
+            .canonical_hash(number)
+            .ok_or_else(|| format!("block {number} is not in the canonical index"))?;
+        self.state
+            .at(hash)
+            .map_err(|e| format!("the state of block {number} is not held: {e}"))?;
+        if let Some(s) = Segment::ALL
+            .into_iter()
+            .find(|s| self.is_frozen(*s, number))
+        {
+            return Err(format!(
+                "the {} file that holds block {number} is frozen",
+                format!("{s:?}").to_lowercase()
+            ));
+        }
+        Ok(())
+    }
+
+    fn unwind_inner(
+        &mut self,
+        number: u64,
+        blocks: Unwound,
+        rewind: Option<Option<Link>>,
+    ) -> Result<(), StoreError> {
         use KillPoint::*;
         self.alive()?;
-        self.end_batch()?;
+        // a persist that failed is seen here too, before an unwind in the buffer publishes a head
+        self.collect_persist()?;
+        // a reorg among the buffered blocks stays in the batch: the manifest on disk names frames
+        // no higher than the new head, so cutting above it needs no write and no sync
+        let in_buffer = blocks == Unwound::Keep
+            && rewind.is_none()
+            && self.buffer.limits.is_some()
+            && self.env.batch_open()
+            && number >= self.buffer.flushed;
+        if !in_buffer {
+            self.end_batch()?;
+        }
         let head_n = self.head.0;
         let Some(old) = self.manifest.clone() else {
             return Err(StoreError::Unwind(number));
         };
+        let failures = self.row_read_failures();
         let target = self.canonical_hash(number);
         let openable = target.is_some_and(|h| self.state.at(h).is_ok());
+        self.no_failed_row(failures)?;
         let (Some(target), true) = (target, openable) else {
             return Err(StoreError::Unwind(number));
         };
@@ -4481,6 +5781,11 @@ impl<D: SegDir> MdbxStore<D> {
         }
         // Store-level backstop behind Chain::set_head, Core::unwind_to and reorg::check_floor.
         if blocks == Unwound::Keep && self.committed.is_some_and(|c| number < c.number) {
+            return Err(StoreError::Unwind(number));
+        }
+        // Retired history is immutable: no block of it is reverted.
+        let retired = history::retired_end(&self.rd()?).map_err(StoreError::Damaged)?;
+        if number.saturating_add(1) < retired {
             return Err(StoreError::Unwind(number));
         }
         // The new head's chunk becomes the active one again, and a frozen (v2) chunk is never
@@ -4498,7 +5803,7 @@ impl<D: SegDir> MdbxStore<D> {
             let mut ends = [(0u64, B256::ZERO); 3];
             for (i, s) in Segment::ALL.into_iter().enumerate() {
                 let start = self
-                    .seg_start(&rd, s, number)
+                    .seg_start(&rd, s, number)?
                     .ok_or(StoreError::Unwind(number))?;
                 let fr = xone_db::segments::frame(number, &self.read_seg(&rd, s, number)?);
                 ends[i] = (
@@ -4511,6 +5816,36 @@ impl<D: SegDir> MdbxStore<D> {
                 dropped.push(self.canonical_record(&rd, k)?);
             }
             (ends, dropped)
+        };
+        let (stale_side, stale_tags) = if rewind.is_some() {
+            let side: Vec<B256> = self
+                .side
+                .iter()
+                .map(|(h, r)| (*h, r.block.number()))
+                .chain(self.stateless.iter().map(|(h, b)| (*h, b.number())))
+                .filter(|(_, n)| *n > number)
+                .map(|(h, _)| h)
+                .collect();
+            let rd = self.rd()?;
+            let mut tags = Vec::new();
+            for key in [SAFE_KEY, FINALIZED_KEY] {
+                let row = rd
+                    .get(T::Meta, key)
+                    .map_err(|e| StoreError::Damaged(e.to_string()))?;
+                let kept = row.as_deref().is_none_or(|b| {
+                    <[u8; 32]>::try_from(b)
+                        .ok()
+                        .and_then(|h| self.canonical_number(&rd, B256::from(h)))
+                        .is_some_and(|n| n <= number)
+                });
+                if !kept {
+                    tags.push(key);
+                }
+            }
+            self.no_failed_row(failures)?;
+            (side, tags)
+        } else {
+            (Vec::new(), Vec::new())
         };
         let mut manifest = old;
         manifest.generation += 1;
@@ -4529,17 +5864,19 @@ impl<D: SegDir> MdbxStore<D> {
         let model = self.state.changesets_above(number);
         // With the disk state the trie goes back first, so that its rows are in the transaction.
         let trie = if self.cfg.disk_state {
-            if self.state.unwind_to(number).is_err() {
-                return Err(self.fail_stop(Cause::Io));
-            }
-            let (root, rows) = self.state.trie_rows_now();
-            // The trie went back through the changesets the model holds (decoded at commit or at
-            // open). Before anything is written, its root must be the target header's: a wrong
-            // changeset row would otherwise commit a wrong state, which no later open checks.
             let want = self
                 .rd()
                 .and_then(|rd| self.header_at(&rd, number))
                 .map(|h| h.state_root);
+            let want = match want {
+                Err(e @ StoreError::Read(_)) => return Err(e),
+                want => want,
+            };
+            self.state.unwind_to(number).map_err(CommitError::from)?;
+            let (root, rows) = self.state.trie_rows_now();
+            // The trie went back through the changesets the model holds (decoded at commit or at
+            // open). Before anything is written, its root must be the target header's: a wrong
+            // changeset row would otherwise commit a wrong state, which no later open checks.
             match want {
                 Ok(want) if want == root => {}
                 Ok(want) => return Err(self.unwind_root_mismatch(number, root, want)),
@@ -4551,9 +5888,10 @@ impl<D: SegDir> MdbxStore<D> {
             None
         };
         let env = self.env.clone();
-        let done = (|| -> Result<(), StoreError> {
+        let done = (|| -> Result<Vec<u64>, StoreError> {
             let tx = env.write().map_err(|e| self.db_failed(&e))?;
             let mut reverted: Vec<(u64, Reverted)> = Vec::new();
+            let mut pruned_checkpoints: Vec<u64> = Vec::new();
             let r = (|| -> R<()> {
                 let above = be(number + 1);
                 for rec in &dropped {
@@ -4591,9 +5929,25 @@ impl<D: SegDir> MdbxStore<D> {
                         tx.put(T::Stages, Stage::Finish.name().as_bytes(), &be(number))?;
                     }
                 }
+                archive_trie::truncate(&tx, self.head, number, target)?;
+                // Checkpoints above the new head describe blocks this unwind removes.
+                pruned_checkpoints = checkpoint::prune_above(&tx, number)?;
                 if let Some((root, rows)) = &trie {
                     write_flush(&tx, rows)?;
                     tx.put(T::Meta, TRIEROOT_KEY, root.as_slice())?;
+                }
+                if let Some(committed) = &rewind {
+                    match committed {
+                        Some(l) => tx.put(T::Meta, COMMITTED_KEY, &enc_link(l))?,
+                        None => tx.del(T::Meta, COMMITTED_KEY)?,
+                    }
+                    for key in &stale_tags {
+                        tx.del(T::Meta, key)?;
+                    }
+                    for h in &stale_side {
+                        tx.del(T::SideBlocks, h.as_slice())?;
+                        tx.del(T::Stateless, h.as_slice())?;
+                    }
                 }
                 Self::meta_rows(&tx, &manifest)
             })();
@@ -4602,6 +5956,12 @@ impl<D: SegDir> MdbxStore<D> {
             // model's changesets, over canonical values. Logged and counted, never a stop (see
             // `check_reverted`): the unwind goes on.
             let check = check_reverted(&model, &reverted);
+            if rewind.is_some() && !check.mismatches.is_empty() {
+                return Err(StoreError::Damaged(format!(
+                    "rewind to block {number}: the reverted rows differ from the changesets: {}",
+                    check.mismatches.join("; ")
+                )));
+            }
             if !check.mismatches.is_empty() {
                 unwind_check::record_mismatch();
                 tracing::error!(
@@ -4617,18 +5977,40 @@ impl<D: SegDir> MdbxStore<D> {
                 );
             }
             self.step(U3a)?;
-            self.commit_steady(tx)
-        })();
-        if let Err(e) = done {
-            return Err(if trie.is_some() {
-                self.unwind_lost(e)
+            if in_buffer {
+                tx.commit().map_err(|e| self.commit_failed(&e))?;
             } else {
-                e
-            });
-        }
+                self.commit_steady(tx)?;
+            }
+            Ok(pruned_checkpoints)
+        })();
+        let pruned_checkpoints = match done {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(if trie.is_some() {
+                    self.unwind_lost(e)
+                } else {
+                    e
+                });
+            }
+        };
+        // After the commit: the manifest no longer names these files.
+        checkpoint::remove_files(&self.segs.dir, &pruned_checkpoints);
+        self.tx_cache.invalidate_above(number);
         self.degraded = None;
         self.generation = manifest.generation;
         self.head = (number, target);
+        if in_buffer {
+            self.buffer.marks.retain(|(n, _)| *n <= number);
+            self.deferred.get_or_insert(number + 1);
+        }
+        if let Some(committed) = rewind {
+            self.committed = committed;
+            for h in &stale_side {
+                self.side.remove(h);
+                self.stateless.remove(h);
+            }
+        }
         self.manifest = Some(manifest.clone());
         self.segs.publish(&manifest);
         if self.cfg.disk_state {
@@ -4655,14 +6037,18 @@ impl<D: SegDir> MdbxStore<D> {
                 Ok(())
             })();
             cut.map_err(|e| self.seg_failed(&e))?;
-            self.segs
-                .sync_chunk(s, chunk)
-                .map_err(|_| self.sync_failed())?;
+            if !in_buffer {
+                self.segs
+                    .sync_chunk(s, chunk)
+                    .map_err(|_| self.sync_failed())?;
+            }
             if i == 0 {
                 self.step(U4a)?;
             }
         }
-        self.segs.sync_dirs().map_err(|_| self.sync_failed())?;
+        if !in_buffer {
+            self.segs.sync_dirs().map_err(|_| self.sync_failed())?;
+        }
         self.step(U4b)
     }
 
@@ -4691,8 +6077,7 @@ pub fn stored_head(path: &Path) -> Result<Option<u64>, StoreError> {
 /// rebuild it ([`MdbxStore::build_deferred_index`]) from the first block whose receipts are retained.
 /// The `TxLookup` rows stay as they are.
 pub fn clear_log_index(tx: &Wr) -> Result<(), MdbxError> {
-    tx.clear(T::LogIndex)?;
-    tx.del(T::Meta, logindex::META_KEY)?;
+    logindex::reset(tx)?;
     let Some(m) = tx
         .get(T::Meta, MANIFEST_KEY)?
         .and_then(|b| Manifest::decode(&b).ok())
@@ -4700,6 +6085,17 @@ pub fn clear_log_index(tx: &Wr) -> Result<(), MdbxError> {
         return Ok(());
     };
     tx.put(T::Meta, LOGIDX_REBUILD_KEY, &be(m.entries[2].first_block))
+}
+
+/// The rollback warning of [`logindex::rollback_warning`] for an open `chain.mdbx`.
+pub fn log_index_rollback_warning(env: &Env) -> Result<Option<String>, MdbxError> {
+    logindex::rollback_warning(&env.read()?)
+}
+
+/// `xone db migrate-log-index`: rewrites a v1 log index as v2 bitmap shards, in resume-safe
+/// batches. Returns the batches run; a v2 datadir takes one and changes nothing.
+pub fn migrate_log_index(env: &xone_db::mdbx::Env) -> Result<u64, MdbxError> {
+    logindex::migrate(env, MANIFEST_KEY)
 }
 
 /// The committed head header of the `chain.mdbx` at `path`, its rows read from `segs`.
@@ -4714,6 +6110,16 @@ pub fn stored_head_header<D: SegDir>(
     let db = |e: MdbxError| StoreError::Damaged(e.to_string());
     let env = Env::open_read_only(path).map_err(db)?;
     let rd = env.read().map_err(db)?;
+    stored_head_header_in(&rd, segs)
+}
+
+/// Reads the canonical head header using an already-open MDBX read transaction so callers can pair
+/// the head header with state reads from the same MVCC snapshot.
+pub fn stored_head_header_in<D: SegDir>(
+    rd: &Rd<'_>,
+    segs: &Segs<D>,
+) -> Result<Option<Header>, StoreError> {
+    let db = |e: MdbxError| StoreError::Damaged(e.to_string());
     let Some(m) = rd
         .get(T::Meta, MANIFEST_KEY)
         .map_err(db)?
@@ -4730,7 +6136,7 @@ pub fn stored_head_header<D: SegDir>(
     let h = segs
         .read(Segment::Headers, n, start)
         .map_err(|e| StoreError::Damaged(e.to_string()))
-        .and_then(|b| dec_header(&b).ok_or_else(|| bad_row("header", n)))?;
+        .and_then(|b| dec_header_pq_v06(&b, Some(0)).ok_or_else(|| bad_row("header", n)))?;
     if h.hash() != m.head_hash {
         return Err(bad_row("head header (hash differs from the manifest)", n));
     }
@@ -4889,8 +6295,17 @@ impl<D: SegDir> MdbxStore<D> {
             for (n, b) in &body_map {
                 put_tx_lookup(&tx, *n, b)?;
             }
+            checkpoint_floors(&tx, &m, true)?;
+            if !body_map.is_empty() {
+                let from = m.entries[1].first_block;
+                prune::moved(&tx, PruneSegment::TransactionLookup, from, true)?;
+            }
             for (n, r) in &rec_map {
                 logindex::put(&tx, *n, r)?;
+            }
+            // the floor goes down: the prune cursor no longer bounds the log index catch-up
+            if !rec_map.is_empty() {
+                tx.del(T::Meta, PRUNE_LOG_CURSOR_KEY)?;
             }
             let frozen = encode_frozen(&self.segs.frozen_rows());
             if tx
@@ -4983,12 +6398,13 @@ impl<D: SegDir> Store for MdbxStore<D> {
     }
 
     fn canonical_hash(&self, number: u64) -> Option<B256> {
-        let b = self
-            .rd()
-            .ok()?
-            .get(T::CanonicalHeaders, &be(number))
-            .ok()??;
+        let rd = self.noted(self.rd())?;
+        let b = self.noted(rd.get(T::CanonicalHeaders, &be(number)))??;
         (b.len() == 32).then(|| B256::from_slice(&b))
+    }
+
+    fn header_offline(&self, number: u64) -> bool {
+        self.segs.chunk_offline(Segment::Headers, number)
     }
 
     fn header(&self, hash: B256) -> Option<Header> {
@@ -4998,14 +6414,14 @@ impl<D: SegDir> Store for MdbxStore<D> {
         if let Some(b) = self.stateless.get(&hash) {
             return Some(b.header.clone());
         }
-        let rd = self.rd().ok()?;
+        let rd = self.noted(self.rd())?;
         if let Some(n) = self.canonical_number(&rd, hash) {
-            return self.header_at(&rd, n).ok();
+            return self.noted(self.header_at(&rd, n));
         }
         // The published head is this hash: read the segment by number even if
         // the HeaderNumbers row is not visible to this transaction.
         if self.head.1 == hash {
-            return self.header_at(&rd, self.head.0).ok();
+            return self.noted(self.header_at(&rd, self.head.0));
         }
         None
     }
@@ -5017,18 +6433,19 @@ impl<D: SegDir> Store for MdbxStore<D> {
         if let Some(b) = self.stateless.get(&hash) {
             return Some(b.body.uncles.clone());
         }
-        let rd = self.rd().ok()?;
+        let rd = self.noted(self.rd())?;
         let n = self.canonical_number(&rd, hash)?;
-        Some(dec_body(&self.read_seg(&rd, Segment::Bodies, n).ok()?)?.uncles)
+        let body = self.noted(self.read_seg(&rd, Segment::Bodies, n))?;
+        Some(self.noted(dec_body(&body).ok_or(()))?.uncles)
     }
 
     fn record(&self, hash: B256) -> Option<Record> {
         if let Some(r) = self.side.get(&hash) {
             return Some(r.clone());
         }
-        let rd = self.rd().ok()?;
+        let rd = self.noted(self.rd())?;
         let n = self.canonical_number(&rd, hash)?;
-        self.canonical_record(&rd, n).ok()
+        self.noted(self.canonical_record(&rd, n))
     }
 
     fn stateless(&self, hash: B256) -> Option<Block> {
@@ -5036,6 +6453,7 @@ impl<D: SegDir> Store for MdbxStore<D> {
     }
 
     fn state_at(&self, hash: B256) -> Result<Box<dyn StateRead + '_>, Missing> {
+        let watch = self.state.flat().watch();
         let pin = self.state.flat().pin();
         let mut diffs: Vec<&StateDiff> = Vec::new();
         let mut cur = hash;
@@ -5045,6 +6463,7 @@ impl<D: SegDir> Store for MdbxStore<D> {
                     let view = diffs.iter().rev().fold(view, |v, d| v.child(d));
                     return Ok(Box::new(PinnedState {
                         inner: view,
+                        _watch: watch,
                         _pin: pin,
                     }));
                 }
@@ -5083,9 +6502,11 @@ impl<D: SegDir> Store for MdbxStore<D> {
         base: B256,
         diff: &'a StateDiff,
     ) -> Option<Box<dyn StateRead + 'a>> {
+        let watch = self.state.flat().watch();
         let view = self.state.at(base).ok()?.child(diff);
         Some(Box::new(PinnedState {
             inner: view,
+            _watch: watch,
             _pin: self.state.flat().pin(),
         }))
     }
@@ -5095,6 +6516,22 @@ impl<D: SegDir> Store for MdbxStore<D> {
     /// the trie rows of the block are collected in S3, under the write lock); S1 to S4 and S6, S7 hold the
     /// write lock. The caller lets no writer in
     /// between (a writer waiting for this transaction while it held the write lock would wait forever).
+    fn state_on_disk(&self) -> bool {
+        self.cfg.disk_state
+    }
+
+    fn root_detached_over(
+        &self,
+        grand: B256,
+        parent: &StateDiff,
+        diff: &StateDiff,
+    ) -> Option<Result<B256, Missing>> {
+        if !self.cfg.disk_state || self.head.1 != grand {
+            return None;
+        }
+        Some(self.state.root_detached_over(parent, diff))
+    }
+
     fn commit_through(
         lock: &std::sync::RwLock<Self>,
         rec: &Record,
@@ -5192,11 +6629,26 @@ impl<D: SegDir> Store for MdbxStore<D> {
         logindex::hint(&rd, from, to, addrs, topics).ok().flatten()
     }
 
+    fn log_index_status(&self) -> Option<crate::store::LogIndexStatus> {
+        let rd = self.rd().ok()?;
+        let (version, coverage) = logindex::status(&rd).ok()?;
+        Some(crate::store::LogIndexStatus {
+            version,
+            coverage,
+            floor: self.log_floor().ok()?,
+        })
+    }
+
     fn state_read_failures(&self) -> u64 {
         match self.state.flat() {
             Flat::Disk(f) => f.failures(),
             Flat::Mem(_) => 0,
         }
+    }
+
+    fn row_read_failures(&self) -> u64 {
+        self.failed_row_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn durability(&self) -> Durability {
@@ -5229,6 +6681,8 @@ impl<D: SegDir> Store for MdbxStore<D> {
         }
         // a node that signs writes one transaction per block
         self.batch = None;
+        self.buffer.limits = None;
+        self.async_persist = false;
         self.alive()?;
         self.sync_deferred()?;
         self.sync_env()?;
@@ -5255,9 +6709,9 @@ impl<D: SegDir> Store for MdbxStore<D> {
         }
     }
 
-    fn queue_tx_state(&mut self, number: u64, diffs: Vec<StateDiff>) {
+    fn queue_tx_state(&mut self, number: u64, hash: B256, diffs: Vec<StateDiff>) {
         if let Ok(mut g) = self.pending_tx_state.lock() {
-            *g = Some((number, diffs));
+            g.insert((number, hash), diffs);
         }
     }
 
@@ -5291,7 +6745,7 @@ impl<D: SegDir> Store for MdbxStore<D> {
     }
 
     fn unwind_to(&mut self, number: u64, blocks: Unwound) -> Result<(), StoreError> {
-        self.unwind_inner(number, blocks)
+        self.unwind_inner(number, blocks, None)
     }
 
     fn put_side(&mut self, rec: &Record) -> Result<(), StoreError> {
@@ -5303,6 +6757,7 @@ impl<D: SegDir> Store for MdbxStore<D> {
         self.small_txn(
             |tx| {
                 tx.put(T::SideBlocks, hash.as_slice(), &enc)?;
+                put_code_rows(tx, &rec.codes)?;
                 tx.del(T::Stateless, hash.as_slice())
             },
             |s| {
@@ -5328,22 +6783,36 @@ impl<D: SegDir> Store for MdbxStore<D> {
         if old.is_empty() {
             return Ok(0);
         }
+        self.drop_sides(&old)?;
+        Ok(old.len())
+    }
+
+    fn drop_sides(&mut self, hashes: &[B256]) -> Result<(), StoreError> {
         self.small_txn(
             |tx| {
-                for h in &old {
+                for h in hashes {
                     tx.del(T::SideBlocks, h.as_slice())?;
                     tx.del(T::Stateless, h.as_slice())?;
                 }
                 Ok(())
             },
             |s| {
-                for h in &old {
+                for h in hashes {
                     s.side.remove(h);
                     s.stateless.remove(h);
                 }
             },
-        )?;
-        Ok(old.len())
+        )
+    }
+
+    fn sides(&self) -> Vec<(B256, &Header, bool)> {
+        let executed = self.side.iter().map(|(h, r)| (*h, &r.block.header, true));
+        let stateless = self.stateless.iter().map(|(h, b)| (*h, &b.header, false));
+        executed.chain(stateless).collect()
+    }
+
+    fn unwind_floor(&self) -> u64 {
+        self.base
     }
 
     fn side_count(&self) -> usize {
@@ -5403,7 +6872,10 @@ impl<D: SegDir> Store for MdbxStore<D> {
     }
 
     fn staged_header(&self, number: u64) -> Option<Header> {
-        dec_header(&self.stage_row(T::StagedHeaders, number)?)
+        dec_header_pq_v06(
+            &self.stage_row(T::StagedHeaders, number)?,
+            self.pq_v06_sidecar_from(),
+        )
     }
 
     fn staged_body(&self, number: u64) -> Option<Body> {
@@ -5793,6 +7265,9 @@ impl<D: SegDir> Store for MdbxStore<D> {
         self.anchor = (!s.anchor.is_empty()).then_some(s.anchor);
         self.segs.publish(&manifest);
         self.reconciling = false;
+        // the download is installed: mapped pages follow the write-driven release again
+        self.env.stop_scan_page_watch();
+        let _ = self.env.release_pages();
         Ok(())
     }
 
@@ -5849,7 +7324,7 @@ impl<D: SegDir> Store for MdbxStore<D> {
             rows,
             deadline: Some(std::time::Instant::now() + t),
         });
-        let r = (|| -> R<bool> {
+        let r = (|| -> R<(bool, u64)> {
             // resume where an earlier bounded call stopped; the floors move only at the end
             let cur = |k: &[u8]| -> R<u64> {
                 Ok(tx.get(T::Meta, k)?.and_then(|b| be_u64(&b)).unwrap_or(0))
@@ -5871,8 +7346,9 @@ impl<D: SegDir> Store for MdbxStore<D> {
             )?;
             tx.put(T::Meta, PRUNE_LOOKUP_CURSOR_KEY, &be(lk))?;
             tx.put(T::Meta, PRUNE_LOG_CURSOR_KEY, &be(lg))?;
+            prune::moved(&tx, PruneSegment::TransactionLookup, lk, false)?;
             if lk < b_from || lg < r_from {
-                return Ok(false);
+                return Ok((false, lk));
             }
             // The last stage is bounded by the same budget: rows go in key order
             // and a call that runs out returns before the floors move; the next call goes on.
@@ -5886,10 +7362,13 @@ impl<D: SegDir> Store for MdbxStore<D> {
                 // after a budgeted call, while the manifest floors still say they exist
                 let below = cur(PRUNE_CS_BELOW_KEY)?.max(b_from.min(r_from));
                 tx.put(T::Meta, PRUNE_CS_BELOW_KEY, &be(below))?;
+                for s in [PruneSegment::AccountHistory, PruneSegment::StorageHistory] {
+                    prune::moved(&tx, s, below, false)?;
+                }
             }
             for t in tables {
                 if !del_below(&tx, t, &[], &upto, &mut lim, |_, _| Ok(()))? {
-                    return Ok(false);
+                    return Ok((false, lk));
                 }
             }
             // `ConsensusEpoch` stays: 48 bytes an epoch, and `XDPoS_getBlockInfoByEpochNum` reads it
@@ -5897,7 +7376,7 @@ impl<D: SegDir> Store for MdbxStore<D> {
             if !del_below(&tx, T::ConsensusSnapshot, &[], &upto, &mut lim, |_, _| {
                 Ok(())
             })? {
-                return Ok(false);
+                return Ok((false, lk));
             }
             // The canonical and index rows go in the same transaction as the floor move, not under
             // the budget: above the old floor a read and the start-up window load them, and a
@@ -5915,18 +7394,22 @@ impl<D: SegDir> Store for MdbxStore<D> {
                 };
                 tx.del_range(T::SegIdx, &seg_key(s, 0), Some(&seg_key(s, f)))?;
             }
+            checkpoint_floors(&tx, &m, false)?;
             Self::meta_rows(&tx, &m)?;
-            Ok(true)
+            Ok((true, lk))
         })();
-        let done = r.map_err(|e| self.db_failed(&e))?;
+        let (done, pruned_lk) = r.map_err(|e| self.db_failed(&e))?;
         self.commit_steady(tx)?;
+        self.tx_cache.invalidate_below(pruned_lk);
         if !done {
             return Ok(());
         }
         self.generation = m.generation;
         self.manifest = Some(m.clone());
         self.step(PR2)?;
-        self.unlink_below(&m, true)
+        self.unlink_below(&m, true)?;
+        let _ = self.env.release_pages();
+        Ok(())
     }
 
     fn set_prune_budget(&mut self, limit: Option<(usize, std::time::Duration)>) {
@@ -5947,7 +7430,10 @@ impl<D: SegDir> Store for MdbxStore<D> {
             .collect()
     }
 
-    fn set_retain_logs(&mut self, rules: Vec<(alloy_primitives::Address, Window)>) {
+    fn set_retain_logs(
+        &mut self,
+        rules: Vec<(alloy_primitives::Address, Window)>,
+    ) -> Result<(), StoreError> {
         let mut k = self.read_receipt_keep();
         let first = self
             .manifest
@@ -5971,7 +7457,15 @@ impl<D: SegDir> Store for MdbxStore<D> {
             }
         }
         let bytes = encode_receipt_keep(&k);
-        let _ = self.small_txn(|tx| tx.put(T::Meta, RECEIPT_KEEP_KEY, &bytes), |_| ());
+        // an unwritten list would let the next prune delete the receipts it names
+        self.small_txn(
+            |tx| {
+                tx.put(T::Meta, RECEIPT_KEEP_KEY, &bytes)?;
+                // the receipt floor is where the filter's selection starts
+                prune::moved(tx, PruneSegment::ReceiptsLogFilter, 0, false)
+            },
+            |_| (),
+        )
     }
 
     fn backfill_history(
@@ -5985,6 +7479,10 @@ impl<D: SegDir> Store for MdbxStore<D> {
 
     fn build_deferred_index(&mut self, max: usize) -> Result<usize, StoreError> {
         MdbxStore::build_deferred_index(self, max)
+    }
+
+    fn backfill_log_index(&mut self, max: usize) -> Result<usize, StoreError> {
+        MdbxStore::backfill_log_index(self, max)
     }
 
     fn freeze_below(&mut self, floor: u64) -> Result<usize, StoreError> {
@@ -6015,7 +7513,9 @@ impl<D: SegDir> Store for MdbxStore<D> {
         let rd = self.rd();
         let mut manifest = manifest_of(rd.as_ref().ok());
         let tails = match &rd {
-            Ok(rd) => self.segs.scan(&manifest, |s, n| self.seg_start(rd, s, n)),
+            Ok(rd) => self
+                .segs
+                .scan(&manifest, |s, n| self.seg_start(rd, s, n).ok()?),
             Err(_) => Ok(xone_db::segments::Scanned {
                 tails: Segment::ALL
                     .iter()
@@ -6568,7 +8068,6 @@ mod frozen_reader_tests {
         let _ = r.seg_read(&r.env.read().unwrap(), Segment::Bodies, 0, 0);
         assert!(path(&r, Segment::Bodies).ends_with(".seg.v2"));
         drop((r, store));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -6685,6 +8184,7 @@ mod tx_lookup_tests {
             transactions: txs.into_iter().map(Bytes::from).collect(),
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         }
     }
 
@@ -6930,7 +8430,7 @@ mod write_diff_ordered_tests {
             if v.is_zero() {
                 del_slot(tx, &ha, &hs)?;
             } else {
-                put_slot(tx, &ha, &hs, &v.to_be_bytes::<32>())?;
+                put_slot(tx, &ha, &hs, &enc_slot_value(*v))?;
                 put_preimage(tx, a.as_slice(), keep)?;
                 put_preimage(tx, s.as_slice(), keep)?;
             }
@@ -7087,6 +8587,9 @@ mod write_diff_ordered_tests {
 }
 
 #[cfg(test)]
+mod write_diff_sorted_tests;
+
+#[cfg(test)]
 mod schema_marker_tests {
     use super::*;
 
@@ -7118,7 +8621,7 @@ mod schema_marker_tests {
         ));
     }
 
-    /// a new datadir is version 5 in either TrieNodes layout (DUP_SORT, or the unique-key
+    /// a new datadir is version 8 (leafless) in either TrieNodes layout (DUP_SORT, or the unique-key
     /// table of an older datadir); a version 3 or 4 datadir that holds trie rows (fixed-width path
     /// keys) is refused with nothing written, and one without trie rows opens and takes the marker.
     #[test]
@@ -7196,7 +8699,10 @@ mod schema_marker_tests {
             (s.env.trie_nodes_dup(), v.and_then(|b| le_u64(&b))),
             (true, Some(SCHEMA))
         );
-        assert_eq!(SCHEMA, 6);
+        assert_eq!(
+            (SCHEMA_V6, SCHEMA_RETIRED, SCHEMA_V11, SCHEMA),
+            (6, 7, 11, 12)
+        );
         // a version 5 datadir with trie rows opens as it is and takes the marker; its rows
         // read the same
         let d = older("v5-rows", false, SCHEMA_V5, true);
@@ -7207,14 +8713,14 @@ mod schema_marker_tests {
             Some(vec![0xc0])
         );
         drop(s5);
-        assert_eq!(marker(&d), (Some(SCHEMA), 1));
+        assert_eq!(marker(&d), (Some(SCHEMA_V6), 1));
         for (tag, unique, v) in [("v3", true, SCHEMA_V3), ("v4", false, SCHEMA_V4)] {
             // without trie rows: opens and takes the new marker, the layout kept
             let d = older(&format!("{tag}-empty"), unique, v, false);
             let s = open_at(&d).unwrap();
             assert_eq!(s.env.trie_nodes_dup(), !unique);
             drop(s);
-            assert_eq!(marker(&d), (Some(SCHEMA), 0));
+            assert_eq!(marker(&d), (Some(SCHEMA_V6), 0));
             // with trie rows: refused, named, and nothing written
             let d = older(&format!("{tag}-rows"), unique, v, true);
             match open_at(&d) {
@@ -7230,7 +8736,29 @@ mod schema_marker_tests {
             );
             assert!(msg.contains("Nothing was changed"), "{msg}");
         }
-        // a build that reads up to 5 refuses the 6 (`parse_schema`: `v > SCHEMA`)
+        // a datadir of this schema without a `schema_version` row is version 1: it opens and stays
+        // without one; a newer version is refused with the rollback command
+        let d = older("v6-unversioned", false, SCHEMA_V6, false);
+        let version = || {
+            let env = Env::open_read_only(&d.join("chain.mdbx")).unwrap();
+            let rd = env.read().unwrap();
+            rd.get(T::Meta, xone_db::migrations::VERSION_KEY).unwrap()
+        };
+        drop(open_at(&d).unwrap());
+        assert_eq!(version(), None);
+        let env = Env::open(&d.join("chain.mdbx"), &names).unwrap();
+        let tx = env.write().unwrap();
+        xone_db::migrations::set_version(&tx, xone_db::migrations::SchemaVersion(2)).unwrap();
+        tx.commit().unwrap();
+        drop(env);
+        match open_at(&d) {
+            Err(OpenError::SchemaVersion(why)) => {
+                assert!(why.contains("xone db migrate --target 1"), "{why}");
+            }
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("opened a newer schema version"),
+        }
+        // a build that reads up to 7 refuses the 8 (`parse_schema`: `v > SCHEMA`)
     }
 
     #[test]
@@ -7427,11 +8955,19 @@ mod selective_row_tests {
     use super::*;
 
     #[test]
-    fn format_1_round_trips_and_an_old_bare_receipt_is_refused() {
+    fn a_row_round_trips_format_1_still_reads_and_a_bare_receipt_is_refused() {
         let (b, t) = (B256::repeat_byte(1), B256::repeat_byte(2));
-        let row = enc_selective(b, t, 7, &[0xc0, 0x01]);
+        let row = enc_selective(b, t, 7, (5, 9), &[0xc0, 0x01]);
         let r = dec_selective(3, &row).unwrap();
         assert_eq!((r.block, r.tx_hash, r.log_offset, r.tx_index), (b, t, 7, 3));
+        assert_eq!(r.receipt.as_ref(), &[0xc0, 0x01]);
+        assert_eq!(r.gas_before, Some((5, 9)));
+        // format 1: the same without the two gas fields
+        let mut v1 = row.clone();
+        v1.drain(73..89);
+        v1[0] = SELECTIVE_V1;
+        let r = dec_selective(3, &v1).unwrap();
+        assert_eq!((r.log_offset, r.gas_before), (7, None));
         assert_eq!(r.receipt.as_ref(), &[0xc0, 0x01]);
         // old format: the bare consensus receipt (list or typed), never `0xff`-prefixed
         assert!(dec_selective(0, &[0xf9, 0x01, 0x02]).is_none());
@@ -7466,6 +9002,27 @@ mod state_copy_tests {
         let (g, flat, _) = crate::xdc::genesis(xone_chainspec::Network::Apothem).unwrap();
         s.init_anchor(g, flat).unwrap();
         (dir, s)
+    }
+
+    #[test]
+    fn account_changes_tells_a_pruned_or_damaged_block_from_an_unchanged_one() {
+        let (dir, mut s) = store("changes", false);
+        assert_eq!(s.account_changes(5), Some(vec![]));
+        s.small_txn(
+            |tx| {
+                let mut key = be(7).to_vec();
+                key.extend_from_slice(&[1; 32]);
+                tx.put(T::AccountChangeSets, &key, &[1, 0xff])
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(s.account_changes(7), None, "a row that does not decode");
+        s.small_txn(|tx| tx.put(T::Meta, PRUNE_CS_BELOW_KEY, &be(6)), |_| {})
+            .unwrap();
+        assert_eq!(s.account_changes(5), None, "pruned");
+        assert_eq!(s.account_changes(6), Some(vec![]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The head flat state is in memory exactly when `disk_state` is off; a disk store answers
@@ -7719,5 +9276,1067 @@ mod revert_check_tests {
         unwind_check::record_normalised();
         assert!(unwind_check::mismatches() > before_m);
         assert!(unwind_check::normalised() > before_n);
+    }
+}
+
+#[cfg(test)]
+mod persist_failure_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use std::{io::Read, time::Duration};
+
+    use crate::{
+        chain::{Chain, ChainRead},
+        import::decode_block,
+        store::{Block, Store, Unwound},
+        xdc::{genesis, XdcExecutor},
+    };
+
+    type Node = Chain<
+        MdbxStore<xone_db::segments::OsDir>,
+        XdcExecutor,
+        fn(
+            &dyn ChainRead,
+            &Header,
+            &Header,
+            u64,
+        ) -> Result<(), xone_consensus::verify::HeaderError>,
+    >;
+
+    fn accept(
+        _: &dyn ChainRead,
+        _: &Header,
+        _: &Header,
+        _: u64,
+    ) -> Result<(), xone_consensus::verify::HeaderError> {
+        Ok(())
+    }
+
+    fn blocks(n: usize) -> Vec<Block> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/vectors/replay/apothem-0-1800.jsonl.gz");
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(p).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        text.lines()
+            .skip(1)
+            .take(n)
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let raw: Bytes = serde_json::from_value(v["raw"].clone()).unwrap();
+                let (h, b) = decode_block(raw.as_ref()).unwrap();
+                Block::new(h, b)
+            })
+            .collect()
+    }
+
+    /// A background persist that failed stops an unwind inside the buffer: the unwind returns
+    /// the fail-stop error and publishes no new head.
+    #[test]
+    fn an_unwind_in_the_buffer_sees_a_failed_persist() {
+        let dir = tempfile::Builder::new()
+            .prefix("xone-persist-failure")
+            .tempdir()
+            .unwrap();
+        let mut store = MdbxStore::open(
+            &dir.path().join("chain.mdbx"),
+            xone_db::segments::OsDir::open(dir.path()).unwrap(),
+            Config {
+                retention: 128,
+                per_file: 1_000,
+                max_chunk_bytes: 0,
+                preimages: Default::default(),
+                readahead: Default::default(),
+                group_commit: Some(Duration::from_secs(3600)),
+                disk_state: false,
+                cache_mb: 0,
+                trie_cache_mb: 0,
+                geometry: Default::default(),
+            },
+        )
+        .unwrap();
+        // a persist starts once more than 2 blocks are buffered and leaves the newest one
+        store.set_buffer(Some(persist::BufferLimits {
+            threshold: 2,
+            target: 1,
+            max_blocks: 1_000,
+        }));
+        let fail_next = store.buffer.fail_next.clone();
+        let (g, flat, _) = genesis(xone_chainspec::Network::Apothem).unwrap();
+        store.init_anchor(g, flat).unwrap();
+        let c: Node = Chain::new(
+            xone_chainspec::Network::Apothem.spec(),
+            store,
+            XdcExecutor::new(xone_chainspec::Network::Apothem).unwrap(),
+            accept,
+        );
+        let bs = blocks(12);
+        for b in &bs[..2] {
+            c.insert(b.clone(), u64::MAX).unwrap();
+        }
+        // from here on the persist thread fails
+        fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        // insert until a persist is in flight, and not after: the next insert would collect it
+        for b in &bs[2..] {
+            c.insert(b.clone(), u64::MAX).unwrap();
+            if c.with_store(MdbxStore::buffer_stats).queued == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            c.with_store(MdbxStore::buffer_stats).queued,
+            1,
+            "a persist started"
+        );
+        // the persist has finished, with its error not yet collected
+        let started = std::time::Instant::now();
+        loop {
+            let finished = c.with_store(MdbxStore::persist_finished);
+            if finished {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "no persist finished"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stats = c.with_store(MdbxStore::buffer_stats);
+        // the persist left the newest block in memory: an unwind to the block below the
+        // head stays inside the buffer
+        assert!(stats.depth >= 1, "{stats:?}");
+        let head = c.head();
+        let target = head.0 - 1;
+        let unwound = c.with_store_mut(|s| s.unwind_to(target, Unwound::Keep));
+        assert!(
+            matches!(unwound, Err(StoreError::Degraded(_))),
+            "unwind in the buffer after a failed persist: {unwound:?}"
+        );
+        assert_eq!(c.with_store(|s| s.head()), head, "no new head is published");
+        assert_eq!(c.head(), head, "no new head is published");
+        // the store stays stopped
+        let again = c.with_store_mut(|s| s.unwind_to(target, Unwound::Keep));
+        assert!(matches!(again, Err(StoreError::Degraded(_))), "{again:?}");
+    }
+
+    /// The log index catch-up (backfill_log_index, through small_txn) while the persistence
+    /// buffer is open: its rows join the batch in memory, MDBX is not written, the coverage is
+    /// read back from the batch, and an unwind inside the buffer takes the rows of the dropped
+    /// blocks out again. The next persist writes what is left.
+    #[test]
+    fn a_log_index_backfill_in_the_buffer_joins_the_batch() {
+        let dir = tempfile::Builder::new()
+            .prefix("xone-backfill-buffer")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("chain.mdbx");
+        let mut store = MdbxStore::open(
+            &path,
+            xone_db::segments::OsDir::open(dir.path()).unwrap(),
+            Config {
+                retention: 128,
+                per_file: 1_000,
+                max_chunk_bytes: 0,
+                preimages: Default::default(),
+                readahead: Default::default(),
+                group_commit: Some(Duration::from_secs(3600)),
+                disk_state: false,
+                cache_mb: 0,
+                trie_cache_mb: 0,
+                geometry: Default::default(),
+            },
+        )
+        .unwrap();
+        store.set_buffer(Some(persist::BufferLimits {
+            threshold: 1_000,
+            target: 1,
+            max_blocks: 1_000,
+        }));
+        let (g, flat, _) = genesis(xone_chainspec::Network::Apothem).unwrap();
+        store.init_anchor(g, flat).unwrap();
+        let c: Node = Chain::new(
+            xone_chainspec::Network::Apothem.spec(),
+            store,
+            XdcExecutor::new(xone_chainspec::Network::Apothem).unwrap(),
+            accept,
+        );
+        let bs = blocks(8);
+        for b in &bs {
+            c.insert(b.clone(), u64::MAX).unwrap();
+        }
+        let head = c.head().0;
+        assert!(c.with_store(MdbxStore::buffer_stats).depth > 0, "buffered");
+        let status = c.with_store(Store::log_index_status).unwrap();
+        assert_eq!(status.version, 2);
+        assert_eq!(status.coverage.map(|(_, t)| t), Some(head));
+        // the index lost its coverage, as after a history download: the catch-up has work
+        c.with_store_mut(|s| {
+            let tx = s.env.write().unwrap();
+            tx.put(T::Meta, b"logindex2", &[2]).unwrap();
+            tx.commit().unwrap();
+        });
+        assert_eq!(
+            c.with_store(Store::log_index_status).unwrap().coverage,
+            None
+        );
+        let txn = c.with_store(|s| s.mdbx_txn_id().unwrap());
+        let done = c.with_store_mut(|s| s.backfill_log_index(256)).unwrap();
+        assert!(done > 0, "backfill indexed {done} blocks");
+        assert_eq!(
+            c.with_store(|s| s.mdbx_txn_id().unwrap()),
+            txn,
+            "the backfill wrote MDBX while the buffer was open"
+        );
+        assert_eq!(
+            c.with_store(Store::log_index_status)
+                .unwrap()
+                .coverage
+                .map(|(_, t)| t),
+            Some(head),
+            "the coverage is read from the batch"
+        );
+        // an unwind inside the buffer drops the backfilled rows of the blocks above the new head
+        c.with_store_mut(|s| s.unwind_to(head - 2, Unwound::Keep))
+            .unwrap();
+        assert_eq!(c.head().0, head - 2);
+        assert_eq!(
+            c.with_store(Store::log_index_status)
+                .unwrap()
+                .coverage
+                .map(|(_, t)| t),
+            Some(head - 2)
+        );
+        assert_eq!(c.with_store(|s| s.mdbx_txn_id().unwrap()), txn);
+        // the persist writes the batch, backfill rows included
+        let mut s = c.into_store();
+        s.steady().unwrap();
+        assert!(s.mdbx_txn_id().unwrap() > txn);
+        drop(s);
+        let env = Env::open_read_only(&path).unwrap();
+        let rd = env.read().unwrap();
+        let v = rd.get(T::Meta, b"logindex2").unwrap().unwrap();
+        assert_eq!(v.len(), 17);
+        let to = u64::from_be_bytes(v[9..17].try_into().unwrap());
+        assert_eq!(to, head - 2, "the persisted coverage");
+    }
+
+    /// The buffer gauges follow `set_buffer`, and a wait at the bound adds to the stall counter.
+    #[test]
+    fn the_buffer_bound_and_stalls_are_reported() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::Builder::new()
+            .prefix("xone-persist-metrics")
+            .tempdir()
+            .unwrap();
+        let mut store = MdbxStore::open(
+            &dir.path().join("chain.mdbx"),
+            xone_db::segments::OsDir::open(dir.path()).unwrap(),
+            Config {
+                retention: 128,
+                per_file: 1_000,
+                max_chunk_bytes: 0,
+                preimages: Default::default(),
+                readahead: Default::default(),
+                group_commit: Some(Duration::from_secs(3600)),
+                disk_state: false,
+                cache_mb: 0,
+                trie_cache_mb: 0,
+                geometry: Default::default(),
+            },
+        )
+        .unwrap();
+        store.set_buffer(Some(persist::BufferLimits {
+            threshold: 2,
+            target: 1,
+            max_blocks: 3,
+        }));
+        assert_eq!(persist::BUFFER_MAX_BLOCKS.load(Relaxed), 3);
+        let store_delay = store.buffer.delay_ms.clone();
+        let (g, flat, _) = genesis(xone_chainspec::Network::Apothem).unwrap();
+        store.init_anchor(g, flat).unwrap();
+        let c: Node = Chain::new(
+            xone_chainspec::Network::Apothem.spec(),
+            store,
+            XdcExecutor::new(xone_chainspec::Network::Apothem).unwrap(),
+            accept,
+        );
+        let before = persist::BUFFER_STALL_MICROS.load(Relaxed);
+        let waits_before = persist::BUFFER_STALLS.load(Relaxed);
+        // hold each persist so the imports reach the bound of 3 blocks and wait
+        store_delay.store(300, Relaxed);
+        for b in &blocks(12) {
+            c.insert(b.clone(), u64::MAX).unwrap();
+        }
+        // with a bound of 3 blocks, imports wait for the persist in flight
+        let waits = persist::BUFFER_STALLS.load(Relaxed) - waits_before;
+        assert!(waits > 0, "an import waited at the bound of 3 blocks");
+        // the stall time only grows, and only while an import waits at the bound
+        assert!(persist::BUFFER_STALL_MICROS.load(Relaxed) >= before);
+        assert!(
+            c.with_store(MdbxStore::buffer_stats).persisted > 0,
+            "persisted"
+        );
+        c.with_store_mut(|s| s.set_buffer(None));
+        assert_eq!(persist::BUFFER_MAX_BLOCKS.load(Relaxed), 0, "off");
+    }
+}
+/// Segment frames reach the device before any group-commit write reaches MDBX.
+#[cfg(test)]
+mod segment_order_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use std::{
+        io,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    use xone_db::segments::{Mapped, OsDir, OsFile, SegDir, SegFile};
+
+    use super::*;
+    use crate::{
+        chain::{Chain, ChainRead},
+        import::decode_block,
+        store::Block,
+        xdc::{genesis, XdcExecutor},
+    };
+
+    /// An [`OsDir`] that counts `sync_all` calls on segment chunk files.
+    struct SyncCount(OsDir, Arc<AtomicU64>);
+
+    struct SyncCountFile(OsFile, Option<Arc<AtomicU64>>);
+
+    impl SegFile for SyncCountFile {
+        fn write_at(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
+            self.0.write_at(off, data)
+        }
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+            self.0.read_at(off, buf)
+        }
+        fn size(&self) -> io::Result<u64> {
+            self.0.size()
+        }
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.0.set_len(len)
+        }
+        fn sync_all(&mut self) -> io::Result<()> {
+            if let Some(c) = &self.1 {
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+            self.0.sync_all()
+        }
+        fn map(&self) -> io::Result<Option<Mapped>> {
+            self.0.map()
+        }
+    }
+
+    impl SyncCount {
+        fn wrap(&self, name: &str, f: OsFile) -> SyncCountFile {
+            let seg = name.ends_with(".seg").then(|| self.1.clone());
+            SyncCountFile(f, seg)
+        }
+    }
+
+    impl SegDir for SyncCount {
+        type File = SyncCountFile;
+        fn create(&self, name: &str) -> io::Result<Self::File> {
+            Ok(self.wrap(name, self.0.create(name)?))
+        }
+        fn open(&self, name: &str) -> io::Result<Option<Self::File>> {
+            Ok(self.0.open(name)?.map(|f| self.wrap(name, f)))
+        }
+        fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+            self.0.list(dir)
+        }
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.0.rename(from, to)
+        }
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.0.remove(name)
+        }
+        fn sync(&self, dir: &str) -> io::Result<()> {
+            self.0.sync(dir)
+        }
+        fn boot_id(&self) -> String {
+            self.0.boot_id()
+        }
+    }
+
+    fn blocks(n: usize) -> Vec<Block> {
+        use std::io::Read;
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/vectors/replay/apothem-0-1800.jsonl.gz");
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(p).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        text.lines()
+            .skip(1)
+            .take(n)
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let raw: alloy_primitives::Bytes =
+                    serde_json::from_value(v["raw"].clone()).unwrap();
+                let (h, b) = decode_block(raw.as_ref()).unwrap();
+                Block::new(h, b)
+            })
+            .collect()
+    }
+
+    fn accept(
+        _: &dyn ChainRead,
+        _: &Header,
+        _: &Header,
+        _: u64,
+    ) -> Result<(), xone_consensus::verify::HeaderError> {
+        Ok(())
+    }
+
+    /// Group commit with a period of one hour, so no steady point falls inside the test.
+    fn store(dir: &std::path::Path, count: &Arc<AtomicU64>) -> MdbxStore<SyncCount> {
+        let mut s = MdbxStore::open(
+            &dir.join("chain.mdbx"),
+            SyncCount(OsDir::open(dir).unwrap(), count.clone()),
+            Config {
+                retention: 128,
+                per_file: 1_000,
+                max_chunk_bytes: 0,
+                preimages: Default::default(),
+                readahead: Default::default(),
+                group_commit: Some(Duration::from_secs(3600)),
+                disk_state: false,
+                cache_mb: 0,
+                trie_cache_mb: 0,
+                geometry: Default::default(),
+            },
+        )
+        .unwrap();
+        let (g, flat, _) = genesis(xone_chainspec::Network::Apothem).unwrap();
+        s.init_anchor(g, flat).unwrap();
+        s
+    }
+
+    type Node = Chain<
+        MdbxStore<SyncCount>,
+        XdcExecutor,
+        fn(
+            &dyn ChainRead,
+            &Header,
+            &Header,
+            u64,
+        ) -> Result<(), xone_consensus::verify::HeaderError>,
+    >;
+
+    fn chain(s: MdbxStore<SyncCount>) -> Node {
+        Chain::new(
+            xone_chainspec::Network::Apothem.spec(),
+            s,
+            XdcExecutor::new(xone_chainspec::Network::Apothem).unwrap(),
+            accept,
+        )
+    }
+
+    /// A deferred block commit that writes MDBX (no batch open) syncs the segment frames first.
+    #[test]
+    fn a_deferred_block_commit_syncs_its_segment_frames_before_mdbx() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = Arc::new(AtomicU64::new(0));
+        let c = chain(store(dir.path(), &count));
+        let before = count.load(Ordering::SeqCst);
+        let txn = c.with_store(MdbxStore::mdbx_txn_id).unwrap();
+        for b in blocks(6) {
+            c.insert(b, u64::MAX).unwrap();
+        }
+        assert!(
+            c.with_store(MdbxStore::mdbx_txn_id).unwrap() > txn,
+            "the deferred commits wrote MDBX"
+        );
+        assert!(
+            c.with_store(|s| s.deferred.is_some()),
+            "the blocks are deferred, no steady point"
+        );
+        let synced = count.load(Ordering::SeqCst) - before;
+        assert!(
+            synced >= 3 * 6,
+            "segment frames synced before deferred MDBX commits: {synced}"
+        );
+    }
+
+    /// A persist that is not a steady point (sync == false) syncs the segment frames before it
+    /// writes the batch to MDBX.
+    #[test]
+    fn a_persist_without_a_steady_point_syncs_segment_frames_before_mdbx() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = Arc::new(AtomicU64::new(0));
+        let mut s = store(dir.path(), &count);
+        s.set_buffer(Some(persist::BufferLimits {
+            threshold: 2,
+            target: 1,
+            max_blocks: 1_000,
+        }));
+        let c = chain(s);
+        let bs = blocks(12);
+        for b in &bs[..2] {
+            c.insert(b.clone(), u64::MAX).unwrap();
+        }
+        let before = count.load(Ordering::SeqCst);
+        let txn = c.with_store(MdbxStore::mdbx_txn_id).unwrap();
+        let mut persisted = false;
+        for b in &bs[2..] {
+            c.insert(b.clone(), u64::MAX).unwrap();
+            if c.with_store(MdbxStore::buffer_stats).queued == 1 {
+                let started = std::time::Instant::now();
+                while !c.with_store(MdbxStore::persist_finished) {
+                    assert!(started.elapsed() < Duration::from_secs(60), "no persist");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                persisted = true;
+                break;
+            }
+        }
+        assert!(persisted, "a persist ran");
+        assert!(
+            c.with_store(MdbxStore::mdbx_txn_id).unwrap() > txn,
+            "the persist wrote MDBX"
+        );
+        assert!(
+            c.with_store(|s| s.deferred.is_some()),
+            "the persist was not a steady point"
+        );
+        let synced = count.load(Ordering::SeqCst) - before;
+        assert!(
+            synced >= 3,
+            "segment frames synced by a persist that is not a steady point: {synced}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod post_sync_release_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
+    use super::*;
+    use std::time::Duration;
+    use xone_db::segments::OsDir;
+
+    fn rss_file_kib() -> u64 {
+        let text = std::fs::read_to_string("/proc/self/status").unwrap();
+        text.lines()
+            .find_map(|l| l.strip_prefix("RssFile:"))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn store(group_commit: Option<Duration>) -> (tempfile::TempDir, MdbxStore<OsDir>) {
+        let dir = tempfile::Builder::new()
+            .prefix("xone-post-sync-release")
+            .tempdir()
+            .unwrap();
+        let cfg = Config {
+            retention: 128,
+            per_file: 1_000,
+            max_chunk_bytes: 0,
+            preimages: Default::default(),
+            readahead: Default::default(),
+            group_commit,
+            disk_state: false,
+            cache_mb: 0,
+            trie_cache_mb: 0,
+            geometry: Default::default(),
+        };
+        let mut s = MdbxStore::open(
+            &dir.path().join("chain.mdbx"),
+            OsDir::open(dir.path()).unwrap(),
+            cfg,
+        )
+        .unwrap();
+        let (g, flat, _) = crate::xdc::genesis(xone_chainspec::Network::Apothem).unwrap();
+        s.init_anchor(g, flat).unwrap();
+        (dir, s)
+    }
+
+    /// Writes `mib` MiB of 4 KiB rows into `Bytecodes`, in 8 MiB commits.
+    fn write_mib(s: &MdbxStore<OsDir>, from: u32, mib: u32) {
+        let payload = vec![0x5Au8; 4096];
+        let rows = mib * 256;
+        let mut i = from * 256;
+        let end = i + rows;
+        while i < end {
+            let tx = s.env.write().unwrap();
+            for j in i..(i + 2048).min(end) {
+                let mut key = [0u8; 32];
+                key[..4].copy_from_slice(&j.to_be_bytes());
+                tx.put(T::Bytecodes, &key, &payload).unwrap();
+            }
+            tx.commit().unwrap();
+            i += 2048;
+        }
+    }
+
+    fn read_all(s: &MdbxStore<OsDir>, mib: u32) {
+        let rd = s.env.read().unwrap();
+        for j in 0..mib * 256 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&j.to_be_bytes());
+            let v = rd.get(T::Bytecodes, &key).unwrap().unwrap();
+            assert_eq!(v.len(), 4096);
+            assert_eq!(v[0], 0x5A);
+        }
+    }
+
+    /// After the steady sync on the commit thread, mapped pages above the `RssFile` cap are
+    /// dropped; at or below the cap they stay. The rows stay readable.
+    #[test]
+    fn steady_sync_releases_clean_pages_above_the_rss_file_cap() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let (_dir, mut s) = store(Some(Duration::from_secs(3600)));
+        write_mib(&s, 0, 64);
+        read_all(&s, 64);
+
+        // Below the cap: the steady sync keeps the resident pages.
+        s.env.set_post_sync_release_cap(u64::MAX);
+        let before = rss_file_kib();
+        s.sync_env().unwrap();
+        let after = rss_file_kib();
+        eprintln!("post-sync release test: below cap RssFile {before} -> {after} KiB");
+        assert!(
+            before.saturating_sub(after) < 16 * 1024,
+            "released below the cap: RssFile {before} -> {after} KiB"
+        );
+
+        // Above the cap: the steady sync drops the clean pages.
+        s.env.set_post_sync_release_cap(0);
+        // New writes dirty more pages, as live blocks do after autocompact.
+        write_mib(&s, 64, 64);
+        read_all(&s, 128);
+        let before = rss_file_kib();
+        s.sync_env().unwrap();
+        let after = rss_file_kib();
+        eprintln!("post-sync release test: above cap RssFile {before} -> {after} KiB");
+        assert!(
+            before.saturating_sub(after) >= 32 * 1024,
+            "expected RssFile drop >= 32 MiB after the steady sync, got {before} -> {after} KiB"
+        );
+        read_all(&s, 128);
+    }
+}
+
+#[cfg(test)]
+mod issue_7132_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use std::{io::Read, time::Duration};
+
+    use crate::{
+        chain::{Chain, ChainRead},
+        import::decode_block,
+        store::{Block, Store, Unwound},
+        xdc::{genesis, XdcExecutor},
+    };
+
+    fn open(
+        dir: &std::path::Path,
+        group_commit: Option<Duration>,
+    ) -> MdbxStore<xone_db::segments::OsDir> {
+        MdbxStore::open(
+            &dir.join("chain.mdbx"),
+            xone_db::segments::OsDir::open(dir).unwrap(),
+            Config {
+                retention: 128,
+                per_file: 1_000,
+                max_chunk_bytes: 0,
+                preimages: Default::default(),
+                readahead: Default::default(),
+                group_commit,
+                disk_state: true,
+                cache_mb: 64,
+                trie_cache_mb: 0,
+                geometry: Default::default(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// The code-length table answers the length of stored code from memory after the code was
+    /// written or read once, agrees with the decoded code, forgets removed code, and never
+    /// answers for code the store does not hold.
+    #[test]
+    fn the_code_length_table_answers_without_decoding_the_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), None);
+        let codes: Vec<(B256, Bytes)> = (1..40u8)
+            .map(|i| {
+                let c = Bytes::from(vec![0x60; usize::from(i) * 97]);
+                (keccak256(&c), c)
+            })
+            .collect();
+        store.put_codes(codes.clone()).unwrap();
+        for (h, c) in &codes {
+            assert_eq!(store.code_len(*h).unwrap(), u32::try_from(c.len()).ok());
+            assert_eq!(
+                store.reader().code_len(*h).unwrap(),
+                u32::try_from(c.len()).ok()
+            );
+        }
+        let st = store.reader().code_len_stats();
+        assert_eq!(st.misses, 0, "filled on the code writes: {st:?}");
+        assert!(st.hits >= 2 * u64::try_from(codes.len()).unwrap(), "{st:?}");
+        assert_eq!(store.code_len(keccak256(b"absent")).unwrap(), None);
+        store.forget_code(codes[0].0).unwrap();
+        assert_eq!(store.code_len(codes[0].0).unwrap(), None, "removed code");
+        assert_eq!(store.reader().code_len(codes[0].0).unwrap(), None);
+
+        // synthetic latency: table hit against a read that decodes the row
+        let n = 2_000;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            for (h, _) in &codes[1..] {
+                std::hint::black_box(store.code_len(*h).unwrap());
+            }
+        }
+        let table = t.elapsed();
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            for (h, _) in &codes[1..] {
+                std::hint::black_box(store.code(*h).map(|c| c.len()));
+            }
+        }
+        let decode = t.elapsed();
+        println!(
+            "code length: table {table:?}, decode {decode:?} for {} queries",
+            n * (codes.len() - 1)
+        );
+    }
+
+    type Node = Chain<
+        MdbxStore<xone_db::segments::OsDir>,
+        XdcExecutor,
+        fn(
+            &dyn ChainRead,
+            &Header,
+            &Header,
+            u64,
+        ) -> Result<(), xone_consensus::verify::HeaderError>,
+    >;
+
+    fn accept(
+        _: &dyn ChainRead,
+        _: &Header,
+        _: &Header,
+        _: u64,
+    ) -> Result<(), xone_consensus::verify::HeaderError> {
+        Ok(())
+    }
+
+    fn blocks(n: usize) -> Vec<Block> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/vectors/replay/apothem-0-1800.jsonl.gz");
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(p).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        text.lines()
+            .skip(1)
+            .take(n)
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let raw: Bytes = serde_json::from_value(v["raw"].clone()).unwrap();
+                let (h, b) = decode_block(raw.as_ref()).unwrap();
+                Block::new(h, b)
+            })
+            .collect()
+    }
+
+    /// Asynchronous persistence on a node without group commit: a block commit publishes its rows
+    /// into the batch overlay in memory and returns before MDBX is written; readers see the
+    /// published head; the persistence thread writes the older blocks; an unwind inside the
+    /// buffer works; a steady point writes everything; a restart opens at the last persisted block.
+    #[test]
+    fn async_persist_publishes_before_mdbx_is_written_and_restarts_at_the_persisted_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), None);
+        store.set_async_persist(true);
+        assert!(store.async_persist());
+        let (g, flat, _) = genesis(xone_chainspec::Network::Apothem).unwrap();
+        store.init_anchor(g, flat).unwrap();
+        let c: Node = Chain::new(
+            xone_chainspec::Network::Apothem.spec(),
+            store,
+            XdcExecutor::new(xone_chainspec::Network::Apothem).unwrap(),
+            accept,
+        );
+        let bs = blocks(12);
+        let txn0 = c.with_store(|s| s.mdbx_txn_id().unwrap());
+        c.insert(bs[0].clone(), u64::MAX).unwrap();
+        let head1 = c.head();
+        assert_eq!(head1.0, 1);
+        // published in memory: the head is visible, and MDBX has not moved past the anchor
+        let depth = c.with_store(MdbxStore::buffer_stats).depth;
+        assert!(depth >= 1, "the block is in the overlay, depth {depth}");
+        let txn1 = c.with_store(|s| s.mdbx_txn_id().unwrap());
+        assert_eq!(txn1, txn0, "no MDBX commit on the publish path");
+        assert_ne!(
+            c.with_store(|s| s.durability()),
+            Durability::Durable,
+            "a published block that is not persisted is not reported durable"
+        );
+        for b in &bs[1..8] {
+            c.insert(b.clone(), u64::MAX).unwrap();
+        }
+        let head = c.head();
+        assert_eq!(head.0, 8);
+        // readers see the published head through the overlay
+        let root = c.with_store(|s| s.header(head.1).map(|h| h.state_root));
+        assert!(root.is_some());
+        // the next commit collects the finished persist
+        c.insert(bs[8].clone(), u64::MAX).unwrap();
+        let head = c.head();
+        assert_eq!(head.0, 9);
+        let persisted = c.with_store(MdbxStore::buffer_persisted).unwrap();
+        assert!(
+            persisted < head.0,
+            "the newest block stays in memory: {persisted}"
+        );
+        // an unwind inside the buffer
+        c.with_store_mut(|s| s.unwind_to(head.0 - 1, Unwound::Keep))
+            .unwrap();
+        assert_eq!(c.head().0, head.0 - 1);
+        c.with_store_mut(|s| s.steady()).unwrap();
+        assert_eq!(c.with_store(|s| s.durability()), Durability::Durable);
+        let steady_head = c.head();
+        drop(c);
+        let store = open(dir.path(), None);
+        assert_eq!(
+            store.head(),
+            steady_head,
+            "a steady point wrote every block"
+        );
+    }
+}
+
+#[cfg(test)]
+mod issue_7145_tests {
+    use super::*;
+
+    #[test]
+    fn prove_rows_batches_storage_reads_and_matches_single_slot_proofs() {
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+        use xone_state::mpt::{StateTrie, ACCOUNT_PREFIX, STORAGE_PREFIX};
+        use xone_state::Account;
+
+        let addr = alloy_primitives::address!("00000000000000000000000000000000000000aa");
+        let ghost = alloy_primitives::address!("00000000000000000000000000000000000000bb");
+        let ha = alloy_primitives::keccak256(addr);
+        let mut accounts = BTreeMap::new();
+        accounts.insert(
+            ha,
+            Some(Account {
+                nonce: 3,
+                balance: U256::from(500u64).into(),
+                storage_root: alloy_trie::EMPTY_ROOT_HASH,
+                code_hash: alloy_primitives::keccak256([]),
+            }),
+        );
+        let present_slots: Vec<B256> = (0u64..160)
+            .map(|i| alloy_primitives::keccak256([b"slot".as_slice(), &i.to_be_bytes()].concat()))
+            .collect();
+        let mut storage = BTreeMap::new();
+        for (i, slot) in present_slots.iter().enumerate() {
+            storage.insert((ha, alloy_primitives::keccak256(slot)), U256::from(i + 1));
+        }
+        struct EmptyRows;
+        impl xone_state::NodeRows for EmptyRows {
+            fn node(&self, _key: &[u8]) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        let mut trie =
+            StateTrie::persisted(std::sync::Arc::new(EmptyRows), alloy_trie::EMPTY_ROOT_HASH);
+        trie.apply(&accounts, &storage);
+        let root = trie.root();
+        let rows: BTreeMap<Vec<u8>, Vec<u8>> = trie.collect().put.into_iter().collect();
+
+        // 128 slots: unsorted present, absent, and duplicate keys.
+        let mut slots = Vec::with_capacity(128);
+        for i in (0..96).rev() {
+            slots.push(present_slots[(i * 7) % present_slots.len()]);
+        }
+        for i in 0..16u64 {
+            slots.push(alloy_primitives::keccak256(
+                [b"absent".as_slice(), &i.to_be_bytes()].concat(),
+            ));
+        }
+        for i in 0..16 {
+            slots.push(slots[i * 3]);
+        }
+        assert_eq!(slots.len(), 128);
+
+        let counts: RefCell<BTreeMap<Vec<u8>, usize>> = RefCell::new(BTreeMap::new());
+        let got = prove_rows(root, addr, &slots, &|k| {
+            *counts.borrow_mut().entry(k.to_vec()).or_default() += 1;
+            rows.get(k).cloned()
+        })
+        .unwrap();
+
+        // Single-slot baseline: prove_rows once per slot.
+        let single_acct = prove_rows(root, addr, &[], &|k| rows.get(k).cloned()).unwrap();
+        assert_eq!(got.account, single_acct.account);
+        assert_eq!(got.account_proof, single_acct.account_proof);
+        assert_eq!(got.storage_root, single_acct.storage_root);
+        assert_eq!(got.storage.len(), slots.len());
+        for (slot, got_entry) in slots.iter().zip(&got.storage) {
+            let one = prove_rows(root, addr, &[*slot], &|k| rows.get(k).cloned()).unwrap();
+            assert_eq!(got_entry, &one.storage[0]);
+        }
+
+        // Every storage trie row (including storage root) was read at most once.
+        let counts = counts.into_inner();
+        let ha = alloy_primitives::keccak256(addr);
+        let mut sprefix = vec![STORAGE_PREFIX];
+        sprefix.extend_from_slice(ha.as_slice());
+        let storage_root_key = xone_state::pathpack::pack_key_nibs(&sprefix, &[]);
+        let acct_root_key = xone_state::pathpack::pack_key_nibs(&[ACCOUNT_PREFIX], &[]);
+        assert_eq!(counts.get(&acct_root_key).copied(), Some(1));
+        assert_eq!(counts.get(&storage_root_key).copied(), Some(1));
+        assert!(
+            counts.values().all(|&c| c == 1),
+            "every trie row must be read at most once"
+        );
+
+        // Missing account reads zero storage rows and returns empty storage proofs.
+        let storage_reads = RefCell::new(0usize);
+        let missing = prove_rows(root, ghost, &slots[..8], &|k| {
+            if k.first() == Some(&STORAGE_PREFIX) {
+                *storage_reads.borrow_mut() += 1;
+            }
+            rows.get(k).cloned()
+        })
+        .unwrap();
+        assert_eq!(missing.account, None);
+        assert_eq!(missing.storage_root, alloy_trie::EMPTY_ROOT_HASH);
+        assert_eq!(storage_reads.into_inner(), 0);
+        assert_eq!(missing.storage.len(), 8);
+        assert!(missing
+            .storage
+            .iter()
+            .all(|(_, v, p)| *v == U256::ZERO && p.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod seeded_frozen_tests;
+
+#[cfg(test)]
+mod tx_cache_store_tests {
+    use super::*;
+    use crate::store::{Block, Record, Store};
+    use xone_consensus::verify::Body;
+    use xone_db::segments::OsDir;
+    use xone_primitives::Header;
+    use xone_state::{trie::state_root, MemFlat};
+
+    fn open_test_store(dir: &Path) -> MdbxStore<OsDir> {
+        let cfg = Config {
+            retention: 64,
+            per_file: 10,
+            max_chunk_bytes: 0,
+            preimages: Default::default(),
+            readahead: Default::default(),
+            group_commit: None,
+            disk_state: true,
+            cache_mb: 0,
+            trie_cache_mb: 0,
+            geometry: Default::default(),
+        };
+        MdbxStore::open(&dir.join("chain.mdbx"), OsDir::open(dir).unwrap(), cfg).unwrap()
+    }
+
+    fn record_with_tx(n: u64, parent: B256, raw_tx: Vec<u8>) -> (Record, B256) {
+        let tx_hash = xone_executor::tx::tx_hash(&raw_tx);
+        let header = Header {
+            number: n,
+            parent_hash: parent,
+            state_root: state_root([]),
+            gas_limit: 8_000_000,
+            timestamp: n,
+            ..Default::default()
+        };
+        let body = Body {
+            transactions: vec![Bytes::from(raw_tx)],
+            ..Default::default()
+        };
+        (
+            Record {
+                block: Block::new(header, body),
+                receipts: vec![],
+                diff: Default::default(),
+                aux: Default::default(),
+                codes: Default::default(),
+            },
+            tx_hash,
+        )
+    }
+
+    #[test]
+    fn tx_cache_serves_hits_and_invalidates_on_reorg_and_prune() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = open_test_store(tmp.path());
+        let g = Header {
+            state_root: state_root([]),
+            gas_limit: 8_000_000,
+            ..Default::default()
+        };
+        let p0 = g.hash();
+        store.init_anchor(g, MemFlat::default()).unwrap();
+
+        let (r1, h1) = record_with_tx(1, p0, vec![0xc0, 0x01]);
+        let p1 = r1.block.hash();
+        store.commit_block(&r1, None).unwrap();
+
+        let (r2, h2) = record_with_tx(2, p1, vec![0xc0, 0x02]);
+        let p2 = r2.block.hash();
+        store.commit_block(&r2, None).unwrap();
+
+        let (r3, h3) = record_with_tx(3, p2, vec![0xc0, 0x03]);
+        store.commit_block(&r3, None).unwrap();
+
+        let reader = store.reader();
+        // First lookup populates cache (miss), second lookup hits cache.
+        assert_eq!(reader.tx(h1).unwrap(), Some((1, 0)));
+        assert_eq!(reader.tx(h2).unwrap(), Some((2, 0)));
+        assert_eq!(reader.tx(h3).unwrap(), Some((3, 0)));
+        let before = reader.tx_cache_stats();
+        assert_eq!(reader.tx(h1).unwrap(), Some((1, 0)));
+        assert_eq!(reader.tx(h3).unwrap(), Some((3, 0)));
+        let after = reader.tx_cache_stats();
+        assert!(
+            after.hits >= before.hits + 2,
+            "repeated StoreReader::tx calls must hit the bounded tx cache (before={before:?}, after={after:?})"
+        );
+        assert_eq!(after.misses, before.misses, "cached lookups must not miss");
+
+        // Reorg / unwind back to block 2 must invalidate h3 while preserving h1 and h2.
+        store.unwind_to(2, Unwound::Drop).unwrap();
+        assert_eq!(
+            reader.tx(h3).unwrap(),
+            None,
+            "unwound tx must not be served from cache"
+        );
+        assert_eq!(reader.tx(h2).unwrap(), Some((2, 0)));
+
+        // Prune TxLookup below block 2 must invalidate h1 while preserving h2.
+        store.prune_tx_lookup_below(2, 10).unwrap();
+        assert_eq!(
+            reader.tx(h1).unwrap(),
+            None,
+            "pruned block 1 tx must not be served from cache"
+        );
+        assert_eq!(reader.tx(h2).unwrap(), Some((2, 0)));
     }
 }

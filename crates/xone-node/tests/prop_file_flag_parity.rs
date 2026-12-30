@@ -9,7 +9,7 @@ use xone_node::Config;
 /// (flag, TOML table or "", TOML key, read back the field)
 type Row = (&'static str, &'static str, &'static str, fn(&Config) -> u64);
 
-const ROWS: [Row; 5] = [
+const ROWS: [Row; 6] = [
     ("pprof.push.interval", "pprof_push", "interval_secs", |c| {
         c.pprof_push.interval_secs
     }),
@@ -24,6 +24,12 @@ const ROWS: [Row; 5] = [
         "",
         "prune_trigger_cooldown",
         |c| c.prune_trigger_cooldown,
+    ),
+    (
+        "pruning.full-trigger-cooldown",
+        "",
+        "pruning_full_trigger_cooldown",
+        |c| c.pruning_full_trigger_cooldown,
     ),
     ("snapshot.keep", "", "snapshot_keep", |c| {
         u64::from(c.snapshot_keep)
@@ -59,9 +65,10 @@ fn check(row: &Row, v: u64) {
 }
 
 /// The `[sync]` strings with a flag: (flag, TOML key of `[sync]`).
-const SYNC_STRINGS: [(&str, &str); 4] = [
+const SYNC_STRINGS: [(&str, &str); 5] = [
     ("gcmode", "gcmode"),
     ("snap.v2", "snap_v2"),
+    ("snap.xpre3", "snap_xpre3"),
     ("history.preimages", "preimages"),
     ("db.readahead", "readahead"),
 ];

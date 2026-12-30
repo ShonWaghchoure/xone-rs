@@ -45,8 +45,8 @@ chmod +x "$W/bin"/*
 rel() { (cd "$R" && env PATH="$W/bin:/usr/bin:/bin" XONE_BUILD_IMAGE=0 XONE_TARGETS=x86_64-unknown-linux-musl "$@" ci/release.sh 2>&1 || true); }
 # The guards print their refusal and nothing after; a run that passed them gets as far as the build step.
 passed() { [[ "$1" != *"XONE_PUBLIC_SHA"* && "$1" != *"public repository github.com"* && "$1" != *"has no remote"* && "$1" != *"XONE_GIT_SHA differs"* ]]; }
-# the private repository name is built here so that this file does not spell it
-priv=xOne""RS
+# synthetic repository name used by the refusal tests
+priv=example-private
 PUB_URL=https://github.com/xOneSH/xone-rs.git
 git -C "$R" remote add origin "$PUB_URL"
 
@@ -75,23 +75,23 @@ accepted() { # accepted <what>
   out=$(stage); passed "$out" && [[ "$out" == *"stub cargo"* ]] || fail "$1 was refused: $out"
 }
 reset_remote() { git -C "$R" remote remove origin 2>/dev/null || true; git -C "$R" remote remove mirror 2>/dev/null || true
-  git -C "$R" config --remove-section url."https://github.com/xOneSH/$priv" 2>/dev/null || true
+  git -C "$R" config --remove-section url."https://github.com/example-org/$priv" 2>/dev/null || true
   git -C "$R" config --remove-section url."ssh://private.example.invalid/" 2>/dev/null || true
   git -C "$R" remote add origin "$PUB_URL"; }
 git -C "$R" remote remove origin; refused "a checkout with no remote"; ok "refuses a checkout with no remote"
-for u in "https://github.com/xOneSH/$priv.git" "https://github.com/xonesh/${priv,,}.git" "https://github.com/XONESH/${priv^^}" \
-         "git@github.com:xOneSH/$priv.git" "ssh://git@ssh.github.com:443/xOneSH/$priv.git" "ssh.github.com:xOneSH/$priv" \
-         "gh-private:xOneSH/$priv" "file:///srv/mirror/$priv.git" "/srv/mirror/$priv" "https://git.example.invalid/xOneSH/xone-rs.git" \
-         "github.com/xonesh/xone-rs" "https://github.com/xOneSH/xone-rs-fork.git" "https://token@github.com/xOneSH/$priv.git"; do
+for u in "https://github.com/example-org/$priv.git" "https://github.com/example-org/${priv,,}.git" "https://github.com/EXAMPLE-ORG/${priv^^}" \
+         "git@github.com:example-org/$priv.git" "ssh://git@ssh.github.com:443/example-org/$priv.git" "ssh.github.com:example-org/$priv" \
+         "gh-private:example-org/$priv" "file:///srv/mirror/$priv.git" "/srv/mirror/$priv" "https://git.example.invalid/xOneSH/xone-rs.git" \
+         "github.com/xonesh/xone-rs" "https://github.com/xOneSH/xone-rs-fork.git" "https://token@github.com/example-org/$priv.git"; do
   git -C "$R" remote add origin "$u"; refused "remote $u"; git -C "$R" remote remove origin
 done
 ok "refuses private repository forms: case, ssh.github.com, scp, host alias, file://, local path, other host or repository, user info"
 git -C "$R" remote add origin "$PUB_URL"
-git -C "$R" config remote.origin.pushurl "https://github.com/xOneSH/$priv.git"; refused "a private pushurl"; reset_remote
-git -C "$R" config "url.https://github.com/xOneSH/$priv.insteadOf" "https://github.com/xOneSH/xone-rs"; refused "an insteadOf rewrite to the private repository"; reset_remote
+git -C "$R" config remote.origin.pushurl "https://github.com/example-org/$priv.git"; refused "a private pushurl"; reset_remote
+git -C "$R" config "url.https://github.com/example-org/$priv.insteadOf" "https://github.com/xOneSH/xone-rs"; refused "an insteadOf rewrite to the private repository"; reset_remote
 git -C "$R" config "url.ssh://private.example.invalid/.pushInsteadOf" "https://github.com/"; refused "a pushInsteadOf rewrite to another host"; reset_remote
-git -C "$R" remote add mirror "https://github.com/xOneSH/$priv.git"; refused "a second remote (mirror) that is private"; reset_remote
-git -C "$R" remote add mirror "$PUB_URL"; git -C "$R" config remote.mirror.pushurl "git@github.com:xOneSH/$priv.git"; refused "a second remote with a private pushurl"; reset_remote
+git -C "$R" remote add mirror "https://github.com/example-org/$priv.git"; refused "a second remote (mirror) that is private"; reset_remote
+git -C "$R" remote add mirror "$PUB_URL"; git -C "$R" config remote.mirror.pushurl "git@github.com:example-org/$priv.git"; refused "a second remote with a private pushurl"; reset_remote
 ok "refuses pushurl, insteadOf, pushInsteadOf and a second private remote"
 for u in "https://github.com/xOneSH/xone-rs" "https://GitHub.com/XONESH/XONE-RS.git" "https://github.com/xOneSH/xone-rs.git/" \
          "git@github.com:xOneSH/xone-rs.git" "ssh://git@ssh.github.com:443/xOneSH/xone-rs.git" "ssh://git@github.com:22/xOneSH/xone-rs"; do

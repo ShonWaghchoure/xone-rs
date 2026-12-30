@@ -7,11 +7,13 @@
 1. **Parent.** The parent header is read by hash (canonical, side or stateless). Absent: `UnknownParent` (geth `ErrUnknownAncestor`).
 2. **Header verification, before the import lock.** The `HeaderCheck` (production: `xone_consensus::verify::HeaderVerifier` with the epoch context) reads the chain through a `ChainRead` that takes the store lock per call. It runs with no import lock held. A reader never waits for the import lock, and the import lock never waits for a reader.
 3. **Import lock.** One mutex serialises insert, reorg and set-head.
-4. **Known.** A block with a stored execution is not executed again. Canonical at or below the head: `Known`. Otherwise it goes to fork choice (`fork-choice.md`).
+4. **Known.** A block with a stored execution is not executed again. Canonical at or below the head: `Known`. Otherwise it goes to fork choice (`fork-choice.md`). One exception: a stored side block on the head whose history record the executor no longer holds (`BlockExecutor::holds_record`: the node keeps the last 16, in memory) or whose parent is still committing goes through steps 5 to 7 again, with the same root checks. Until its commit it stays a side block.
 5. **Body check, then execute.** `BodyVerifier::verify_body` (uncles, transaction root, withdrawals, blob gas, access list presence, size and signing-transaction caps; geth `ValidateBody`) runs before execution: a body that does not match its header is never executed. Then **execute on the block's own parent state** (`Store::state_at(parent_hash)`: canonical inside the retained window, or the side branch as overlays). Never on the head's state (xOneGo `5c7be429`, `e8c845bd`).
 6. **Verify, with no branch and no switch:** `BodyVerifier::verify_receipts` (receipt count, bloom, receipt root), then gas used, access list hash, state root. A failure leaves the store untouched.
 7. **Commit, side or reorg** by the fork choice. A canonical commit also persists the committed V2 block (`reorg-and-set-head.md`).
 8. **Parent state not available** (pruned, or the parent is itself stateless): the block is stored without state, at most 8 children per parent, and is never adopted. A stateless block with the state root of the canonical block at its height is refused ("ghost state"). geth re-executes such a branch from the nearest ancestor whose state it can recover; this store cannot recover pruned state, and the committed-block floor refuses any such fork below the finalised point anyway.
+9. **Record of invalid blocks.** A block is recorded as invalid (and refused later without a run, with its descendants) only for an error that follows from the block and its parent state: `InsertError::is_verdict`. The type decides, never the text; `ExecError::Failed`, the variant for any other fault of the executor, is not a verdict. When a read of the store failed while the block ran (`Store::state_read_failures`, `Store::row_read_failures`, `StateRead::read_failed`), no result is judged, good or bad: the import returns `StoreError::Read` and the same block may run again. A header, body or record that cannot be read is that error too, not `UnknownParent`.
+10. **State root after a failed read.** A trie row that cannot be read gives `Missing::ReadFailed`, and a row that is missing or does not hold the node of its hash gives `Missing::TrieNode`, never a root. The trie in memory is then opened again at the root of the committed head, so the next root is computed from the rows. A commit or an unwind that meets such an error writes nothing and leaves the head where it was.
 
 ## Source
 
@@ -37,7 +39,7 @@ No lock is held across a consensus read: `tests/locks.rs` runs a cold verificati
 
 ## Vectors
 
-`tests/chain.rs` (import, checks, side blocks, caps, ghost state), `tests/shapes.rs` (real receipts and bodies: a flipped byte of a stored receipt or transaction is a `Body` error; net2040 access list hash).
+`tests/chain.rs` (import, checks, side blocks, caps, ghost state), `tests/read_failure.rs` (an import, a commit and an unwind while MDBX refuses readers, then again), `tests/shapes.rs` (real receipts and bodies: a flipped byte of a stored receipt or transaction is a `Body` error; net2040 access list hash).
 
 ## Not covered
 

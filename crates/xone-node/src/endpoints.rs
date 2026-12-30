@@ -168,6 +168,16 @@ impl Drop for ConnSlot {
     }
 }
 
+/// Accepts one connection from a non-blocking listener, in blocking mode. On macOS the connection
+/// takes the listener's mode, and a read before the request arrives then fails at once.
+pub(crate) fn accept_blocking(
+    l: &std::net::TcpListener,
+) -> std::io::Result<(std::net::TcpStream, std::net::SocketAddr)> {
+    let (s, peer) = l.accept()?;
+    s.set_nonblocking(false)?;
+    Ok((s, peer))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

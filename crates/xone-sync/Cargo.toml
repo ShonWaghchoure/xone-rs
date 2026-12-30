@@ -31,6 +31,7 @@ xone-snap.workspace = true
 xone-state.workspace = true
 # The snapshot container compresses each chunk; already in the lock for the node and the harness.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zstd = "0.14"
 # era1 history files: snappy-framed entries and the SHA-256 SSZ accumulator; both already
 # in the lock (xone-net, xone-node).
 snap = "1"
@@ -52,6 +53,10 @@ tempfile = "3"
 xone-sync = { path = ".", features = ["testkit"] }
 
 [features]
+# Monad history-only store (src/monad_history.rs). Off by default; changes nothing on XDC chains.
+monad = []
 # In-memory store, test executor and the XDC executor over xone-executor. Not for a release artifact
 # (build the release with `-p xone`: feature unification would turn it on for a whole-workspace build).
 testkit = []
+# Devnet only: hybrid ECDSA + ML-DSA-65 and WP v0.6 consensus sidecar verification in bootstrap anchors.
+pq-devnet = ["xone-consensus/pq-devnet", "xone-primitives/pq-devnet"]

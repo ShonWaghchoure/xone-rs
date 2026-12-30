@@ -240,6 +240,7 @@ pub fn execution_block(ssz: &[u8]) -> Result<Option<EraBlock>, String> {
             transactions,
             uncles: vec![],
             withdrawals,
+            epoch_proof: None,
         },
     }))
 }
@@ -449,12 +450,14 @@ pub(crate) mod tests {
             ],
             uncles: vec![],
             withdrawals: Some(vec![withdrawal(1), withdrawal(2)]),
+            epoch_proof: None,
         };
         let h1 = deneb_header(100, B256::repeat_byte(1), B256::repeat_byte(9), &body);
         let empty = Body {
             transactions: vec![],
             uncles: vec![],
             withdrawals: Some(vec![]),
+            epoch_proof: None,
         };
         let h2 = deneb_header(101, h1.hash(), B256::repeat_byte(8), &empty);
         let mut altair = signed_block(1, B256::ZERO, &h1, &body, None);
@@ -497,6 +500,7 @@ pub(crate) mod tests {
             transactions: vec![],
             uncles: vec![],
             withdrawals: Some(vec![]),
+            epoch_proof: None,
         };
         let consolidation = [0x42u8; 116];
         let mut reqs = Vec::new();

@@ -12,6 +12,7 @@ pub mod leaflog;
 pub mod msg;
 pub mod pair;
 pub mod pop;
+pub mod v06;
 
 /// Public key and signature bytes of the 144-bit leanXMSS profile, read from the library the
 /// pinned revision builds. They are not typed here.

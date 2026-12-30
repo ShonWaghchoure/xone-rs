@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 use xone_node::observe::metrics::{encode, QueueStat, Snapshot};
 
 fn exported() -> BTreeSet<String> {
+    // the sidecar gauges are absent until the PQ follower samples its store
+    #[cfg(feature = "pq-devnet")]
+    xone_node::services::pq_gossip::NodePqGossip::new(0, 900).publish_sidecar_gauges();
     let s = Snapshot {
         head_number: Some(1),
         rpc_in_flight: vec![("c1", 0)],
@@ -23,8 +26,10 @@ fn exported() -> BTreeSet<String> {
             lag_txns: 1,
             slots_all: 2,
             freelist_bytes: 4096,
+            used_bytes: 16384,
         }),
         db_tables: vec![("HashedAccounts", 1, 4096)],
+        buffer: Some(xone_sync::mdbx::BufferStats::default()),
         caches: vec![("signer_recovery", 1, 1)],
         stages: vec![("headers", 1, 0)],
         // a chain that schedules Bogota
@@ -128,7 +133,10 @@ fn pq_metric_disabled(name: &str) -> bool {
         | "xone_p2p_rlpx_handshakes_total"
         | "xone_p2p_rlpx_refusals_total"
         | "xone_p2p_rlpx_downgrade_total" => !cfg!(feature = "rlpx-pq"),
-        "xone_p2p_rlpx_mode" | "xone_evm_pq_verify_total" => !cfg!(feature = "pq-devnet"),
+        "xone_p2p_rlpx_mode"
+        | "xone_evm_pq_verify_total"
+        | "xone_pq_epoch_prover_circuit_open"
+        | "xone_pq_sidecar_unproven_epochs" => !cfg!(feature = "pq-devnet"),
         _ => false,
     }
 }

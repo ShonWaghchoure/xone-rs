@@ -1,7 +1,7 @@
 //! `xone import-era <dir|url>`, `xone download-era <url> <dir>`, `xone export-era --from --to <dir>`,
 //! `xone import-erae <dir> [--remote-url]`, `xone download-erae <url> <dir>`,
 //! `xone export-erae --from --to <dir>` and `xone init-state`:
-//! era1 and EraE history archives, Ethereum networks only. Import verifies every file and then
+//! era1 (Ethereum networks only) and EraE history archives. Import verifies every file and then
 //! sends each block through `Core::import_run`, the follower's validation and durable commit.
 
 use std::{fs, path::Path, process::ExitCode};
@@ -22,6 +22,18 @@ fn ethereum_core(
     };
     if !core.spec.ethereum_rules {
         return Err("history archives exist for Ethereum networks only (use --chain)".into());
+    }
+    Ok(core)
+}
+
+fn erae_core(cfg: &xone_node::Config) -> Result<xone_node::services::core::Core, String> {
+    let mut core = super::datadir_bulk(cfg)?;
+    if !core.spec.ethereum_rules {
+        let id = cfg.network_id.unwrap_or(core.spec.chain_id);
+        let required = cfg
+            .required_blocks_of_chain(id)
+            .map_err(|e| e.to_string())?;
+        core.chain.set_required_blocks(required);
     }
     Ok(core)
 }
@@ -373,7 +385,7 @@ pub fn import_erae(m: &ArgMatches, cfg: &xone_node::Config) -> ExitCode {
                 download_max_size(m, Kind::Era)?,
             )?;
         }
-        let core = ethereum_core(cfg, true)?;
+        let core = erae_core(cfg)?;
         let files = era_history::local_erae_files(dir)?;
         let sums = s("checksums")
             .map(|p| fs::read_to_string(p).map_err(|e| format!("{p}: {e}")))
@@ -431,7 +443,7 @@ pub fn import_era_cl(m: &ArgMatches, cfg: &xone_node::Config) -> ExitCode {
 
 pub fn export_erae(m: &ArgMatches, cfg: &xone_node::Config) -> ExitCode {
     let run = || -> Result<String, String> {
-        let core = ethereum_core(cfg, false)?;
+        let core = super::datadir(cfg)?;
         let head = core.head().0;
         let num = |k: &str, d: u64| {
             m.get_one::<String>(k)

@@ -25,6 +25,8 @@ ExecStart=/opt/xone/run-xone.sh
 # SIGTERM is the bounded stop: the node exits in 5 s or less (limits.stop_timeout_ms).
 # TimeoutStopSec leaves margin, then systemd sends SIGKILL.
 KillSignal=SIGTERM
+# A due --db.autocompact compaction requests a bounded 15-minute extension through
+# NOTIFY_SOCKET. Without notifications, autocompact users need a drop-in; see docs/ops/db-geometry.md.
 TimeoutStopSec=15
 Restart=on-failure
 # 6: the node stopped at --halt.block/--halt.time; restarting would only halt again

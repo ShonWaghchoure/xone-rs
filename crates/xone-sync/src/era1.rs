@@ -11,7 +11,6 @@
 //! `hash_tree_root(List[HeaderRecord(block_hash, total_difficulty), 8192])`.
 
 use alloy_primitives::{B256, U256};
-use alloy_rlp::Decodable;
 use sha2::{Digest, Sha256};
 use xone_primitives::Header;
 
@@ -102,6 +101,11 @@ fn u64_le(data: &[u8], at: usize) -> Result<u64, Era1Error> {
 
 /// Parse an era1 file. Checks the layout and the block index; [`verify`] checks the content.
 pub fn read(bytes: &[u8]) -> Result<Era1, Era1Error> {
+    read_pq_v06(bytes, None)
+}
+
+/// Parse an Era1 file with fork-aware WP v0.6 header decoding (`pq_v06_from`).
+pub fn read_pq_v06(bytes: &[u8], pq_v06_from: Option<u64>) -> Result<Era1, Era1Error> {
     let es = entries(bytes)?;
     let end = bytes.len();
     let mut it = es.iter().peekable();
@@ -148,7 +152,7 @@ pub fn read(bytes: &[u8]) -> Result<Era1, Era1Error> {
             return Err(Era1Error::Index(n));
         }
         let header_rlp = unsnappy(h.data)?;
-        let header = Header::decode(&mut header_rlp.as_slice())
+        let header = Header::decode_pq_v06(&mut header_rlp.as_slice(), pq_v06_from)
             .map_err(|e| Era1Error::Rlp(n, e.to_string()))?;
         if header.number != n {
             return Err(Era1Error::Index(n));
@@ -335,6 +339,14 @@ pub fn block_of(
 
 /// The header and body of an era1 tuple, for the node's import path.
 pub fn parts_of(b: &Block) -> Result<(Header, xone_consensus::verify::Body), Era1Error> {
+    parts_of_pq_v06(b, None)
+}
+
+/// Like [`parts_of`], with fork-aware WP v0.6 header decoding (`pq_v06_from`).
+pub fn parts_of_pq_v06(
+    b: &Block,
+    pq_v06_from: Option<u64>,
+) -> Result<(Header, xone_consensus::verify::Body), Era1Error> {
     let mut rest = b.body_rlp.as_slice();
     let h = alloy_rlp::Header::decode(&mut rest).map_err(|_| Era1Error::Malformed("body rlp"))?;
     if !h.list || h.payload_length != rest.len() {
@@ -342,7 +354,8 @@ pub fn parts_of(b: &Block) -> Result<(Header, xone_consensus::verify::Body), Era
     }
     let mut payload = b.header_rlp.clone();
     payload.extend_from_slice(rest);
-    crate::import::decode_block(&list(&payload)).map_err(|_| Era1Error::Malformed("block body"))
+    crate::import::decode_block_pq_v06(&list(&payload), false, pq_v06_from)
+        .map_err(|_| Era1Error::Malformed("block body"))
 }
 
 /// The first four bytes of the accumulator root a file name carries
@@ -510,6 +523,7 @@ mod tests {
             transactions: vec![legacy, typed],
             uncles: vec![],
             withdrawals: None,
+            epoch_proof: None,
         };
         let rc = [alloy_primitives::Bytes::from(vec![0xc0])];
         let t = block_of(&b.header, &body, &rc, b.total_difficulty).unwrap();

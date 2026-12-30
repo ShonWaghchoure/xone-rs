@@ -63,6 +63,10 @@ fn frame(mode: Mode, flags: u8, to: Option<Address>, gas: u64, data: Vec<u8>) ->
 /// `[secp256k1 proof by the sender, VERIFY by default code, DEFAULT to TARGET]` on `chain`, the
 /// proof signed over the final signature hash; a total `max_fee` of 0.1 XDC and a 1 gwei tip.
 fn tx(chain: u64) -> (Bytes, Address) {
+    tx_with_tip(chain, TIP)
+}
+
+fn tx_with_tip(chain: u64, tip: u64) -> (Bytes, Address) {
     let k = key();
     let sender = address_of(&k);
     let mut proof = sender.into_word().to_vec();
@@ -83,7 +87,7 @@ fn tx(chain: u64) -> (Bytes, Address) {
                 .pow(U256::from(17))
                 .to_be_bytes_trimmed_vec(),
         ),
-        max_priority_fee: Bytes::from(U256::from(TIP).to_be_bytes_trimmed_vec()),
+        max_priority_fee: Bytes::from(U256::from(tip).to_be_bytes_trimmed_vec()),
         blob_hashes: vec![],
     };
     let h = t.signature_hash();
@@ -160,6 +164,7 @@ fn execute(
         transactions: vec![raw],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     let out = execute_unsealed(&spec, &w, &header, AUTHOR, &body, &parent, &w);
     (out, w, sender, base_fee)
@@ -235,6 +240,7 @@ fn execute_refund(start: WideBalance) -> Result<BlockOutcome, ExecError> {
         transactions: vec![raw],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     execute_unsealed(&spec, &w, &header, AUTHOR, &body, &parent, &w)
 }
@@ -334,6 +340,52 @@ fn without_bogota_time_the_xdc_block_refuses_the_frame_tx() {
         transactions: vec![raw],
         uncles: vec![],
         withdrawals: None,
+        epoch_proof: None,
     };
     assert!(execute_unsealed(&s, &w, &header, AUTHOR, &body, &parent, &w).is_err());
+}
+
+#[test]
+fn from_the_base_fee_burn_block_a_frame_tx_pays_the_owner_only_the_tip() {
+    let run = |burn_at: u64, tip: u64| {
+        let mut s = spec(false);
+        s.tip_base_fee_burn = ForkBlock::At(burn_at);
+        let (raw, sender) = tx_with_tip(s.chain_id, tip);
+        let w = world(sender);
+        let parent = Header {
+            number: 0,
+            gas_limit: 30_000_000,
+            ..Header::default()
+        };
+        let base_fee = xone_evm::basefee::base_fee_for_block(&s, 1).unwrap();
+        let header = Header {
+            parent_hash: parent.hash(),
+            number: 1,
+            gas_limit: 30_000_000,
+            timestamp: 2,
+            coinbase: AUTHOR,
+            base_fee: Some(U256::from(base_fee)),
+            ..Header::default()
+        };
+        let body = Body {
+            transactions: vec![raw],
+            uncles: vec![],
+            withdrawals: None,
+            epoch_proof: None,
+        };
+        let out = execute_unsealed(&s, &w, &header, AUTHOR, &body, &parent, &w).unwrap();
+        assert!(out.receipts[0].success, "{:?}", out.receipts);
+        let used = U256::from(out.receipts[0].gas_used);
+        let charged = U256::from(10u64).pow(U256::from(21)) - balance(&out, &w, sender);
+        assert_eq!(charged, used * U256::from(base_fee + tip));
+        assert_eq!(balance(&out, &w, AUTHOR), U256::ZERO);
+        let owner = balance(&out, &w, OWNER);
+        (owner, used, charged, out.diff.accounts.contains_key(&OWNER))
+    };
+    let (owner, _, charged, _) = run(2, TIP);
+    assert_eq!(owner, charged);
+    let (owner, used, _, _) = run(1, TIP);
+    assert_eq!(owner, used * U256::from(TIP));
+    let (owner, _, _, touched) = run(1, 0);
+    assert_eq!((owner, touched), (U256::ZERO, false));
 }

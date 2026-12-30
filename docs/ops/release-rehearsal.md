@@ -2,7 +2,7 @@
 
 Date 2026-11-12. Host: the build host (Ubuntu 24.04, x86_64, Rust 1.94.0 from `rust-toolchain.toml`).
 Branch `feat/xb-26-release` on main the first integration merge (11 Nov 2026), uncommitted tree overlaid on a throwaway commit in temp clones.
-GitHub Actions is on a billing hold, so everything below ran locally. No key of the fleet, no public network,
+Everything below ran locally. No key of the fleet, no public network,
 no fleet host was used. The signing key is a throwaway made inside the test.
 
 ## 1. Tools

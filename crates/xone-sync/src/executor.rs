@@ -4,7 +4,7 @@
 use alloy_primitives::{Bloom, Bytes, B256};
 use xone_consensus::verify::Body;
 use xone_primitives::Header;
-use xone_state::{StateDiff, StateRead};
+use xone_state::{Missing, StateDiff, StateRead};
 
 /// The result of executing one block on its parent's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +25,9 @@ pub struct Execution {
     /// transactions, the V1 snapshot). Persisted in the block's commit ([`crate::store::Record::aux`]);
     /// empty for an executor that keeps nothing.
     pub aux: Bytes,
+    /// The contract code the block deployed, by hash. Persisted in the block's commit
+    /// ([`crate::store::Record::codes`]).
+    pub codes: Vec<(B256, Bytes)>,
     /// The receipts root and bloom of `receipts`, when the executor derived them already: the
     /// chain compares the header with these instead of decoding and re-rooting the receipts.
     /// `None` derives them from `receipts`.
@@ -46,6 +49,24 @@ pub struct ReceiptRoots {
 pub enum ExecError {
     #[error("execution failed: {0}")]
     Failed(String),
+    #[error("execution failed: {0}")]
+    NoState(String),
+    #[error("execution failed: {0}")]
+    Invalid(String),
+}
+
+impl From<xone_executor::ExecError> for ExecError {
+    fn from(e: xone_executor::ExecError) -> Self {
+        use xone_executor::ExecError as E;
+        let reason = e.to_string();
+        match e {
+            E::View(Missing::NoRoot | Missing::Block(_) | Missing::Number(_)) => {
+                Self::NoState(reason)
+            }
+            e if e.is_verdict() => Self::Invalid(reason),
+            _ => Self::Failed(reason),
+        }
+    }
 }
 
 /// Executes `body` on `parent`, the post-state of the block's own parent (canonical or side). It
@@ -57,4 +78,8 @@ pub trait BlockExecutor: Sync {
         header: &Header,
         body: &Body,
     ) -> Result<Execution, ExecError>;
+
+    fn holds_record(&self, _hash: B256) -> bool {
+        true
+    }
 }

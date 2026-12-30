@@ -650,6 +650,408 @@ fn eip8151_base_2800_prices_ecrecover_at_5900_cold_and_3000_warm() {
     }
 }
 
+fn hegota1_vouch(key: B256, value: u8) -> Vec<u8> {
+    let mut code = vec![0x60, value, 0x7f];
+    code.extend(key.0);
+    code.extend([0xa5, 0x00]);
+    code
+}
+
+#[test]
+fn hegota1_vouch_is_signature_scoped_and_ignores_tstore() {
+    let mut devnet1 = spec_2800(false);
+    devnet1.hegota_devnet1_time = Some(1);
+    let devnet0 = spec_2800(false);
+    let input = hex::decode(ECRECOVER_INPUT).unwrap();
+    let key = keccak256(&input);
+    let legacy_key = vouch_key(&input);
+    let mut reverted = hegota1_vouch(key, 1);
+    reverted.pop();
+    reverted.extend([0x5f, 0x5f, 0xfd]);
+    let recovered = U256::from_be_slice(RECOVERED.as_slice());
+    let unchanged_output = U256::from_be_slice(&input[..32]);
+    let mut call_then_recover = vec![0x5f; 5];
+    push_addr(&mut call_then_recover, RECOVERED);
+    push(&mut call_then_recover, 100_000);
+    call_then_recover.extend([CALL, 0x50]);
+    call_then_recover.extend(caller(Address::with_last_byte(1), 100_000, false));
+
+    for (name, spec, code, expected) in [
+        ("same input", &devnet1, hegota1_vouch(key, 1), recovered),
+        (
+            "wrong key",
+            &devnet1,
+            hegota1_vouch(B256::ZERO, 1),
+            unchanged_output,
+        ),
+        ("zero", &devnet1, hegota1_vouch(key, 0), unchanged_output),
+        ("reverted", &devnet1, reverted, unchanged_output),
+        (
+            "legacy slot on devnet-1",
+            &devnet1,
+            vouching(legacy_key, 1),
+            unchanged_output,
+        ),
+        (
+            "legacy slot on devnet-0",
+            &devnet0,
+            vouching(legacy_key, 1),
+            recovered,
+        ),
+        (
+            "VOUCH before activation",
+            &devnet0,
+            hegota1_vouch(key, 1),
+            unchanged_output,
+        ),
+    ] {
+        let pre = world()
+            .put(RECOVERED, 1, 0, &code)
+            .put(CONTRACT, 0, 1, &call_then_recover);
+        let c = Case {
+            name: name.into(),
+            pre,
+            tx: TxInput {
+                ty: 2,
+                caller: SENDER,
+                to: Some(CONTRACT),
+                data: input.clone().into(),
+                gas_price: 10,
+                priority_fee: Some(1),
+                chain_id: Some(1337),
+                ..Default::default()
+            },
+        };
+        for engine in [Engine::Revm, Engine::Evm2] {
+            let (result, diff) = run(engine, spec, &c, 1_000_000).expect(name);
+            assert!(result.success, "{name} {engine:?}");
+            let slots = &diff[&CONTRACT].slots;
+            assert_eq!(
+                slots.get(&U256::ZERO),
+                Some(&U256::from(1)),
+                "{name} {engine:?}"
+            );
+            assert_eq!(
+                slots.get(&U256::from(1)),
+                Some(&expected),
+                "{name} {engine:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hegota1_vouch_does_not_survive_the_next_transaction() {
+    let mut spec = spec_2800(false);
+    spec.hegota_devnet1_time = Some(1);
+    let input = hex::decode(ECRECOVER_INPUT).unwrap();
+    let code = hegota1_vouch(keccak256(&input), 1);
+    let unchanged_output = U256::from_be_slice(&input[..32]);
+    let ecrecover = Address::with_last_byte(1);
+    let pre =
+        world()
+            .put(RECOVERED, 1, 0, &code)
+            .put(CONTRACT, 0, 1, &caller(ecrecover, 100_000, false));
+
+    for engine in [Engine::Revm, Engine::Evm2] {
+        let mut c = Case {
+            name: "vouch transaction".into(),
+            pre: pre.clone(),
+            tx: TxInput {
+                ty: 2,
+                caller: SENDER,
+                to: Some(RECOVERED),
+                gas_price: 10,
+                priority_fee: Some(1),
+                chain_id: Some(1337),
+                ..Default::default()
+            },
+        };
+        let (first, diff) = run(engine, &spec, &c, 1_000_000).unwrap();
+        assert!(first.success, "{engine:?}");
+        apply(&mut c.pre, &diff);
+        c.tx.nonce = c.pre.accounts[&SENDER].nonce;
+        c.tx.to = Some(CONTRACT);
+        c.tx.data = input.clone().into();
+        let (second, diff) = run(engine, &spec, &c, 1_000_000).unwrap();
+        assert!(second.success, "{engine:?}");
+        let slots = &diff[&CONTRACT].slots;
+        assert_eq!(slots.get(&U256::ZERO), Some(&U256::from(1)), "{engine:?}");
+        assert_eq!(
+            slots.get(&U256::from(1)),
+            Some(&unchanged_output),
+            "{engine:?}"
+        );
+    }
+}
+
+#[test]
+fn hegota1_initcode_delegation_is_the_same_on_both_engines() {
+    let mut spec = spec_2800(false);
+    spec.hegota_devnet1_time = Some(1);
+    let mut initcode = Vec::new();
+    push_addr(&mut initcode, SRC);
+    initcode.push(SETSELFDELEGATE);
+    let c = Case {
+        name: "SETSELFDELEGATE in initcode".into(),
+        pre: world(),
+        tx: TxInput {
+            ty: 2,
+            caller: SENDER,
+            to: None,
+            data: initcode.into(),
+            gas_price: 10,
+            priority_fee: Some(1),
+            chain_id: Some(1337),
+            ..Default::default()
+        },
+    };
+    let a = run(Engine::Revm, &spec, &c, 1_000_000).unwrap();
+    let b = run(Engine::Evm2, &spec, &c, 1_000_000).unwrap();
+    assert_eq!(key(&a), key(&b));
+    assert!(a.0.success);
+    let indicator = keccak256(indicator(1, SRC));
+    let created = a.1.values().any(|d| d.code_hash == indicator);
+    assert!(created, "{:?}", a.1);
+}
+
+#[test]
+fn hegota1_delegations_to_system_accounts_are_the_same_on_both_engines() {
+    let mut spec = spec_2800(false);
+    spec.hegota_devnet1_time = Some(1);
+    let p256 = Address::left_padding_from(&[0x01, 0x00]);
+    for system in [p256, xone_evm::frame_claim::SECP256K1_VERIFIER] {
+        for marker in [0x00, 0x01] {
+            let account = Address::with_last_byte(0x19);
+            let pre =
+                world()
+                    .put(system, 0, 1, &[0xfe])
+                    .put(account, 0, 1, &indicator(marker, system));
+            let outer = Address::with_last_byte(0x1a);
+            let targets = [
+                (account, None),
+                (outer, Some(CALL)),
+                (CONTRACT, Some(CALL)),
+                (CONTRACT, Some(CALLCODE)),
+                (CONTRACT, Some(DELEGATECALL)),
+                (CONTRACT, Some(STATICCALL)),
+            ];
+            for (to, op) in targets {
+                let pre = match op {
+                    Some(op) => pre
+                        .clone()
+                        .put(CONTRACT, 0, 1, &caller_op(account, 100_000, op))
+                        .put(outer, 0, 1, &caller(CONTRACT, 200_000, false)),
+                    None => pre.clone(),
+                };
+                let name = format!("{system} 0xef01{marker:02x} {op:?}");
+                let c = Case {
+                    name: name.clone(),
+                    pre,
+                    tx: TxInput {
+                        ty: 2,
+                        caller: SENDER,
+                        to: Some(to),
+                        gas_price: 10,
+                        priority_fee: Some(1),
+                        chain_id: Some(1337),
+                        ..Default::default()
+                    },
+                };
+                let a = run(Engine::Revm, &spec, &c, 1_000_000).unwrap();
+                let b = run(Engine::Evm2, &spec, &c, 1_000_000).unwrap();
+                assert!(a.0.success, "{name}");
+                assert_eq!(key(&a), key(&b), "{name}");
+                let why = refusal(&spec, &c).expect(&name);
+                assert!(why.contains("delegation"), "{name}: {why}");
+            }
+        }
+    }
+    let account = Address::with_last_byte(0x19);
+    for system in [p256, xone_evm::frame_claim::SECP256K1_VERIFIER] {
+        let c = Case {
+            name: format!("{system} delegated by the transaction itself"),
+            pre: world().put(system, 0, 1, &[0xfe]),
+            tx: TxInput {
+                ty: 4,
+                caller: SENDER,
+                to: Some(account),
+                gas_price: 10,
+                priority_fee: Some(1),
+                chain_id: Some(1337),
+                authorizations: vec![xone_evm::api::Auth {
+                    chain_id: U256::ZERO,
+                    address: system,
+                    nonce: 0,
+                    authority: Some(account),
+                }],
+                ..Default::default()
+            },
+        };
+        let a = run(Engine::Revm, &spec, &c, 1_000_000).unwrap();
+        let b = run(Engine::Evm2, &spec, &c, 1_000_000).unwrap();
+        assert!(a.0.success, "{}", c.name);
+        assert_eq!(key(&a), key(&b), "{}", c.name);
+        let why = refusal(&spec, &c).expect(&c.name);
+        assert!(why.contains("delegation"), "{}: {why}", c.name);
+    }
+    for (delegate, marker, op) in [
+        (SRC, 0x00, None),
+        (SRC, 0x00, Some(CALL)),
+        (p256, 0x00, None),
+        (p256, 0x00, Some(CALL)),
+        (p256, 0x01, Some(CALL)),
+    ] {
+        let c = Case {
+            name: "a delegation that both engines run alike".into(),
+            pre: world()
+                .put(account, 0, 1, &indicator(marker, delegate))
+                .put(
+                    CONTRACT,
+                    0,
+                    1,
+                    &caller_op(account, 100_000, op.unwrap_or(CALL)),
+                ),
+            tx: TxInput {
+                ty: 2,
+                caller: SENDER,
+                to: Some(op.map_or(account, |_| CONTRACT)),
+                gas_price: 10,
+                priority_fee: Some(1),
+                chain_id: Some(1337),
+                ..Default::default()
+            },
+        };
+        let why = format!("{delegate} 0xef01{marker:02x} {op:?}");
+        assert_eq!(refusal(&spec, &c), None, "{why}");
+        let a = run(Engine::Revm, &spec, &c, 1_000_000).unwrap();
+        let b = run(Engine::Evm2, &spec, &c, 1_000_000).unwrap();
+        assert_eq!(key(&a), key(&b), "{why}");
+    }
+}
+
+/// EIP-4758: on hegota-devnet-1 `0xFF` moves the balance and deletes no account, not even one the
+/// transaction created; devnet-0 still deletes that one.
+#[test]
+fn hegota1_sendall_deletes_no_account_and_is_the_same_on_both_engines() {
+    let devnet0 = spec_2800(false);
+    let mut spec = spec_2800(false);
+    spec.hegota_devnet1_time = Some(1);
+    let sending = |to: Option<Address>| {
+        let mut code = vec![];
+        match to {
+            Some(to) => push_addr(&mut code, to),
+            // ADDRESS
+            None => code.push(0x30),
+        }
+        code.push(SELFDESTRUCT);
+        code
+    };
+    let case = |to: Option<Address>, data: Vec<u8>, pre: Mem| Case {
+        name: format!("SELFDESTRUCT in a transaction to {to:?}"),
+        pre,
+        tx: TxInput {
+            ty: 2,
+            caller: SENDER,
+            to,
+            value: U256::from(5),
+            data: data.into(),
+            gas_price: 10,
+            priority_fee: Some(1),
+            chain_id: Some(1337),
+            ..Default::default()
+        },
+    };
+    for (to, kept) in [(Some(ALIVE), 0), (Some(EMPTY), 0), (None, 5)] {
+        let c = case(None, sending(to), world());
+        let a = run(Engine::Revm, &spec, &c, 1_000_000).unwrap();
+        let b = run(Engine::Evm2, &spec, &c, 1_000_000).unwrap();
+        assert_eq!(key(&a), key(&b), "{to:?}");
+        let made = &a.1[&a.0.created.unwrap()];
+        assert!(!made.deleted, "{to:?}");
+        assert_eq!((made.nonce, made.balance), (1, U256::from(kept)), "{to:?}");
+        let why = refusal(&spec, &c).unwrap();
+        assert!(why.contains("SENDALL"), "{to:?}: {why}");
+        let old = run(Engine::Revm, &devnet0, &c, 1_000_000).unwrap();
+        let made = &old.1[&old.0.created.unwrap()];
+        assert!(made.deleted || made.nonce == 0, "{to:?}");
+    }
+    // a contract from before the transaction stays under either rule, so evm2 runs it itself
+    let c = case(
+        Some(CONTRACT),
+        vec![],
+        world().put(CONTRACT, 0, 1, &sending(Some(ALIVE))),
+    );
+    assert_eq!(refusal(&spec, &c), None);
+    let a = run(Engine::Revm, &spec, &c, 1_000_000).unwrap();
+    let b = run(Engine::Evm2, &spec, &c, 1_000_000).unwrap();
+    assert_eq!(key(&a), key(&b));
+}
+
+/// Why evm2 refuses the case's transaction, if it does.
+fn refusal(spec: &ChainSpec, c: &Case) -> Option<String> {
+    let rules = xone_evm::spec::rules_at(spec, 1, 1, U256::ZERO).unwrap();
+    let block = XdcBlock {
+        number: 1,
+        timestamp: 1,
+        gas_limit: 60_000_000,
+        base_fee: Some(7),
+        prevrandao: Some(B256::ZERO),
+        ..Default::default()
+    };
+    let mut tx = c.tx.clone();
+    tx.gas_limit = 1_000_000;
+    let r = run_tx_routed(
+        Engine::Evm2,
+        &mut c.pre.clone(),
+        spec,
+        rules,
+        &block,
+        None,
+        [],
+        &tx,
+    );
+    match r.result {
+        Err(xone_evm::api::ExecError::Unsupported(why)) => Some(why),
+        _ => None,
+    }
+}
+
+#[test]
+fn hegota1_ecrecover_uses_the_2800_base_at_activation() {
+    let mut spec = spec_2800(false);
+    for (fork_time, expected) in [(2, None), (1, Some(U256::from(1)))] {
+        spec.hegota_devnet1_time = Some(fork_time);
+        let c = Case {
+            name: "ECRECOVER with exactly 2800 gas".into(),
+            pre: world().put(
+                CONTRACT,
+                0,
+                1,
+                &caller(Address::with_last_byte(1), 2_800, false),
+            ),
+            tx: TxInput {
+                ty: 2,
+                caller: SENDER,
+                to: Some(CONTRACT),
+                data: vec![0; 128].into(),
+                gas_price: 10,
+                priority_fee: Some(1),
+                chain_id: Some(1337),
+                ..Default::default()
+            },
+        };
+        for engine in [Engine::Revm, Engine::Evm2] {
+            let (_, diff) = run(engine, &spec, &c, 1_000_000).unwrap();
+            let flag = diff
+                .get(&CONTRACT)
+                .and_then(|d| d.slots.get(&U256::ZERO))
+                .copied();
+            assert_eq!(flag, expected, "{engine:?} activation at {fork_time}");
+        }
+    }
+}
+
 /// evm2 has no claim-only protocol verifier: every verifier case is refused as unsupported, so the
 /// block executor runs it on revm, while a CALL to an ordinary account still runs on evm2.
 #[test]

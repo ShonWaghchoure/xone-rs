@@ -53,10 +53,12 @@ pub fn state_root_hashed(accounts: impl IntoIterator<Item = (B256, Account)>) ->
 /// State root of a flat state. Each account's storage root is recomputed from its slots; the
 /// `storage_root` field stored in the flat table is ignored.
 pub fn flat_root(flat: &impl FlatRead) -> B256 {
-    state_root_hashed(flat.hashed_accounts().map(|(h, mut acc)| {
-        acc.storage_root = storage_root_hashed(flat.hashed_slots(h));
-        (h, acc)
-    }))
+    // the rows come in key order: hashed as they are read, with no sorted copy of them
+    state_root_sorted(
+        flat.hashed_accounts(),
+        flat.hashed_accounts()
+            .flat_map(|(h, _)| flat.hashed_slots(h).map(move |(k, v)| (h, k, v))),
+    )
 }
 
 /// [`flat_root`] of rows sorted by key with no repeated key (accounts by hash, slots by account
@@ -577,6 +579,25 @@ impl StateView {
         targets: &[(Address, Vec<B256>)],
     ) -> Result<Vec<(Address, AccountProof)>, ProofError> {
         proof_budget(targets)?;
+        self.proofs_many_unbudgeted(root, targets, Some(MAX_MULTI_PROOF_BYTES))
+    }
+
+    /// [`Self::proofs_many`] with no account, slot or byte budget: an execution witness proves
+    /// every account and slot its block read, which no request budget may cut short.
+    pub fn witness_proofs(
+        &self,
+        root: B256,
+        targets: &[(Address, Vec<B256>)],
+    ) -> Result<Vec<(Address, AccountProof)>, ProofError> {
+        self.proofs_many_unbudgeted(root, targets, None)
+    }
+
+    fn proofs_many_unbudgeted(
+        &self,
+        root: B256,
+        targets: &[(Address, Vec<B256>)],
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<(Address, AccountProof)>, ProofError> {
         let accounts = &self.accounts;
         let mut hashed: Vec<B256> = targets.iter().map(|(a, _)| keccak256(a)).collect();
         hashed.sort();
@@ -647,7 +668,7 @@ impl StateView {
                 total = total.saturating_add(proof_bytes(&proof));
                 storage_proofs.push((*slot, value, proof));
             }
-            if total > MAX_MULTI_PROOF_BYTES {
+            if max_bytes.is_some_and(|m| total > m) {
                 return Err(ProofError::OutputLimit);
             }
             out.push((
@@ -1124,6 +1145,33 @@ mod proof_tests {
             )
             .unwrap_err(),
             ProofError::Budget
+        );
+    }
+
+    /// An execution witness proves every account its block read: a block touching more accounts
+    /// than the request budget still has a witness.
+    #[test]
+    fn a_witness_is_proven_past_the_request_budget() {
+        let mut accounts = BTreeMap::new();
+        let mut rows = Vec::new();
+        let mut targets = Vec::new();
+        for i in 1..=(u8::try_from(MAX_MULTI_PROOF_ACCOUNTS).unwrap() + 4) {
+            let addr = Address::repeat_byte(i);
+            let x = acc(u64::from(i), u64::from(i) * 10);
+            rows.push((keccak256(addr), x.clone()));
+            accounts.insert(keccak256(addr), x);
+            targets.push((addr, Vec::new()));
+        }
+        rows.sort_unstable_by_key(|(h, _)| *h);
+        let root = root_of_sorted_rows(&rows, &[]);
+        let view = StateView::new(accounts, Vec::new());
+        assert_eq!(
+            view.proofs_many(root, &targets).unwrap_err(),
+            ProofError::Budget
+        );
+        assert_eq!(
+            view.witness_proofs(root, &targets).unwrap().len(),
+            targets.len()
         );
     }
 }

@@ -38,6 +38,7 @@ pub mod fsutil;
 pub mod history_seed;
 pub mod hooks;
 pub mod impersonate;
+pub mod integrity;
 pub mod invalid;
 pub mod keyman;
 pub mod keystore;
@@ -52,10 +53,17 @@ pub mod permissions;
 pub mod pidfile;
 #[cfg(feature = "pq-devnet")]
 pub mod pq_account;
+#[cfg(feature = "pq-profiles-lab")]
+pub mod pq_profile_keygen;
+#[cfg(feature = "pq-devnet")]
+pub mod pq_signer;
+#[cfg(feature = "pq-profiles-lab")]
+pub mod pq_xmss;
 pub mod progress;
 pub mod publish;
 pub mod re_execute;
 pub mod reconstruct;
+pub mod replay_profile;
 pub mod reward_backfill;
 pub mod rpc_follow;
 pub mod services;
@@ -69,6 +77,7 @@ pub mod supply;
 pub mod syncstop;
 pub mod trace_store;
 pub mod txfilter;
+pub mod txselect;
 pub mod ui;
 /// unclean-shutdown record in the datadir.
 pub mod unclean;

@@ -45,7 +45,7 @@ xone-evm.workspace = true
 secp256k1.workspace = true
 fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-128s"] }
 # The second ML-DSA-65 implementation, test only, as in the lab: it cross-checks every verdict.
-fips204 = { version = "=0.5.1", default-features = false, features = ["default-rng", "ml-dsa-65"] }
+fips204 = { version = "=0.5.2", default-features = false, features = ["default-rng", "ml-dsa-65"] }
 # Scratch directories of the leaf log tests (removed on drop).
 tempfile = "3"
 # NIST ACVP ML-DSA-65 vector files (conformance/pq-sig/acvp), test only.

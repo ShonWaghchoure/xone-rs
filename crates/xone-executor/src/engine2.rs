@@ -152,7 +152,6 @@ pub(crate) struct Ran {
     pub logs: Vec<Log>,
     pub output: Bytes,
     pub halt: Option<String>,
-    pub touched: Vec<Address>,
     /// The prestateTracer's trace, when one was asked for.
     pub prestate: Option<crate::trace::TxTrace>,
     /// With `defer_fee`: the fee recipient's credit, not paid (who receives what).
@@ -188,6 +187,10 @@ pub(crate) fn run<V: StateRead, E: Env, T: xone_evm::api::Tracer>(
     if rules.proof_frames {
         // the EIP-8141 claim-only verifier addresses are a revm handler rule; evm2 has none
         on_revm("a transaction under proofFramesTime");
+        return Ok(None);
+    }
+    if db.has_unfinalised() {
+        on_revm("a transaction after a TRC21 failure fee");
         return Ok(None);
     }
     use xone_evm::{
@@ -321,7 +324,6 @@ pub(crate) fn run<V: StateRead, E: Env, T: xone_evm::api::Tracer>(
         logs: run.result.logs,
         output: run.output,
         halt: run.halt,
-        touched: run.changes.into_iter().map(|(a, _)| a).collect(),
         fee: run.deferred_fee,
     }))
 }
