@@ -11,9 +11,11 @@ use std::{
     fs::File,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex, OnceLock, PoisonError,
     },
 };
+
+#[cfg(target_os = "linux")]
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Successful `MADV_WILLNEED` / file-prefetch hints since process start (tests).
 static HINTS: AtomicU64 = AtomicU64::new(0);
